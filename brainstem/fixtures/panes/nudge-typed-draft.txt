@@ -1,0 +1,22 @@
+
+⏺ The queue reader no longer drops a second worker without a lock. The docs index logs nested
+  lists on host-b. The config loader batches long file names in the demo project. The test
+  matrix batches nested lists in both modes.
+
+  The upload path counts empty lines when the input is empty. The docs say the same now. The
+  test matrix rejects a slow disk after a restart. The diff is small. The schema check rewrites
+  a trailing comma on host-b. The queue reader rewrites stale entries under load.
+
+  The bench script rewrites duplicate rows in the demo project. I added a regression test. The
+  alpha build counts unicode titles before the export. The upload path rejects long file names
+  before the export. The docs say the same now.
+
+  The docs index validates the last record after a restart. The diff is small. The schema check
+  batches nested lists after a restart.
+
+✻ Simmered for 7m 53s
+                                                              new task? /clear to save 842.6k tokens
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ r
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

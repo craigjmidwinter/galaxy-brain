@@ -1,0 +1,11 @@
+{
+  "schema": "ops-request/1",
+  "request_id": "pac/dash 0001",
+  "panel": "pac",
+  "capability": "shopping.add",
+  "params": {
+    "item": "oat milk",
+    "qty": 2
+  },
+  "from": "pac-dashboard"
+}

@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Brainstem project envelope",
+  "description": "What a manager may do without asking a human. Admitted by CODE against this schema and its limits — never by a model deciding a proposal looks reasonable. Outside the envelope is not a refusal, it is an ask.",
+  "type": "object",
+  "required": ["project", "autonomy"],
+  "additionalProperties": false,
+  "properties": {
+    "project": {"type": "string"},
+    "autonomy": {
+      "description": "dispatch: the manager sends the next on_deck item itself. confirm: it proposes and a human decides. watch: it never sends. ABSENT FILE MEANS watch — authority is granted, never inferred.",
+      "enum": ["dispatch", "confirm", "watch"]
+    },
+    "capabilities": {
+      "type": "array",
+      "description": "A closed allow-list. An action not named here is outside the envelope, which is the direction that fails toward the human.",
+      "items": {
+        "enum": ["send-prompt", "clear-session", "open-session", "submit-job",
+                 "read-remote-session", "write-plan", "write-brief", "mint-ask"]
+      }
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jobs_per_day": {"type": "integer", "minimum": 0},
+        "max_job_seconds": {"type": "integer", "minimum": 1},
+        "runners": {"type": "array", "items": {"type": "string"},
+                    "description": "Named runners this project may place jobs on. Empty means any the fabric will accept."}
+      }
+    },
+    "never": {
+      "type": "array",
+      "description": "Project-specific prohibitions that outrank capabilities. Checked after the allow-list, so this can only ever subtract.",
+      "items": {"type": "string"}
+    }
+  }
+}

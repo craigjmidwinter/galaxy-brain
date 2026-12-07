@@ -1,0 +1,1220 @@
+#!/usr/bin/env python3
+"""stem-board-tui — the pane beside the chat. Two lists, no scroll to lose.
+
+    stem-board-tui            the live pane (curses, full screen)
+    stem-board-tui --once     one frame as plain text, then exit
+    stem-board-tui --selftest
+
+WHAT IT SHOWS, and the split is the whole idea:
+
+    WAITING ON YOU     the open asks — things only your hands can do.
+                       OLDEST FIRST, because the oldest is the most overdue.
+    DECIDE             open decisions, each with its answers as clickable
+                       rows. Hidden entirely when there are none.
+    PINNED             the open board — alerts, answers to your direct
+                       questions, todos. MOST URGENT FIRST, then newest,
+                       because a pin is what you should be looking at now and
+                       the Conductor sometimes knows better than the clock.
+
+TWO SOURCES, ONE FOLD EACH, AND NEITHER IS REIMPLEMENTED HERE. The asks come
+from `_stem.open_asks` — the same function `stem-ask --list` calls, by
+import and not by shelling out. A second reader of the bus that agreed with the
+first on the day it was written is a second reader that will disagree with it
+later, and the failure mode is a pane confidently showing an ask that was
+resolved an hour ago. The board's order and its decision/pin split come from
+`open_board` and `split_board` for exactly the same reason.
+
+NO IDS ON ANY ROW, and that is a deletion the operator asked for: "the hash doesn't
+provide any value to me". They were right — the id is the Conductor's handle, used
+by `--list`, `--json` and `dismiss`, and they take a pin down by clicking the
+`✕` rather than by reading six hex out loud. Seven columns of every row were
+being spent on something they never had a use for. They are text now, and the
+urgency mark (`!!`, `!`) is what earned the space back.
+
+CLICKING AN ASK DOES NOT RESOLVE IT. Resolution is a judgement — has the thing
+the operator was asked for actually happened — and it belongs to the Conductor, which
+is the only reader that can peek the session and decide. A click flashes the
+row so the pointer is not silently ignored, and that is deliberately all. The
+`✕` on a PINNED row does append a dismiss, because taking down something the
+Conductor put up is not a judgement about anything.
+
+CLICKING AN OPTION IS THE WHOLE POINT OF THE DECIDE SECTION, and it is the one
+place this pane writes something a machine has to act on. Two appends, in this
+order: the `answer` op onto `board.jsonl`, which IS the ruling and is durable
+before anything else is tried, and then exactly ONE `board-answer` line onto
+the bus so the Conductor wakes and reads it. Number keys 1-6 do the same thing
+to the first open decision, for the times the mouse is somewhere else.
+
+READ-MOSTLY, AND IT POLLS RATHER THAN WATCHING. Two stat() calls a second is
+nothing, kqueue/inotify is two implementations, and the pane must survive both
+logs being rotated or truncated underneath it. It repaints only when a size or
+mtime moves, when the terminal resizes, or once a minute so the age column does
+not sit lying about how old something is.
+
+THE PANE GROWS AND SHRINKS TO ITS CONTENT, to a cap of half the window —
+the operator's own words, "automatically grow/shrink depending on size to a max of
+50% height." Only when `$TMUX_PANE` says this is actually a tmux pane and only
+after a repaint whose CONTENT height changed, never on every poll: `tmux
+resize-pane` is a real subprocess and a round trip to the server, not
+something to spend once a second on a board that mostly is not changing. See
+`desired_pane_height` and `resize_decision` for the two halves of the rule —
+the clamp, and the part that backs off the instant a human drags the border
+themselves. Any tmux trouble at all — no binary, no server, a stale pane —
+degrades to doing nothing; a resize feature is not worth a traceback in the
+pane beside the chat, which is the one rule this whole file keeps repeating.
+
+`--once` IS NOT A DEBUG FLAG THAT DRIFTED IN. The frame is composed by `frame()`,
+which is pure — records in, lines out, no curses and no clock. `--once` prints
+exactly what curses paints, which is what makes any of this testable on a
+machine with no tty, and what let the narrow-width behaviour be checked at
+every width from 1 to 200 instead of by squinting at a small pane.
+
+NO EMOJI, following `_stem_screen`: width-2 glyphs with uneven terminal
+support break column arithmetic. `✕` is U+2715, East Asian Neutral, one cell —
+a dingbat, not an emoji, and it renders as one column on tmux-256color.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C      # noqa: E402
+import _stem_tui as T  # noqa: E402
+
+PROG = "stem-board-tui"
+
+POLL = 1.0          # seconds between stat() pairs
+AGE_TICK = 60.0     # forced repaint so the age column stops lying
+FLASH_SECS = 0.6    # how long a clicked ask row stays lit
+CLOSE = "✕"         # U+2715. One cell. See the module docstring.
+CHOSEN = "✓"        # U+2713. One cell, same dingbat family, same reason.
+
+#: One glyph per kind, one cell each — the whole bar an indicator in a narrow
+#: pane has to clear. Same table as `stem-board`'s list output, so the CLI
+#: and the pane cannot describe the same pin differently.
+MARKS = {C.BOARD_ALERT: "!", C.BOARD_ANSWER: ">", C.BOARD_TODO: "·",
+         C.BOARD_DECISION: "?"}
+KIND_COLOR = {C.BOARD_ALERT: "red", C.BOARD_ANSWER: "cyan", C.BOARD_TODO: "amber",
+              C.BOARD_DECISION: "purple"}
+
+#: Below this the AGE column goes. Nothing else can: with the id gone every
+#: remaining column is either the text itself or a two-cell mark, and a pane
+#: too narrow for those is a pane too narrow to read.
+NARROW = 28
+#: Below THIS there is no room for a dismiss target that is not a mis-click.
+NO_CLOSE = 12
+
+URG_W = 2           # `!!` at its widest. Blank for the ordinary pin.
+AGE_W = 4
+
+
+def urgency(priority):
+    """The urgency MARK, never the number. Same table as `stem-board`'s.
+
+    Two levels, because a glance holds two: loud, and louder. A digit here
+    would be a scale nobody published, and the column it sits in was only free
+    because the id — a value the operator said they had no use for — left it."""
+    p = priority or 0
+    if p >= 2:
+        return "!!"
+    if p == 1:
+        return "!"
+    return ""
+
+
+def row(text, color="fg", bold=False, hit=None, close_at=None):
+    return {"text": text, "color": color, "bold": bold, "hit": hit,
+            "close_at": close_at}
+
+
+def wrap(text, cols):
+    """Greedy wrap by DISPLAY COLUMNS, never by len(). A word wider than the
+    line is elided rather than broken: an id or a path split across two lines
+    is unreadable and unsearchable, which is worse than a lost tail."""
+    text = " ".join((text or "").split())
+    if cols <= 0:
+        return []
+    if not text:
+        return [""]
+    lines, cur = [], ""
+    for word in text.split(" "):
+        cand = (cur + " " + word) if cur else word
+        if T.width(cand) <= cols:
+            cur = cand
+            continue
+        if cur:
+            lines.append(cur)
+        cur = word if T.width(word) <= cols else T.elide(word, cols)
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def frame(asks, pins, cols, rows=None, now=None, flash="", decisions=()):
+    """The whole pane as a list of row dicts. PURE — records in, lines out.
+
+    Every row carries the text curses will paint verbatim, so `--once` prints
+    exactly what the screen shows rather than an approximation of it. `close_at`
+    is the column the `✕` was placed at, which is also the only column a click
+    is allowed to dismiss from.
+
+    THE DECIDE SECTION IS ABSENT WHEN IT IS EMPTY, unlike the other two. Those
+    are the pane's standing furniture — "nothing waiting on you" is a fact
+    the operator wants to be able to read — while a decision is an interruption that
+    is usually not happening, and three rows of header saying so would push the
+    board down every minute of every day it is not.
+
+    NOTHING HERE RAISES ON A SMALL PANE. Widths are clamped, not asserted: this
+    lives in the top half of one column of a workspace and the operator resizes that
+    column with the mouse. A traceback in the pane beside the chat is a worse
+    outcome than a truncated line, every time.
+    """
+    cols = max(1, int(cols or 1))
+    out = []
+    narrow = cols < NARROW
+    show_close = cols >= NO_CLOSE
+    close_col = cols - 2 if show_close else None
+
+    out.append(row(_header("WAITING ON YOU", len(asks), cols), "purple", True))
+    if not asks:
+        # The same words `stem-ask --list` uses. Two surfaces describing an
+        # empty inbox differently is two products.
+        out.append(row(_pad("  nothing waiting on you", cols), "dim"))
+    for rec in asks:
+        out.extend(_item("", rec.get("text"), rec.get("opened"),
+                         "fg", cols, narrow, None, ("ask", rec["id"]),
+                         lit=(flash == rec["id"]), now=now))
+
+    if decisions:
+        out.append(row("", "fg"))
+        out.append(row(_header("DECIDE", len(decisions), cols), "amber", True))
+        for rec in decisions:
+            out.extend(_decision(rec, cols, narrow, close_col, now))
+
+    out.append(row("", "fg"))
+    out.append(row(_header("PINNED", len(pins), cols), "cyan", True))
+    if not pins:
+        out.append(row(_pad("  nothing pinned", cols), "dim"))
+    for rec in pins:
+        kind = rec.get("kind") or C.BOARD_ALERT
+        # THE OWNER RIDES WITH THE TEXT: an alert is somebody's job, and a stale one
+        # says whose and for how long (C.board_label, the same words every reader uses).
+        own = C.board_label(rec, now)
+        out.extend(_item(MARKS.get(kind, "·"),
+                         (rec.get("text") or "") + ("  [%s]" % own if own else ""),
+                         rec.get("pinned"), KIND_COLOR.get(kind, "fg"), cols,
+                         narrow, close_col, ("pin", rec["id"]), now=now,
+                         urg=urgency(rec.get("priority"))))
+    if len(pins) > C.BOARD_MAX:
+        # SAID, NEVER ENFORCED. The board is curation; an over-full one is a
+        # signal to prune and only judgement can prune it.
+        out.append(row(_pad("  %d pinned — this is a board, not a second chat"
+                            % len(pins), cols), "amber"))
+
+    if rows:
+        out = _fit(out, int(rows), cols)
+    return out
+
+
+def _header(name, count, cols):
+    return _pad(" %s · %d" % (name, count), cols)
+
+
+def _pad(text, cols):
+    text = T.elide(text, cols)
+    return text + " " * max(0, cols - T.width(text))
+
+
+def _item(mark, text, ts, color, cols, narrow, close_col, hit,
+          lit=False, now=None, urg=""):
+    """One record as one or more rows, wrapped and then clipped.
+
+    NO ID. It used to lead every row as its six-hex suffix and the operator said
+    plainly that it bought them nothing; the columns went to the text and to the
+    urgency mark, which is a thing they can act on. The Conductor still has the
+    full id in `--list` and `--json`, and the `✕` means they never need to say
+    one out loud.
+    """
+    left = "  "
+    if mark:
+        left += mark + " "
+    if urg or mark:
+        left += "%-*s " % (URG_W, urg)
+    if not narrow:
+        left += "%*s  " % (AGE_W, C.fmt_age(ts, now))
+    indent = T.width(left)
+    # Text stops short of the ✕ so a long line can never run underneath it.
+    width = cols - indent - (3 if close_col is not None else 1)
+    lines = wrap(text or "(no text)", max(1, width))
+    out = []
+    for i, line in enumerate(lines):
+        prefix = left if i == 0 else " " * indent
+        body = _pad(prefix + line, cols)
+        if close_col is not None and i == 0:
+            body = body[:close_col] + CLOSE + body[close_col + 1:]
+        out.append(row(body, color, bold=lit, hit=hit,
+                       close_at=(close_col if i == 0 else None)))
+    return out
+
+
+def _decision(rec, cols, narrow, close_col, now=None):
+    """One decision: the question, then every option as its own clickable row.
+
+    THE OPTIONS ARE ROWS, NOT A LINE OF TEXT. A "1) burn  2) hold" line would
+    fit in less space and would be unclickable at any width, which is the
+    entire feature. One row per option means one unambiguous mouse target, one
+    number to press, and a wrapped label that still belongs to its number.
+
+    ONCE ANSWERED IT STAYS, MARKED. The chosen row keeps its colour and gains a
+    `✓`; the others go dim. The operator has to be able to see their own click land —
+    a decision that vanished on contact would leave them wondering whether the
+    pane took it, which is the pointer-was-ignored complaint one step worse.
+    `open_board` drops it an hour later, and the `✕` drops it now.
+    """
+    opts = rec.get("options") or []
+    choice = rec.get("choice")
+    answered = choice is not None
+    out = _item(MARKS[C.BOARD_DECISION], rec.get("text"), rec.get("pinned"),
+                "dim" if answered else KIND_COLOR[C.BOARD_DECISION],
+                cols, narrow, close_col, ("pin", rec["id"]), now=now,
+                urg=urgency(rec.get("priority")))
+    for i, label in enumerate(opts):
+        picked = (i == choice)
+        prefix = "   %s%d " % (CHOSEN if picked else " ", i + 1)
+        indent = T.width(prefix)
+        width = max(1, cols - indent - 1)
+        if answered:
+            color = "green" if picked else "dim"
+        else:
+            color = "fg"
+        for n, line in enumerate(wrap(label, width)):
+            out.append(row(_pad((prefix if n == 0 else " " * indent) + line, cols),
+                           color,
+                           # AN ANSWERED OPTION IS NOT A TARGET. The ruling is
+                           # already on the log and the fold ignores a second
+                           # answer anyway; leaving the rows live would just
+                           # mean a click that visibly does nothing.
+                           hit=(None if answered else ("opt", rec["id"], i))))
+    return out
+
+
+def _fit(rows, height, cols):
+    """Clip to the pane, saying how much was clipped.
+
+    A silently truncated board is the chat scroll again: the thing the operator needed
+    is off the bottom and nothing says so. The board is meant to hold about ten
+    items; if this line ever shows, the answer is to dismiss something.
+    """
+    height = max(1, height)
+    if len(rows) <= height:
+        return rows
+    kept = rows[:height - 1]
+    kept.append(row(_pad("  … %d more — dismiss something" % (len(rows) - height + 1),
+                         cols), "amber"))
+    return kept
+
+
+# ----- tmux auto-size ---------------------------------------------------------
+#
+# Both functions here are PURE, for the same reason `frame` is: the sizing
+# math and the drag-respect rule are worth checking at every value that
+# matters without a live tmux server, and the only thing that actually shells
+# out (`_pane_dims` / `_resize_pane`, below) is a thin, untested wrapper round
+# `C.tmux` — the house rule is that tmux calls themselves stay mocked-or-not-
+# at-all, so all the logic worth trusting lives up here instead.
+
+RESIZE_MIN = 4          # a pane under this cannot show one header and its
+                         # "nothing waiting" line — the usability floor.
+RESIZE_DEBOUNCE = 2.0    # never call resize-pane more than this often.
+RESIZE_DRAG_GRACE = 30.0  # how long a human's own drag outranks ours.
+
+
+def desired_pane_height(content_rows, window_height):
+    """Rendered content rows, plus one for the pane's own chrome, clamped to
+    [RESIZE_MIN, floor(window_height / 2)].
+
+    THE 50% CEILING WINS OVER THE FLOOR when the two disagree. The operator's ask was
+    explicit — "a max of 50% height" — and a window too short to spare four
+    rows at half its height is a smaller reason to take more than half, never
+    a bigger one. So a window under 8 rows returns exactly half of it, floor
+    included, rather than the usual minimum.
+    """
+    lo = RESIZE_MIN
+    hi = max(1, int(window_height) // 2)
+    want = max(1, int(content_rows)) + 1
+    if hi < lo:
+        return hi
+    return max(lo, min(want, hi))
+
+
+def resize_decision(current, desired, last_set, drag_since, last_resize_at, now):
+    """Whether to call `resize-pane` this tick, and the new `drag_since`.
+
+    Returns `(do_resize, drag_since)` — the caller persists both: `do_resize`
+    says whether to shell out, and `drag_since` is the one bit of state this
+    function cannot compute again next time because it depends on what
+    happened between calls.
+
+    FIGHTING A DRAG IS WORSE THAN BEING WRONG. tmux never says who resized a
+    pane, so the only signal available is `current != last_set` — the pane is
+    not the height we last put it at, and since nothing else in this codebase
+    touches pane height, a human did it with the mouse. For RESIZE_DRAG_GRACE
+    seconds after first noticing that, this returns `False` even though
+    content may keep changing underneath — resizing back over a drag the
+    instant it happens would make the feature actively hostile. After the
+    grace window the drag is stale and driving resumes as if it never
+    happened; there is no gesture today that means "leave it alone
+    permanently", so a permanent override is not a promise this can make.
+
+    Debounce comes after the drag check, not before: a drag skip and a
+    debounce skip look the same from outside (nothing happens) but only the
+    drag skip should reset the grace clock, which is why `last_resize_at`
+    is checked second.
+    """
+    if current == desired:
+        return False, None
+    dragged = last_set is not None and current != last_set
+    if not dragged:
+        drag_since = None
+    else:
+        if drag_since is None:
+            drag_since = now
+        if now - drag_since < RESIZE_DRAG_GRACE:
+            return False, drag_since
+        drag_since = None  # grace expired — forget it and resize below
+    if last_resize_at is not None and now - last_resize_at < RESIZE_DEBOUNCE:
+        return False, drag_since
+    return True, drag_since
+
+
+def _pane_dims(pane):
+    """(window_height, pane_height) or (None, None). One `display-message`
+    call for both fields — the same reason `PANE_FMT` upstream is `|`-joined
+    rather than two round trips — and any failure at all (no tmux, no server,
+    a pane that closed under us) degrades to "don't know" rather than raising,
+    which is what lets `maybe_resize` skip silently instead of guessing."""
+    rc, out = C.tmux(["display-message", "-p", "-t", pane,
+                      "#{window_height}|#{pane_height}"])
+    if rc != 0:
+        return None, None
+    parts = out.strip().split("|")
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        return None, None
+    return int(parts[0]), int(parts[1])
+
+
+def _resize_pane(pane, rows):
+    rc, _ = C.tmux(["resize-pane", "-t", pane, "-y", str(rows)])
+    return rc == 0
+
+
+def maybe_resize(pane, content_rows, state, now):
+    """Grow or shrink `pane` toward its content, once per content-height
+    change — never once per poll, see the module docstring. `state` is the
+    three fields `resize_decision` needs remembered between calls
+    (`last_set`, `drag_since`, `last_resize_at`); this mutates it in place so
+    the caller can hold one dict for the life of the process.
+
+    NEVER RAISES. Every tmux call underneath already degrades to "don't know"
+    rather than throwing (`C.tmux`'s own contract), so the only way this could
+    ever crash the pane beside the chat is a bug in the arithmetic above it —
+    and a resize feature is not worth that traceback, so the caller wraps this
+    in a belt-and-braces `except Exception` anyway.
+    """
+    win_h, cur_h = _pane_dims(pane)
+    if win_h is None or cur_h is None:
+        return
+    desired = desired_pane_height(content_rows, win_h)
+    do_resize, state["drag_since"] = resize_decision(
+        cur_h, desired, state["last_set"], state["drag_since"],
+        state["last_resize_at"], now)
+    if not do_resize:
+        return
+    if _resize_pane(pane, desired):
+        state["last_set"] = desired
+        state["last_resize_at"] = now
+
+
+# ----- the sources -----------------------------------------------------------
+
+
+def stamp(path):
+    """(size, mtime) or None. The change signal, and it is deliberately cheap:
+    the alternative is re-folding two logs every second for a pane that changes
+    a few times an hour."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime)
+
+
+def load():
+    """(asks, decisions, pins). Every fold and the split come from `_stem`;
+    none of them is reimplemented here — see the docstring."""
+    decisions, pins = C.split_board(C.open_board())
+    return C.open_asks(), decisions, pins
+
+
+def answer(rec, index):
+    """The operator clicked an option. TWO WRITES, IN THIS ORDER, AND ORDER IS ALL.
+
+    The `answer` op goes down FIRST because it IS the ruling: durable, on the
+    board's own log, folded by every reader. Only then does the bus get its one
+    `board-answer` line, whose entire job is to WAKE the Conductor — and a wake
+    for a ruling that was not written would send it to read a board that still
+    shows the question open. The other order loses the click on a full disk;
+    this one loses only the promptness, and the ruling is still there for the
+    next turn that looks.
+
+    Returns True if the ruling landed. A refused board write is a refused
+    click, and the pane repaints unchanged rather than pretending."""
+    opts = rec.get("options") or []
+    if rec.get("choice") is not None or not (0 <= index < len(opts)):
+        return False
+    if not C.append_board(C.board_answer_op(rec["id"], index)):
+        return False
+    C.append_event(C.board_answer_event(rec["id"], rec.get("text"),
+                                        opts[index], index))
+    return True
+
+
+# ----- the screen ------------------------------------------------------------
+
+
+def curses_available():
+    """True when `import curses` works. Stock Windows CPython ships no _curses; the optional
+    `windows-curses` package (PDCurses) provides one, with mousemask/getmouse/KEY_MOUSE, and
+    then Windows gets the full pane, mouse included (row 21's gap). brainstem itself stays
+    stdlib-only: without the package, Windows keeps the plain keyboard pane."""
+    try:
+        import curses  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def run():
+    import curses
+
+    def go(stdscr):
+        pairs = _init_colors(curses)
+        curses.curs_set(0)
+        stdscr.nodelay(True)
+        stdscr.keypad(True)
+        # MOUSE ON. `mousemask` is what makes curses deliver KEY_MOUSE at all;
+        # without it a click is invisible here however tmux is configured. The
+        # tmux side is perch's job (`set-option mouse on` plus bindings in the
+        # workspace's own key table) and neither half works alone.
+        try:
+            curses.mousemask(curses.ALL_MOUSE_EVENTS)
+        except (curses.error, AttributeError):
+            pass
+
+        asks, decisions, pins = load()
+        marks = (stamp(C.events_path()), stamp(C.board_path()))
+        rows, flash, flashed = [], "", 0.0
+        dirty, painted, checked = True, 0.0, 0.0
+        # AUTO-SIZE STATE. `pane` is None outside tmux — every check below is
+        # gated on it, which is the whole of "no tmux -> no resizing". Rows
+        # start at -1 (not 0) so the very first repaint always counts as a
+        # content-height change, even in the pathological case of a genuinely
+        # empty board.
+        pane = os.environ.get("TMUX_PANE")
+        resize_state = {"last_set": None, "drag_since": None, "last_resize_at": None}
+        last_content_rows = -1
+
+        def reload():
+            return load(), (stamp(C.events_path()), stamp(C.board_path()))
+
+        while True:
+            now = time.time()
+            if now - checked >= POLL:
+                checked = now
+                fresh = (stamp(C.events_path()), stamp(C.board_path()))
+                if fresh != marks:
+                    marks = fresh
+                    asks, decisions, pins = load()
+                    dirty = True
+            if flash and now - flashed >= FLASH_SECS:
+                flash, dirty = "", True
+            # The age column would otherwise sit saying "2m" for an hour. A
+            # stalled watch and a quiet board must not look identical — this
+            # project has re-learned that one twice.
+            if now - painted >= AGE_TICK:
+                dirty = True
+
+            if dirty:
+                h, w = stdscr.getmaxyx()
+                # UNCLAMPED FIRST. `content` is the board at its natural
+                # height — what the pane would need to show all of it — and
+                # `_fit` only clips the copy that actually gets painted. The
+                # unclamped count is the "content rows" the resize math wants;
+                # measuring the post-clip version would mean the pane could
+                # never be seen wanting to grow, since clipping always makes
+                # it exactly fit whatever height it already has.
+                content = frame(asks, pins, w, now=now, flash=flash,
+                                decisions=decisions)
+                content_rows = len(content)
+                rows = _fit(content, h, w)
+                stdscr.erase()
+                for y, r in enumerate(rows):
+                    _put(curses, stdscr, y, r, pairs, h, w)
+                stdscr.noutrefresh()
+                curses.doupdate()
+                dirty, painted = False, now
+                if pane and content_rows != last_content_rows:
+                    try:
+                        maybe_resize(pane, content_rows, resize_state, now)
+                    except Exception:
+                        # BELT AND BRACES — see maybe_resize's own docstring.
+                        # Nothing this function does is allowed to reach the
+                        # curses loop as a crash.
+                        pass
+                last_content_rows = content_rows
+
+            ch = stdscr.getch()
+            if ch == -1:
+                time.sleep(0.05)
+                continue
+            if ch == curses.KEY_RESIZE:
+                dirty = True
+                continue
+            if ch in (ord("q"), ord("Q"), 27):
+                return
+            if ch in (ord("r"), ord("R"), 18):     # 18 = ctrl-r
+                (asks, decisions, pins), marks = reload()
+                dirty = True
+                continue
+            if ord("1") <= ch <= ord("0") + C.BOARD_MAX_OPTIONS:
+                # THE KEYBOARD FALLBACK, and it deliberately answers only the
+                # FIRST open decision. A number that meant "row N of whatever
+                # is on screen" would change meaning as the board moved under
+                # them; "the top question" is a thing they can see is true. If the
+                # first decision is already answered there is nothing to press
+                # against, and the key does nothing rather than guessing at the
+                # second one.
+                open_first = next((d for d in decisions
+                                   if d.get("choice") is None), None)
+                if open_first is not None and answer(open_first, ch - ord("1")):
+                    (asks, decisions, pins), marks = reload()
+                    dirty = True
+                continue
+            if ch == curses.KEY_MOUSE:
+                try:
+                    _id, mx, my, _z, _bstate = curses.getmouse()
+                except curses.error:
+                    continue
+                hit = rows[my] if 0 <= my < len(rows) else None
+                if not hit or not hit["hit"]:
+                    continue
+                kind, item = hit["hit"][0], hit["hit"][1]
+                if kind == "pin" and hit["close_at"] is not None \
+                        and abs(mx - hit["close_at"]) <= 1:
+                    # THE APPEND IS THE DISMISSAL. Same op the CLI writes; the
+                    # pane does not keep a private idea of what is down.
+                    C.append_board(C.board_dismiss_op(item))
+                    (asks, decisions, pins), marks = reload()
+                    dirty = True
+                elif kind == "opt":
+                    # THE CLICK IS THE RULING. `answer` writes the board first
+                    # and the bus second — see its docstring — and the reload
+                    # is what puts the ✓ under their pointer immediately.
+                    rec = next((d for d in decisions if d["id"] == item), None)
+                    if rec is not None and answer(rec, hit["hit"][2]):
+                        (asks, decisions, pins), marks = reload()
+                        dirty = True
+                elif kind == "ask":
+                    # Deliberately inert. Resolution is the Conductor's — see
+                    # the module docstring — but a click that does nothing at
+                    # all reads as a broken pane, so the row says it was seen.
+                    flash, flashed, dirty = item, now, True
+
+    curses.wrapper(go)
+    return 0
+
+
+def _init_colors(curses):
+    """One pair per palette colour used here, on the terminal's own background.
+
+    GRACEFUL WITHOUT COLOUR, and this is not hypothetical: the pane can end up
+    on a TERM that reports none, and a board that refuses to draw is strictly
+    worse than a monochrome one. Every failure path returns an empty map, which
+    `_put` reads as "plain attributes".
+    """
+    pairs = {}
+    try:
+        if not curses.has_colors():
+            return pairs
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+        except curses.error:
+            pass
+        for n, name in enumerate(("red", "amber", "cyan", "purple", "dim", "fg"), 1):
+            curses.init_pair(n, T.PALETTE[name][1], -1)
+            pairs[name] = n
+    except curses.error:
+        return {}
+    return pairs
+
+
+def _put(curses, win, y, r, pairs, h, w):
+    """Paint one row, clipped. EVERY addstr IS GUARDED.
+
+    curses raises on the bottom-right cell of any window — a library quirk, not
+    an error worth surfacing — and it raises on any write past the edge. This
+    pane is resized by a mouse drag, so "past the edge" is a normal Tuesday and
+    a traceback beside the chat is not.
+    """
+    if y < 0 or y >= h:
+        return
+    text = T.elide(r["text"], max(0, w - 1))
+    if not text:
+        return
+    attr = curses.color_pair(pairs.get(r["color"], 0)) if pairs else 0
+    if r["bold"]:
+        attr |= curses.A_REVERSE
+    try:
+        win.addstr(y, 0, text, attr)
+    except curses.error:
+        pass
+    at = r["close_at"]
+    if at is not None and 0 <= at < w - 1:
+        try:
+            win.addstr(y, at, CLOSE, attr | curses.A_BOLD)
+        except curses.error:
+            pass
+
+
+# ----- main ------------------------------------------------------------------
+
+
+def key_action(ch, decisions):
+    """What a key does on the board, for the panes that read keys themselves: "quit", "reload",
+    ("answer", rec, index) or None. The SAME rules as the curses loop: q/Q/Esc quits, r/R/ctrl-r
+    reloads, and 1..N answers only the FIRST open decision (a number meaning "row N of whatever
+    is on screen" would change meaning as the board moved under them)."""
+    if ch in (ord("q"), ord("Q"), 27):
+        return "quit"
+    if ch in (ord("r"), ord("R"), 18):
+        return "reload"
+    if ord("1") <= ch <= ord("0") + C.BOARD_MAX_OPTIONS:
+        open_first = next((d for d in decisions if d.get("choice") is None), None)
+        if open_first is not None:
+            return ("answer", open_first, ch - ord("1"))
+    return None
+
+
+def run_plain_windows(kb=None, out=None, sleep=None, clock=None, size=None):
+    """Live plain-text board for native Windows Python builds without curses.
+
+    The frame and data folds are the same ones the curses renderer uses, and so are the KEYS
+    (key_action): q/Esc quits, r reloads, 1..N answers the first open decision. Keys are read
+    with msvcrt (the console's own reader, no curses needed). The one affordance still lost
+    is the mouse; a click needs a console input adapter.
+
+    Ported from the host-b fork's stem-board-tui (job 20260928-022737-e7e79e,
+    sha256-verified): the python.org Windows build ships no `_curses`, so run() dies on its
+    first import there. This repaints `frame()` every POLL, and at once after a key, with an
+    ANSI clear, which the Windows console honours since VT processing became the default.
+    `kb` (kbhit/getwch), `out`, `sleep`, `clock` and `size` are test seams."""
+    if kb is None:
+        try:
+            import msvcrt as kb
+        except ImportError:                     # not a Windows console: paint, read no keys
+            kb = None
+    out = out or sys.stdout
+    sleep = sleep or time.sleep                 # looked up per call, so a patched one is seen
+    clock = clock or time.time
+    next_paint = 0.0
+    decisions = []
+    try:
+        while True:
+            now = clock()
+            if now >= next_paint:
+                asks, decisions, pins = load()      # every POLL, and at once after a key
+                sz = size() if size else shutil.get_terminal_size((80, 24))
+                rows = frame(asks, pins, max(1, sz.columns), max(1, sz.lines), now=now,
+                             decisions=decisions)
+                out.write("\x1b[2J\x1b[H")
+                for row in rows:
+                    out.write(row["text"].rstrip() + "\n")
+                out.flush()
+                next_paint = now + POLL
+            while kb is not None and kb.kbhit():
+                c = kb.getwch()
+                if c in ("\x00", "\xe0"):      # a function or arrow key: its second half too
+                    kb.getwch()
+                    continue
+                act = key_action(ord(c), decisions)
+                if act == "quit":
+                    return 0
+                if act == "reload" or (isinstance(act, tuple) and answer(act[1], act[2])):
+                    asks, decisions, pins = load()
+                    next_paint = 0.0
+            sleep(0.05)
+    except KeyboardInterrupt:
+        return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="the pinned board, beside the chat")
+    ap.add_argument("--once", action="store_true",
+                    help="render one frame as plain text and exit (no curses)")
+    ap.add_argument("--cols", type=int, default=0, help="width for --once")
+    ap.add_argument("--rows", type=int, default=0, help="height for --once")
+    ap.add_argument("--json", action="store_true",
+                    help="asks, decisions and pins, machine-readable")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+
+    asks, decisions, pins = load()
+    if a.json:
+        print(json.dumps({"asks": asks, "decisions": decisions, "pins": pins},
+                         ensure_ascii=False, indent=1))
+        return 0
+    if a.once:
+        cols = a.cols or shutil.get_terminal_size((80, 24)).columns
+        rows = a.rows or None
+        for r in frame(asks, pins, cols, rows, decisions=decisions):
+            print(r["text"].rstrip())
+        return 0
+    if not sys.stdout.isatty():
+        # A curses app started without a terminal draws nothing and exits 1
+        # with no explanation. Say which flag the caller wanted instead.
+        C.die(PROG, "no tty — use --once for a plain-text frame", 2)
+    if os.name == "nt" and not curses_available():
+        return run_plain_windows()
+    return run()
+
+
+# ----- selftest --------------------------------------------------------------
+
+
+def _selftest():
+    _real_run = run
+    tmp = tempfile.mkdtemp(prefix="stem-board-tui-selftest-")
+    me = os.path.realpath(__file__)
+    here = os.path.dirname(me)
+    try:
+        home = os.path.join(tmp, "cockpit")
+        env = dict(os.environ)
+        env["CC_COCKPIT_STATE"] = home
+        env.pop("COCKPIT_TMUX", None)
+        os.makedirs(home, exist_ok=True)
+
+        # 1) AN EMPTY EVERYTHING IS A FRAME, not a crash. Both logs are absent
+        #    here — the state the pane is in before the first pin or ask.
+        rc, out, err = C.run_tool(me, ["--once", "--cols", "60"], env)
+        assert rc == 0, (rc, out, err)
+        assert "WAITING ON YOU · 0" in out and "nothing waiting on you" in out, out
+        assert "PINNED · 0" in out and "nothing pinned" in out, out
+
+        # 2) THE ASKS COME FROM THE ASK FOLD. Two asks are fabricated the only
+        #    way an ask is ever created — `stem-ask` appending to the bus —
+        #    so this proves the pane reads the real inbox and not a copy of it.
+        ask = os.path.join(here, "stem-ask")
+        rc, out, err = C.run_tool(ask, ["getvect", "force-push over main?"], env)
+        assert rc == 0, (rc, out, err)
+        first = out.strip()[5:-1]
+        rc, out, err = C.run_tool(ask, ["orchard", "delete the old renders?"], env)
+        second = out.strip()[5:-1]
+        rc, out, err = C.run_tool(me, ["--once", "--cols", "70"], env)
+        assert "WAITING ON YOU · 2" in out, out
+        assert "force-push" in out and "delete the old renders" in out, out
+        # THE PANE DOES NOT RE-SORT. Asserting a literal order here would be
+        # asserting `open_asks`'s tie-break — two asks minted in the same second
+        # share a `ts` and fall back to the id — and a pane that agreed with the
+        # inbox only until two asks landed together is the drift this whole
+        # import-don't-reimplement rule exists to prevent. So: same order as the
+        # fold, whatever the fold decides.
+        _rc, inbox, _e = C.run_tool(ask, ["--json"], env)
+        want = [r["text"] for r in json.loads(inbox)]
+        assert want == sorted(want, key=out.index), (want, out)
+        # ...and resolving one through the ordinary CLI removes it here, which
+        # is the property that would break the day this file grew its own fold.
+        rc, out, err = C.run_tool(ask, ["--resolve", first, "--why", "done"], env)
+        rc, out, err = C.run_tool(me, ["--once", "--cols", "70"], env)
+        assert "WAITING ON YOU · 1" in out and "force-push" not in out, out
+
+        # 3) THE PINS COME FROM THE BOARD FOLD, newest first, kind-tagged.
+        board = os.path.join(here, "stem-board")
+        for kind, text in ((C.BOARD_ALERT, "the M200 is at 97 percent"),
+                           (C.BOARD_TODO, "swap the BD-R spindle"),
+                           (C.BOARD_ANSWER, "episode 40 is on disc 7")):
+            own = ["--owner", "lane-a"] if kind in C.BOARD_OWNED_KINDS else []
+            rc, out, err = C.run_tool(board, ["pin", "--kind", kind] + own + [text], env)
+            assert rc == 0, (rc, out, err)
+        newest = out.strip()[5:-1]
+        rc, out, err = C.run_tool(me, ["--once", "--cols", "70"], env)
+        assert "PINNED · 3" in out, out
+        body = out[out.index("PINNED"):]
+        assert body.index("disc 7") < body.index("spindle") < body.index("97 percent"), body
+        for kind in (C.BOARD_ALERT, C.BOARD_ANSWER, C.BOARD_TODO):
+            assert MARKS[kind] in body, (kind, body)
+        # The ✕ is on every pinned row and on no ask row.
+        pinned_rows = [l for l in body.splitlines() if CLOSE in l]
+        assert len(pinned_rows) == 3, pinned_rows
+        head = out[:out.index("PINNED")]
+        assert CLOSE not in head, head
+
+        # 3a) NO ID ON ANY ROW, pinned or waiting. The operator said the hash bought
+        #     them nothing and they were right: it is the Conductor's handle, it is
+        #     still in `--list` and `--json`, and the ✕ means they never have to
+        #     read one out. This is the assertion that would have caught it
+        #     creeping back in.
+        for gone in (newest, newest[-6:], second, second[-6:]):
+            assert gone not in out, ("an id is on a row again", gone, out)
+        rc, ids, err = C.run_tool(board, ["--list"], env)
+        assert newest in ids, "the id must survive where the Conductor reads"
+
+        # 3b) PRIORITY SORTS ABOVE NEWEST, and renders as a mark. The column
+        #     the id vacated is what pays for this.
+        rc, out, err = C.run_tool(board, ["pin", "--priority", "2", "--owner", "lane-a",
+                                          "the burn dies at 02:00"], env)
+        assert rc == 0, (rc, out, err)
+        loudest = out.strip()[5:-1]
+        rc, out, err = C.run_tool(board, ["pin", "--priority", "1", "--owner", "lane-a",
+                                          "the spindle is down to two"], env)
+        louder = out.strip()[5:-1]
+        rc, out, err = C.run_tool(me, ["--once", "--cols", "70"], env)
+        body = out[out.index("PINNED"):]
+        assert body.index("02:00") < body.index("two") < body.index("disc 7"), body
+        loud = [l for l in body.splitlines() if "02:00" in l][0]
+        soft = [l for l in body.splitlines() if "two" in l][0]
+        assert loud[4:6] == "!!" and soft[4:6] == "! ", (loud, soft)
+        # ...and the number itself is never on screen. `!!` is a glance; a `2`
+        # is a scale nobody published.
+        assert " 2 " not in loud and " 1 " not in soft, (loud, soft)
+        for pid in (loudest, louder):
+            rc, out, err = C.run_tool(board, ["dismiss", pid], env)
+            assert rc == 0, (rc, out, err)
+
+        # 3c) THE DECIDE SECTION. Absent while there is nothing to decide —
+        #     the other two sections are standing furniture, a decision is an
+        #     interruption that is usually not happening — and every option is
+        #     its own row, because a row is what a pointer can hit.
+        rc, out, err = C.run_tool(me, ["--once", "--cols", "70"], env)
+        assert "DECIDE" not in out, ("an empty DECIDE section is three wasted "
+                                     "rows every minute it is empty", out)
+        rc, out, err = C.run_tool(board, ["decide", "burn episode 41 tonight?",
+                                          "--option", "burn tonight",
+                                          "--option", "hold for the batch"], env)
+        assert rc == 0, (rc, out, err)
+        did = out.strip()[5:-1]
+        rc, out, err = C.run_tool(me, ["--once", "--cols", "70"], env)
+        assert "DECIDE · 1" in out, out
+        # ...between the asks and the board, and in that order.
+        assert out.index("WAITING ON YOU") < out.index("DECIDE") \
+            < out.index("PINNED"), out
+        deciding = out[out.index("DECIDE"):out.index("PINNED")]
+        assert "burn episode 41 tonight?" in deciding, deciding
+        for n, label in ((1, "burn tonight"), (2, "hold for the batch")):
+            assert "%d %s" % (n, label) in deciding, (n, deciding)
+        # The question is dismissible; the options are not — a ✕ on an option
+        # row would be two different actions one cell apart.
+        assert len([l for l in deciding.splitlines() if CLOSE in l]) == 1, deciding
+        assert CHOSEN not in deciding, "nothing is chosen yet"
+        assert did not in out and did[-6:] not in out, "no ids here either"
+
+        # 3d) THE CLICK IS TWO WRITES: the ruling onto the board, then ONE line
+        #     onto the bus so the Conductor wakes. Driven through `answer`
+        #     itself rather than through a fabricated pair of appends — the
+        #     ORDER and the count are the properties worth pinning, and a test
+        #     that wrote its own two lines would assert nothing about either.
+        _home = os.environ.get("CC_COCKPIT_STATE")
+        os.environ["CC_COCKPIT_STATE"] = home
+        try:
+            bus = C.events_path()
+            before = len(open(bus, encoding="utf-8").read().splitlines())
+            rec = C.split_board(C.open_board())[0][0]
+            assert rec["id"] == did, rec
+            assert answer(rec, 1) is True
+            after = open(bus, encoding="utf-8").read().splitlines()
+            assert len(after) == before + 1, "exactly one wake, never two"
+            ev = json.loads(after[-1])
+            # THE SHAPE IS THE BUS'S, not a private one: the same ten base keys
+            # every hook writes, plus one payload object like `ask`.
+            for key in ("ts", "session", "window", "state", "msg", "cwd",
+                        "ntype", "source", "last_msg"):
+                assert key in ev, (key, ev)
+            assert ev["state"] == C.BOARD_ANSWER_STATE == "board-answer", ev
+            assert ev["source"] == "board", ev
+            # AND THE SESSION IS `board`, NOT `conductor`. stemd's
+            # `unread_all_noise` skips every unread line under the Conductor's
+            # own name — the self-nudge exemption — so filing the wake there
+            # would mean the click is never delivered. stemd's own selftest
+            # asserts the gate from the other side; this asserts the field.
+            assert ev["session"] == "board" != C.CONDUCTOR_NAME, ev
+            assert "burn episode 41 tonight?" in ev["msg"], ev
+            assert "hold for the batch" in ev["msg"], ev
+            assert ev["board"]["id"] == did and ev["board"]["choice"] == 1, ev
+            # A SECOND CLICK IS NOT A SECOND RULING, and writes nothing at all.
+            assert answer(C.split_board(C.open_board())[0][0], 0) is False
+            assert len(open(bus, encoding="utf-8").read().splitlines()) == before + 1, \
+                "an answered decision must not be able to wake anybody twice"
+        finally:
+            if _home is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = _home
+
+        # 3e) THE ANSWERED DECISION RE-RENDERS, MARKED, and stays. The operator has to
+        #     be able to see their own click land; a row that vanished on contact
+        #     is the ignored-pointer complaint one step worse.
+        rc, out, err = C.run_tool(me, ["--once", "--cols", "70"], env)
+        deciding = out[out.index("DECIDE"):out.index("PINNED")]
+        assert "%s2 hold for the batch" % CHOSEN in deciding, deciding
+        assert "%s1" % CHOSEN not in deciding, deciding
+        assert "burn tonight" in deciding, "the road not taken stays readable"
+        # ...and the ✕ still takes it down, like any other board item.
+        rc, out, err = C.run_tool(board, ["dismiss", did], env)
+        rc, out, err = C.run_tool(me, ["--once", "--cols", "70"], env)
+        assert "DECIDE" not in out and "burn episode 41" not in out, out
+
+        # 3f) THE WINDOWS PANE READS KEYS (row 21), with the curses loop's rules (key_action),
+        #     driven here through its seams: a fake msvcrt, a clock, no sleeping.
+        assert key_action(ord("q"), []) == "quit" and key_action(27, []) == "quit"
+        assert key_action(ord("r"), []) == "reload" and key_action(18, []) == "reload"
+        assert key_action(ord("1"), []) is None, "no open decision: a number does nothing"
+        assert key_action(ord("x"), [{"choice": None, "options": ["a"]}]) is None
+        _d = [{"id": "a", "choice": 0, "options": ["p", "q"]}, {"id": "b", "choice": None, "options": ["p", "q"]},
+              {"id": "c", "choice": None, "options": ["p", "q"]}]
+        assert key_action(ord("2"), _d) == ("answer", _d[1], 1), "the FIRST OPEN decision"
+        rc, out, err = C.run_tool(board, ["decide", "keys on windows?",
+                                          "--option", "yes", "--option", "also yes"], env)
+        assert rc == 0, (rc, out, err)
+        wid = out.strip()[5:-1]
+        import io as _io
+
+        class _Kb(object):
+            """One key per poll, as a person types: kbhit is False between keys."""
+            def __init__(self, keys):
+                self.keys, self.ready = list(keys), True
+
+            def kbhit(self):
+                self.ready = not self.ready
+                return bool(self.keys) and not self.ready
+
+            def getwch(self):
+                self.ready = False
+                return self.keys.pop(0)
+
+        class _Sz(object):
+            columns, lines = 70, 30
+        _ticks = iter(range(10 ** 6))
+        _out = _io.StringIO()
+        _home = os.environ.get("CC_COCKPIT_STATE")
+        os.environ["CC_COCKPIT_STATE"] = home
+        try:
+            # an arrow key (two halves), a stray letter, then 2 = "also yes", then q
+            assert run_plain_windows(kb=_Kb(["\xe0", "H", "x", "2", "q"]), out=_out,
+                                     sleep=lambda _s: None, clock=lambda: next(_ticks) * 0.01,
+                                     size=_Sz) == 0
+            rec = next(d for d in C.split_board(C.open_board())[0] if d["id"] == wid)
+            assert rec.get("choice") == 1, rec
+        finally:
+            if _home is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = _home
+        _frames = _out.getvalue()
+        assert _frames.count("\x1b[2J\x1b[H") >= 2, "painted, then repainted at once after the key"
+        assert "keys on windows?" in _frames and "%s2 also yes" % CHOSEN in _frames, _frames[-400:]
+        rc, out, err = C.run_tool(board, ["dismiss", wid], env)
+
+        # 4) DISMISSING THROUGH THE CLI TAKES IT DOWN HERE. Same op the ✕
+        #    appends; the pane keeps no private idea of what is standing.
+        rc, out, err = C.run_tool(board, ["dismiss", newest], env)
+        rc, out, err = C.run_tool(me, ["--once", "--cols", "70"], env)
+        assert "PINNED · 2" in out and "disc 7" not in out, out
+
+        # 5) NO WIDTH CAN CRASH IT, and none may overflow. This is the whole
+        #    reason `frame` is pure: 1 to 200 columns is one loop here and an
+        #    afternoon of dragging a pane border otherwise. A decision is on
+        #    screen for the sweep because option rows carry an indent and a
+        #    number the pin rows do not, and one column of overflow in a pane
+        #    the operator resizes with the mouse is a corrupted board.
+        rc, out, err = C.run_tool(board, ["decide", "wide or narrow?",
+                                          "--option", "keep it wide",
+                                          "--option", "supercalifragilistic"], env)
+        assert rc == 0, (rc, out, err)
+        for cols in list(range(1, 60)) + [80, 120, 200]:
+            rc, out, err = C.run_tool(me, ["--once", "--cols", str(cols)], env)
+            assert rc == 0, (cols, rc, err)
+            for line in out.splitlines():
+                assert T.width(line) <= cols, (cols, line)
+
+        # 6) A CLIPPED FRAME SAYS SO. A board that silently loses its bottom
+        #    row is the chat scroll with a border drawn round it.
+        rc, out, err = C.run_tool(me, ["--once", "--cols", "70", "--rows", "5"], env)
+        assert len(out.splitlines()) == 5, out
+        assert "more" in out, out
+
+        # 7) NARROW DROPS THE AGE AND KEEPS THE TEXT AND THE MARKS. Age is the
+        #    droppable column now that the id is gone: the text is the thing,
+        #    and the urgency mark is two cells that change what the operator does. The
+        #    ✕ survives as long as it can be hit without ambiguity.
+        rc, out, err = C.run_tool(board, ["pin", "--priority", "2", "--owner", "lane-a",
+                                          "narrow and loud"], env)
+        rc, out, err = C.run_tool(me, ["--once", "--cols", "20"], env)
+        assert rc == 0 and CLOSE in out, out
+        assert "narrow" in out and "!!" in out, out
+        rc, out, err = C.run_tool(me, ["--once", "--cols", "8"], env)
+        assert rc == 0 and CLOSE not in out, out
+
+        # 8) NO TTY IS A NAMED REFUSAL, not a blank exit. `--once` is the flag
+        #    the caller wanted and the error says so.
+        p = subprocess.run([sys.executable, me], capture_output=True, text=True, encoding="utf-8",
+                           env=env, stdin=subprocess.DEVNULL)
+        assert p.returncode == 2 and "--once" in p.stderr, (p.returncode, p.stderr)
+        # ...and in UTF-8 even when the pipe's default is not (a Windows pipe is cp1252, where the
+        # refusal's em dash went out as byte 0x97 and killed a UTF-8 reader: the real Windows run
+        # of rows 24/21). Emulated here with PYTHONIOENCODING=cp1252; the bytes must be UTF-8.
+        p = subprocess.run([sys.executable, me], capture_output=True, stdin=subprocess.DEVNULL,
+                           env=dict(env, PYTHONIOENCODING="cp1252"))
+        assert p.returncode == 2 and "\u2014".encode("utf-8") in p.stderr and b"\x97" not in p.stderr, \
+            p.stderr
+
+        # 9) A GARBAGE BOARD AND A GARBAGE BUS STILL RENDER. The pane must
+        #    survive both logs being appended to by something that crashed
+        #    halfway through a line.
+        with open(os.path.join(home, "board.jsonl"), "a", encoding="utf-8", newline="") as f:
+            f.write("half a li")
+        with open(os.path.join(home, "events.jsonl"), "a", encoding="utf-8", newline="") as f:
+            f.write("{not json\n")
+        rc, out, err = C.run_tool(me, ["--once", "--cols", "70"], env)
+        assert rc == 0 and "PINNED" in out, (rc, err)
+
+        # 10) THE WRAPPER NEVER SPLITS A WORD ACROSS LINES, and never returns a
+        #     line wider than it was given.
+        for cols in range(1, 40):
+            for line in wrap("a supercalifragilistic identifier 20260819-9f3c1a", cols):
+                assert T.width(line) <= cols, (cols, line)
+
+        # 11) THE AUTO-SIZE MATH — content rows in, a clamped pane height out,
+        #     for every window height that matters. `desired_pane_height` is
+        #     pure; the tmux calls round it drives are not tested here, per
+        #     house style — see `maybe_resize`'s own docstring.
+        # ...ordinary case: content + 1 chrome, comfortably inside the clamp.
+        assert desired_pane_height(6, 40) == 7
+        assert desired_pane_height(10, 100) == 11
+        # ...the floor: a nearly-empty board still gets RESIZE_MIN rows, not
+        # the one or two its own content would ask for.
+        assert desired_pane_height(1, 100) == RESIZE_MIN
+        assert desired_pane_height(0, 100) == RESIZE_MIN
+        assert desired_pane_height(0, 40) == RESIZE_MIN
+        # ...the 50% ceiling: a huge board never gets more than half the
+        # window, whatever it would ask for unclamped.
+        assert desired_pane_height(500, 40) == 20
+        assert desired_pane_height(500, 41) == 20  # floor(41/2)
+        # ...and the ceiling wins over the floor when a window is so short the
+        # two disagree — the operator's own cap outranks the usability minimum.
+        assert desired_pane_height(3, 6) == 3
+        assert desired_pane_height(0, 2) == 1
+        # ...a window height of 1 must not divide to zero and vanish the pane.
+        assert desired_pane_height(0, 1) == 1
+
+        # 12) THE DRAG-RESPECT LOGIC, also pure and also worth pinning without
+        #     a live tmux server: `resize_decision` is the only place that
+        #     decides whether to fight a human's own drag or a debounce.
+        # ...already the right size: nothing to do, no drag to track either.
+        assert resize_decision(10, 10, 10, None, None, 100.0) == (False, None)
+        assert resize_decision(10, 10, 7, 90.0, None, 100.0) == (False, None)
+        # ...never resized before (last_set is None): the mismatch is just
+        # "not sized yet", not a drag, so it proceeds.
+        assert resize_decision(24, 8, None, None, None, 100.0) == (True, None)
+        # ...ordinary growth: current matches what we last set, content grew,
+        # no recent resize to debounce against.
+        assert resize_decision(8, 12, 8, None, None, 100.0) == (True, None)
+        # ...debounced: a resize landed 1s ago, inside RESIZE_DEBOUNCE.
+        assert resize_decision(8, 12, 8, None, 99.0, 100.0) == (False, None)
+        # ...debounce has cleared: 3s since the last resize.
+        assert resize_decision(8, 12, 8, None, 97.0, 100.0) == (True, None)
+        # ...A DRAG: current (15) is neither what we last set (10) nor what we
+        # now want (12) — a human moved it. First tick sets drag_since to now
+        # and refuses to fight it.
+        do, since = resize_decision(15, 12, 10, None, None, 100.0)
+        assert (do, since) == (False, 100.0)
+        # ...still inside the 30s grace: refuses again, and the clock does not
+        # restart — it stays pinned to when the drag was first noticed.
+        assert resize_decision(15, 12, 10, 100.0, None, 129.0) == (False, 100.0)
+        # ...grace expired: driving resumes, and the stale drag is forgotten.
+        assert resize_decision(15, 12, 10, 100.0, None, 131.0) == (True, None)
+        # ...a drag landing exactly on the current desired height is not a
+        # disagreement at all — the first branch (current == desired) governs
+        # regardless of last_set, and nothing is flagged as a drag.
+        assert resize_decision(12, 12, 10, None, None, 100.0) == (False, None)
+
+        # 9) NATIVE WINDOWS HAS NO CURSES, so main() on nt paints frame() in a
+        #    plain loop instead (ported from the host-b fork). Simulated
+        #    here in-process: os.name flipped, stdout a tty-claiming buffer,
+        #    and sleep raising ^C after the first frame — so the loop runs
+        #    once and exits 0 the way the operator's ^C would end it.
+        import io
+
+        class _Tty(io.StringIO):
+            def isatty(self):
+                return True
+
+        real = (os.name, sys.stdout, time.sleep,
+                os.environ.get("CC_COCKPIT_STATE"))
+
+        def _interrupt(_s):
+            raise KeyboardInterrupt
+
+        painted = _Tty()
+        calls = []
+        try:
+            os.environ["CC_COCKPIT_STATE"] = home
+            os.name, sys.stdout, time.sleep = "nt", painted, _interrupt
+            globals()["run"] = lambda: calls.append("curses") or 1
+            _real_ca = curses_available
+            globals()["curses_available"] = lambda: False      # stock Windows CPython: no _curses
+            rc9 = main([])
+            # ...and WITH windows-curses installed (curses importable), Windows gets the full curses
+            # pane, mouse included (row 21's gap): main() reaches run()
+            globals()["curses_available"] = lambda: True
+            sys.stdout = _Tty()
+            assert main([]) == 1 and calls == ["curses"], ("nt + curses -> the curses pane", calls)
+            calls.clear()
+            sys.stdout = painted
+            globals()["curses_available"] = _real_ca
+        finally:
+            os.name, sys.stdout, time.sleep = real[:3]
+            globals()["run"] = _real_run
+            if real[3] is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = real[3]
+        text = painted.getvalue()
+        assert rc9 == 0 and calls == [], ("nt must not reach curses", rc9, calls)
+        assert text.startswith("\x1b[2J\x1b[H"), repr(text[:20])
+        assert "WAITING ON YOU" in text and "PINNED" in text, text
+        #    ...the negative control: the same call off nt goes to curses.
+        #    (Skipped on a native Windows host, where there is no "off nt" to
+        #    be — it would enter the live loop with a real sleep.)
+        if real[0] != "nt":
+            try:
+                sys.stdout = _Tty()
+                globals()["run"] = lambda: calls.append("curses") or 7
+                assert main([]) == 7 and calls == ["curses"], calls
+            finally:
+                sys.stdout = real[1]
+                globals()["run"] = _real_run
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

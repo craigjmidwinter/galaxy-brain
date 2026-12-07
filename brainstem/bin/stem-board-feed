@@ -1,0 +1,1293 @@
+#!/usr/bin/env python3
+"""stem-board-feed — the Conductor board's snapshot/1, built by rule from the bus.
+
+  stem-board-feed --dry-run      build it from this machine's state and print it;
+                                 sends nothing, needs no config or token
+  stem-board-feed --status       config, token file (mode only, never the value),
+                                 last publish result
+  stem-board-feed --mint-token   create stemd's board token 0600 and print ONLY its
+                                 sha256 (--rotate replaces an existing one)
+  stem-board-feed --selftest
+
+stemd does the publishing: a thread watches the bus and the plan, brief and holds
+files, and PUTs the snapshot to the overview at most once a minute, and at least
+every expected_every_minutes. It is OFF unless <state>/board-feed.json says
+
+  {"enabled": true, "url": "http://<overview>/api/boards/conductor"}
+
+and <state>/board-feed-token exists with mode 0600. STEM_BOARD_FEED=off overrides
+the file. The rules that decide each card's status are in _stem_boardfeed.py and
+docs/BOARD-FEED.md; none of them reads prose, and no excerpt is anything but an
+ask's own text.
+"""
+import argparse
+import http.server
+import io
+import json
+import re
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_boardfeed as F  # noqa: E402
+import _stem_sessions as S  # noqa: E402
+
+PROG = "stem-board-feed"
+
+
+def fold_bus_asks(path=None):
+    """fold_asks() over the whole bus, streamed: only ask lines are kept."""
+    asks = {}
+    try:
+        with open(path or C.events_path(), "rb") as f:
+            batch = [ln.decode("utf-8", "replace") for ln in f if C.is_ask_line(ln)]
+    except OSError:
+        return asks
+    return C.fold_asks(batch, asks)
+
+
+def local_sessions():
+    idx = S.load()
+    return S.rows(idx), idx.get("self") or S.self_name()
+
+
+def surveyed():
+    """This machine's sessions as stemd's survey sees them, read-only (no probe)."""
+    try:
+        rows = C.survey(probe=False)
+    except Exception:  # noqa: BLE001 - no tmux here means no local sessions
+        return {}
+    return {r["session"]: {"activity": r.get("activity"), "pane": r.get("pane")}
+            for r in rows if r.get("session") and not r.get("viewer")}
+
+
+def dry_run(out=sys.stdout):
+    now = int(time.time())
+    feed = F.Feed(fold_bus_asks, local_sessions, local_fn=surveyed)
+    rows, me = local_sessions()
+    feed.activity.poll(me)
+    snap, counts = feed.build_now(now, rows, me, F.load_state().get("version", 0) or now)
+    errs = F.validate(snap, now)
+    json.dump(snap, out, indent=2, sort_keys=True)
+    out.write("\n")
+    sys.stderr.write("%s: counts %s\n" % (PROG, json.dumps(counts, sort_keys=True)))
+    if errs:
+        sys.stderr.write("%s: WOULD BE REFUSED: %s\n"
+                         % (PROG, ", ".join(sorted({"%s@%s" % e for e in errs}))))
+        return 1
+    return 0
+
+
+def ago(secs):
+    """'8d 12h ago' -- coarse on purpose: this is for a human scanning --status."""
+    secs = max(0, int(secs))
+    d, h, m = secs // 86400, secs % 86400 // 3600, secs % 3600 // 60
+    return ("%dd %dh" % (d, h) if d else "%dh %dm" % (h, m) if h else "%dm" % m) + " ago"
+
+
+def status(out=sys.stdout, now=None):
+    now = int(time.time()) if now is None else now
+    cfg, off = F.load_config()
+    tok, why = F.read_token()
+    st = F.load_state()
+    out.write("feed:   %s\n" % ("ON -> %s" % cfg["url"] if not off else "off (%s)" % off))
+    out.write("token:  %s\n" % ("present, 0600" if tok else why))
+    tok = None
+    for k in ("last_result", "last_status", "last_error", "version", "last_attempt_at",
+              "last_ok_at", "refused", "counts"):
+        if k in st:
+            out.write("%-7s %s\n" % (k.replace("last_", "") + ":", json.dumps(st[k])))
+    # How stale the board is, said in words: the epoch in ok_at above was there
+    # for all 8.5 days the board sat refused, and nobody did the subtraction.
+    ok_at = st.get("last_ok_at")
+    if isinstance(ok_at, int) and not isinstance(ok_at, bool):
+        stale = st.get("last_result") != "ok"
+        out.write("last ok: %s%s\n" % (ago(now - ok_at),
+                                        ", NOT PUBLISHING since" if stale else ""))
+    elif st:
+        out.write("last ok: never\n")
+    if isinstance(st.get("alerted_at"), int):
+        out.write("alerted: %s %s\n" % (F.ALERT_STATE, ago(now - st["alerted_at"])))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="the Conductor board's feed")
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--dry-run", action="store_true", help="build and print; send nothing")
+    g.add_argument("--status", action="store_true", help="config, token mode, last result")
+    g.add_argument("--mint-token", action="store_true", help="create the token, print its sha256")
+    g.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--rotate", action="store_true", help="with --mint-token: replace")
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return selftest()
+    if a.dry_run:
+        return dry_run()
+    if a.status:
+        return status()
+    try:
+        digest = F.mint_token(rotate=a.rotate)
+    except FileExistsError:
+        sys.stderr.write("%s: %s exists; --rotate to replace it\n" % (PROG, F.token_path()))
+        return 1
+    print("sha256:%s" % digest)
+    return 0
+
+
+# ----- selftest ----------------------------------------------------------------
+
+MARKER = "OPERATOR-TYPED-MARKER-7f3a"
+
+
+def selftest():
+    tmp = tempfile.mkdtemp(prefix="stem-board-feed-test.")
+    old_state = os.environ.get("CC_COCKPIT_STATE")
+    os.environ["CC_COCKPIT_STATE"] = tmp
+    failures = []
+
+    def check(cond, what):
+        if not cond:
+            failures.append(what)
+
+    try:
+        _selftest(tmp, check)
+    finally:
+        if old_state is None:
+            os.environ.pop("CC_COCKPIT_STATE", None)
+        else:
+            os.environ["CC_COCKPIT_STATE"] = old_state
+        shutil.rmtree(tmp, ignore_errors=True)
+    if failures:
+        for f in failures:
+            print("FAIL:", f)
+        return 1
+    print("selftest ok")
+    return 0
+
+
+def _write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    if os.name != "nt":
+        # 0644 whatever the umask: board-feed.json is a trust file (rule B) and a umask of
+        # 002 would make every fixture config group-writable, which load_config refuses
+        os.chmod(path, 0o644)
+
+
+def _ev(**kw):
+    return json.dumps(kw) + "\n"
+
+
+def _selftest(tmp, check):
+    # The overview accepts null for "no activity evidence" (Bosun, 16:16Z
+    # 2026-10-23), and the fixture has cards with no evidence on purpose. The
+    # board v1 vectors and the explicit check in 6d run with v1's rule.
+    F.SERVER_NULL_ACTIVITY = True
+    now = 1792770000
+    day = 86400
+    bus = os.path.join(tmp, "events.jsonl")
+    holds = (
+        "# comment\n"
+        "holds:\n"
+        "  - kind: held_push\n"
+        "    ref: \"example/repo:main\"\n"
+        "    since: \"2026-10-22T19:00:00Z\"\n"
+        "    note: \"%s should never be carried\"\n"
+        "  - kind: undeployed\n"
+        "    ref: \"heldproj\"\n"
+        "    since: \"2026-10-22T01:00:00Z\"\n"
+        "  - kind: bogus\n"
+        "    ref: \"x\"\n"
+        "    since: \"2026-10-22T01:00:00Z\"\n"
+        "  - kind: undeployed\n"
+        "    ref: \"nodate\"\n"
+        "    since: \"yesterday\"\n"
+        "aliases:\n"
+        "  operator-b: alpha\n" % MARKER)
+    _write(os.path.join(tmp, F.HOLDS_FILE), holds)
+    _write(os.path.join(tmp, "plans", "alpha.yml"),
+           'goal: ship the alpha \u201cquoted words\u201d \u202eevil\u202c thing at https://x.example.com\n'
+           "on_deck:\n  - one\n  - two\nautonomy: dispatch\nnotes: \"%s\"\n" % MARKER)
+    _write(os.path.join(tmp, "plans", "bravo.yml"), "goal: bravo work\nautonomy: watch\n")
+    _write(os.path.join(tmp, "plans", "heldproj.yml"), "goal: held work\n")
+    _write(os.path.join(tmp, "plans", "oldproj.yml"), "goal: old work\n")
+    _write(os.path.join(tmp, "plans", "deadproj.yml"), "goal: dead work\n")
+    _write(os.path.join(tmp, "plans", "Bad Name.yml"), "goal: x\n")
+    _write(os.path.join(tmp, "briefs", "briefonly.md"), "# %s prose never read\n" % MARKER)
+    _write(os.path.join(tmp, "briefs", "conductor.md"), "# the conductor's own\n")
+    for n in ("alpha", "bravo", "heldproj", "deadproj", "Bad Name"):
+        for sub, ext in (("plans", ".yml"),):
+            os.utime(os.path.join(tmp, sub, n + ext), (now - day, now - day))
+    os.utime(os.path.join(tmp, "plans", "oldproj.yml"), (now - 9 * day, now - 9 * day))
+    os.utime(os.path.join(tmp, "briefs", "briefonly.md"), (now - day, now - day))
+
+    lines = [
+        _ev(ts=now - 500, session="operator-b", state="ask-opened", source="stem-ask",
+            ask={"id": "20261023-aaaaaa", "project": "operator-b",
+                 "text": "<script>alert(1)</script> merge to \u202emain\u202c? see "
+                         "https://evil.example.com token=abcdefghijkl on SN 09UZ7K3M2P, "
+                         "mac 3c:22:fb:01:02:03, id 123e4567-e89b-12d3-a456-426614174000, "
+                         "imei 356938035643809 at 192.0.2.42 or fe80::1ff:fe23:4567:890a "
+                         + "z" * 400}),
+        _ev(ts=now + 3 * day, session="bravo", state="ask-opened",
+            ask={"id": "20261023-bbbbbb", "project": "bravo", "text": "future ask"}),
+        _ev(ts="not-a-time", session="bravo", state="ask-opened",
+            ask={"id": "20261023-cccccc", "project": "bravo", "text": "bad time"}),
+        _ev(ts=now - 400, session="x", state="ask-opened",
+            ask={"id": "20261023-dddddd", "project": "nobody", "text": "unmapped"}),
+        _ev(ts=now - 300, session="x", state="ask-resolved",
+            ask={"id": "20261023-dddddd"}),
+        _ev(ts=now - 200, session="x", state="ask-opened",
+            ask={"id": "BAD ID", "project": "alpha", "text": "bad id"}),
+        _ev(ts=now - 100, session="alpha", state="working", last_msg=MARKER, msg=MARKER,
+            cwd=os.path.join(tmp, "repo-" + MARKER)),
+        _ev(ts=now - 9 * day, session="oldproj", state="done"),
+        _ev(ts=now + 30 * day, session="deadproj", state="working"),
+        _ev(ts=now - 450, session="x", state="ask-opened",
+            ask={"id": "20261023-ffffff", "project": "fsession/laptop:odd", "text": "\u200b\u202e"}),
+        _ev(ts=now - 50, session="deadproj", state="dead", msg=MARKER),
+        _ev(ts=now - 20 * 3600, session="bravo", state="done", last_msg=MARKER),
+        _ev(ts=now - 60, session="perch", state="stalled", origin="laptop"),
+        _ev(ts=now - 30, session="fsession/laptop/heldproj", state="session-started"),
+    ]
+    _write(bus, "".join(lines) + '{"half": "written')
+
+    rows = [
+        {"runner": "falcon", "name": "alpha", "state": "started"},
+        {"runner": "falcon", "name": "bravo", "state": "started"},
+        {"runner": "falcon", "name": "deadproj", "state": "started"},
+        {"runner": "laptop", "name": "perch", "state": "stalled"},
+        {"runner": "laptop", "name": "heldproj", "state": "started"},
+        {"runner": "falcon", "name": "Bad Name", "state": "started"},
+        {"runner": "falcon", "name": "alpha", "state": "started"},
+    ]
+
+    # --- 1. Activity keeps four fields; the half-written line is not consumed
+    act = F.Activity(lambda: bus)
+    seen = act.poll("falcon", now=now)
+    check({"ask-opened", "working", "dead", "done"} <= seen, "1 triggers seen: %r" % seen)
+    check(act.last[("falcon", "alpha")] == {"ts": now - 100, "state": "working"},
+          "1 alpha activity %r" % act.last.get(("falcon", "alpha")))
+    check(act.health[("falcon", "deadproj")]["state"] == "dead"
+          and act.future >= 1, "1 a ts a month ahead is dropped at the fold, not left to hide `dead`")
+    check(("laptop", "perch") in act.health and ("laptop", "perch") not in act.last,
+          "1 stalled is health, not activity")
+    check(("laptop", "heldproj") in act.last, "1 fsession key")
+    check(MARKER not in json.dumps({str(k): v for k, v in act.last.items()})
+          + json.dumps({str(k): v for k, v in act.health.items()}), "1 F2 nothing kept")
+    check(act.offset < os.path.getsize(bus), "1 half-written line left for later")
+    check(act.poll("falcon", now=now) == set(), "1 nothing new on a second poll")
+
+    tailed = F.Activity(lambda: bus, tail=200)
+    tailed.poll("falcon", now=now)
+    check(("falcon", "alpha") not in tailed.last and tailed.last, "1 a tail-bounded fold sees only the tail")
+
+    asks = fold_bus_asks(bus)
+    holds_doc, problems = F.parse_holds(holds)
+    check(problems == 0, "2 holds parse clean: %d" % problems)
+    check(holds_doc["aliases"] == {"operator-b": "alpha"}, "2 aliases")
+    check(len(holds_doc["holds"]) == 4 and "note" in holds_doc["holds"][0], "2 holds read")
+
+    plans = F.read_plans(tmp)
+    briefs = F.read_briefs(tmp)
+    snap, counts = F.build(now, asks, rows, "falcon", act, plans, briefs, holds_doc, 7)
+    blob = json.dumps(snap)
+    errs = F.validate(snap, now)
+    check(errs == [], "3 the real build validates: %r" % errs)
+
+    # --- 2. B5/F2: nothing from last_msg, msg, notes, briefs or hold notes
+    check(MARKER not in blob, "4 B5 marker absent from the snapshot")
+    inits = {i["id"]: i for i in snap["initiatives"]}
+    asks_out = {a["ask_id"]: a for a in snap["asks"]}
+
+    # --- 3. B6 text: no script tags survive as markup? (plain text; renderer escapes)
+    a = asks_out["20261023-aaaaaa"]
+    check("\u202e" not in a["text_excerpt"] and "https" not in a["text_excerpt"], "5 bidi/url gone")
+    check("abcdefghijkl" not in a["text_excerpt"], "5 secret-shaped redacted")
+    check(len(a["text_excerpt"]) <= 300, "5 excerpt cap")
+    for dev in ("09UZ7K3M2P", "3c:22:fb", "123e4567", "356938035643809"):
+        check(dev not in a["text_excerpt"], "5 device id %s filtered" % dev)
+    check("[device-id]" in a["text_excerpt"], "5 device id marked")
+    check("192.0.2.42" not in a["text_excerpt"] and "fe80" not in a["text_excerpt"], "5 IPs filtered")
+    check(F.plain("python 3.14.7 at 12:30:00 on 2026-10-23T12:30:00Z", 200)
+          == "python 3.14.7 at 12:30:00 on 2026-10-23T12:30:00Z", "5 versions and times are not IPs")
+    f = asks_out["20261023-ffffff"]
+    check("text_excerpt" not in f, "5 an empty excerpt is omitted, not sent empty (blocker 2)")
+    check(f["project"] == "fsession-laptop-odd" and F.PROJECT_RE.match(f["project"]),
+          "5 project fits the server pattern: %r" % f["project"])
+    check(all(x.get("since") for x in snap["sessions"]), "5 every session has since (blocker 1)")
+    check(F.server_problems(snap, now) == [], "5 the server mirror accepts the real build: %r"
+          % F.server_problems(snap, now))
+    check(F.plain("build 2026-10-23 on falcon-7a1254e, ask 20261023-aaaaaa", 200)
+          == "build 2026-10-23 on falcon-7a1254e, ask 20261023-aaaaaa", "5 dates, shas, ids survive")
+    check(inits["alpha"]["title"].startswith("ship the alpha") and "quoted" not in
+          inits["alpha"]["title"] and "\u202e" not in inits["alpha"]["title"]
+          and "[link]" in inits["alpha"]["title"], "5 title %r" % inits["alpha"]["title"])
+
+    # --- 4. B3: future clamped and counted, unparseable dropped and counted
+    check(asks_out["20261023-bbbbbb"]["opened_at"] == F.iso(now), "6 future clamped")
+    check(counts["clock_skew"] >= 1, "6 clock_skew counted")
+    check("20261023-cccccc" not in asks_out and counts["dropped_ts"] >= 1, "6 bad ts dropped")
+    check("20261023-dddddd" not in asks_out, "6 resolved ask gone")
+    check(counts["dropped_id"] >= 1, "6 bad ask id dropped")
+
+    # --- 5. status rules
+    check(inits["alpha"]["status"] == "waiting_on_owner"
+          and inits["alpha"]["blocked_by"] == ["20261023-aaaaaa"], "7 alias -> waiting %r" % inits["alpha"])
+    check({"kind": "session", "ref": "alpha"} in inits["alpha"]["links"], "7 session link")
+    check(inits["alpha"]["last_activity_at"] == F.iso(now - 100), "7 activity from bus")
+    check(inits["alpha"]["notes"] == "autonomy: dispatch; on_deck: 2; activity from bus",
+          "7 notes %r" % inits["alpha"]["notes"])
+    check(inits["bravo"]["status"] == "waiting_on_owner", "7 bravo future ask still open")
+    check(inits["heldproj"]["status"] == "held", "7 held by holds ref")
+    check({"kind": "session", "ref": "laptop:heldproj"} in inits["heldproj"]["links"], "7 peer link")
+    check(inits["deadproj"]["status"] == "blocked", "7 dead -> blocked")
+    check(inits["oldproj"]["status"] == "stale"
+          and inits["oldproj"]["last_activity_at"] == F.iso(now - 9 * day), "7 stale by bus activity")
+    # Daisy's review: a file time is never activity. briefonly has a brief
+    # touched a day ago and nothing else: no evidence, so null and never stale.
+    check(inits["briefonly"]["title"] == "briefonly" and inits["briefonly"]["status"] == "moving"
+          and inits["briefonly"]["last_activity_at"] is None
+          and "no activity evidence" in inits["briefonly"]["notes"]
+          and counts["no_evidence"] >= 1, "7 no evidence: null, never a file time %r" % inits["briefonly"])
+    check(inits["heldproj"]["last_activity_at"] == F.iso(now - 30), "7 a peer's bus activity counts")
+    check("activity from bus" in inits["alpha"]["notes"], "7 evidence named")
+    stale_plan = dict(plans)
+    stale_plan["briefonly"] = {"goal": "x", "on_deck": [], "session_autonomy": "watch",
+                               "mtime": now - 30 * day}
+    s3, _ = F.build(now, asks, rows, "falcon", act, stale_plan, briefs, holds_doc, 7)
+    b3 = {i["id"]: i for i in s3["initiatives"]}["briefonly"]
+    check(b3["status"] != "stale" and b3["last_activity_at"] is None,
+          "7 a 30-day-old plan file is not staleness")
+    check("conductor" not in inits and "bad name" not in inits, "7 conductor/bad ids out")
+    check(not any(i["status"] == "done" for i in snap["initiatives"]), "7 done never claimed")
+    check("waiting_on_craig" not in blob, "7 the alias is never emitted")
+
+    # --- 6. sessions, dust
+    sess = {s["name"]: s for s in snap["sessions"]}
+    check(sess["alpha"]["state"] == "working" and sess["laptop:perch"]["host"] == "laptop",
+          "8 sessions %r" % sess)
+    check(counts["duplicate"] >= 1, "8 duplicate session row counted")
+    kinds = sorted((d["kind"], d["ref"]) for d in snap["dust"])
+    check(("held_push", "example/repo:main") in kinds, "8 held_push dust")
+    check(("idle_session", "bravo") in kinds, "8 idle dust %r" % kinds)
+    check(counts["dropped_hold"] == 2, "8 bogus/undated holds dropped")
+
+    # --- 6b. this machine's survey: activity and footer class, never prose
+    local = {"briefonly": {"activity": now - 10, "pane": "working"},
+             "bravo": {"activity": now - 5, "pane": "prompt-idle"},
+             "heldproj": {"activity": now - 1, "pane": "working"},
+             "alpha": {"activity": 0, "pane": "dead"}}
+    snap2, _ = F.build(now, asks, rows, "falcon", act, plans, briefs, holds_doc, 8, local=local)
+    i2 = {i["id"]: i for i in snap2["initiatives"]}
+    s2 = {s["name"]: s for s in snap2["sessions"]}
+    check(i2["bravo"]["last_activity_at"] == F.iso(now - 5), "8b survey activity counts")
+    check(s2["bravo"]["state"] == "prompt-idle" and s2["alpha"]["state"] == "dead", "8b footer class shown")
+    check(i2["alpha"]["last_activity_at"] == F.iso(now - 100), "8b survey 0 is unknown, not 1970")
+    check(i2["heldproj"]["last_activity_at"] != F.iso(now - 1), "8b a peer's session is not this machine's")
+    check(F.validate(snap2, now) == [], "8b validates")
+    local3 = {"alpha": {"activity": now - 13 * 3600, "pane": "prompt-idle"},
+              "deadproj": {"activity": now - 60, "pane": "prompt-idle"}}
+    s5, _ = F.build(now, asks, rows, "falcon", act, plans, briefs, holds_doc, 8, local=local3)
+    idle = {d["ref"]: d["since"] for d in s5["dust"] if d["kind"] == "idle_session"}
+    check(idle.get("alpha") == F.iso(now - 13 * 3600) and "deadproj" not in idle,
+          "8b a local session idle 13h by the survey is dust; 1 min is not: %r" % idle)
+
+    # --- 6c. commits are evidence; looked up through the session's cwd, cached
+    calls = []
+    os.makedirs(os.path.join(tmp, "repo-" + MARKER), exist_ok=True)
+    ct = F.CommitTimes(lookup=lambda path: calls.append(path) or now - 7 * day)
+    got = ct.times(act, {"alpha", "bravo"}, "falcon", now)
+    check(got == {"alpha": now - 7 * day} and len(calls) == 1, "8c commit via cwd %r" % got)
+    ct.times(act, {"alpha"}, "falcon", now + 60)
+    check(len(calls) == 1, "8c cached")
+    ct.times(act, {"alpha"}, "falcon", now + 400)
+    check(len(calls) == 2, "8c refreshed after the TTL")
+    s4, _ = F.build(now, asks, rows, "falcon", act, plans, briefs, holds_doc, 9,
+                    commits={"briefonly": now - 2 * day})
+    b4 = {i["id"]: i for i in s4["initiatives"]}["briefonly"]
+    check(b4["last_activity_at"] == F.iso(now - 2 * day) and "commits" in b4["notes"], "8c commit evidence")
+    check(MARKER not in json.dumps(s4), "8c the cwd is never on the board")
+    check(F.last_commit(tmp) is None, "8c not a repo -> None, no raise")
+
+    # --- 6e. one lane per real project: the Conductor's registry in the holds
+    #     file maps every plan, session and ask-project name; unlisted names
+    #     keep their own lane and are reported
+    reg = holds + (
+        "projects:\n"
+        "  product:\n"
+        "    owner: steward-x\n"
+        "    members: [alpha, bravo, operator-b]\n"
+        "  Bad Id!:\n"
+        "    owner: x\n"
+        "    members: [deadproj]\n")
+    hd, probs = F.parse_holds(reg)
+    check(probs == 3 and hd["projects"] == {"product": {"owner": "steward-x",
+                                                       "members": ["alpha", "bravo", "operator-b"]}},
+          "8e registry parsed; a malformed id and its two fields are problems, not "
+          "edits to the project above it: %r %r" % (probs, hd.get("projects")))
+    s6, c6 = F.build(now, asks, rows, "falcon", act, plans, briefs, hd, 10)
+    i6 = {i["id"]: i for i in s6["initiatives"]}
+    check(i6["alpha"]["project"] == "product" and i6["alpha"]["owner"] == "steward-x"
+          and i6["bravo"]["project"] == "product", "8e members roll into the canonical id, "
+          "owner from the registry: %r" % i6["alpha"])
+    check(i6["deadproj"]["project"] == "deadproj" and i6["deadproj"]["owner"] == "deadproj",
+          "8e a name the registry does not list keeps its own lane")
+    check("deadproj" in c6["unlisted"] and "alpha" not in c6["unlisted"],
+          "8e unlisted names reported: %r" % c6)
+
+    # --- 6f. a snoozed project (stem-project): its cards are held, never stale
+    #     or waiting on the owner, and its idle sessions are not dust. The
+    #     state comes from the Activity's own fold of project-* lines, which
+    #     are triggers so a snooze republishes.
+    check(F.is_trigger("project-snoozed") and F.is_trigger("project-woken"), "8f lifecycle triggers")
+    act6 = F.Activity(lambda: bus)
+    act6.poll("falcon", now=now)
+    seen6 = act6.fold([json.dumps({"ts": now - 5, "session": "product", "state": "project-snoozed",
+                                   "project": {"id": "product", "reason": "LEAK-MARKER"}})],
+                      "falcon", now=now)
+    check("project-snoozed" in seen6 and act6.lifecycle == {"product": {"ts": now - 5, "state": "snoozed"}},
+          "8f fold: %r" % act6.lifecycle)
+    s7, _ = F.build(now, asks, rows, "falcon", act6, plans, briefs, hd, 11)
+    i7 = {i["id"]: i for i in s7["initiatives"]}
+    check(i7["alpha"]["status"] == "held" and i7["bravo"]["status"] == "held"
+          and "snoozed" in i7["alpha"]["notes"], "8f snoozed lanes are held: %r" % i7["alpha"])
+    check(i7["alpha"]["links"] == i6["alpha"]["links"], "8f its asks stay linked")
+    check(i7["deadproj"]["status"] == i6["deadproj"]["status"], "8f other lanes unchanged")
+    k7 = [(d["kind"], d["ref"]) for d in s7["dust"]]
+    check(("idle_session", "bravo") not in k7, "8f a snoozed session is not idle dust: %r" % k7)
+    check("LEAK-MARKER" not in json.dumps(s7) and F.validate(s7, now) == [],
+          "8f only the id and direction are taken; the snapshot validates")
+    # THE LIFECYCLE BLOCK (Bosun, 2026-11-11): Overview reads body.projects
+    # [{id, state, snoozable}] for the shelf, sleeping asks and the snooze /
+    # wake buttons. One per registry project; id, direction, flag and when.
+    check(s7.get("projects") == [{"id": "product", "state": "snoozed", "snoozable": True,
+                                  "since": F.iso(now - 5)}],
+          "8g projects block: %r" % s7.get("projects"))
+    check(F.server_problems(s7, now) == [], "8g server-valid: %r" % F.server_problems(s7, now))
+    check("projects" not in snap, "8g no registry and no lifecycle line: no key (additive)")
+    s6p = s6.get("projects")
+    check(s6p == [{"id": "product", "state": "active", "snoozable": True}],
+          "8g never snoozed: active, no since: %r" % s6p)
+    hdn = F.parse_holds("projects:\n  homelab:\n    owner: x\n    members: [homelab]\n"
+                        "    snoozable: false\n")[0]
+    check(F.lifecycle_block(hdn, {})[0]["snoozable"] is False, "8g registry snoozable: false carried")
+    lb = F.lifecycle_block(hd, {"product": {"ts": now - 5, "state": "snoozed"},
+                                "elsewhere": {"ts": now - 9, "state": "snoozed"},
+                                "Bad Id!": {"ts": now, "state": "snoozed"},
+                                "odd": {"ts": now, "state": "asleep"}})
+    check([x["id"] for x in lb] == ["elsewhere", "product"],
+          "8g a bus-only project is listed; a bad id or unknown state is not: %r" % lb)
+    # P1 (Daisy): a trailing newline is not an id, here or in the mirror; one
+    # bad bus line must never make the whole snapshot refusable.
+    check(F.lifecycle_block({}, {"product\n": {"ts": now, "state": "snoozed"}}) == [],
+          "8g 'product\\n' is not an id")
+    check(not F.ID_RE.match("product\n") and not F.PROJECT_RE.match("product\n")
+          and not F.S_ID_RE.match("a\n") and not F.BOARD_RE.match("conductor\n"),
+          "8g the id patterns end at \\Z")
+    # P2: one project whatever the case, from either side; emitted lowercase.
+    lb2 = F.lifecycle_block(hd, {"Product": {"ts": now - 5, "state": "snoozed"}})
+    check(lb2 == [{"id": "product", "state": "snoozed", "snoozable": True,
+                   "since": F.iso(now - 5)}], "8g case folds to one entry: %r" % lb2)
+    # ...and from the REGISTRY side: its "Product" (not snoozable) and the
+    # bus's "product" are one entry that keeps the registry's flag (the
+    # mutant run found the registry fold unpinned).
+    lb3 = F.lifecycle_block({"projects": {"Product": {"snoozable": False}}},
+                            {"product": {"ts": now - 5, "state": "snoozed"}})
+    check(lb3 == [{"id": "product", "state": "snoozed", "snoozable": False,
+                   "since": F.iso(now - 5)}], "8g registry case folds too: %r" % lb3)
+    act9 = F.Activity(lambda: bus)
+    act9.fold([json.dumps({"ts": now - 5, "session": "x", "state": "project-snoozed",
+                           "project": {"id": "Product"}}),
+               json.dumps({"ts": now - 50, "session": "x", "state": "project-woken",
+                           "project": {"id": "product"}})], "falcon", now=now)
+    check(act9.lifecycle == {"product": {"ts": now - 50, "state": "active"}},
+          "8g lowercase, and the later LINE wins over an earlier ts: %r" % act9.lifecycle)
+    many = {"p%03d" % i: {"ts": now, "state": "snoozed"} for i in range(205)}
+    cnt = {}
+    check(len(F.lifecycle_block({}, many, counts=cnt)) == 200 and cnt["projects_dropped"] == 5,
+          "8g past the cap: dropped and counted: %r" % cnt)
+    fut = F.lifecycle_block(hd, {"product": {"ts": now + 999, "state": "snoozed"}},
+                            lambda t: min(t, now))
+    check(fut[0]["since"] == F.iso(now), "8g since goes through build's clamp: %r" % fut)
+    for bad_doc, path in ((dict(s7, projects=[{"id": "product", "state": "asleep"}]), "$.projects[0].state"),
+                          (dict(s7, projects=[{"id": "product", "state": "active", "snoozable": "no"}]),
+                           "$.projects[0].snoozable"),
+                          (dict(s7, projects=[{"id": "product", "state": "active"}] * 2), "$.projects[1].id"),
+                          (dict(s7, projects=[{"id": "product", "state": "active", "text": "x"}]),
+                           "$.projects[0]")):
+        check(any(p.startswith(path) for p, _ in F.server_problems(bad_doc, now)),
+              "8g the mirror refuses %s: %r" % (path, F.server_problems(bad_doc, now)))
+    act6.fold([json.dumps({"ts": now - 2, "session": "product", "state": "project-woken",
+                           "project": {"id": "product"}})], "falcon", now=now)
+    s8, _ = F.build(now, asks, rows, "falcon", act6, plans, briefs, hd, 12)
+    i8 = {i["id"]: i for i in s8["initiatives"]}
+    check(s8["projects"][0]["state"] == "active" and s8["projects"][0]["since"] == F.iso(now - 2),
+          "8g woken: active, since the wake: %r" % s8["projects"])
+    check(i8["alpha"]["status"] == i6["alpha"]["status"], "8f woken: back to its own status")
+    a6 = {a["ask_id"]: a for a in s6["asks"]}
+    check(a6["20261023-aaaaaa"]["project"] == "product",
+          "8e an ask-project name (operator-b) maps through the registry: %r" % a6["20261023-aaaaaa"])
+    check(i6["alpha"]["status"] == "waiting_on_owner", "8e asks still reach their initiative")
+    check(len({i["project"] for i in s6["initiatives"]}) < len(s6["initiatives"]), "8e fewer lanes")
+    check(F.server_problems(s6, now) == [], "8e still server-valid")
+
+    # --- 6f. steward notes (Bosun's contract + Daisy's 4 additions): one per
+    #     lane, the owner's file copied, filtered like a title, aged by mtime
+    nd = os.path.join(tmp, F.NOTES_DIR)
+    _write(os.path.join(nd, "product.md"),
+           "---\nsteward: steward-x\nproject: product\n---\n"
+           "take: going well, see https://evil.example.com and SN 09UZ7K3M2P\n"
+           "  password=hunter2hunter2 wrapped onto a second line\n"
+           "recommendation: approve the \u202emerge\u202c " + "r" * 400 + "\n")
+    _write(os.path.join(nd, "nowhere.md"), "---\nsteward: x\nproject: nowhere\n---\ntake: hi\n")
+    _write(os.path.join(nd, "deadproj.md"), "---\nsteward: y\nproject: deadproj\n---\n")
+    _write(os.path.join(nd, "broken.md"), "take: no frontmatter\n")
+    os.utime(os.path.join(nd, "product.md"), (now - 7200, now - 7200))
+    # a FIFO (POSIX only: no os.mkfifo on Windows) and a symlink (Windows needs a privilege for
+    # one) are planted where the OS allows; whatever was planted is checked
+    has_fifo = hasattr(os, "mkfifo")
+    if has_fifo:
+        os.mkfifo(os.path.join(nd, "fifo.md"))    # would block a plain open() for ever
+    try:
+        os.symlink(os.path.join(nd, "product.md"), os.path.join(nd, "link.md"))
+        has_link = True
+    except (OSError, NotImplementedError, AttributeError):
+        has_link = False
+    t0 = time.time()
+    notes = F.read_notes(tmp)
+    check(time.time() - t0 < 2
+          and (not has_fifo or notes["fifo.md"[:-3]][2] == "not a regular file")
+          and (not has_link or notes["link"][2] == "unreadable"),
+          "8f a FIFO and a symlink are skipped as malformed, without blocking: %r"
+          % {k: v[2] for k, v in notes.items()})
+    s7, c7 = F.build(now, asks, rows, "falcon", act, plans, briefs, hd, 11, steward_files=notes)
+    sn = s7.get("steward_notes") or []
+    check(len(sn) == 1 and sn[0]["project"] == "product" and sn[0]["steward"] == "steward-x",
+          "8f one note, on its lane: %r" % sn)
+    n0 = sn[0] if sn else {}
+    check(n0.get("written_at") == F.iso(now - 7200), "8f written_at is the file's mtime, not now")
+    blob7 = json.dumps(n0)
+    check("https" not in blob7 and "09UZ7K3M2P" not in blob7 and "hunter2" not in blob7
+          and "\u202e" not in blob7 and "[link]" in blob7 and "[device-id]" in blob7
+          and "second line" in n0.get("take", ""), "8f take filtered like a title: %r" % n0)
+    check(len(n0.get("recommendation", "")) <= 300, "8f recommendation cap")
+    check(c7["notes_orphan"] == 1 and c7["notes_empty"] == 1 and c7["notes_bad"] == 3,
+          "8f orphan, empty and malformed notes dropped and counted: %r" % c7)
+    check(F.server_problems(s7, now) == [] and F.validate(s7, now) == [],
+          "8f notes server-valid: %r" % F.validate(s7, now))
+    dup = json.loads(json.dumps(s7))
+    dup["steward_notes"].append(dict(dup["steward_notes"][0]))
+    check(any(p.startswith("$.steward_notes[1].project") for p, _ in F.server_problems(dup, now)),
+          "8f a second note for one project is refused")
+    check("steward_notes" not in F.build(now, asks, rows, "falcon", act, plans, briefs, hd, 12)[0],
+          "8f no notes, no key: additive")
+    check(any(x[0] == F.NOTES_DIR for x in F.inputs_signature(tmp)), "8f a note edit republishes")
+    #     ...and from the bus: stem-note's event, mirrored from a laptop owner.
+    #     The NEWEST of file and event wins per lane; the note is its own
+    #     payload, never last_msg; it is filtered like the file.
+    na = F.Activity(lambda: bus)
+    na.fold([_ev(ts=now - 60, session="steward-x", origin="laptop", state="steward-note",
+                 last_msg=MARKER, msg=MARKER,
+                 note={"project": "operator-b", "steward": "steward-x",
+                       "take": "from the laptop, see www.example.com",
+                       "recommendation": "hold the release"}),
+             _ev(ts=now - 30, session="y", state="steward-note",
+                 note={"project": "nowhere", "steward": "y", "take": "orphan"}),
+             _ev(ts=now - 20, session="z", state="steward-note", note="not a dict")],
+            "falcon", now=now)
+    s8, c8 = F.build(now, asks, rows, "falcon", na, plans, briefs, hd, 13, steward_files=notes)
+    n8 = {n["project"]: n for n in s8.get("steward_notes") or []}
+    check(n8.get("product", {}).get("take") == "from the laptop, see [link]"
+          and n8["product"]["written_at"] == F.iso(now - 60),
+          "8f a newer bus note wins over the 2h-old file: %r" % n8)
+    check(MARKER not in json.dumps(s8), "8f the bus note never carries last_msg or msg")
+    check(c8["notes_orphan"] >= 2, "8f bus orphans counted too: %r" % c8)
+    old = F.Activity(lambda: bus)
+    old.fold([_ev(ts=now - 99999, session="steward-x", state="steward-note",
+                  note={"project": "product", "steward": "steward-x", "take": "stale"})],
+             "falcon", now=now)
+    s9, _ = F.build(now, asks, rows, "falcon", old, plans, briefs, hd, 14, steward_files=notes)
+    check([n["take"][:10] for n in s9["steward_notes"]] == ["going well"],
+          "8f an older bus note loses to a newer file: %r" % s9["steward_notes"])
+    check(F.server_problems(s8, now) == [] and F.validate(s8, now) == [], "8f bus notes valid")
+
+    # --- 6d. the overview's own ingest vectors, through the mirror
+    vdir = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+                        "schema", "board-v1-vectors")
+    with open(os.path.join(vdir, "index.json")) as f:
+        vectors = json.load(f)["vectors"]
+    recv = F._s_iso("2026-10-23T12:30:00Z")
+    F.SERVER_NULL_ACTIVITY = False          # board v1, before Bosun accepted null
+    v1_refusal = F.validate(snap, now)
+    check(any(r == ("server", "$.initiatives[%d].last_activity_at" % n)
+              for n, it in enumerate(snap["initiatives"]) if it["last_activity_at"] is None
+              for r in v1_refusal),
+          "8d against a v1 server the feed refuses null before sending: %r" % v1_refusal)
+    check(len(vectors) >= 29, "8d vectors present: %d" % len(vectors))
+    for vec in vectors:
+        with open(os.path.join(vdir, vec["file"])) as f:
+            doc = json.load(f)
+        probs = F.server_problems(doc, recv)
+        if vec["valid"]:
+            check(probs == [], "8d %s accepted: %r" % (vec["file"], probs))
+        elif "secret" in vec["file"]:
+            # The server's secret scan is not mirrored; validate()'s own is broader.
+            own = [path for rule, path in F.validate(doc, recv) if rule.startswith("secret:")]
+            check(any("$." + x == vec["path"] for x in own),
+                  "8d %s refused by validate's secret scan: %r" % (vec["file"], own))
+        else:
+            check(any(p == vec["path"] for p, _ in probs),
+                  "8d %s refused at %s: %r" % (vec["file"], vec["path"], probs))
+
+    F.SERVER_NULL_ACTIVITY = True
+
+    # --- 7. validate refuses, naming rule and path, never the text (B9)
+    bad = json.loads(blob)
+    bad["initiatives"][0]["notes"] = "password=hunter2hunter2"
+    bad["initiatives"][1]["blocked_by"] = ["nope"]
+    bad["asks"].append(dict(bad["asks"][0]))
+    bad["sessions"][0]["state"] = "\u202ex"
+    bad["dust"].append({"kind": "held_push", "ref": "x", "since": F.iso(now + 3600)})
+    bad["asks"][0]["text_excerpt"] = "printer SN 09UZ12345 jammed"
+    e = F.validate(bad, now)
+    rules = {r for r, _ in e}
+    check({"secret:assignment", "dangling", "duplicate-id", "invisible", "timestamp",
+           "device:serial"} <= rules, "9 refusals %r" % rules)
+    check("09UZ12345" not in json.dumps(e), "9 B9 no echo of a device id")
+    check("hunter2" not in json.dumps(e), "9 B9 no echo")
+    big = json.loads(blob)
+    big["asks"] = [dict(big["asks"][0], ask_id="a%d" % i, text_excerpt="y" * 300)
+                   for i in range(2000)]
+    check({"limit", "size"} <= {r for r, _ in F.validate(big, now)}, "9 limits and size")
+    loop = json.loads(blob)
+    loop["initiatives"][0]["blocked_by"] = [loop["initiatives"][0]["id"]]
+    check(("dangling", "initiatives[0].blocked_by[0]") in F.validate(loop, now), "9 self-ref dangling")
+
+    # --- 8. config, url, token
+    env = {}
+    cfg, off = F.load_config(tmp, env)
+    check(off == "no %s" % F.CONFIG_FILE, "10 ships off")
+    good_url = "http://127.0.0.1:1/api/boards/conductor"
+    for url in ("http://u:p@h/api/boards/conductor", "http://h/api/boards/conductor?x=1",
+                "http://h/api/boards/other", "ftp://h/api/boards/conductor", "nonsense",
+                "http://192.0.2.5/api/boards/conductor"):
+        check(F.check_url(url, "conductor") is not None, "10 url refused %s" % url)
+    check(F.check_url(good_url, "conductor") is None, "10 good url")
+    check(F.check_url("https://overview.lan:8443/api/boards/conductor", "conductor") is None,
+          "10 https to a LAN host is fine")
+    _write(F.config_path(tmp), json.dumps({"enabled": True, "url": good_url}))
+    check(F.load_config(tmp, env)[1] is None, "10 enabled")
+    check(F.load_config(tmp, {"STEM_BOARD_FEED": "off"})[1] == "STEM_BOARD_FEED=off", "10 env kill")
+    _write(F.config_path(tmp), json.dumps({"enabled": "yes", "url": good_url}))
+    check(F.load_config(tmp, env)[1] == "enabled is not true", "10 enabled must be true")
+    # THE CONFIG IS A TRUST FILE (rule B): it decides where the bearer goes, so a config another
+    # principal can write is refused before `enabled` is honoured (and so before the token is read)
+    _write(F.config_path(tmp), json.dumps({"enabled": True, "url": good_url}))
+    if os.name != "nt":
+        for _mode in (0o664, 0o646):
+            os.chmod(F.config_path(tmp), _mode)
+            check(F.load_config(tmp, env)[1] == "%s unsafe: group or other can write it" % F.CONFIG_FILE,
+                  "10 a group/other-writable config is refused (%o)" % _mode)
+        os.chmod(F.config_path(tmp), 0o644)
+        check(F.load_config(tmp, env)[1] is None, "10 a 0644 config (read-only to others) is honoured")
+        _cfg_real = F.config_path(tmp) + ".real"
+        os.rename(F.config_path(tmp), _cfg_real)
+        os.symlink(_cfg_real, F.config_path(tmp))
+        check(F.load_config(tmp, env)[1] == "%s is a link" % F.CONFIG_FILE, "10 a config link is refused")
+        os.unlink(F.config_path(tmp))
+        os.rename(_cfg_real, F.config_path(tmp))
+    class _CR(object):
+        def __init__(self, rc, out=""):
+            self.returncode, self.stdout = rc, out
+    _cme = "S-1-5-21-1-2-3-1001"
+    _cclean = "ME %s\nOWNER %s\nACE %s 2032127\nACE S-1-5-18 2032127\nACE S-1-5-32-544 2032127\n" % (_cme, _cme, _cme)
+    _was_cn, _was_cr = os.name, F._CONFIG_ACL_RUNNER
+    try:
+        os.name = "nt"                          # the seam: the Windows ACL verdicts, without Windows
+        F._CONFIG_ACL_RUNNER = lambda *a, **k: _CR(0, _cclean)
+        check(F.load_config(tmp, env)[1] is None, "10 nt: an owner-only config is honoured")
+        F._CONFIG_ACL_RUNNER = lambda *a, **k: _CR(0, _cclean + "ACE S-1-5-32-545 1179817\n")
+        check(F.load_config(tmp, env)[1] is None, "10 nt: a config others can only READ is honoured (rule B)")
+        for _w in ("S-1-5-32-545", "S-1-1-0", "S-1-5-11", "S-1-5-21-9-9-9-4242"):
+            F._CONFIG_ACL_RUNNER = lambda *a, _x=_w, **k: _CR(0, _cclean + "ACE %s 1245631\n" % _x)
+            _off = F.load_config(tmp, env)[1] or ""
+            check(_off.startswith("%s unsafe: " % F.CONFIG_FILE), "10 nt: a config %s can write is refused" % _w)
+        F._CONFIG_ACL_RUNNER = lambda *a, **k: _CR(1)
+        check((F.load_config(tmp, env)[1] or "").startswith("%s unsafe: " % F.CONFIG_FILE),
+              "10 nt: an unreadable config ACL is refused")
+        # PLANTED FAULT: with the trust test switched off, the writable config would be honoured
+        import _stem_winacl as _W
+        _real_tp = _W.trust_problem
+        try:
+            _W.trust_problem = lambda *a, **k: None
+            F._CONFIG_ACL_RUNNER = lambda *a, **k: _CR(0, _cclean + "ACE S-1-1-0 1245631\n")
+            check(F.load_config(tmp, env)[1] is None, "10 planted fault: trust test off honours a writable config")
+        finally:
+            _W.trust_problem = _real_tp
+        check((F.load_config(tmp, env)[1] or "").startswith("%s unsafe: " % F.CONFIG_FILE),
+              "10 nt: the real trust test is back and refuses it")
+    finally:
+        os.name, F._CONFIG_ACL_RUNNER = _was_cn, _was_cr
+    check(F.read_token(tmp)[1] == "no token file", "10 no token")
+    digest = F.mint_token(tmp)
+    with open(F.token_path(tmp)) as f:
+        tok = f.read().strip()
+    import hashlib
+    check(digest == hashlib.sha256(tok.encode()).hexdigest() and tok not in digest, "10 mint prints hash")
+    import _stem_winacl as WACL
+    check(WACL.private_ok(F.token_path(tmp), 0o600), "10 minted private (POSIX 0600; Windows strict owner-only)")
+    try:
+        F.mint_token(tmp)
+        check(False, "10 mint refuses to overwrite")
+    except FileExistsError:
+        pass
+    victim = os.path.join(tmp, "victim")
+    _write(victim, "precious\n")
+    os.rename(F.token_path(tmp), F.token_path(tmp) + ".keep")
+    try:
+        os.symlink(victim, F.token_path(tmp))
+        planted = True
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            planted = False                     # Windows without Developer Mode: no symlink to plant
+            print("stem-board-feed selftest: SKIPPED 10 planted-symlink case "
+                  "(Windows Developer Mode/symlink privilege is unavailable)")
+        else:
+            raise
+    if planted:
+        F.mint_token(tmp, rotate=True)
+        check(not os.path.islink(F.token_path(tmp)) and open(victim).read() == "precious\n"
+              and WACL.private_ok(F.token_path(tmp), 0o600),
+              "10 rotate replaces a planted symlink, never writes through it")
+    os.replace(F.token_path(tmp) + ".keep", F.token_path(tmp))
+    if os.name != "nt":                         # chmod sets no ACL on Windows: its case is the seam below
+        os.chmod(F.token_path(tmp), 0o644)
+        check(F.read_token(tmp)[0] == "", "10 0644 token refused")
+        os.chmod(F.token_path(tmp), 0o600)
+    check(F.read_token(tmp)[0] == tok, "10 0600 token read")
+    # Windows (seam, os.name flipped): read_token holds the token to STRICT owner-only
+    class _TR(object):
+        def __init__(self, rc, out=""):
+            self.returncode, self.stdout = rc, out
+    _me = "S-1-5-21-1-2-3-1001"
+    _clean = "ME %s\nOWNER %s\nACE %s 2032127\nACE S-1-5-18 2032127\nACE S-1-5-32-544 2032127\n" % (_me, _me, _me)
+    _was_name, _was_tr = os.name, F._TOKEN_ACL_RUNNER
+    try:
+        os.name = "nt"
+        F._TOKEN_ACL_RUNNER = lambda *a, **k: _TR(0, _clean)
+        check(F.read_token(tmp)[0] == tok, "10 nt: a strictly owner-only token reads")
+        for _extra in ("S-1-5-32-545", "S-1-5-21-1-2-3-1003", "S-1-5-21-9-9-9-4242"):
+            F._TOKEN_ACL_RUNNER = lambda *a, _x=_extra, **k: _TR(0, _clean + "ACE %s 1179817\n" % _x)
+            check(F.read_token(tmp)[0] == "", "10 nt: another principal's read refuses the token (%s)" % _extra)
+        F._TOKEN_ACL_RUNNER = lambda *a, **k: _TR(1)
+        check(F.read_token(tmp)[0] == "", "10 nt: an unreadable ACL refuses the token")
+        # the review's L3: an owner who is another user, Everyone, and Authenticated Users
+        _other = "ME %s\nOWNER S-1-5-21-1-2-3-1003\nACE S-1-5-21-1-2-3-1003 2032127\n" % _me
+        F._TOKEN_ACL_RUNNER = lambda *a, **k: _TR(0, _other)
+        check(F.read_token(tmp)[0] == "", "10 nt: a token owned by another user is refused")
+        for _broad in ("S-1-1-0", "S-1-5-11"):
+            F._TOKEN_ACL_RUNNER = lambda *a, _x=_broad, **k: _TR(0, _clean + "ACE %s 1179817\n" % _x)
+            check(F.read_token(tmp)[0] == "", "10 nt: a broad read (%s) refuses the token" % _broad)
+        # the review's L1: on nt a link at the token's path is refused before it is opened
+        F._TOKEN_ACL_RUNNER = lambda *a, **k: _TR(0, _clean)
+        _tp = F.token_path(tmp)
+        os.rename(_tp, _tp + ".real")
+        try:
+            os.symlink(_tp + ".real", _tp)
+            _linked = True
+        except OSError:
+            _linked = False                     # Windows without the symlink privilege
+        try:
+            if _linked:
+                check(F.read_token(tmp) == ("", "token file is a link"), "10 nt: a token link is refused")
+        finally:
+            if os.path.islink(_tp):
+                os.unlink(_tp)
+            os.rename(_tp + ".real", _tp)
+    finally:
+        os.name, F._TOKEN_ACL_RUNNER = _was_name, _was_tr
+    # Windows (seam, os.name flipped): the tmp is restricted while still empty; a failed restrict
+    # writes no token and leaves no tmp
+    _calls, _was_name, _was_r = [], os.name, F._MINT_RESTRICT
+    try:
+        os.name = "nt"
+        F._MINT_RESTRICT = lambda p: _calls.append(os.path.getsize(p)) or True
+        F.mint_token(tmp, rotate=True)
+        check(_calls == [0], "10 nt: the token tmp is restricted before any bytes land")
+        _before = open(F.token_path(tmp)).read()
+        F._MINT_RESTRICT = lambda p: False
+        try:
+            F.mint_token(tmp, rotate=True)
+            check(False, "10 nt: an unrestricted token was written")
+        except OSError:
+            pass
+        check(open(F.token_path(tmp)).read() == _before
+              and not [n for n in os.listdir(os.path.dirname(F.token_path(tmp))) if n.startswith(".board-feed-token.")],
+              "10 nt: a failed restrict keeps the old token and leaves no tmp")
+    finally:
+        os.name, F._MINT_RESTRICT = _was_name, _was_r
+    os.chmod(F.token_path(tmp), 0o600)
+    tok = open(F.token_path(tmp)).read().strip()
+
+    # --- 9. the publisher: debounce, floor, backoff, kill switch, version, no token leak
+    _write(F.config_path(tmp), json.dumps({"enabled": True, "url": good_url,
+                                           "expected_every_minutes": 15}))
+    puts, logs = [], []
+    result = {"status": 200}
+
+    def fake_put(url, body, token):
+        puts.append((url, json.loads(body), token))
+        return result["status"], None if result["status"] else "URLError"
+
+    feed = F.Feed(lambda: asks, lambda: (rows, "falcon"), home=tmp, put=fake_put,
+                  activity=F.Activity(lambda: bus), log=logs.append, env=env)
+    t = float(now)
+    check(feed.step(t) == "ok" and len(puts) == 1, "11 first cycle publishes")
+    v1 = puts[0][1]["version"]
+    with open(bus, "a", encoding="utf-8", newline="") as f:            # complete the half line, then a burst
+        f.write('}\n')
+        for i in range(100):
+            f.write(_ev(ts=now + i, session="alpha", state="working"))
+    acts = [feed.step(t + s) for s in range(2, 60, 2)]
+    check(len(puts) == 1 and "wait" in acts, "11 a burst inside the minute is not sent")
+    check(feed.step(t + 61) == "ok" and len(puts) == 2, "11 burst sent once after a minute")
+    check(feed.step(t + 130) == "idle", "11 quiet board idles")
+    with open(bus, "a", encoding="utf-8", newline="") as f:
+        f.write(_ev(ts=now + 200, session="x", state="channel-projection"))
+        f.write(_ev(ts=now + 201, session="x", state="runner-health"))
+    check(feed.step(t + 200) == "idle", "11 non-trigger events do not republish")
+    check(feed.step(t + 61 + 900) == "ok" and len(puts) == 3, "11 floor publishes a quiet board")
+    os.utime(os.path.join(tmp, "plans", "bravo.yml"), None)
+    check(feed.step(t + 61 + 900 + 61) == "ok", "11 a plan edit republishes")
+    versions = [p[1]["version"] for p in puts]
+    check(versions == sorted(set(versions)) and versions[0] == v1, "11 versions strictly increase")
+    # overview down: one pending, backoff, no storm
+    result["status"] = 0
+    with open(bus, "a", encoding="utf-8", newline="") as f:
+        f.write(_ev(ts=now + 300, session="alpha", state="done"))
+    base, n0 = t + 2000, len(puts)
+    for s in range(0, 3600, 2):
+        feed.step(base + s)
+    check(len(puts) - n0 <= 7, "11 an hour down costs at most 7 attempts, not %d" % (len(puts) - n0))
+    result["status"] = 200
+    for s in range(3600, 3600 + 1000, 2):
+        if feed.step(base + s) == "ok":
+            break
+    check(feed.fails == 0 and not feed.dirty, "11 recovers when the overview returns")
+    # restart: a new Feed keeps counting up from the state file
+    feed2 = F.Feed(lambda: asks, lambda: (rows, "falcon"), home=tmp, put=fake_put,
+                   activity=F.Activity(lambda: bus), log=logs.append, env=env)
+    feed2.step(t + 10)                  # clock went backwards across the restart
+    check(puts[-1][1]["version"] > versions[-1], "11 version survives a restart and a clock step")
+    n = len(puts)
+    _write(F.config_path(tmp), json.dumps({"enabled": False, "url": good_url}))
+    check(feed2.step(t + 99999) == "off" and len(puts) == n, "11 kill switch: off, nothing sent")
+    feed3 = F.Feed(lambda: asks, lambda: (rows, "falcon"), home=tmp, put=fake_put,
+                   activity=F.Activity(lambda: bus), log=logs.append,
+                   env={"STEM_BOARD_FEED": "off"})
+    _write(F.config_path(tmp), json.dumps({"enabled": True, "url": good_url}))
+    check(feed3.step(t + 99999) == "off" and len(puts) == n, "11 env kill switch")
+    # the debounce runs on the monotonic clock: a wall-clock step back does not stall it
+    feed5 = F.Feed(lambda: asks, lambda: (rows, "falcon"), home=tmp, put=fake_put,
+                   activity=F.Activity(lambda: bus), log=logs.append, env=env)
+    n5 = len(puts)
+    check(feed5.step(t + 300000, 1000.0) == "ok", "11 m first")
+    feed5.dirty = True
+    check(feed5.step(t + 300000 - 7200, 1061.0) == "ok" and len(puts) == n5 + 2,
+          "11 wall clock two hours back, monotonic +61 s: published")
+    # the snapshot's clock is read AFTER its inputs: a slow cycle does not make
+    # input stamped during it count as clock skew
+    slow = F.Feed(lambda: asks, lambda: (rows, "falcon"), home=tmp, put=fake_put,
+                  activity=F.Activity(lambda: bus), log=logs.append, env=env,
+                  local_fn=lambda: {"alpha": {"activity": now + 30, "pane": "working"}})
+    slow._cycle_mono = time.monotonic()            # a cycle that took no time
+    _, fast = slow.build_now(now, rows, "falcon", 99)
+    slow._cycle_mono = time.monotonic() - 40       # as if the cycle began 40 s ago
+    _, cs = slow.build_now(now, rows, "falcon", 99)
+    check(cs["clock_skew"] < fast["clock_skew"],
+          "11 input stamped 30 s into a 40 s cycle is not skew: %r vs %r"
+          % (cs["clock_skew"], fast["clock_skew"]))
+    # ...and a snapshot built on the advanced clock VALIDATES on that clock: a
+    # 0.6 s advance from x.5 crosses a second, which refused every such cycle
+    # on falcon-f8f8465 ('timestamp@generated_at')
+    tick = F.Feed(lambda: asks, lambda: (rows, "falcon"), home=tmp, put=fake_put,
+                  activity=F.Activity(lambda: bus), log=logs.append, env=env)
+    n_t = len(puts)
+    _write(F.config_path(tmp), json.dumps({"enabled": True, "url": good_url}))
+    real_mono = time.monotonic
+    base = real_mono()
+    seq = iter([base, base + 0.6] + [base + 0.6] * 50)
+    time.monotonic = lambda: next(seq)
+    try:
+        r = tick.step(t + 400000.5, 9000.0)
+    finally:
+        time.monotonic = real_mono
+    check(r == "ok" and len(puts) == n_t + 1,
+          "11 a cycle whose clock advance crosses a second still publishes: %r %r"
+          % (r, F.load_state(tmp).get("refused")))
+    # a cycle that raises backs off and logs once
+    def boom():
+        raise OSError("no bus")
+    feed6 = F.Feed(lambda: asks, boom, home=tmp, put=fake_put, log=logs.append, env=env)
+    n6 = len(logs)
+    waits = [feed6.cycle(t, 5000.0 + i) for i in range(6)]
+    check(waits == sorted(waits) and waits[-1] > waits[0] and len(logs) == n6 + 1,
+          "11 failing cycles back off and log once: %r" % waits)
+    # a refused snapshot is not sent and the log names rules only
+    bad_asks = {"x": {"id": "20261023-eeeeee", "project": "alpha", "state": "ask-opened",
+                      "opened": now - 10, "text": "ok"}}
+    feed4 = F.Feed(lambda: bad_asks, lambda: (rows, "falcon"), home=tmp, put=fake_put,
+                   activity=F.Activity(lambda: bus), log=logs.append, env=env)
+    orig = F.plain
+    F.plain = lambda text, cap, drop_quotes=False: str(text or "")[:cap]   # sabotage the cleaner
+    n = len(puts)
+    try:
+        r = feed4.step(t + 200000)
+    finally:
+        F.plain = orig
+    check(r == "refused" and len(puts) == n, "11 refused snapshot not sent")
+    check(all(tok not in str(x) for x in logs) and tok not in json.dumps(F.load_state(tmp)),
+          "11 token never in a log or the state file")
+    check(not any(MARKER in str(x) for x in logs), "11 no marker in logs")
+    # bus rewritten: the activity refolds, nothing crashes
+    _write(bus, _ev(ts=now, session="alpha", state="idle"))
+    check(feed.activity.poll("falcon", now=now) == {"idle"} and feed.activity.refolds == 2, "11 rewrite refolds")
+
+    # --- 10. a real PUT over HTTP: method, path, bearer, body; timeout bounded
+    got = {}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_PUT(self):
+            got["path"], got["auth"] = self.path, self.headers.get("Authorization")
+            got["body"] = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    th = threading.Thread(target=srv.handle_request, daemon=True)
+    th.start()
+    url = "http://127.0.0.1:%d/api/boards/conductor" % srv.server_port
+    code, err = F.put_snapshot(url, b'{"schema": "snapshot/1"}', tok)
+    th.join(5)
+    srv.server_close()
+    check(code == 204 and err is None, "12 PUT %r %r" % (code, err))
+    check(got.get("path") == "/api/boards/conductor" and got.get("auth") == "Bearer " + tok,
+          "12 route and bearer")
+    hits = {"n": 0}
+
+    class Elsewhere(http.server.BaseHTTPRequestHandler):
+        def do_PUT(self):
+            hits["n"] += 1
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    other = http.server.HTTPServer(("127.0.0.1", 0), Elsewhere)
+
+    class Redirect(H):
+        def do_PUT(self):
+            self.send_response(307)
+            self.send_header("Location", "http://127.0.0.1:%d/steal" % other.server_port)
+            self.end_headers()
+
+    rs = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
+    th = threading.Thread(target=rs.handle_request, daemon=True)
+    th.start()
+    other.timeout = 1
+    code, err = F.put_snapshot("http://127.0.0.1:%d/api/boards/conductor" % rs.server_port,
+                               b"{}", tok, timeout=5)
+    th.join(5)
+    other.handle_request()
+    rs.server_close()
+    other.server_close()
+    check(code == 307 and hits["n"] == 0, "12 a redirect is not followed: %r %r" % (code, hits))
+    code, err = F.put_snapshot("http://127.0.0.1:1/api/boards/conductor", b"{}", tok, timeout=2)
+    check(code == 0 and err and tok not in err, "12 refused connection is a class name: %r" % err)
+
+    # --- 11. stemd wiring: the thread exists and is off with no config
+    import importlib.machinery
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "stemd")
+    loader = importlib.machinery.SourceFileLoader("stemd_for_board_feed", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    os.unlink(F.config_path(tmp))
+    msgs = []
+    sf = mod.board_feed(log=msgs.append)
+    check(sf.step(time.time()) == "off" and msgs and "off" in msgs[0], "13 stemd feed ships off")
+    src = io.open(path, encoding="utf-8").read()
+    main_body = src[src.index("def main(argv=None):"):]
+    check("target=board_feed_loop" in main_body, "13 stemd main starts the feed thread")
+
+    # --- 14. one ask can never block the board; a board that stays down says so
+    #     (the Conductor, 2026-11-04: an ask quoting a browser-internal address
+    #     refused every snapshot from 10-26, and nothing told anyone for 8.5 days)
+    for raw in ("open chrome://settings/privacy then retry", "bucket s3://media/ep41.mp4 gone",
+                "vscode-file://vscode-app/x.html", "see CHROME://flags", "git+ssh://h/r.git"):
+        ex = F.plain(raw, 300)
+        check("://" not in ex and "[link]" in ex and not F.string_problems(ex),
+              "14 any scheme:// is a link: %r -> %r" % (raw, ex))
+    # the property: nothing plain() emits trips validate's url rule, for any
+    # field (Daisy's F1 on 44ab579). Her four survivors, then a seeded sweep.
+    import random
+    rnd = random.Random(44579)
+    alpha = "ab_1x.-+:/ \u00e9\u0436w.com[]link"
+    cases = ["a_b://x", "1x://y", " ://z", "\u00e9t\u00e9://x", "://", "a://", "x ://", "[link]://y"]
+    cases += ["".join(rnd.choice(alpha) for _ in range(rnd.randint(1, 40))) for _ in range(3000)]
+    leaks = [c for c in cases if "url" in F.string_problems(F.plain(c, 300))
+             or "url" in F.string_problems(F.plain(c, 300, drop_quotes=True))]
+    check(not leaks, "14 plain() never emits a url validate refuses: %r" % leaks[:5])
+    # contact details become [contact] (Bosun's privacy review of 44ab579);
+    # ids, dates, versions, epochs and patch-ids do not
+    for raw in ("mail alice.b+x@example.co.uk about it", "mailto:bob@x.org", "tel:+12045550123",
+                "call +1 204 555 0123 today", "or (204) 555-0123", "204-555-0123", "204.555.0123",
+                "+442071838750", "+44 20 7183 8750", "SMS:2045550123"):
+        ex = F.plain(raw, 300)
+        check("[contact]" in ex and "@" not in ex and "555" not in ex and "7183" not in ex
+              and "8750" not in ex, "14 contact scrubbed: %r -> %r" % (raw, ex))
+    # Bosun's false negatives (review of 8f66700): fullwidth and lookalike
+    # forms, tel: with spaces or percent-encoding, a mailto: query, an address
+    # in brackets or quotes
+    for raw in ("\uff4d\uff41\uff52\uff59\uff20\uff45\uff58\uff41\uff4d\uff50\uff4c\uff45\uff0e\uff43\uff4f\uff4d",
+                "bob\uff20example\uff0eorg", "bob\ufe6bexample.org",
+                "\uff0b\uff11 \uff12\uff10\uff14 \uff15\uff15\uff15 \uff10\uff11\uff12\uff13",
+                "204\u2013555\u20130123", "204\uff0d555\uff0d0123",
+                "tel: +1 204 555 0123", "tel:%2B12045550123", "mailto:bob@x.org?subject=hi%20there",
+                "<bob@example.org>", "(bob@example.org)", "'bob@example.org'", "\"bob@example.org\""):
+        ex = F.plain(raw, 300)
+        check("[contact]" in ex and not any(c in ex for c in "@\uff20\ufe6b")
+              and not re.search(r"\d{3}", ex), "14 contact scrubbed (Bosun): %r -> %r" % (raw, ex))
+        # and a contact can never refuse the board: what plain() leaves trips no scan
+        check(not F.string_problems(ex), "14 a scrubbed contact passes validate: %r" % ex)
+    big = {"c": {"id": "20261104-c0ffee", "project": "alpha", "state": "ask-opened",
+                 "opened": now - 50, "text": "call +1 204 555 0123 or mail bob@example.org"}}
+    snap_c, _ = F.build(now, big, rows, "falcon", act, plans, briefs, holds_doc, 9)
+    exc = [x for x in snap_c["asks"] if x["ask_id"] == "20261104-c0ffee"][0].get("text_excerpt", "")
+    check(F.validate(snap_c, now) == [] and exc.count("[contact]") == 2,
+          "14 a contact-bearing ask validates: %r %r" % (exc, F.validate(snap_c, now)))
+    # the input cut (Bosun's b): at 8x the cap, the split token dropped, and
+    # under drop_quotes a quote the cut left open dropped with its words
+    pad = "word " * 600                                       # 3000 chars
+    out = F.plain(pad + "joe@example.org more", 300)
+    check(len(out) <= 300 and "joe" not in out and "exa" not in out, "14 cut drops tail: %r" % out[-40:])
+    sp_in = "word " * 478 + "joe@example.org tail"                # 2390 + address over 2400
+    check(sp_in[2399] != " " and "@" in sp_in[2390:2400], "14 (the cut lands inside the address)")
+    sp = F.plain(sp_in, 300)
+    check("@" not in sp and "exa" not in sp, "14 the split token is dropped: %r" % sp[-40:])
+    q = F.plain("ok " + '"' + "their words " * 300 + '"', 500, drop_quotes=True)
+    check("their" not in q and q.startswith("ok"), "14 an open quote after the cut is dropped: %r" % q[:60])
+    check(F.plain("x" * 5000, 300) == "", "14 one huge token keeps nothing")
+    # single quotes after the cut (Daisy on f63dcca): uncut, the span is
+    # dropped, so the cut must not show it either. Straight and curly.
+    for o, c in (("'", "'"), ("\u2018", "\u2019")):
+        cut_q = F.plain("ok " + o + "their words " * 400 + c, 500, drop_quotes=True)
+        check(cut_q == "ok", "14 open %r quote after the cut: %r" % (o, cut_q[:40]))
+        whole = F.plain("ok " + o + "their words " * 3 + c, 500, drop_quotes=True)
+        check(whole == "ok", "14 a closed %r quote is dropped uncut: %r" % (o, whole))
+    check(F.plain("we don't know " * 400, 500, drop_quotes=True).startswith("we don't know"),
+          "14 an apostrophe does not truncate a cut text")
+    cq = F.plain("ok \u2018they don\u2019t care\u2019 end", 500, drop_quotes=True)
+    check(cq == "ok end", "14 an apostrophe inside a curly quote does not end it: %r" % cq)
+    # Bosun's four (cap 20, cut at 160): substitutions shrink text without
+    # bound, so no margin works and only dropping the split token does
+    # case 1: the URL shrinks to [link], which pulls the split address inside the cap
+    head = "x " + "https://e.com/" + "a" * 133 + " "
+    c1 = head + "joe@example.org tail"
+    check(c1.index("joe") < 160 < c1.index("joe") + 15, "14 (case 1 straddles the cut)")
+    o1 = F.plain(c1, 20)
+    check("@" not in o1 and "[contact]" not in o1 and "exa" not in o1, "14 Bosun 1: %r" % o1)
+    # the assignment rule starts at its keyword (724e736), so a prefix glued to
+    # it with no word boundary is caught too (Bosun's 3; it never was before)
+    for raw in ("api2_token=abcdef123", "MYAPP_API_KEY: s3cr3tvalue", "db_password = hunter22x"):
+        out = F.plain(raw, 300)
+        check("[redacted]" in out and "abcdef123" not in out and "s3cr3tvalue" not in out
+              and "hunter22x" not in out, "14 assignment redacted: %r -> %r" % (raw, out))
+        check("secret:assignment" in F.string_problems(raw), "14 validate flags %r" % raw)
+    # Daisy's exact string for the same case, re-derived by Bosun by hand:
+    # s[:160] ends " joe@example" (no TLD), so a kept token shows "[link] joe@example"
+    d1 = "https://" + "a" * 140 + " " + "joe@example.com"
+    check(d1[:160].endswith(" joe@example"), "14 (Daisy's case straddles)")
+    check(F.plain(d1, 20) == "[link]", "14 Daisy/Bosun 1: %r" % F.plain(d1, 20))
+    # case 2: 500 chars, no whitespace. The address is put FIRST (Bosun's had it
+    # last, where the final cap hid it whether or not the token was dropped), so
+    # a kept partial token would show "joe@" inside the cap
+    c2 = "joe@example" + "o" * 489
+    o2 = F.plain(c2, 20)
+    check("@" not in o2 and len(c2) == 500 and " " not in c2, "14 Bosun 2: %r" % o2)
+    o2b = F.plain("y" * 486 + "joe@example.co", 20)                 # as he wrote it
+    check("@" not in o2b, "14 Bosun 2 as written: %r" % o2b)
+    check(F.plain("mail joe@example.org", 20).endswith("[contact]"), "14 Bosun 3: short input keeps its scrub")
+    t1 = time.process_time()
+    F.plain("a" * 500000, 300)
+    check(time.process_time() - t1 < 1.0, "14 Bosun 4: 500 KB through plain() under 1 s")
+    check(F.plain("short text", 300) == "short text", "14 short text untouched")
+    # every pattern is linear on hostile input (Bosun: ReDoS). Measured before
+    # the fix: over 5 s on 5 KB of "1-1-1-"; after: under 0.3 s on 100 KB.
+    # 20 KB each, 10 s for all of them, is generous against load and still
+    # orders of magnitude under what a quadratic pattern costs here.
+    n = 20000
+    hostile = ["1" * n, "1-" * (n // 2), "a@" * (n // 2), "a" * n + "@x.com", "a." * (n // 2),
+               "a." * (n // 2) + "1", ":/" * (n // 2), "a:" * (n // 2), "+1 " * (n // 3),
+               "204-555-" * (n // 8), "a1" * (n // 2), "1." * (n // 2), "x" * n,
+               "token" * (n // 5), "'" + "a" * n, '"' + "a" * n, "\u2018" * n,
+               "\u2018a" * (n // 2), "\u2018abc\u2019x" * (n // 6)]
+    t0 = time.process_time()        # CPU, not wall: a loaded machine must not fail it
+    # plain() now cuts its input at 8x its cap, so time the patterns at full
+    # length directly: validate() runs them uncut, and the cut is a backstop
+    rx_all = ([F.URL_RE, F.CONTACT_RE, F.LINK_TAIL_RE, F.QUOTED_RE]
+              + [r for _, r in F.SECRET_RULES] + [r for _, r in F.DEVICE_RULES])
+    for h in hostile:
+        F.plain(h, 300)
+        F.plain(h, 300, drop_quotes=True)
+        F.string_problems(h)
+        for r in rx_all:
+            r.sub("", h)
+    took = time.process_time() - t0
+    check(took < 10.0, "14 hostile inputs in %.1fs: a pattern is not linear" % took)
+    for keep in ("ask 20261026-81e9ba", "on 2026-11-04 at 14:56:48Z", "pin falcon-8c7651c",
+                 "v1.2.3 and 3.14.0", "epoch 1793304685", "mid e39c44.1206", "PR #123",
+                 "patch-id cef9070a57fc", "you@falcon", "ratio 16:9", "port 8788",
+                 "a 2-3-4 split", "rq-000008-selftest", "gcc+11 2024 05", "2026-10-26..11-04"):
+        check("[contact]" not in F.plain(keep, 300), "14 not contact: %r -> %r"
+              % (keep, F.plain(keep, 300)))
+    check("url" in F.string_problems("tcp://x") and "url" in F.string_problems("www.x.y"),
+          "14 string_problems still finds urls")
+    home2 = os.path.join(tmp, "down")
+    os.makedirs(home2)
+    _write(F.config_path(home2), json.dumps({"enabled": True, "url": good_url,
+                                             "alert_after_hours": 1}))
+    _write(F.token_path(home2), tok + "\n")
+    os.chmod(F.token_path(home2), 0o600)
+    url_asks = {"u": {"id": "20261026-81e9ba", "project": "alpha", "state": "ask-opened",
+                      "opened": now - 100, "text": "is chrome://settings/x the one? and s3://b/k"}}
+    bodies, events, res = [], [], {"status": 200}
+
+    def put2(url, body, token):
+        bodies.append(json.loads(body))
+        return res["status"], None if 200 <= res["status"] < 300 else "HTTP"
+
+    def mk(asks_):
+        return F.Feed(lambda: asks_, lambda: (rows, "falcon"), home=home2, put=put2,
+                      activity=F.Activity(lambda: bus), log=lambda m: None, env=env,
+                      emit=lambda ev: events.append(ev) or True)
+    cfg2, off2 = F.load_config(home2, env)
+    check(off2 is None and cfg2["alert_after_hours"] == 1, "14 alert_after_hours read: %r" % off2)
+    t2 = now + 10
+    check(mk(url_asks).publish(t2, cfg2, rows, "falcon") == "ok", "14 a url-bearing ask publishes")
+    ex = [a for a in bodies[-1]["asks"] if a["ask_id"] == "20261026-81e9ba"][0].get("text_excerpt", "")
+    check("://" not in ex and ex.count("[link]") == 2, "14 both links redacted: %r" % ex)
+    orig = F.plain
+    F.plain = lambda text, cap, drop_quotes=False: str(text or "")[:cap]   # a cleaner that misses
+    try:
+        r = mk(url_asks).publish(t2 + 1, cfg2, rows, "falcon")
+        snap_counts = F.load_state(home2).get("counts", {})
+    finally:
+        F.plain = orig
+    ask2 = [a for a in bodies[-1]["asks"] if a["ask_id"] == "20261026-81e9ba"][0]
+    check(r == "ok" and "text_excerpt" not in ask2 and snap_counts.get("excerpt_dropped") == 1,
+          "14 an excerpt the cleaner missed is dropped, not a refusal: %r %r" % (r, snap_counts))
+    for bad in (0, 169, True, "6"):
+        _write(F.config_path(home2), json.dumps({"enabled": True, "url": good_url,
+                                                 "alert_after_hours": bad}))
+        check(F.load_config(home2, env)[1] == "alert_after_hours out of range",
+              "14 alert_after_hours %r refused" % (bad,))
+    _write(F.config_path(home2), json.dumps({"enabled": True, "url": good_url,
+                                             "alert_after_hours": 1}))
+    # the down alert: once past the threshold, then once a day, cleared by a good PUT
+    res["status"] = 500
+    fd = mk(asks)
+    st = F.load_state(home2)
+    check(st.get("last_ok_at") == int(t2 + 1) and "failing_since" not in st, "14 ok clears the streak")
+    t3 = t2 + 100
+    fd.publish(t3, cfg2, rows, "falcon")
+    check(events == [] and F.load_state(home2)["failing_since"] == int(t2 + 1),
+          "14 a streak is dated from the last good publish")
+    fd.publish(t2 + 1 + 3599, cfg2, rows, "falcon")
+    check(events == [], "14 no alert before alert_after_hours")
+    fd.publish(t2 + 1 + 3600, cfg2, rows, "falcon")
+    check(len(events) == 1 and events[0]["state"] == "board-feed-refused"
+          and events[0]["board_feed"]["result"] == "failed" and events[0]["board_feed"]["hours"] == 1
+          and events[0]["board_feed"]["status"] == 500, "14 alert at the threshold: %r" % events)
+    fd.publish(t2 + 1 + 3600 + 86399, cfg2, rows, "falcon")
+    check(len(events) == 1, "14 not again inside a day")
+    fd.publish(t2 + 1 + 3600 + 86400, cfg2, rows, "falcon")
+    check(len(events) == 2 and events[1]["board_feed"]["hours"] == 25, "14 again a day later")
+    res["status"] = 200
+    fd.publish(t2 + 90000, cfg2, rows, "falcon")
+    st = F.load_state(home2)
+    check("failing_since" not in st and "alerted_at" not in st, "14 a good PUT ends the streak")
+    res["status"] = 500
+    fd.publish(t2 + 90001, cfg2, rows, "falcon")
+    check(len(events) == 2, "14 a fresh failure does not alert at once")
+    # a refusal counts too, and an already-stale state (no failing_since, the
+    # live state on 11-04) alerts on its first down cycle, named by rule only
+    st = F.load_state(home2)
+    st.pop("failing_since", None)
+    st["last_ok_at"] = int(t2) - 8 * 86400
+    F.save_state(st, home2)
+    orig_v = F.validate
+    F.validate = lambda snap_, now_: [("url", "asks[5].text_excerpt")]   # any refusal
+    try:
+        r = mk(dict(url_asks)).publish(t2 + 90002, cfg2, rows, "falcon")
+    finally:
+        F.validate = orig_v
+    check(r == "refused" and len(events) == 3 and events[2]["board_feed"]["result"] == "refused"
+          and events[2]["board_feed"]["hours"] >= 192
+          and any(x.startswith("url@asks[") for x in events[2]["board_feed"]["rules"])
+          and "chrome" not in json.dumps(events[2]), "14 refused + stale alerts, rules only: %r"
+          % events[2:])
+    # a real emit lands on the bus and the router escalates it
+    fr = F.Feed(lambda: asks, lambda: (rows, "falcon"), home=home2, put=put2,
+                activity=F.Activity(lambda: bus), log=lambda m: None, env=env)
+    st = F.load_state(home2)
+    st.pop("alerted_at", None)
+    F.save_state(st, home2)
+    size = os.path.getsize(C.events_path()) if os.path.exists(C.events_path()) else 0
+    fr.publish(t2 + 90003, cfg2, rows, "falcon")
+    with open(C.events_path(), "rb") as f:
+        f.seek(size)
+        tail = [json.loads(x) for x in f.read().splitlines() if x.strip()]
+    check([e["state"] for e in tail] == ["board-feed-refused"] and tail[0]["source"] == "board-feed",
+          "14 the alert reaches the bus: %r" % tail)
+    import _stem_router as R
+    check("board-feed-refused" in R.FLOOR_STATES, "14 the router escalates it")
+    # a feed that has NEVER published dates its streak from its first failure
+    F.save_state({}, home2)
+    ev0 = len(events)
+    fn = mk(asks)
+    fn.publish(t2 + 100000, cfg2, rows, "falcon")
+    fn.publish(t2 + 100000 + 1800, cfg2, rows, "falcon")
+    check(len(events) == ev0 and F.load_state(home2)["failing_since"] == int(t2 + 100000),
+          "14 never-ok streak starts at the first failure")
+    fn.publish(t2 + 100000 + 3600, cfg2, rows, "falcon")
+    check(len(events) == ev0 + 1, "14 never-ok alerts after alert_after_hours")
+    # --status says the age in words
+    F.save_state({"last_result": "refused", "last_ok_at": 1000, "alerted_at": 1000 + 86400},
+                 tmp)
+    buf = io.StringIO()
+    status(out=buf, now=1000 + 8 * 86400 + 12 * 3600 + 5)
+    txt = buf.getvalue()
+    check("last ok: 8d 12h ago, NOT PUBLISHING since" in txt and "alerted: board-feed-refused 7d 12h ago"
+          in txt, "14 status ages: %r" % txt)
+    F.save_state({"last_result": "ok", "last_ok_at": 1000}, tmp)
+    buf = io.StringIO()
+    status(out=buf, now=1000 + 125)
+    check("last ok: 2m ago\n" in buf.getvalue(), "14 status fresh: %r" % buf.getvalue())
+
+
+if __name__ == "__main__":
+    sys.exit(main())

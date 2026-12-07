@@ -1,0 +1,19 @@
+VENDORED panel-ops contract artifacts. Do not edit; a change is a new vendored copy.
+
+Source:   the Overview repo at commit b2482ee, tag panel-ops-sdk-0.1.6 (panel-ops SDK 0.1.6).
+          Supersedes 0eef4ac (SDK 0.1.4) and every earlier set.
+Package:  review package for b2482ee: SHA256SUMS sha256 5ba4b9c6910e11369038fbb462fb5a34c975ea8e14e9c6b1530ffa306b0347f7
+          (both package files checked OK against it); tarball overview-main-b2482ee.tar.gz
+          sha256 a094f03b41d1a17f0893fae07823242c9b9b0fe0d5c3de2d7ec0d8591e8b7dc5
+Label:    b2482ee
+Vendored: 2026-11-28, by brainstem (Claude), for the stem-ops broker
+
+WHAT IS VENDORED: contract/schemas/ (the 8 schemas the broker validates with: ops-*, panel-agent-*,
+priority), server/{jsonschema,panel-ops,secretscan,secret-help}.js (the source of truth that
+bin/_stem_opscheck.py mirrors), and test/fixtures/ops/ (the shared parity vectors). Every file is
+byte-identical to the same path in the tarball. Not vendored: contract/PANEL-OPS.md (the contract
+prose; read it upstream) and sdk/.
+
+Since 0.1.5 a schema's $id and $ref are URNs, urn:panel-ops:contract:1:<name>, which name the file
+<name>.schema.json (server/jsonschema.js schemaFile; _stem_opscheck.schema_file).
+SHA256SUMS lists every vendored file; _stem_opscheck pins the sha256 of SHA256SUMS itself.

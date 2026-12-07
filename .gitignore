@@ -1,0 +1,3 @@
+# Python bytecode: never committed (a worker branch shipped a .pyc once).
+__pycache__/
+*.py[cod]

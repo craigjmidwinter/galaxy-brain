@@ -1,0 +1,2092 @@
+#!/usr/bin/env python3
+"""`fabric` — the conductor-side CLI. The operator's hands on the fabric.
+
+WHY A CLI AND NOT ONLY AN API. CONTRACT §10.2 puts posting and cancelling on **loopback
+only**, because they are local acts on the conductor machine and network-exposing them would
+spend the invariant the whole design is built on (D-10: no inbound route on a runner can
+cause execution or mutation). A CLI is the smallest surface that satisfies that: it runs as
+The operator, on their machine, with no socket at all. Everything a machine might consume is available
+as `--json` on the same subcommand, so nothing has to be scraped.
+
+THREE RULES THIS FILE KEEPS, EACH BECAUSE OF A SPECIFIC INVARIANT:
+
+1. **`attach` prints; it never runs.** Human interactive attach is `ssh -t <runner> tmux
+   attach`, the operator's own credentialed hands over the tailnet (CONTRACT §7, §11). This command
+   prints that literal string and spawns nothing, reads no input, and passes nothing to a
+   shell. "No keystroke entry off-box" is not a documented wish; here it is the absence of a
+   `subprocess` call. Writing into a gb session over the network stays unbuilt and
+   undesigned, and there is deliberately no flag one edit away from it.
+2. **`admit` asks first.** C-6 is a standing gate that is never delegated: admitting a peer
+   admits a keyboard-adjacent surface, so the act is the operator's — verify the out-of-band bundle,
+   then confirm the fingerprint printed back to you. `--yes` exists for a scripted install,
+   and a non-interactive run without it **refuses** rather than assuming consent.
+3. **No secret is ever printed.** `identity` prints the token's *path*, never its value;
+   `peers` prints a count and fingerprints (which are already on the bus) but not the file's
+   contents; `preflight` never opens a credential file at all. The one honest exception is
+   `logs`, which prints a job's own stdout — the surface PROPOSALS §2.3 already names as the
+   place a leaked value can linger — and it prints it on the machine that already holds it.
+
+Exit codes: 0 success, 1 a real failure (including a job that could not be placed — an
+unassigned job is a recorded fact and a non-zero exit, because nothing is going to run), 2
+argparse usage errors.
+
+Python 3.8, stdlib only (CONTRACT §0). `argparse`, `json`, and nothing else new.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+
+# cockpitd's pattern: the CLI is run from a symlink in ~/.local/bin, so the package it drives
+# is found relative to this file's real location rather than the working directory.
+#
+# `realpath`, NOT `abspath`. The installer symlinks this file to ~/.local/bin/fabric, and
+# `abspath` does not follow a symlink — through that link the repo root resolves to
+# `~/.local`, `import galaxybrain` fails, and the *installed* CLI is broken while the one in
+# the checkout works perfectly. `bin/fabricd` already uses realpath; this must match, and
+# `tests/test_dispatch.py` drives the CLI through a symlink to keep it that way.
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from galaxybrain import addresses                        # noqa: E402
+from galaxybrain import agents as agents_mod             # noqa: E402
+from galaxybrain import bus                              # noqa: E402
+from galaxybrain import claim as claim_mod               # noqa: E402
+from galaxybrain import dispatch                         # noqa: E402
+from galaxybrain import events                           # noqa: E402
+from galaxybrain import federation                       # noqa: E402
+from galaxybrain import ids                              # noqa: E402
+from galaxybrain import jobarchive                       # noqa: E402
+from galaxybrain import labels as labels_mod             # noqa: E402
+from galaxybrain import peerops                          # noqa: E402
+from galaxybrain import preflight as preflight_mod       # noqa: E402
+from galaxybrain import shard as shard_mod               # noqa: E402
+from galaxybrain import spec as spec_mod                 # noqa: E402
+from galaxybrain import transport                        # noqa: E402
+from galaxybrain import __version__, redirect_state, restore_env, state_home  # noqa: E402
+
+#: A runner or session name safe to put in a command a human will paste into a shell. This is
+#: not cosmetic: `attach` prints `ssh -t <runner> tmux attach -t <name>`, and a name carrying
+#: `;` or `$(...)` would be a second command smuggled into the operator's terminal by whoever named
+#: the session. Refusing is cheap; sanitizing silently would produce a command that attaches
+#: to the wrong thing.
+SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+DEFAULT_TIMEOUT_S = 3600
+
+
+def out(text=""):
+    """One line to stdout. Wrapped so tests can capture and a future --quiet has one place."""
+    sys.stdout.write("%s\n" % text)
+
+
+def err(text):
+    sys.stderr.write("%s\n" % text)
+
+
+def dump(obj):
+    """Machine-readable output: JSON, sorted, one object, newline-terminated."""
+    sys.stdout.write(json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str) + "\n")
+
+
+# ----- preflight ------------------------------------------------------------
+
+
+def cmd_preflight(args):
+    """Run every check and print one line each, naming the action on failure (§13)."""
+    result = preflight_mod.run(fresh=getattr(args, "fresh_install", False))
+    if args.json:
+        dump(result)
+    else:
+        for line in preflight_mod.render(result):
+            out(line)
+    return 0 if result["ok"] else 1
+
+
+# ----- agent registry -------------------------------------------------------
+
+
+def cmd_agents(args):
+    """Export the canonical registry for consumers that cannot import its Python module.
+
+    Three sibling repositories written in other languages motivated this CLI boundary.  Each
+    kind's own probe remains the authority for presence and auth; the export deliberately
+    narrows auth to its state and source name so extra paths, timestamps, and any future probe
+    detail do not accidentally become part of the cross-repository wire contract.
+    """
+    kinds = {}
+    for name in agents_mod.kinds():
+        kind = agents_mod.get(name)
+        measured = kind.probe()
+        auth = measured.get("auth") or {}
+        kinds[name] = {
+            "binary": kind.binary,
+            "present": measured.get("present", False),
+            "auth": {"state": auth.get("state", ""), "source": auth.get("source", "")},
+        }
+    if args.json:
+        dump({"kinds": kinds})
+        return 0
+    out("%-18s %-14s %-8s %-18s %s" % ("KIND", "BINARY", "PRESENT", "AUTH", "SOURCE"))
+    for name in agents_mod.kinds():
+        row = kinds[name]
+        out("%-18s %-14s %-8s %-18s %s"
+            % (name, row["binary"], "yes" if row["present"] else "no",
+               row["auth"]["state"] or "-", row["auth"]["source"] or "-"))
+    return 0
+
+
+# ----- posting and cancelling (CONTRACT §10.2 — local acts) ------------------
+
+
+def parse_selectors(pairs):
+    """`["os=linux"]` -> `{"os": "linux"}`, refusing anything that is not `k=v`.
+
+    Refused rather than skipped: a typo'd selector that vanished would place the job on a
+    machine the author did not intend, which is the one placement mistake nobody notices.
+    """
+    selectors = {}
+    for raw in pairs or []:
+        if "=" not in raw:
+            raise ValueError("--select expects k=v, got %r" % (raw,))
+        key, _, value = raw.partition("=")
+        key, value = key.strip(), value.strip()
+        if not key or not value:
+            raise ValueError("--select expects a non-empty key and value, got %r" % (raw,))
+        if key in selectors and selectors[key] != value:
+            raise ValueError("--select %s given twice with different values (%r, %r)"
+                             % (key, selectors[key], value))
+        selectors[key] = value
+    return selectors
+
+
+def _target_health_fetcher():
+    """A `f(target) -> /api/health payload or None` the CLI injects into placement.
+
+    THE BUG THIS CLOSES (2026-08-17): `place()` keeps itself pure and fetch-free, so when the
+    CLI called `dispatch.post` without a `health=`, the auth gate fell back to
+    `local_agent_auth_check` — it judged **the conductor's own** credentials, not the runner's.
+    A runner with no `claude` login at all therefore sailed through placement, claimed the job,
+    and only failed once `claude` ran. CONTRACT §6/§16.14 want the target's own `/api/health`
+    judged *before* placement; this fetcher is how the CLI supplies it.
+
+    Given the chosen assignee (placement calls this with the machine it picked), find that
+    machine's peer record from the inventory — the address rides on the `runners` line as a
+    `host=`/`url=` label (federation.inventory_peers, §16.28/§16.31) — and fetch its health.
+    Any failure (no address, unreachable, unauthorized, junk) returns **None**, which `place`
+    turns into a refusal that names the runner: it may refuse a placement that would have
+    worked, but it never approves auth nobody measured (the §16.14 asymmetry).
+    """
+    peers, _problems = federation.inventory_peers()
+    by_fp = dict((p.get("fingerprint"), p) for p in peers)
+
+    def fetch(target):
+        fp = str((target or {}).get("fingerprint") or "") if isinstance(target, dict) else ""
+        peer = by_fp.get(fp)
+        if not peer:
+            return None
+        try:
+            # Every address the conductor knows for the fingerprint, best first; the CLI
+            # reads the address book but never writes it (only the daemon remembers).
+            return addresses.fetch_with_failover(peer, transport.fetch_health)
+        except transport.TransportError:
+            return None
+
+    return fetch
+
+
+def cmd_post(args):
+    """Post a job **request** and let placement choose (CONTRACT §16.6).
+
+    `--ref` must be a full 40-hex commit sha, and the refusal names how to get one. A branch
+    would make D-18's "checked-out commit == spec ref" a tautology that passes while proving
+    nothing, so this CLI deliberately does not resolve one for you — the sha the operator posted is
+    the sha the acceptance chain compares against.
+
+    `--prompt-file` is **worktree-relative and is not read here**: it names a file inside the
+    repo at that ref, on the runner. Reading a local file into the spec would put this
+    machine's contents in a document that runs on another one (and CONTRACT §16.7 closes the
+    absolute-path version of that as a credential-exfiltration path).
+    """
+    try:
+        selectors = parse_selectors(args.select)
+    except ValueError as exc:
+        err("gb post: %s" % exc)
+        return 1
+
+    if not spec_mod.SHA_RE.match(args.ref or ""):
+        err("gb post: --ref must be a full 40-hex commit sha, not a branch or tag "
+            "(got %r).\n  Resolve it first:  git -C <repo> rev-parse %s"
+            % (args.ref, args.ref or "<branch>"))
+        return 1
+
+    try:
+        result = dispatch.post(
+            repo=args.repo, ref=args.ref, prompt=args.prompt or "",
+            prompt_file=args.prompt_file or "",
+            command=(list(args.command) if getattr(args, "command", None) else None),
+            selectors=selectors,
+            requires=args.requires, needs=args.needs, artifact=args.artifact,
+            timeout_s=args.timeout, agent=getattr(args, "agent", "") or "",
+            # Judge the TARGET runner's own agent auth before placing (CONTRACT §6/§16.14),
+            # not this conductor's. Without this, an unauthenticated runner is placed on and
+            # only fails when `claude` runs — the bug found by the first proof.
+            health=_target_health_fetcher())
+    except dispatch.DispatchRefused as exc:
+        err("gb post: refused, %d problem(s):" % len(exc.problems))
+        for problem in exc.problems:
+            err("  - %s" % problem)
+        return 1
+
+    if args.json:
+        dump(result)
+        return 0 if result["outcome"] == "queued" else 1
+
+    job_id = result["job_id"]
+    if result["outcome"] == "queued":
+        out("queued  %s -> %s" % (job_id, (result["assignee"] or {}).get("name")))
+        out("  spec_sha256 %s" % result["spec_sha256"])
+        out("  bus         %s" % result["bus"])
+        if result.get("auth"):
+            out("  auth        %s" % result["auth"])
+        if result.get("note"):
+            out("  note        %s" % result["note"])
+        return 0
+    out("%s  %s" % (result["outcome"], job_id))
+    out("  reason      %s" % result["reason"])
+    out("  considered  %s" % (", ".join(result["considered"]) or "(no machines in inventory)"))
+    out("  recorded    %s on %s" % (result["event"]["state"], result["bus"]))
+    return 1
+
+
+def cmd_shard(args):
+    """Run one suite as N command jobs and print ONE merged line (galaxybrain/shard.py).
+
+    It plans from `--ref` in a local checkout (`git archive`, never the working tree), posts
+    each shard the way `gb post` does, waits on this machine's bus, and reads each shard's
+    result only when it hashes to the sha256 its runner reported. Exit 1 when any shard failed,
+    lost tests, could not be read, or the shards do not add up to the unsharded count.
+    """
+    try:
+        selectors = parse_selectors(args.select)
+    except ValueError as exc:
+        err("gb shard: %s" % exc)
+        return 1
+    if "node" in selectors and args.node:
+        err("gb shard: give runners with --node, not also --select node=")
+        return 1
+    if not spec_mod.SHA_RE.match(args.ref or ""):
+        err("gb shard: --ref must be a full 40-hex commit sha (git -C <repo> rev-parse HEAD)")
+        return 1
+    checkout = args.checkout or os.getcwd()
+    try:
+        the_plan = shard_mod.plan(args.suite, args.shards, checkout, args.ref)
+        shard_mod.shard_timeout(args.shard_ttl)
+    except shard_mod.ShardError as exc:
+        err("gb shard: %s" % exc)
+        return 1
+    nodes, placement = list(args.node), {}
+    if nodes:
+        try:
+            nodes, notes, refused = shard_mod.place(args.node, args.shards, shard_mod.bus_health,
+                                                    max_load=args.max_load, min_free_gb=args.min_free_gb)
+        except shard_mod.ShardError as exc:
+            err("gb shard: %s" % exc)
+            return 1
+        placement = {"assignment": nodes, "measured": notes, "refused": refused}
+        for name, note in sorted(notes.items()):
+            err("  node %s: %s, %d shard(s)" % (name, note, nodes.count(name)))
+        for name, why in sorted(refused.items()):
+            err("  node %s refused: %s" % (name, why))
+    try:
+        start = os.path.getsize(bus.bus_path())
+    except OSError:
+        start = 0
+    health = _target_health_fetcher()
+
+    def post(**kw):
+        try:
+            return dispatch.post(health=health, **kw)
+        except dispatch.DispatchRefused as exc:
+            return {"outcome": "refused", "reason": "; ".join(exc.problems)}
+
+    planned = ", ".join("%d" % s["tests"] if s["tests"] is not None else "?" for s in the_plan["shards"])
+    err("gb shard: %s at %s, %d tests in %d shards (%s), machine TTL %ds"
+        % (args.suite, args.ref[:12], the_plan["total"], args.shards, planned, args.shard_ttl))
+    ok, line, problems, jobs = shard_mod.execute(
+        the_plan, args.repo, nodes, selectors, args.shard_ttl, post, bus.read_from, start,
+        shard_mod.default_local_log, shard_mod.default_remote_log,
+        cancel=lambda job_id, why: dispatch.cancel(job_id, reason=why))
+    if args.json:
+        dump({"ok": ok, "line": line, "problems": problems, "jobs": jobs, "placement": placement,
+              "plan": dict((k, v) for k, v in the_plan.items() if k != "shards"),
+              "shards": [dict((k, v) for k, v in s.items() if k != "modules")
+                         for s in the_plan["shards"]]})
+        return 0 if ok else 1
+    for job in jobs:
+        err("  shard %d  %s -> %s" % (job["index"], job["job_id"], job["node"] or "-"))
+    for problem in problems:
+        err("  - %s" % problem)
+    out(line)
+    return 0 if ok else 1
+
+
+def cmd_up(args):
+    """Bring a project's declared fabric surface up (docs/notes/PROPOSALS-FAB-UP.md).
+
+    Reads `.fabric.yml`/`.fabric.json`, requests each session (tagged with a `project` label)
+    and posts each job (its ref resolved to an immutable sha first, against the LOCAL project
+    repo — the same `/api/health`-judged placement `gb post` uses). A read-only rehearsal
+    is `--dry-run`. This is the WRITE door for a project; the read views (`fab ps`, the TUI
+    project surface) fold the bus and live elsewhere.
+    """
+    from galaxybrain import fabup, projectfile
+
+    path = args.file or projectfile.default_path()
+    if not path:
+        err("gb up: no project file found. Looked for %s in the current directory; pass -f."
+            % ", ".join(projectfile.DEFAULT_FILENAMES))
+        return 1
+    pf = projectfile.load(path)
+    if not pf.ok:
+        err("gb up: %s has %d problem(s):" % (path, len(pf.problems)))
+        for problem in pf.problems:
+            err("  - %s" % problem)
+        return 1
+    try:
+        selectors = parse_selectors(args.select)
+    except ValueError as exc:
+        err("gb up: %s" % exc)
+        return 1
+
+    local_repo = args.repo_local or os.path.dirname(os.path.abspath(path)) or "."
+    health = _target_health_fetcher()
+
+    def request_session(**kw):
+        return dispatch.request_session(**kw)
+
+    def post_job(**kw):
+        return dispatch.post(health=health, **kw)
+
+    rows = fabup.submit(pf, local_repo, request_session, post_job,
+                        only=args.only, extra_selectors=selectors, dry_run=args.dry_run)
+
+    submitted = ("requested", "queued", "dry-run")
+    if args.json:
+        dump({"project": pf.project, "file": path, "dry_run": bool(args.dry_run), "rows": rows})
+        return 0 if all(r["outcome"] in submitted for r in rows) else 1
+
+    out("project %s  (%s)%s" % (pf.project, path, "  [dry-run]" if args.dry_run else ""))
+    ok = True
+    for r in rows:
+        ok = ok and r["outcome"] in submitted
+        tail = r["target"] or r["detail"]
+        out(("  %-7s %-24s %-10s %s" % (r["kind"], r["name"][:24], r["outcome"], tail)).rstrip())
+    if not rows:
+        out("  (nothing to submit)")
+    return 0 if ok else 1
+
+
+def cmd_cloud(args):
+    """Cloud runners (DEFAULT OFF: refuses without <state>/cloud.json; galaxybrain/cloud/cli.py has the verbs)."""
+    from galaxybrain.cloud import cli
+    return cli.main(list(args.rest))
+
+
+def cmd_down(args):
+    """End a project's sessions ON THIS MACHINE (docs/notes/PROPOSALS-FAB-UP.md).
+
+    A project's sessions are its long-lived surface; jobs are ephemeral and not project-tagged
+    (the requester wall), so `down` is session-only. Like `gb session end`, it is a LOCAL
+    act — it ends the sessions this machine's tmux server holds; run it on the runner (or over
+    ssh) for a project whose sessions live elsewhere. Ended sessions stay on the bus as
+    `session-ended`; the fold shows them stopped, not gone.
+    """
+    from galaxybrain import fabup, projectfile
+
+    project = args.project
+    if not project:
+        path = args.file or projectfile.default_path()
+        if not path:
+            err("gb down: give --project NAME, or run where a .fabric.yml is (looked for "
+                "%s)." % ", ".join(projectfile.DEFAULT_FILENAMES))
+            return 1
+        pf = projectfile.load(path)
+        if not pf.project:
+            err("gb down: %s has no usable project name%s"
+                % (path, (": " + "; ".join(pf.problems)) if pf.problems else ""))
+            return 1
+        project = pf.project
+
+    try:
+        from galaxybrain import sessions
+    except ImportError:
+        err("gb down: this is a jobs-only install with no sessions (CONTRACT §13); "
+            "nothing to end.")
+        return 1
+
+    records = fabup.project_sessions(sessions.list_sessions, project)
+    if not records:
+        out("no local sessions labelled project=%s. (Sessions on another runner are ended "
+            "there: `ssh <runner> gb down --project %s`.)" % (project, project))
+        return 0
+    if args.dry_run:
+        out("project %s  [dry-run] would end %d session(s):" % (project, len(records)))
+        for rec in records:
+            out("  session %s" % rec.get("name"))
+        return 0
+
+    rows = fabup.teardown(records, sessions.end,
+                          reason="gb down (project %s)" % project)
+    if args.json:
+        dump({"project": project, "rows": rows})
+        return 0 if all(r["outcome"] != "error" for r in rows) else 1
+    out("project %s" % project)
+    ok = True
+    for r in rows:
+        ok = ok and r["outcome"] != "error"
+        out(("  session %-24s %-13s %s"
+             % (r["name"][:24], r["outcome"], r.get("detail") or r.get("target") or "")).rstrip())
+    return 0 if ok else 1
+
+
+def cmd_submit(args):
+    """Submit an operator-authored OPERATION as a session — the admission-envelope door (OQ4).
+
+    COOPERATIVE BOUND + AUDIT, not a security boundary on a single-UID box (see the security
+    note in galaxybrain/envelope.py). The requester is a session subject from `--as` or
+    `$FABRIC_SESSION`; the operation names an operator-defined shape (repo, ref, exact command,
+    needs, requires, targets) — the session supplies NOTHING else. The fabric resolves the
+    project envelope, admits under a conductor lock (recording `envelope-admitted`/`-refused`
+    on the bus), and posts with the session as the job's requester.
+    """
+    from galaxybrain import fabup, submit as submit_mod
+
+    requester = args.requester or os.environ.get("FABRIC_SESSION", "")
+    if not requester:
+        err("gb submit: no requester. Pass --as fsession/<runner>/<name>, or run inside a "
+            "gb session (FABRIC_SESSION is set there).")
+        return 1
+    result = submit_mod.submit(requester, args.operation, resolve_ref=fabup.resolve_ref,
+                               now=ids.now(), health=_target_health_fetcher())
+    if args.json:
+        dump(result)
+        return 0 if result.get("outcome_envelope") == "admitted" else 1
+    if result.get("outcome_envelope") == "admitted":
+        out("admitted  %s -> job %s" % (result["operation"], result["job_id"]))
+        out("  project   %s" % result["project"])
+        out("  assignee  %s" % ((result.get("assignee") or {}).get("name") or "-"))
+        out("  placement %s" % result.get("outcome"))
+        return 0
+    err("refused   %s: %s" % (result.get("rule"), result.get("reason")))
+    return 1
+
+
+def cmd_cancel(args):
+    """Request cancellation. Reports "requested", never "cancelled" — it flows by pull."""
+    try:
+        result = dispatch.cancel(args.job_id, reason=args.reason or "")
+    except dispatch.DispatchRefused as exc:
+        err("gb cancel: %s" % exc)
+        return 1
+    if args.json:
+        dump(result)
+    else:
+        out("%s  %s" % (result["outcome"], result["job_id"]))
+        out("  %s" % result["note"])
+        out("  recorded    %s on %s" % (result["event"]["state"], result["bus"]))
+    return 0 if result["appended"] else 1
+
+
+# ----- reading job state ----------------------------------------------------
+
+
+def job_row(job_id):
+    """One job's state from its on-disk records — the runner's files, not the bus.
+
+    Read from claim/done records because those are written before the events (CONTRACT §4.3:
+    the done record lands before the result event), so they are never behind the bus and a
+    machine that could not reach the bus still knows what it did.
+    """
+    record = claim_mod.read_claim(job_id)
+    done = claim_mod.read_done(job_id)
+    child = claim_mod.read_child(job_id)
+    log = claim_mod.log_path(job_id)
+    log_bytes, log_state = claim_mod.measure_file(log)
+    state = done.get("outcome") or ("claimed" if record else "unknown")
+    assignee = record.get("assignee") or done.get("assignee") or {}
+    return {
+        "job_id": job_id,
+        "state": state,
+        "assignee": assignee.get("name") if isinstance(assignee, dict) else assignee,
+        "pid": record.get("pid") or child.get("pid"),
+        "pid_start": record.get("pid_start") or child.get("pid_start") or "",
+        "spec_sha256": record.get("spec_sha256") or "",
+        "worktree": record.get("worktree") or claim_mod.worktree_path(job_id),
+        "log": log,
+        "log_bytes": log_bytes,
+        "log_state": log_state,
+        "claim": record,
+        "child": child,
+        "done": done,
+    }
+
+
+def _log_size_text(row, unit=False):
+    """A measured size as a number; otherwise the state ("absent", "unreadable"), never a 0."""
+    if row["log_state"] != "measured":
+        return row["log_state"]
+    return "%d bytes" % row["log_bytes"] if unit else "%d" % row["log_bytes"]
+
+
+def cmd_jobs(args):
+    """Every job this machine has a claim for, newest first (job ids sort chronologically)."""
+    if getattr(args, "jobs_cmd", None) == "archive":
+        return cmd_jobs_archive(args)
+    if getattr(args, "jobs_cmd", None) == "unarchive":
+        return cmd_jobs_unarchive(args)
+    rows = [job_row(job_id) for job_id in reversed(claim_mod.claim_ids())]
+    if args.json:
+        dump({"jobs": rows, "state_home": state_home()})
+        return 0
+    if not rows:
+        out("no jobs on this machine (%s)" % os.path.join(state_home(), "jobs"))
+        return 0
+    out("%-24s %-10s %-12s %s" % ("JOB", "STATE", "ASSIGNEE", "LOG BYTES"))
+    for row in rows:
+        out("%-24s %-10s %-12s %s" % (row["job_id"], row["state"], row["assignee"] or "-",
+                                      _log_size_text(row)))
+    return 0
+
+
+def cmd_jobs_archive(args):
+    """Move finished jobs' records (done record older than --older-than) into jobs-archive/.
+
+    Moves records, never deletes them (unarchive restores them); REMOVES the finished job's worktree (not restorable)
+    (--keep-worktrees to keep) unless a child may run; never a running or unclaimed job; atomic per job; one manifest
+    line per job (galaxybrain/jobarchive.py). Exit 0 when nothing failed, 1 otherwise.
+    """
+    try:
+        older = jobarchive.parse_age(args.older_than)
+    except ValueError:
+        err("gb jobs archive: --older-than wants e.g. 7d, 12h, 30m or a number of days, "
+            "not %r" % args.older_than)
+        return 2
+    report = jobarchive.archive(older, dry_run=args.dry_run,
+                                keep_worktrees=args.keep_worktrees)
+    if args.json:
+        dump(report)
+        return 1 if report["failed"] else 0
+    ids = report["would_archive"] if args.dry_run else report["archived"]
+    verb = "would archive" if args.dry_run else "archived"
+    for job_id in ids:
+        out("%s  %s" % (verb, job_id))
+    for item in report["skipped"]:
+        out("skipped        %s  (%s)" % (item["job_id"], item["reason"]))
+    for item in report["failed"]:
+        err("failed         %s  (%s)" % (item["job_id"], item["reason"]))
+    for item in report["worktree_left_reasons"]:
+        out("worktree left  %s  (%s)" % (item["job_id"], item["reason"]))
+    for item in report["worktree_failed"]:
+        err("worktree not removed  %s  (%s)" % (item["job_id"], item["reason"]))
+    gone = report["would_remove_worktree"] if args.dry_run else report["worktree_removed"]
+    out("%s %d job(s) into %s; %d too recent, %d not finished (running or never claimed: "
+        "never touched), %d skipped, %d failed; worktrees: %d %s, %d left in place, %d not removed"
+        % (verb, len(ids), report["archive_dir"], report["too_recent"], report["unfinished"],
+           len(report["skipped"]), len(report["failed"]), len(gone),
+           "would be removed" if args.dry_run else "removed",
+           len(report["worktree_left"]), len(report["worktree_failed"])))
+    return 1 if report["failed"] else 0
+
+
+def cmd_jobs_unarchive(args):
+    """Move archived jobs back into jobs/: one id, several, or --all."""
+    if bool(args.job_ids) == bool(args.all):
+        err("gb jobs unarchive: give job ids or --all (not both, not neither)")
+        return 2
+    try:
+        report = jobarchive.unarchive(None if args.all else args.job_ids, dry_run=args.dry_run)
+    except ValueError as exc:
+        err("gb jobs unarchive: %s" % exc)
+        return 2
+    if args.json:
+        dump(report)
+        return 1 if (report["failed"] or report["missing"]) else 0
+    ids = report["would_unarchive"] if args.dry_run else report["unarchived"]
+    verb = "would unarchive" if args.dry_run else "unarchived"
+    for job_id in ids:
+        out("%s  %s" % (verb, job_id))
+    for item in report["skipped"]:
+        out("skipped        %s  (%s)" % (item["job_id"], item["reason"]))
+    for item in report["failed"]:
+        err("failed         %s  (%s)" % (item["job_id"], item["reason"]))
+    for job_id in report["missing"]:
+        err("not archived   %s" % job_id)
+    out("%s %d job(s)" % (verb, len(ids)))
+    return 1 if (report["failed"] or report["missing"]) else 0
+
+
+def cmd_job(args):
+    """One job in full: claim record, child sidecar, done record, log size."""
+    try:
+        row = job_row(args.job_id)
+    except ValueError as exc:
+        err("gb job: %s" % exc)
+        return 1
+    if args.json:
+        dump(row)
+        return 0 if (row["claim"] or row["done"]) else 1
+    if not (row["claim"] or row["done"]):
+        err("gb job: no records for %s under %s"
+            % (args.job_id, os.path.join(state_home(), "jobs")))
+        return 1
+    out("job         %s" % row["job_id"])
+    out("state       %s" % row["state"])
+    out("assignee    %s" % (row["assignee"] or "-"))
+    out("pid         %s (start %s)" % (row["pid"], row["pid_start"] or "-"))
+    out("spec sha    %s" % (row["spec_sha256"] or "-"))
+    out("worktree    %s" % row["worktree"])
+    out("log         %s (%s)" % (row["log"], _log_size_text(row, unit=True)))
+    if row["done"]:
+        out("done        %s" % json.dumps(row["done"], sort_keys=True))
+    return 0
+
+
+def cmd_logs(args):
+    """A job's own stdout+stderr by byte offset — the same cursor discipline as the bus.
+
+    This is the one command that can print a value which leaked into a job's output:
+    CONTRACT §4.3 requires the child's output to be a file from the first instant (otherwise
+    adoption is unimplementable), and PROPOSALS §2.3 names that file as the single surface
+    where a credential can linger. It is 0600, it stays on the machine that ran the job, and
+    it is not fetchable over any route in phase 1. Printing it locally is the operator reading their
+    own file.
+    """
+    try:
+        path = claim_mod.log_path(args.job_id)
+    except ValueError as exc:
+        err("gb logs: %s" % exc)
+        return 1
+    start = max(0, int(args.from_offset or 0))
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(start)
+            raw = handle.read()
+    except OSError as exc:
+        err("gb logs: cannot read %s (errno %s)" % (path, getattr(exc, "errno", "?")))
+        return 1
+    text = raw.decode("utf-8", "replace")
+    if args.json:
+        dump({"job_id": args.job_id, "log": path, "from": start,
+              "next": start + len(raw), "text": text})
+        return 0
+    sys.stdout.write(text)
+    if text and not text.endswith("\n"):
+        sys.stdout.write("\n")
+    err("-- %s bytes %d..%d" % (path, start, start + len(raw)))
+    return 0
+
+
+# ----- fleet and peers ------------------------------------------------------
+
+
+def cmd_runners(args):
+    """The authoritative inventory (D-20). The operator's file, printed back to them."""
+    inventory = labels_mod.read_inventory()
+    if args.json:
+        dump({"runners": inventory, "path": labels_mod.inventory_path()})
+        return 0
+    if not inventory:
+        out("no runners in %s" % labels_mod.inventory_path())
+        out("add one `<fingerprint> <name> <k=v,k=v>` line per verified machine (D-20)")
+        return 0
+    out("%-14s %-16s %s" % ("NAME", "LABELS", "FINGERPRINT"))
+    for fingerprint in sorted(inventory, key=lambda fp: str(inventory[fp].get("name") or "")):
+        entry = inventory[fingerprint]
+        out("%-14s %-16s %s" % (entry.get("name") or "?",
+                                labels_mod.format_labels(entry.get("labels") or {}) or "-",
+                                fingerprint))
+    return 0
+
+
+def cmd_peers(args):
+    """Admitted peers — the file C-6 is about. Fingerprints only; they are not secrets."""
+    admitted = transport.read_admitted()
+    if args.json:
+        dump({"peers": admitted, "path": transport.admitted_path()})
+        return 0
+    if not admitted:
+        out("no admitted peers in %s" % transport.admitted_path())
+        out("admit one with `gb admit <fingerprint> <name>` after verifying the "
+            "out-of-band announce bundle by hand (C-6)")
+        return 0
+    for fingerprint in sorted(admitted, key=lambda fp: admitted[fp]):
+        out("%-14s %s" % (admitted[fingerprint] or "?", fingerprint))
+    return 0
+
+
+def cmd_admit(args):
+    """Admit a peer. **The operator's own act** (C-6), so it confirms before it writes.
+
+    The fingerprint is printed back before anything happens, because the failure mode this
+    gate exists to prevent is admitting the wrong machine after a copy-paste — and the only
+    defence against that is a human comparing two strings on purpose. A non-interactive run
+    without `--yes` refuses: silence is not consent, and an installer that admitted a peer
+    because nobody was watching would make C-6 a comment.
+    """
+    fingerprint = (args.fingerprint or "").strip()
+    name = (args.name or "").strip()
+    out("about to admit this peer to %s:" % transport.admitted_path())
+    out("  fingerprint  %s" % fingerprint)
+    out("  name         %s" % name)
+    out("Verify it against the out-of-band announce bundle (`ssh-keygen -lf <pub>` prints the "
+        "same string). This admits a keyboard-adjacent surface — C-6 is your gate, not a "
+        "daemon's.")
+    if not args.yes:
+        if not sys.stdin.isatty():
+            err("gb admit: refusing to admit without confirmation in a non-interactive "
+                "shell. Re-run with --yes if you have already verified the fingerprint.")
+            return 1
+        try:
+            answer = input("type 'yes' to admit: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            err("gb admit: aborted, nothing written")
+            return 1
+        if answer != "yes":
+            err("gb admit: aborted, nothing written")
+            return 1
+    try:
+        transport.admit(fingerprint, name)
+    except ValueError as exc:
+        err("gb admit: %s" % exc)
+        return 1
+    out("admitted %s as %s" % (fingerprint, name))
+    return 0
+
+
+def _resolve_peer(ident):
+    """`(fingerprint, name)` for a name or fingerprint, from every file that knows one.
+
+    A name must resolve to exactly one fingerprint; two machines once admitted under one name
+    is a question for a human, not a guess.
+    """
+    ident = (ident or "").strip()
+    known = {}
+    for fp, name in transport.read_admitted().items():
+        known.setdefault(fp, name)
+    for entry in transport.read_peer_tokens()[0]:
+        known.setdefault(entry["fingerprint"], entry["name"])
+    for fp, record in labels_mod.read_inventory().items():
+        known.setdefault(fp, record.get("name", ""))
+    if ident in known:
+        return ident, known[ident]
+    hits = [fp for fp, name in known.items() if name == ident]
+    if len(hits) == 1:
+        return hits[0], ident
+    if len(hits) > 1:
+        raise LookupError("%s names %d fingerprints (%s); revoke by fingerprint"
+                          % (ident, len(hits), ", ".join(sorted(hits))))
+    raise LookupError("%s is not in admitted-peers, peer-tokens or runners" % ident)
+
+
+def cmd_revoke(args):
+    """Revoke a peer: the one command that actually cuts its access (auto-join R1, R7).
+
+    Every file that knows the peer loses it — `peer-tokens` (the hash moves to the tombstones,
+    so a later use is reported as reuse), `admitted-peers`, `runners` — and this machine's own
+    outbound secret for it is deleted. Authorization is the AND of `peer-tokens` and
+    `admitted-peers`, read per request, so the next request with its credential gets a 401.
+
+    No confirmation, for the reason `gb remove` never had one: a gate on closing a door is the
+    gate that gets skipped when speed matters. What it cannot do is named: a job already
+    running there is not killed — it can no longer report back, and is listed as orphaned.
+    """
+    try:
+        fingerprint, name = _resolve_peer(args.peer)
+    except LookupError as exc:
+        err("gb revoke: %s; nothing changed" % exc)
+        return 1
+    done = peerops.revoke(fingerprint, name)
+    tokens, admitted, inventory, creds, orphans = done["tokens"], done["admitted"], done["runners"], done["creds"], done["orphans"]
+    out("revoked %s (%s)" % (name or "?", fingerprint))
+    out("  peer-tokens     %s" % ("%d credential(s) moved to the tombstones" % tokens
+                                  if tokens else "none held"))
+    out("  admitted-peers  %s" % ("line removed" if admitted else "was not admitted"))
+    out("  runners         %s" % ("line removed" if inventory else "was not listed"))
+    out("  peer-creds      %s" % ("this machine's secret for it deleted" if creds
+                                  else "none held"))
+    out("Its next request is refused (401). It still holds the secret it presented, and that "
+        "secret is now dead here; revoke this machine on its side too if it is to stay out.")
+    if orphans:
+        out("Jobs it had claimed and not finished — not killed, now orphaned (they cannot "
+            "report back):")
+        for job_id in orphans:
+            out("  %s" % job_id)
+    return 0
+
+
+def cmd_remove(args):
+    """`gb remove` is now `gb revoke`. It used to delete one line and revoke nothing — the
+    shared token kept working — and said so in three numbered caveats. With per-node
+    credentials the honest thing is to do the whole job, so it does, and says it moved."""
+    out("gb remove is now gb revoke: it removes every line for the peer and cuts its "
+        "credential.")
+    args.peer = args.fingerprint
+    return cmd_revoke(args)
+
+
+def _own_fingerprint():
+    try:
+        with open(transport.fingerprint_path(), "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _own_name():
+    """Best effort: this machine's name in the inventory, the runner env, else the host."""
+    return peerops.own_name()
+
+
+def _legacy_switch(args, path):
+    """`gb peer-token legacy on|off`; the caller holds `transport.legacy_lock`."""
+    if args.state == "on":
+        # Re-enabling after a switch-off reopens a token this node already retired, so it
+        # is refused without --force, and a forced one is an ask trigger (a maintainer's ruling
+        # (b) on ba77fd1, M-11 spirit).
+        after_retire = os.path.exists(transport.retired_token_path())
+        if after_retire and not transport.legacy_enabled() and not args.force:
+            err("gb peer-token legacy on: refused — this node already switched legacy off "
+                "(token.retired exists), and turning it back on re-opens the retired "
+                "shared token. --force overrides, and the event records that it did.")
+            return 1
+        transport.write_legacy_marker("hand")       # decided by hand: never auto again
+        if not transport.legacy_enabled():
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("# the shared token is honoured while this file exists "
+                        "(auto-join R1 migration)\n")
+            payload = {"on": True, "via": "hand"}
+            if after_retire:
+                payload["after_retire"] = True
+            bus.append(events.fabric_event(
+                "legacy-switch", "local", payload,
+                "legacy shared token switched ON%s" % (
+                    " AFTER it was retired (forced)" if after_retire else ""), "gb"))
+        out("legacy shared token: ON (%s)" % path)
+        return 0
+    if args.state == "off":
+        ready, lines = transport.sunset_evidence()
+        for line in lines:
+            out("  %s" % line)
+        if not ready and not args.force:
+            err("gb peer-token legacy off: refused — the evidence above does not show "
+                "every expected client succeeding per-node with no legacy hits in 24 h "
+                "(M-6). --force overrides, and the event records that it did.")
+            return 1
+        transport.mark_legacy_decided_by_hand()     # F3/N3: off is a decision; never auto-on
+        if not transport.read_token():
+            # F3 on a90f1bf: with the token already gone there is nothing to retire, so the
+            # old shared token could never again be refused BY NAME (legacy-auth-refused).
+            if not args.force:
+                err("gb peer-token legacy off: refused — %s is already missing, so its "
+                    "hash cannot be recorded in %s and a later use of the old token would "
+                    "be an anonymous 401 instead of legacy-auth-refused. Restore the token "
+                    "file and re-run, or pass --force to switch off without it."
+                    % (transport.token_path(), transport.retired_token_path()))
+                return 1
+            err("gb peer-token legacy off: WARNING — %s is missing; no retired hash "
+                "recorded (--force)" % transport.token_path())
+        try:
+            transport.retire_token()
+        except OSError as exc:
+            err("gb peer-token legacy off: could not record the retired token's hash "
+                "(%s); switch left ON" % type(exc).__name__)
+            return 1
+        record = transport.read_conductor()
+        if record.get("token"):
+            # S-1: after switch-off no record carries the shared token, or this machine
+            # would keep presenting it to its conductor (and be refused, loudly).
+            record.pop("token", None)
+            try:
+                transport.write_conductor(record)
+                out("  removed the shared token from %s" % transport.conductor_path())
+            except transport.ConductorRefused as exc:
+                err("gb peer-token legacy off: could not rewrite %s (%s); switch left ON"
+                    % (transport.conductor_path(), exc))
+                return 1
+        if transport.legacy_enabled():
+            os.unlink(path)
+            bus.append(events.fabric_event(
+                "legacy-switch", "local", {"on": False, "via": "hand", "forced": bool(not ready)},
+                "legacy shared token switched OFF", "gb"))
+        out("legacy shared token: OFF — it now gets 401 here, and this machine stops "
+            "presenting it")
+        return 0
+    return 1
+
+
+def cmd_peer_token(args):
+    """Per-node credentials (auto-join R1): create on the sender, accept on the receiver.
+
+    THE SECRET NEVER LEAVES THE MACHINE THAT PRESENTS IT. `create` writes it straight into
+    `peer-creds/` and prints only its `sha256:` hash; `accept` takes only a hash. So either
+    half may ride a gb job, the bus or a chat message — a hash cannot be presented as a bearer
+    (M-1). There is no flag that prints a secret.
+    """
+    action = args.action
+    if action == "create":
+        try:
+            fingerprint, name = _resolve_peer(args.peer)
+        except LookupError as exc:
+            err("gb peer-token create: %s" % exc)
+            return 1
+        if fingerprint not in transport.read_admitted():
+            err("gb peer-token create: %s is not admitted here; admit it first" % name)
+            return 1
+        try:
+            digest = transport.create_peer_cred(fingerprint, replace=args.rotate)
+        except FileExistsError:
+            err("gb peer-token create: this machine already holds a credential for %s; "
+                "--rotate replaces it (and locks this machine out of %s until it accepts the "
+                "new hash)" % (name, name))
+            return 1
+        bus.append(events.fabric_event(
+            "peer-token-created", name, {"fingerprint": fingerprint, "rotated": args.rotate},
+            "created this machine's credential for %s" % name, "gb"))
+        out("created this machine's credential for %s (%s)" % (name, fingerprint))
+        out("  stored   %s (value not printed)" % transport.peer_creds_path(fingerprint))
+        out("On %s, run:" % name)
+        out("  gb peer-token accept %s %s --role %s" % (_own_name(), digest, args.role))
+        out("(--role is the role %s grants THIS machine: conductor only if this machine "
+            "conducts it.)" % name)
+        return 0
+    if action == "accept":
+        try:
+            fingerprint = transport.accept_peer_token(
+                (args.name or "").strip(), (args.hash or "").strip(), role=args.role,
+                via="migrate")
+        except (ValueError, LookupError) as exc:
+            err("gb peer-token accept: %s; nothing written" % exc)
+            return 1
+        bus.append(events.fabric_event(
+            "peer-token-accepted", args.name.strip(),
+            {"fingerprint": fingerprint, "role": args.role},
+            "accepted a %s credential for %s" % (args.role, args.name.strip()), "gb"))
+        out("accepted a %s credential for %s (%s)" % (args.role, args.name.strip(), fingerprint))
+        return 0
+    if action == "legacy":
+        path = transport.legacy_switch_path()
+        if args.state in ("on", "off"):
+            # H1 on cd44b73: every read-check-write of the switch runs under the legacy lock,
+            # so the upgrade's resume can never interleave with a hand switch-on or -off.
+            try:
+                with transport.legacy_lock():
+                    return _legacy_switch(args, path)
+            except transport.LegacyLockTimeout:
+                err("gb peer-token legacy %s: refused — another process holds %s; nothing "
+                    "changed, run it again" % (args.state, transport.LEGACY_LOCK_FILE))
+                return 1
+        ready, lines = transport.sunset_evidence()
+        out("legacy shared token: %s" % ("ON" if transport.legacy_enabled() else "OFF"))
+        deadline = transport.legacy_sunset_deadline()
+        if deadline and transport.legacy_enabled():
+            out("  switched on by the upgrade; sunset deadline %s"
+                % time.strftime("%Y-%m-%d", time.localtime(deadline)))
+        for line in lines:
+            out("  %s" % line)
+        out("ready to switch off: %s" % ("yes" if ready else "no"))
+        return 0
+    # list
+    entries, malformed = transport.read_peer_tokens()
+    tombs, _ = transport.read_peer_tokens(tombstones=True)
+    admitted = transport.read_admitted()
+    rows = [{"name": e["name"], "fingerprint": e["fingerprint"], "role": e["role"],
+             "issued": e["issued"], "via": e["via"],
+             "admitted": e["fingerprint"] in admitted,
+             "outbound": bool(transport.read_peer_cred(e["fingerprint"]))} for e in entries]
+    if args.json:
+        dump({"inbound": rows, "malformed": malformed, "revoked": len(tombs),
+              "legacy": transport.legacy_enabled()})
+        return 0
+    out("legacy shared token: %s" % ("ON" if transport.legacy_enabled() else "OFF"))
+    if not rows:
+        out("no per-node credentials in %s" % transport.peer_tokens_path())
+    for row in rows:
+        out("%-16s %-10s %s issued %s via %s%s%s" % (
+            row["name"], row["role"], row["fingerprint"], row["issued"], row["via"],
+            "" if row["admitted"] else "  NOT ADMITTED (refused)",
+            "" if row["outbound"] else "  (no outbound credential here)"))
+    if malformed:
+        err("%d malformed line(s) in %s are ignored — they can only refuse"
+            % (malformed, transport.peer_tokens_path()))
+    out("%d revoked credential(s) kept as tombstones" % len(tombs))
+    return 0
+
+
+def _conductor_credential(summary):
+    """What this machine will present to its conductor, by source — never the value (S-1)."""
+    fp = summary.get("fingerprint") or ""
+    if fp and transport.read_peer_cred(fp):
+        return "per-node, peer-creds for %s (value not printed)" % fp
+    if summary.get("has_token"):
+        return ("legacy shared token in this record (value not printed); "
+                "`gb peer-token legacy off` removes it")
+    if transport.read_token():
+        return ("legacy shared token from %s (value not printed; %s)"
+                % (transport.token_path(), "used while the legacy switch is on"
+                   if transport.legacy_enabled() else "NOT used: the legacy switch is off"))
+    return ("ABSENT — authenticated fetches will be refused. Pin --fingerprint, then "
+            "`gb peer-token create --for <conductor>`")
+
+
+def cmd_conductor(args):
+    """Show or set `state_home()/conductor.json` — the record §16.22 said nobody wrote.
+
+    WHY THIS COMMAND EXISTS. CONTRACT §16.22 fixed the file and its keys and then named the
+    gap: `install/` and `dispatch` must agree on who writes it, and today nobody does. So a
+    runner that has been installed, has an identity, has a token, and has admitted the
+    conductor still pulls nothing — because the one file that says *whose* bus to pull has to
+    be typed by hand as JSON, on a remote box, correctly, without a validator. That is the
+    shape of a 3am mistake with no error message.
+
+    IT IS LOCAL CONFIGURATION AND NOTHING ELSE. No announce, no fetch, no DNS lookup: the operator
+    already has the conductor's name, address, fingerprint and token out-of-band (C-6 is a
+    human act on both sides). This writes them down, validated, atomically, at 0600.
+
+    THE TOKEN NEVER APPEARS IN ARGV. `--token-stdin` reads it from stdin, so it is not in `ps`
+    output, not in a shell history file, and not in this process's command line — which a
+    `--token <value>` flag would put in all three. `show` prints `token present` and never the
+    value; `transport.conductor_summary` reduces it to a boolean before this file ever sees it.
+    """
+    action = getattr(args, "action", "show") or "show"
+    if action == "show":
+        summary = transport.conductor_summary()
+        if args.json:
+            dump(summary)
+            return 0 if (summary["present"] and not summary["problems"]) else 1
+        if not summary["present"]:
+            out("no conductor record at %s" % summary["path"])
+            out("correct on the conductor's own machine — it tails its OWN bus and runs jobs "
+                "assigned to itself (the conductor is also a runner). On a runner, point "
+                "it at its conductor:")
+            out("  gb conductor set --name <conductor> --host <lan-addr> --fingerprint <fp>")
+            out("  gb peer-token create --for <conductor>")
+            return 1
+        out("path         %s (mode %s)" % (summary["path"], summary["mode"]))
+        out("name         %s" % (summary["name"] or "?"))
+        out("address      %s" % (summary["url"] or "%s:%d" % (summary["host"], summary["port"])))
+        out("fingerprint  %s" % (summary["fingerprint"] or "not pinned"))
+        out("credential   %s" % _conductor_credential(summary))
+        for problem in summary["problems"]:
+            err("problem: %s" % problem)
+        return 1 if summary["problems"] else 0
+
+    # `set`. Merge over what is already there, so `--host` alone re-addresses a runner without
+    # making the operator re-paste the token they pasted last month. A merge is the honest default for a
+    # record whose fields are provisioned at different times by different acts.
+    record = dict(transport.read_conductor())
+    if args.name:
+        record["name"] = args.name.strip()
+    if args.host:
+        record["host"] = args.host.strip()
+        record.pop("url", None)     # host and url would contradict; the newer statement wins
+    if args.url:
+        record["url"] = args.url.strip()
+        record.pop("host", None)
+    if args.port is not None:
+        record["port"] = args.port
+    if args.fingerprint:
+        record["fingerprint"] = args.fingerprint.strip()
+    if args.token_stdin and not transport.legacy_enabled():
+        err("gb conductor set: --token-stdin refused: the legacy switch is off on this machine, "
+            "and a record token is the shared token by another name. Use "
+            "`gb peer-token create --for <conductor>` (auto-join M1).")
+        return 1
+    if args.token_stdin:
+        token = sys.stdin.readline().strip()
+        if not token:
+            err("gb conductor set: --token-stdin was given but stdin was empty; nothing "
+                "written (pipe the token in: `pbpaste | gb conductor set ... --token-stdin`)")
+            return 1
+        record["token"] = token
+        del token                   # out of this frame as early as the language allows
+    try:
+        summary = transport.write_conductor(record)
+    except transport.ConductorRefused as exc:
+        err("gb conductor set: refused, nothing written")
+        for problem in exc.problems:
+            err("  - %s" % problem)
+        return 1
+    if args.json:
+        dump(summary)
+        return 0
+    out("wrote %s (mode %s)" % (summary["path"], summary["mode"]))
+    out("  name         %s" % summary["name"])
+    out("  address      %s" % (summary["url"] or "%s:%d" % (summary["host"], summary["port"])))
+    out("  fingerprint  %s" % (summary["fingerprint"] or "not pinned"))
+    out("  credential   %s" % _conductor_credential(summary))
+    out("This runner will pull that conductor's bus on its next tail. Nothing was sent "
+        "anywhere: this is local configuration.")
+    return 0
+
+
+#: Printed by every rotation verb that does NOT revoke API access. One
+#: string because the three of them must not drift: the 2026-09-16 containment order failed
+#: precisely by naming the wrong credential, and three near-identical sentences maintained
+#: separately is how that recurs.
+REVOKES_NOTHING = ("this does NOT revoke API access. The fingerprint is never checked on the "
+                   "wire — authorization is a per-node credential or (while the legacy "
+                   "switch is on) the shared token (loopback is no identity unless "
+                   "loopback-trusted is set) — so whoever holds a credential "
+                   "keeps it. The step that revokes a peer is: gb revoke <name>; the shared "
+                   "token is rotated with gb token --rotate --confirm")
+
+
+def _peers_to_retoken():
+    """Who must be handed a new bearer token, read from the two files that know.
+
+    Returns `[(fingerprint, name, sources)]` sorted by name. Two sources deliberately, not one:
+    `admitted-peers` is who may talk to *us* and `runners` is who we place jobs *on*, and a
+    machine can be in either without the other — `docs/CLI.md` says so about removal in as many
+    words ("does not remove the machine from the `runners` inventory"). A list built from one
+    file would omit exactly the peer whose absence is already documented as a foot-gun.
+
+    Names only. A fingerprint is a name, not a secret, and no token is read here at all.
+    """
+    found = {}
+    for fp, name in transport.read_admitted().items():
+        found.setdefault(fp, {"name": name, "sources": []})["sources"].append("admitted-peers")
+    for fp, record in labels_mod.read_inventory().items():
+        entry = found.setdefault(fp, {"name": record.get("name", ""), "sources": []})
+        if not entry["name"]:
+            entry["name"] = record.get("name", "")
+        entry["sources"].append("runners")
+    rows = [(fp, found[fp]["name"], found[fp]["sources"]) for fp in found]
+    rows.sort(key=lambda row: (row[1] or "", row[0]))
+    return rows
+
+
+def cmd_token(args):
+    """The bearer token's status, and the one deliberate way to rotate it.
+
+    WHY THIS COMMAND EXISTS AT ALL. It did not, and that cost ten days. On 2026-09-16 a job
+    printed `~/.fabric/peer/key` into its own persistent log and the bearer token was in the
+    same log — and because the token is a *shared fleet secret*, one job's log exposed the
+    credential for the whole fabric. The containment step was not taken until 2026-09-26, and
+    the reason recorded at the time was `docs/CLI.md`'s standing answer: "no rotate flag —
+    rotation means deleting the files and re-running." When it was finally done it took five
+    manual steps across two machines. That is the cost that produced the delay, and it is the
+    cost that would have produced the next one.
+
+    `transport.ensure_token` still refuses to rotate, and this does not change that. Its reason
+    is sound — "a peer locked out by surprise looks exactly like a compromise", so no daemon
+    may ever do this. This is the deliberate path beside it, gated by `--confirm` rather than by
+    not existing.
+
+    THE VALUE IS NEVER PRINTED, and there is no flag that prints it. What *is* printed is the
+    list of peers that now hold a stale token, because the rotation's real cost is not the
+    write — it is remembering who to re-key, and the machine knows that better than a human
+    reconstructing it from two files at speed. `creds.py`'s governing invariant applies to this
+    output as much as to the bus: names are public, values are not.
+    """
+    if not getattr(args, "rotate", False):
+        present = bool(transport.read_token())
+        payload = {
+            "token_path": transport.token_path(),
+            "token_present": present,
+            "protection": "windows-acl" if os.name == "nt" else "0600",
+            "peers": [{"fingerprint": fp, "name": name, "sources": sources}
+                      for fp, name, sources in _peers_to_retoken()],
+        }
+        if args.json:
+            dump(payload)
+            return 0 if present else 1
+        out("token        %s" % payload["token_path"])
+        out("present      %s" % ("yes (value not printed)" if present
+                                 else "NO — authenticated calls are refused by and to this "
+                                      "machine"))
+        out("protection   %s" % payload["protection"])
+        out("peers holding this token: %d" % len(payload["peers"]))
+        for fp, name, sources in _peers_to_retoken():
+            out("  %-16s %s (%s)" % (name or "?", fp, ",".join(sources)))
+        out("Rotate with `gb token --rotate --confirm`. There is no way to print the value.")
+        return 0 if present else 1
+
+    if not getattr(args, "confirm", False):
+        err("gb token --rotate: refusing without --confirm; nothing was written.")
+        err("  A new token locks out EVERY peer still holding the old one until you copy the "
+            "new value to each of them, and a peer locked out by surprise looks exactly like a "
+            "compromise. Re-run as `gb token --rotate --confirm` when you are ready to re-key:")
+        for fp, name, sources in _peers_to_retoken():
+            err("    %-16s %s (%s)" % (name or "?", fp, ",".join(sources)))
+        return 1
+
+    # Read the follow-through list BEFORE the write. After it, this machine can no longer tell
+    # which peers were stale, and a rotation that succeeded but printed nobody to re-key is the
+    # five-manual-step afternoon this command exists to remove.
+    peers = _peers_to_retoken()
+    try:
+        summary = transport.rotate_token()
+    except OSError as exc:
+        err("gb token --rotate: could not write %s (%s); the old token is still in place"
+            % (transport.token_path(), exc))
+        return 1
+
+    payload = {
+        "rotated": True,
+        "token_path": summary["path"],
+        "bytes": summary["bytes"],
+        "had_previous": summary["had_previous"],
+        "protection": summary["protection"],
+        "peers": [{"fingerprint": fp, "name": name, "sources": sources}
+                  for fp, name, sources in peers],
+    }
+    if args.json:
+        dump(payload)
+        return 0
+    out("rotated the bearer token at %s (%d random bytes, protection %s, value not printed)"
+        % (summary["path"], summary["bytes"], summary["protection"]))
+    out("It bites immediately: the API re-reads this file on every request, so no daemon "
+        "restart is needed here.")
+    out("")
+    if peers:
+        out("THESE PEERS NOW HOLD A STALE TOKEN and will be refused until you copy the new "
+            "value to each one, out of band and never through this tool:")
+        for fp, name, sources in peers:
+            out("  %-16s %s (%s)" % (name or "?", fp, ",".join(sources)))
+        out("On each of them: `gb conductor set --token-stdin` if it pulls this machine's bus, "
+            "or replace its own %s." % os.path.basename(summary["path"]))
+    else:
+        out("No peer is recorded in admitted-peers or runners, so there is nobody to re-key.")
+    out("This machine's own conductor.json is NOT updated by this command — if it points at "
+        "this machine, run `gb conductor set --token-stdin` here too.")
+    return 0
+
+
+def cmd_identity(args):
+    """This machine's peer identity and bearer token. Creates them if absent.
+
+    The one mutating diagnostic, and deliberately separate from `preflight` for that reason:
+    a check that creates what it checks passes the second time for the wrong reason. The
+    token's **path** is printed; its value never is.
+
+    `--rotate --confirm` replaces the keypair. It is here rather than in a command of its own
+    because the thing an operator has in mind is "this machine's identity", and a rotation that
+    lived somewhere else would be found by whoever already knew it existed. What it does NOT do
+    is stated in `REVOKES_NOTHING` and printed every time — see `cmd_identity_rotate`.
+    """
+    if getattr(args, "rotate", False):
+        return cmd_identity_rotate(args)
+    identity = transport.ensure_identity()
+    transport.ensure_token()
+    exists, mode = True, 0
+    try:
+        mode = os.stat(transport.token_path()).st_mode & 0o777
+    except OSError:
+        exists = False
+    payload = {
+        "scheme": identity["scheme"],
+        "fingerprint": identity["fingerprint"],
+        "pub_path": identity["pub_path"],
+        "key_path": identity["key_path"],
+        "token_path": transport.token_path(),
+        "token_present": exists,
+        # Windows' st_mode is synthetic and says nothing about who can read a file.
+        # Report the protection mechanism actually enforced by ensure_token().
+        "token_mode": "windows-acl" if os.name == "nt" else "%04o" % mode,
+        "state_home": state_home(),
+        "version": __version__,
+    }
+    if args.json:
+        dump(payload)
+        return 0
+    out("fingerprint  %s" % payload["fingerprint"])
+    out("scheme       %s" % payload["scheme"])
+    out("public key   %s" % payload["pub_path"])
+    out("private key  %s (never leaves this machine)" % payload["key_path"])
+    out("token        %s (protection %s, value not printed)"
+        % (payload["token_path"], payload["token_mode"]))
+    out("state        %s" % payload["state_home"])
+    out("Give the fingerprint and your label claims to the other machine's operator "
+        "out-of-band; admission is a human act there (C-6).")
+    return 0
+
+
+def cmd_identity_rotate(args):
+    """Rotate `peer/key`/`peer/pub`, and say plainly that it revokes nothing.
+
+    THE BLUNT LINE IS THE POINT OF THIS FUNCTION. The 2026-09-16 containment order said "rotate
+    the peer private key, then verify the old identity is refused" — and both halves are
+    unreachable. The fingerprint is never presented on the request path, so rotating the key
+    revokes no access; and "verify the old identity is refused" cannot be demonstrated at all,
+    because nothing ever presents that identity for something to refuse. An order written
+    against the credential that *felt* most secret rather than the one that grants access left a
+    shared fleet token live for ten days.
+
+    So this command refuses to let a reader walk away with the same belief. It prints what it
+    did, then prints that it revoked nothing and names the command that does. A tool whose
+    output would let an operator think they had contained an exposure is worse than a tool that
+    does not exist, because the second one gets escalated.
+
+    Both fingerprints are printed. A fingerprint is a name, not a secret (`transport.admit`
+    fixes that rule and says a token would be the opposite), and the OLD one is the string the
+    operator has to type into `gb remove` on every other machine — reconstructing it afterwards
+    means reading a file that has already been replaced.
+    """
+    if not getattr(args, "confirm", False):
+        err("gb identity --rotate: refusing without --confirm; nothing was written.")
+        err("  Every peer that admitted this machine will keep the OLD fingerprint in its "
+            "admitted-peers and runners files until you re-admit there, and placement refuses "
+            "a runner it has not admitted. Re-run as `gb identity --rotate --confirm`.")
+        err("  Note that %s" % REVOKES_NOTHING)
+        return 1
+
+    try:
+        result = transport.rotate_identity()
+    except OSError as exc:
+        err("gb identity --rotate: %s; the existing identity is untouched" % exc)
+        return 1
+
+    peers = _peers_to_retoken()
+    payload = {
+        "rotated": True,
+        "old_fingerprint": result["old_fingerprint"],
+        "new_fingerprint": result["new_fingerprint"],
+        "scheme": result["scheme"],
+        "archived": result["archived"],
+        "key_path": result["key_path"],
+        "pub_path": result["pub_path"],
+        "revokes_api_access": False,
+        "revoke_with": "gb token --rotate --confirm",
+        "peers": [{"fingerprint": fp, "name": name, "sources": sources}
+                  for fp, name, sources in peers],
+    }
+    if args.json:
+        dump(payload)
+        return 0
+
+    out("rotated this machine's peer identity (%s)" % result["scheme"])
+    out("  old fingerprint  %s" % result["old_fingerprint"])
+    out("  new fingerprint  %s" % result["new_fingerprint"])
+    out("  private key      %s (never leaves this machine)" % result["key_path"])
+    for path in result["archived"]:
+        out("  moved aside      %s" % path)
+    out("")
+    # The one line this command exists for. Upper-case because it contradicts what an operator
+    # holding a containment checklist almost certainly believes right now.
+    out("WARNING: %s" % REVOKES_NOTHING)
+    out("")
+    out("On EVERY other machine, replace the old fingerprint with the new one — the old line "
+        "still names this host at a reachable address, and placement reads it:")
+    out("  gb revoke %s" % result["old_fingerprint"])
+    out("  gb admit %s <this machine's name>" % result["new_fingerprint"])
+    out("  then re-add this machine's `runners` line there with the new fingerprint (revoke "
+        "removed it), and redo `gb peer-token create`/`accept` in both directions: per-node "
+        "credentials are bound to the fingerprint.")
+    if peers:
+        out("Peers recorded here, as a checklist of where to do that:")
+        for fp, name, sources in peers:
+            out("  %-16s %s (%s)" % (name or "?", fp, ",".join(sources)))
+    return 0
+
+
+# ----- sessions: the read-only half only (CONTRACT §7) -----------------------
+
+
+def cmd_sessions(args):
+    """Fabric sessions on this machine.
+
+    Not stubbed with fake output: a command that prints "no sessions" on a machine where the
+    feature is not built is indistinguishable from one where it is, and that ambiguity is how
+    a human concludes the feature is broken rather than absent.
+
+    THIS LISTS ONLY WHAT **THIS** MACHINE CREATED. `sessions.list_sessions()` reads the
+    fabric's own records rather than enumerating the tmux server, so a human's live tmux fleet
+    never appears here and this command can never be the thing that finds a session to act on.
+    On a conductor that hosts no sessions the honest answer is an empty list, and it is not the
+    same fact as "this checkout lacks the module" — which is why both messages exist.
+
+    Sessions are created by the runner that pulls a `session-requested` event, so the way to
+    populate this list is `gb session request` (CONTRACT §16.28), not a flag here.
+    """
+    try:
+        from galaxybrain import sessions          # noqa: WPS433 - optional on a jobs-only install
+    except ImportError:
+        err("gb sessions: galaxybrain/sessions.py is not in this checkout — a jobs-only "
+            "install has no tmux (or psmux on Windows) and hosts no sessions (CONTRACT §13). "
+            "Cockpit attach is read-only by design (CONTRACT §7): a session stream is resumable "
+            "by byte offset and no route accepts input.")
+        return 1
+    listed = sessions.list_sessions()
+    if args.json:
+        dump({"sessions": listed})
+        return 0
+    if not listed:
+        out("no gb sessions on this machine")
+        out("  (this lists what THIS machine created, not the tmux server's sessions. "
+            "Ask for one with `gb session request <name> --select k=v`; the runner that "
+            "matches creates it on its next tail.)")
+        return 0
+    # One aligned row per session, NOT `%s` on the dict: `list_sessions()` returns enriched
+    # records, and printing a Python repr at a human is how a CLI stops being a CLI.
+    for entry in listed:
+        live = entry.get("live")
+        out("%-24s %-10s %-8s %s" % (
+            entry.get("name") or "?",
+            entry.get("kind") or "-",
+            {True: "live", False: "dead", None: "unknown"}.get(live, "unknown"),
+            entry.get("stream") or ""))
+    return 0
+
+
+def cmd_session_request(args):
+    """Ask the fabric for a session. Placement chooses the runner; the runner creates it.
+
+    WHAT THIS COMMAND DOES AND DOES NOT DO. It appends `session-requested` to **this**
+    machine's bus, with the chosen assignee in the payload, and stops. Nothing is sent to a
+    runner: the runner is GET-only (CONTRACT §10.1) and learns about this the same way it
+    learns about a job — by tailing (CONTRACT §16.28). So the outcome printed here is
+    "requested", never "started"; `session-started` is the runner's event to emit, on the
+    machine that actually has the tmux server.
+
+    THE COMMAND IS ARGV AND THE SHELL IS NOT INVOLVED. Everything after `--` becomes the argv
+    list verbatim. A session spec may not carry a command *string* (CONTRACT §16.16) — tmux
+    would hand it to `/bin/sh` — so there is deliberately no `--command "..."` flag here to
+    build one from.
+
+    THERE IS NO `--env`. Credential values never ride a spec: the bus is append-only, federated
+    and replayed forever (CONTRACT §0 rule 5). `--needs NAME` puts a NAME on the bus and the
+    runner refuses the request outright if it does not hold it.
+    """
+    try:
+        selectors = parse_selectors(args.select)
+        labels = parse_selectors(args.label)
+    except ValueError as exc:
+        err("gb session request: %s" % exc)
+        return 1
+
+    try:
+        result = dispatch.request_session(
+            name=args.name, kind=args.kind, command=list(args.command or []),
+            cwd=args.cwd or "", labels=labels, needs=args.needs,
+            selectors=selectors, requires=args.requires)
+    except dispatch.DispatchRefused as exc:
+        err("gb session request: refused, %d problem(s):" % len(exc.problems))
+        for problem in exc.problems:
+            err("  - %s" % problem)
+        return 1
+
+    if args.json:
+        dump(result)
+        return 0 if result["outcome"] == "requested" else 1
+
+    if result["outcome"] == "requested":
+        out("requested  %s -> %s" % (result["name"], result["runner"]))
+        out("  subject     %s" % result["subject"])
+        out("  spec_sha256 %s" % result["spec_sha256"])
+        out("  bus         %s" % result["bus"])
+        if result.get("note"):
+            out("  note        %s" % result["note"])
+        out("Requested, not started: %s creates it on its next tail and emits session-started "
+            "itself (nothing is pushed to a runner)." % result["runner"])
+        return 0
+    out("%s  %s" % (result["outcome"], result["name"]))
+    out("  reason      %s" % result["reason"])
+    out("  considered  %s" % (", ".join(result["considered"]) or "(no machines in inventory)"))
+    out("  recorded    %s on %s" % (result["event"]["state"], result["bus"]))
+    return 1
+
+
+def cmd_session_end(args):
+    """End a gb session **on this machine**. Local act, like `gb logs`.
+
+    WHY THIS IS NOT A REQUEST THE WAY `cancel` IS. Cancellation has a state
+    (`job-cancel-requested`) that a runner can pull; ending a session has none, and inventing
+    `session-end-requested` is a conductor's ruling rather than a builder's (CONTRACT §16.28
+    added exactly one state). So this runs where the tmux server is: on the runner, or over
+    `ssh <runner> gb session end <name>` — the same shape as every other human act in §7.
+
+    IT CANNOT REACH A SESSION THE FABRIC DID NOT CREATE. `sessions.end` refuses without a
+    fabric record, and refuses again unless the live session's `#{session_created}` equals the
+    value recorded at creation — a tmux name is not an identity any more than a bare pid is
+    (CONTRACT §16.18; `has-session -t chess` prefix-matches the operator's `orchard`). Refusing to
+    kill is the conservative failure; killing the wrong session destroys running work.
+    """
+    if not SAFE_NAME.match(args.name or ""):
+        err("gb session end: name %r is not a safe name" % (args.name,))
+        return 1
+    try:
+        from galaxybrain import sessions          # noqa: WPS433 - optional on a jobs-only install
+    except ImportError:
+        err("gb session end: galaxybrain/sessions.py is not in this checkout — a jobs-only "
+            "install has no tmux and hosts no sessions (CONTRACT §13).")
+        return 1
+    try:
+        record = sessions.end(args.name, args.reason or "ended by gb session end")
+    except sessions.SessionError as exc:
+        err("gb session end: %s" % exc)
+        return 1
+    if args.json:
+        dump(record)
+        return 0
+    out("ended       %s" % record.get("name"))
+    out("  runner      %s" % (record.get("runner") or "-"))
+    out("  killed      %s" % ("yes" if record.get("killed") else
+                              "no (already gone or tmux absent)"))
+    if record.get("already_ended"):
+        out("  note        already ended; no second session-ended was appended")
+    out("  reason      %s" % (record.get("reason") or "-"))
+    return 0
+
+
+def attach_command(runner, name):
+    """The literal command, from `sessions.attach_hint` when that module is installed.
+
+    Deferring to `sessions.attach_hint` keeps ONE definition of the string: it appends
+    `-L <label>` when `$FABRIC_TMUX_SOCKET` is set, because the fabric's sessions then live on
+    a non-default tmux server and CONTRACT §11's bare literal would send the operator to an empty
+    one. A hint that does not work is worse than a hint four characters off the contract.
+
+    The fallback is the §11 literal, for a jobs-only install where `sessions.py` is not
+    present at all (D-20's Windows shape) — `gb attach` still has to be able to tell a
+    human what to type. Note what neither path does: **execute anything**.
+    """
+    try:
+        from galaxybrain import sessions          # noqa: WPS433 - optional, jobs-only installs
+        return sessions.attach_hint(runner, name)
+    except Exception:                             # noqa: BLE001 - absent or stricter: fall back
+        return "ssh -t %s tmux attach -t %s" % (runner, name)
+
+
+def cmd_attach(args):
+    """PRINT the human attach command. This never executes it and never reads input.
+
+    Human interactive attach is `ssh -t <runner> tmux attach -t <name>` — the operator's own
+    credentialed hands over the tailnet (CONTRACT §7, §11). The fabric does not type into
+    anything, and the daemon has no route that accepts input. So this command's entire job is
+    to compose a correct string and hand it over; the moment it ran the command itself, the
+    fabric would be the thing holding the keyboard, and "no keystroke entry off-box" would
+    have become a paragraph in a README instead of a property of the code.
+
+    Cockpit attach is the *other* half: opening `GET /api/sessions/<name>/stream` (read-only,
+    resumable by byte offset). That is wave 2's api.py, and it is not what this prints.
+    """
+    for label, value in (("runner", args.runner), ("name", args.name)):
+        if not SAFE_NAME.match(value or ""):
+            err("gb attach: %s %r is not a safe name. This prints a command you will "
+                "paste into a shell, so anything that could smuggle a second command is "
+                "refused rather than quoted." % (label, value))
+            return 1
+    command = attach_command(args.runner, args.name)
+    if args.json:
+        dump({"runner": args.runner, "name": args.name, "command": command,
+              "executed": False,
+              "note": "printed for a human to run; the fabric never types into a session "
+                      "(CONTRACT §7)"})
+        return 0
+    out("Run this yourself — the fabric does not attach for you (CONTRACT §7):")
+    out("")
+    out("    %s" % command)
+    out("")
+    out("Read-only observation is the other half: the cockpit opens the session's output "
+        "stream by byte offset. No route accepts input.")
+    return 0
+
+
+# ----- selftest -------------------------------------------------------------
+
+
+def cmd_selftest(args):
+    """Prove this install can dispatch, **without touching the real bus**.
+
+    Runs the whole request -> placement -> spec -> `job-queued` path inside a `mkdtemp` with
+    the state and bus variables redirected there, then the negative placement case and a
+    cancel request, and deletes the directory. Nothing is appended to the operator's live cockpit
+    bus, which is the one thing a selftest must not do — a diagnostic that writes fake jobs
+    into the real history is worse than no diagnostic.
+
+    Redirect through `redirect_state()` and NOT by setting one pair of variables here: it
+    sets both spellings, because `GB_*` beats `FABRIC_*` and a caller who exported `GB_BUS`
+    (README tells them to) would otherwise defeat the sandbox and take the real bus with it.
+    """
+    tmp = tempfile.mkdtemp(prefix="fabric-selftest-")
+    saved = redirect_state(tmp)
+    lines = []
+    ok = True
+    try:
+        fingerprint = "SHA256:selftestselftestselftestselftestselftes"
+        with open(os.path.join(tmp, "runners"), "w", encoding="utf-8") as handle:
+            handle.write("%s selftest os=%s\n" % (fingerprint, sys.platform))
+
+        ok, lines = _selftest_steps(tmp, fingerprint)
+    finally:
+        restore_env(saved)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    if args.json:
+        dump({"ok": ok, "steps": lines})
+    else:
+        for line in lines:
+            out(line)
+        out("")
+        out("selftest %s (nothing was written outside the temporary directory)"
+            % ("passed" if ok else "FAILED"))
+        out("run `gb preflight` for what this machine is still missing")
+    return 0 if ok else 1
+
+
+def _selftest_steps(tmp, fingerprint):
+    """The selftest's assertions, as `(ok, lines)`. Split out so the env restore is finally-safe."""
+    lines = []
+    ok = True
+
+    def record(name, passed, detail):
+        lines.append("%-4s %-22s %s" % ("PASS" if passed else "FAIL", name, detail))
+        return passed
+
+    sha = "0" * 40
+    queued = dispatch.post(repo=os.path.join(tmp, "repo.git"), ref=sha,
+                           prompt="selftest: no job is executed by this command",
+                           selectors={"os": sys.platform}, artifact="out/selftest.txt",
+                           timeout_s=60,
+                           auth_check=lambda timeout_s, target: (True, "selftest: not checked"))
+    ok = record("dispatch.queued", queued["outcome"] == "queued",
+                "%s -> %s" % (queued["job_id"], (queued["assignee"] or {}).get("name"))) and ok
+
+    try:
+        spec_mod.parse(queued["spec"])
+        parsed = True
+        detail = "the queued payload re-parses as a spec"
+    except spec_mod.SpecError as exc:
+        parsed = False
+        detail = str(exc)
+    ok = record("spec.roundtrip", parsed, detail) and ok
+
+    nowhere = dispatch.post(repo=os.path.join(tmp, "repo.git"), ref=sha, prompt="nowhere",
+                            selectors={"os": "nonexistent-os"}, artifact="out/x.txt",
+                            timeout_s=60)
+    ok = record("placement.unassigned", nowhere["outcome"] == "unassigned",
+                nowhere["reason"]) and ok
+
+    cancelled = dispatch.cancel(queued["job_id"], reason="selftest")
+    ok = record("cancel.requested", cancelled["outcome"] == "requested",
+                "%s (never 'cancelled': it flows by pull)" % cancelled["event"]["state"]) and ok
+
+    # The credential rotations, INSIDE the same sandbox. Placed BEFORE the `bus.isolated`
+    # assertion below on purpose rather than after it: that assertion reads the whole bus and
+    # compares it to an exact three-event list, so running the rotations first makes it prove
+    # that neither of them put anything on the bus. A rotation that announced itself would put
+    # a credential-shaped line into a log that "can be replayed forever, in front of anyone",
+    # and the guard for that is now a test rather than a docstring.
+    before = transport.ensure_token()
+    # `ensure_token` must still REFUSE to rotate — that is the invariant `rotate_token` was
+    # written beside rather than through, and a regression there would rotate the fleet's shared
+    # secret on any code path that merely asks for the token.
+    idempotent = transport.ensure_token() == before
+    rotated = transport.rotate_token()
+    after = transport.read_token()
+    changed = idempotent and bool(before) and bool(after) and before != after
+    inside = rotated["path"].startswith(tmp)
+    # No value in the summary, checked by content and not by reading the keys: a future field
+    # called something innocuous is exactly how a secret gets into a `--json` payload.
+    leaked = any(secret and secret in json.dumps(rotated) for secret in (before, after))
+    ok = record("token.rotate", changed and inside and not leaked,
+                "ensure_token is idempotent, rotate_token is not; value absent from the "
+                "summary; %s" % tmp) and ok
+    del before, after
+
+    identity_before = transport.ensure_identity()["fingerprint"]
+    rot = transport.rotate_identity()
+    identity_after = transport.ensure_identity()["fingerprint"]
+    fresh = (rot["old_fingerprint"] == identity_before
+             and rot["new_fingerprint"] == identity_after
+             and identity_before != identity_after)
+    archived_ok = bool(rot["archived"]) and all(
+        path.startswith(tmp) and os.path.exists(path) for path in rot["archived"])
+    live_ok = os.path.exists(transport.key_path()) and os.path.exists(transport.pub_path())
+    ok = record("identity.rotate", fresh and archived_ok and live_ok,
+                "%s -> %s, %d file(s) moved aside, a live pair in place"
+                % (identity_before, identity_after, len(rot["archived"]))) and ok
+
+    # The one line `gb identity --rotate` exists to print. Asserted here because a rotation
+    # whose output lets an operator believe they revoked access is worse than no rotation at
+    # all: the 2026-09-16 exposure stayed open for ten days behind exactly that belief.
+    ok = record("identity.rotate.warns",
+                "does NOT revoke API access" in REVOKES_NOTHING
+                and "gb token --rotate" in REVOKES_NOTHING,
+                "the rotation names the step that actually revokes access") and ok
+
+    states = []
+    text, _offset = bus.read_from(0)
+    for raw in text.splitlines():
+        event = bus.parse(raw)
+        if event:
+            states.append(event.get("state"))
+    expected = ["job-queued", "job-unassigned", "job-cancel-requested"]
+    ok = record("bus.isolated", states == expected and bus.bus_path().startswith(tmp),
+                "%s in %s" % (",".join(states), bus.bus_path())) and ok
+    return ok, lines
+
+
+# ----- argument parsing -----------------------------------------------------
+
+
+def build_parser():
+    """The whole CLI surface. Human-readable by default, `--json` where a machine may read."""
+    parser = argparse.ArgumentParser(
+        prog="gb",
+        description="Control Galaxy Brain from this machine. Posting and cancelling jobs "
+                    "are local acts only: neither is ever exposed on the network.")
+    parser.add_argument("--version", action="version", version="gb %s" % __version__)
+    subs = parser.add_subparsers(dest="command")
+    subs.required = True
+
+    p = subs.add_parser("preflight", help="check this machine and name what is missing")
+    p.add_argument("--json", action="store_true", help="structured result")
+    p.add_argument("--fresh-install", action="store_true",
+                   help="the installer's own call: a missing token, claude or agent login is a NOTE "
+                        "with the step that closes it, not a FAIL (a later plain run stays strict)")
+    p.set_defaults(func=cmd_preflight)
+
+    p = subs.add_parser("agents",
+                        help="list registered agent kinds and local probe results",
+                        description="List the canonical agent-kind registry with this "
+                                    "machine's read-only presence and auth measurements.")
+    p.add_argument("--json", action="store_true",
+                   help="stable machine-readable registry and probe results")
+    p.set_defaults(func=cmd_agents)
+
+    p = subs.add_parser("post", help="post a job request; placement chooses the runner")
+    p.add_argument("--repo", required=True, help="clone source for the job's worktree")
+    p.add_argument("--ref", required=True,
+                   help="a full 40-hex commit sha (never a branch name)")
+    p.add_argument("--prompt", default="", help="the prompt, inline")
+    p.add_argument("--prompt-file", dest="prompt_file", default="",
+                   help="a path INSIDE the repo at that ref, relative to the worktree "
+                        "(not read locally)")
+    p.add_argument("--agent", default="",
+                   help="which agent runs the prompt (claude, codex, ...); default claude. "
+                        "Placement refuses a runner where that agent is absent or unauthed. "
+                        "Not for command jobs — those already name their argv.")
+    p.add_argument("--select", action="append", default=[], metavar="k=v",
+                   help="a label requirement; repeatable, ALL must match. node=<runner name> is built in: it picks the runner admitted under that name, no label needed")
+    p.add_argument("--requires", action="append", default=[], metavar="CMD",
+                   help="a probe the runner runs before claiming; must exit 0; repeatable")
+    p.add_argument("--needs", action="append", default=[], metavar="NAME",
+                   help="a credential NAME (never a value); repeatable")
+    p.add_argument("--artifact", required=True,
+                   help="the relative path the job must produce")
+    p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S, dest="timeout",
+                   help="timeout_s, 1..86400 (default %d)" % DEFAULT_TIMEOUT_S)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("command", nargs="*", metavar="[-- ARGV...]",
+                   help="run this argv as a COMMAND job (a test suite, a build) instead of "
+                        "an agent; needs no `claude`. Put it after a literal `--`. Mutually "
+                        "exclusive with --prompt/--prompt-file.")
+    p.set_defaults(func=cmd_post)
+
+    p = subs.add_parser("shard", help="run one test suite as N command jobs; one merged line")
+    p.add_argument("suite", help="galaxy-brain, minds-eye, python:<dir>[:<start>] or playwright:<dir>")
+    p.add_argument("--shards", type=int, required=True, help="how many jobs to split it into")
+    p.add_argument("--repo", required=True, help="clone source for each shard's worktree")
+    p.add_argument("--ref", required=True, help="a full 40-hex commit sha (never a branch name)")
+    p.add_argument("--checkout", default="",
+                   help="a local clone holding --ref, to plan from (default: the current directory)")
+    p.add_argument("--node", action="append", default=[], metavar="NAME",
+                   help="a runner shards may go to, placed by its measured load and free memory; "
+                        "repeatable (default: placement chooses)")
+    p.add_argument("--max-load", type=float, default=shard_mod.DEFAULT_MAX_LOAD, dest="max_load",
+                   metavar="PER_CORE",
+                   help="refuse a --node whose one-minute load per core is over this (default %(default)s)")
+    p.add_argument("--min-free-gb", type=float, default=shard_mod.DEFAULT_MIN_FREE_GB, dest="min_free_gb",
+                   metavar="GB",
+                   help="refuse a --node with less available memory than this (default %(default)s)")
+    p.add_argument("--select", action="append", default=[], metavar="k=v",
+                   help="a label requirement for every shard; repeatable")
+    p.add_argument("--shard-ttl", type=int, default=shard_mod.DEFAULT_SHARD_TTL_S, dest="shard_ttl",
+                   metavar="SECONDS",
+                   help="the TTL of a cloud machine started for a shard (default %d); the shard's "
+                        "job timeout is this less the boot margin" % shard_mod.DEFAULT_SHARD_TTL_S)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_shard)
+
+    p = subs.add_parser("up",
+                        help="submit a project's declared sessions + jobs (.fabric.yml)")
+    p.add_argument("-f", "--file", default="",
+                   help="the project file (default: ./.fabric.yml|.yaml|.json)")
+    p.add_argument("--repo-local", dest="repo_local", default="",
+                   help="the LOCAL repo to resolve job refs against (default: the project "
+                        "file's own directory)")
+    p.add_argument("--select", action="append", default=[], metavar="k=v",
+                   help="a selector added to EVERY session and job; repeatable")
+    p.add_argument("--only", choices=["sessions", "jobs"], default=None,
+                   help="submit only the sessions, or only the jobs")
+    p.add_argument("--dry-run", action="store_true",
+                   help="resolve refs and print what would be submitted; touch nothing")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_up)
+
+    p = subs.add_parser("cloud",
+                        help="cloud runners: price, create, list, images, build-image, destroy, reap, kill (default OFF: needs <state>/cloud.json)")
+    p.add_argument("rest", nargs=argparse.REMAINDER,
+                   help="price | create | list | images | build-image | destroy | reap | kill | reset, with their options (gb cloud --help)")
+    p.set_defaults(func=cmd_cloud)
+
+    p = subs.add_parser("down",
+                        help="end a project's sessions on THIS machine (.fabric.yml)")
+    p.add_argument("-f", "--file", default="",
+                   help="the project file, read only for its project name")
+    p.add_argument("--project", default="",
+                   help="the project name (overrides the file; lets you run without one)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="list the sessions that would be ended; end nothing")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_down)
+
+    p = subs.add_parser("submit",
+                        help="submit an operator-authored operation as a session (admission "
+                             "envelope, OQ4)")
+    p.add_argument("operation", help="the operation name defined in the project's envelope")
+    p.add_argument("--as", dest="requester", default="",
+                   help="the requester session subject (default: $FABRIC_SESSION)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_submit)
+
+    p = subs.add_parser("cancel", help="request cancellation (the runner acts on its next tail)")
+    p.add_argument("job_id")
+    p.add_argument("--reason", default="")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_cancel)
+
+    p = subs.add_parser("jobs", help="jobs this machine has claim records for")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_jobs)
+    jobs_cmds = p.add_subparsers(dest="jobs_cmd", metavar="{archive,unarchive}")
+    jp = jobs_cmds.add_parser("archive", help="move finished jobs older than --older-than into "
+                                          "jobs-archive/ (records move and unarchive restores them; the "
+                                          "finished job's worktree is REMOVED, not restorable, "
+                                          "unless --keep-worktrees)")
+    jp.add_argument("--older-than", required=True,
+                    help="age of the done record: 7d, 12h, 30m, 90s, or days")
+    jp.add_argument("--dry-run", action="store_true", help="report, move and remove nothing")
+    jp.add_argument("--keep-worktrees", action="store_true",
+                    help="archive the records but leave every job's worktree directory "
+                         "(by default a finished job's worktree is removed, unless a child "
+                         "may still be running)")
+    jp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    jp = jobs_cmds.add_parser("unarchive", help="move archived jobs back into jobs/")
+    jp.add_argument("job_ids", nargs="*")
+    jp.add_argument("--all", action="store_true", help="every archived job")
+    jp.add_argument("--dry-run", action="store_true", help="report, move nothing")
+    jp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p = subs.add_parser("job", help="one job's records in full")
+    p.add_argument("job_id")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_job)
+
+    p = subs.add_parser("logs", help="a job's own stdout+stderr, by byte offset")
+    p.add_argument("job_id")
+    p.add_argument("--from", type=int, default=0, dest="from_offset", metavar="N")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_logs)
+
+    p = subs.add_parser("runners", help="the machines you have verified (the authority on which exist)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_runners)
+
+    p = subs.add_parser("peers", help="the machines this one trusts")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_peers)
+
+    p = subs.add_parser("admit", help="trust another machine (you confirm it; never automatic)")
+    p.add_argument("fingerprint")
+    p.add_argument("name")
+    p.add_argument("--yes", action="store_true",
+                   help="skip the confirmation prompt (for a scripted install)")
+    p.set_defaults(func=cmd_admit)
+
+    p = subs.add_parser("remove", help="old name for `gb revoke`")
+    p.add_argument("fingerprint")
+    p.set_defaults(func=cmd_remove)
+
+    p = subs.add_parser("revoke", help="revoke a peer: every line, and its credential")
+    p.add_argument("peer", help="its name or fingerprint")
+    p.set_defaults(func=cmd_revoke)
+
+    p = subs.add_parser("peer-token", help="per-node credentials: create, accept, list, legacy")
+    sub2 = p.add_subparsers(dest="action")
+    c = sub2.add_parser("create", help="make THIS machine's credential for a peer; prints "
+                                       "only its hash")
+    c.add_argument("--for", dest="peer", required=True, help="the peer's name or fingerprint")
+    c.add_argument("--role", choices=transport.ROLES, default="runner",
+                   help="the role to name in the printed accept command")
+    c.add_argument("--rotate", action="store_true", help="replace an existing credential")
+    c.set_defaults(func=cmd_peer_token, action="create")
+    a = sub2.add_parser("accept", help="record a peer's credential hash (never a secret)")
+    a.add_argument("name")
+    a.add_argument("hash", help="sha256:<64 hex>, as `create` printed it")
+    a.add_argument("--role", choices=transport.ROLES, default="runner")
+    a.set_defaults(func=cmd_peer_token, action="accept")
+    li = sub2.add_parser("list", help="inbound credentials: names, roles, never values")
+    li.add_argument("--json", action="store_true")
+    li.set_defaults(func=cmd_peer_token, action="list")
+    lg = sub2.add_parser("legacy", help="the shared-token switch: status, on, off (M-6)")
+    lg.add_argument("state", nargs="?", choices=("status", "on", "off"), default="status")
+    lg.add_argument("--force", action="store_true",
+                    help="off: switch off without the sunset evidence; on: re-enable after "
+                         "a switch-off retired the token. Both are recorded")
+    lg.set_defaults(func=cmd_peer_token, action="legacy")
+    p.set_defaults(func=cmd_peer_token, action="list", json=False)
+
+    p = subs.add_parser("conductor",
+                        help="show or set which machine this one takes its jobs from")
+    sub2 = p.add_subparsers(dest="action")
+    show = sub2.add_parser("show", help="print the record with the token redacted")
+    show.add_argument("--json", action="store_true")
+    show.set_defaults(func=cmd_conductor, action="show")
+    setp = sub2.add_parser("set", help="write the record (validated, atomic, 0600)")
+    setp.add_argument("--name", default="", help="the conductor's machine name")
+    setp.add_argument("--host", default="",
+                      help="its loopback or LAN address (never a public one)")
+    setp.add_argument("--url", default="",
+                      help="a full base url, overriding host/port")
+    setp.add_argument("--port", type=int, default=None,
+                      help="default %d" % transport.DEFAULT_PORT)
+    setp.add_argument("--fingerprint", default="",
+                      help="SHA256:... as printed by `gb identity` there")
+    setp.add_argument("--token-stdin", dest="token_stdin", action="store_true",
+                      help="read the bearer token from stdin (never from argv: argv is in "
+                           "`ps` and in your shell history)")
+    setp.add_argument("--json", action="store_true")
+    setp.set_defaults(func=cmd_conductor, action="set")
+    # `gb conductor` with no action shows, because the read is the safe default and a
+    # subcommand that does nothing but print usage is a round-trip for nothing.
+    p.set_defaults(func=cmd_conductor, action="show", json=False)
+
+    p = subs.add_parser("identity", help="this machine's fingerprint and token path")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--rotate", action="store_true",
+                   help="replace peer/key and peer/pub, keeping the old pair aside. Does NOT "
+                        "revoke API access — see `gb token --rotate`. Needs --confirm")
+    p.add_argument("--confirm", action="store_true",
+                   help="required by --rotate: every peer must re-admit the new fingerprint")
+    p.set_defaults(func=cmd_identity)
+
+    p = subs.add_parser("token",
+                        help="the bearer token's status, and the one way to rotate it",
+                        description="Show whether this machine holds a bearer token and who "
+                                    "else holds it, or mint a new one. The value is never "
+                                    "printed and there is no flag that prints it.")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--rotate", action="store_true",
+                   help="mint a new token; every peer holding the old one is refused until you "
+                        "copy the new value there. Needs --confirm")
+    p.add_argument("--confirm", action="store_true",
+                   help="required by --rotate, because a peer locked out by surprise looks "
+                        "exactly like a compromise")
+    p.set_defaults(func=cmd_token)
+
+    p = subs.add_parser("sessions", help="gb sessions this machine created")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_sessions)
+
+    p = subs.add_parser("session", help="request or end a gb session")
+    sub3 = p.add_subparsers(dest="action")
+    sub3.required = True
+    req = sub3.add_parser(
+        "request",
+        help="ask for a session; placement chooses the runner, which creates it on its "
+             "next tail")
+    req.add_argument("name", help="the session name: letters, digits, '-' and '_' only")
+    req.add_argument("--kind", default="pinned", choices=list(dispatch.SESSION_KINDS),
+                     help="sess.kind (default pinned)")
+    req.add_argument("--cwd", default="",
+                     help="a directory ON THE RUNNER; it is checked there, not here")
+    req.add_argument("--select", action="append", default=[], metavar="k=v",
+                     help="a label requirement; repeatable, ALL must match. node=<runner name> is built in: it picks the runner admitted under that name, no label needed")
+    req.add_argument("--label", action="append", default=[], metavar="k=v",
+                     help="a label recorded ON the session; repeatable")
+    req.add_argument("--needs", action="append", default=[], metavar="NAME",
+                     help="a credential NAME the runner must hold (never a value); repeatable")
+    req.add_argument("--requires", action="append", default=[], metavar="CMD",
+                     help="a probe the runner runs before creating; must exit 0; repeatable")
+    req.add_argument("--json", action="store_true")
+    # `nargs="*"` after a literal `--`, NOT a `--command "..."` string. A session spec's
+    # command is an argv list and never a shell string (CONTRACT §16.16), so the CLI does not
+    # offer a way to spell one — a flag that took a string would be a flag somebody quotes
+    # their way through, and tmux would hand the result to /bin/sh.
+    req.add_argument("command", nargs="*", metavar="-- ARGV...",
+                     help="the argv to run, after a literal `--`. Omit for an idle shell.")
+    req.set_defaults(func=cmd_session_request, action="request")
+    endp = sub3.add_parser("end", help="end a session ON THIS MACHINE (there is no remote "
+                                       "end: see the command's help)")
+    endp.add_argument("name")
+    endp.add_argument("--reason", default="")
+    endp.add_argument("--json", action="store_true")
+    endp.set_defaults(func=cmd_session_end, action="end")
+
+    p = subs.add_parser("attach", help="PRINT the ssh command for a human to run")
+    p.add_argument("runner")
+    p.add_argument("name")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_attach)
+
+    p = subs.add_parser("selftest", help="dispatch end-to-end in a temp dir, then delete it")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_selftest)
+
+    return parser
+
+
+def main(argv=None):
+    """Entry point. Returns an exit code; never raises for an expected condition."""
+    raw = list(argv if argv is not None else sys.argv[1:])
+    # Pull the trailing `-- ARGV...` out BEFORE argparse sees it. argparse mishandles a
+    # `nargs="*"` positional that sits after a preceding positional and append-optionals
+    # (bpo-9338): `gb session request NAME --select k=v -- sleep 60` parses on Python 3.10+
+    # but ERRORS on 3.8/3.9 — and 3.8 is a real target (the oldest runner measured runs 3.8.10). `post` escaped
+    # it only because it has no leading positional. Extracting everything after the first `--`
+    # here makes the trailing command verbatim by construction and version-independent; the
+    # `command` positionals on `post`/`session request` still document `[-- ARGV...]` in --help
+    # and still capture bare (no-`--`) trailing args as before.
+    trailing = None
+    if "--" in raw:
+        cut = raw.index("--")
+        raw, trailing = raw[:cut], raw[cut + 1:]
+    parser = build_parser()
+    args = parser.parse_args(raw)
+    if trailing is not None:
+        # Only post/session-request declare `command`; a `--` given to any other subcommand
+        # is a user error we surface rather than silently drop.
+        if hasattr(args, "command"):
+            args.command = trailing
+        else:
+            err("`--` and a trailing command are only valid for `gb post` and "
+                "`gb session request`")
+            return 2
+    try:
+        # F6 on 4e97f82: a node upgrading from pre-M1 code switches legacy on exactly once,
+        # before any command reads auth state, rather than refusing the fleet token at once.
+        transport.ensure_legacy_upgrade()
+    except Exception:                                      # noqa: BLE001
+        pass
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        err("interrupted")
+        return 130
+    except BrokenPipeError:
+        # `gb logs ... | head` is a normal thing to do and must not print a traceback.
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

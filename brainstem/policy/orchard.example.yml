@@ -1,0 +1,24 @@
+# A real envelope, in the shape the schema requires.
+#
+# READ THE `autonomy` LINE AS THE WHOLE FILE. Everything else narrows it;
+# nothing else widens it. A capability listed here that `autonomy: watch`
+# forbids is still forbidden — the two are AND, never OR.
+project: orchard
+autonomy: dispatch
+
+capabilities:
+  - send-prompt         # dispatch the next on_deck item into an idle pane
+  - write-plan
+  - write-brief
+  - mint-ask
+  - submit-job
+
+budget:
+  jobs_per_day: 20
+  max_job_seconds: 1800
+  runners: [host-f]   # this project's work is placed here and nowhere else
+
+never:
+  # Subtracts from capabilities, and is checked afterwards so it always wins.
+  - "publish to YouTube"        # every upload is the operator's hands, by their ruling
+  - "delete rendered artefacts"

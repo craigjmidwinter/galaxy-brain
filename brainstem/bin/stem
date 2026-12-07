@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""cockpit — the fleet and the fabric, k9s-shaped, with live panes. READ ONLY.
+
+    cockpit                 the live screen
+    cockpit jobs            open on a view
+    cockpit jobs --once     print it and exit, no screen
+    cockpit asks --json     the same rows, machine-readable
+
+Four resource views a keystroke apart — asks, fleet, runners, jobs — plus live
+session panes: the DIRECTOR is one key away from anywhere, and any running
+agent can be brought up beside it.
+
+WHERE THE LISTS COME FROM. No network at all. The fabric appends directly into
+~/.cockpit/events.jsonl and the conductor's federation thread mirrors remote
+runners into the same file, so runners and jobs are FOLDS over local bytes: no
+token, no HTTP, no CORS, and the views still render with every runner
+unreachable. That also routes around two gaps in the fabric's surface — there
+is no /api/runners route, and no conductor-side HTTP server exists.
+
+WHERE THE PANES COME FROM. `stemd`'s pane op, which is `capture-pane -pe` —
+the screen tmux has ALREADY rendered, attributes intact. Not a second terminal
+emulator, and not a second writer: the sessions belong to tmux and this only
+looks at them. See `_stem_paint` for what that costs and why the honest
+alternative was disqualified by ownership rather than by difficulty.
+
+THIS IS THE ONE MUX. No nested tmux, no ssh-attach inside a pane, no prefix
+wars — the panes are curses regions this process draws. The operator's own outer tmux
+is their choice and is unaffected, because nothing here starts a tmux client.
+
+READ ONLY, STRUCTURALLY. The selftest scans this file for a mutation verb and
+fails if one appears. Typing into a session is deliberately NOT here: those
+panes have exactly one writer, and adding a second is the unguarded keystroke
+IPC this project deleted. Composing goes through stemd's gate; answering a
+dialog goes through its human-key channel. Both are separate work, named in the
+report, not smuggled in behind a viewer.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C          # noqa: E402
+import _stem_tui as T      # noqa: E402
+
+PROG = "stem"
+FABRIC_STATE = os.path.expanduser("~/.fabric")
+RUNNER_LIFECYCLE = ("runner-online", "runner-offline", "runner-health")
+DIRECTOR = "conductor"
+REFRESH = 2.0        # lists. k9s clamps its own floor here for good reasons.
+PANE_REFRESH = 0.25  # panes. 4.2ms a capture, so this is 1.7% of a core.
+TICK = 0.05
+
+# A view is its columns. `keep` marks the identifying column, which a narrow
+# terminal may never drop: losing detail is fine, losing the ability to tell
+# rows apart is not.
+VIEWS = {
+    "asks": {
+        "title": "Asks", "kind": "ask", "state": "state",
+        "columns": [{"key": "id", "title": "ask", "keep": True},
+                    {"key": "project", "title": "project"},
+                    {"key": "age", "title": "age", "min": 4},
+                    {"key": "text", "title": "question", "min": 20}]},
+    "fleet": {
+        "title": "Fleet", "kind": "pane", "state": "pane",
+        "columns": [{"key": "id", "title": "session", "keep": True},
+                    {"key": "pane", "title": "state"},
+                    {"key": "quiet", "title": "quiet", "min": 6},
+                    {"key": "note", "title": "note", "min": 20}]},
+    "runners": {
+        "title": "Runners", "kind": "runner", "state": "state",
+        "columns": [{"key": "id", "title": "runner", "keep": True},
+                    {"key": "state", "title": "state"},
+                    {"key": "seen", "title": "seen", "min": 5},
+                    {"key": "jobs", "title": "jobs", "min": 4},
+                    {"key": "labels", "title": "labels", "min": 10}]},
+    "jobs": {
+        "title": "Jobs", "kind": "job", "state": "state",
+        "columns": [{"key": "id", "title": "job", "keep": True},
+                    {"key": "state", "title": "state"},
+                    {"key": "runner", "title": "runner"},
+                    {"key": "age", "title": "age", "min": 4},
+                    {"key": "why", "title": "why", "min": 12}]},
+}
+
+
+# ----- the folds -------------------------------------------------------------
+
+
+def scan(lines):
+    """(runners, jobs) in ONE pass. The bus is megabytes and growing; two
+    readers would each pay for it while disagreeing about where "now" was."""
+    runners, jobs = {}, {}
+    for line in lines:
+        ev = C.parse_event(line)
+        if ev is None:
+            continue
+        state, src = ev.get("state"), ev.get("source") or ""
+        if state in RUNNER_LIFECYCLE and src.startswith(C.RUNNER_SOURCE):
+            name = src[len(C.RUNNER_SOURCE):]
+            r = runners.setdefault(name, {"id": name, "state": "?", "ts": 0,
+                                          "labels": "", "jobs": 0})
+            r["ts"] = ev.get("ts") or r["ts"]
+            fab = ev.get("fab") if isinstance(ev.get("fab"), dict) else {}
+            # `runner-health` proves it is up as surely as the transition does.
+            # Trusting only `runner-online` leaves a runner that came up before
+            # this log started reading "?" forever.
+            r["state"] = "offline" if state == "runner-offline" else "online"
+            if fab.get("labels"):
+                r["labels"] = fab["labels"] if isinstance(fab["labels"], str) \
+                    else ",".join("%s=%s" % kv for kv in sorted(fab["labels"].items()))
+            if fab.get("jobs_running") is not None:
+                r["jobs"] = fab["jobs_running"]
+            continue
+        if isinstance(state, str) and state.startswith("job-"):
+            job = ev.get("job") if isinstance(ev.get("job"), dict) else {}
+            jid = job.get("job_id") or (ev.get("session") or "")[4:]
+            if not jid:
+                continue
+            j = jobs.setdefault(jid, {"id": jid, "state": "", "runner": "",
+                                      "ts": 0, "why": "", "repo": ""})
+            j["state"] = state[4:]
+            j["ts"] = ev.get("ts") or j["ts"]
+            who = job.get("assignee")
+            if isinstance(who, dict) and who.get("name"):
+                j["runner"] = who["name"]
+            elif src.startswith(C.RUNNER_SOURCE):
+                j["runner"] = src[len(C.RUNNER_SOURCE):]
+            if job.get("repo"):
+                j["repo"] = os.path.basename(str(job["repo"]).rstrip("/"))
+            j["why"] = job.get("reason") or job.get("detail") or j["why"]
+    return runners, jobs
+
+
+def mask_pin(labels):
+    """A `bearer=pin:<sha256>` label shows its first 16 hex digits only (OSS
+    blocker #4, review C4: no output carries a full pin)."""
+    return re.sub(r"(bearer=pin:[0-9A-Fa-f]{16})[0-9A-Fa-f]*", r"\1...", labels)
+
+
+def inventory():
+    """`~/.fabric/runners` — who is SUPPOSED to exist. A machine in here the
+    bus has never mentioned renders `never-seen` rather than being quietly
+    missing from a list that would then look complete."""
+    out = {}
+    try:
+        with open(os.path.join(FABRIC_STATE, "runners"), encoding="utf-8") as f:
+            for line in f:
+                bits = line.split()
+                if len(bits) >= 2:
+                    out[bits[1]] = mask_pin(bits[2]) if len(bits) > 2 else ""
+    except OSError:
+        pass
+    return out
+
+
+def bus_lines():
+    """The lines collect() reads, streamed (C.ask_lines): asks, plus the
+    runner-* and job-* states scan() folds. Never the whole bus as text,
+    which was 358 MB on every refresh (2026-11-04)."""
+    return C.ask_lines(extra=('"runner-', '"job-'))
+
+
+def ago(ts):
+    if not ts:
+        return "-"
+    d = max(0, int(time.time() - ts))
+    if d < 60:
+        return "%ds" % d
+    if d < 3600:
+        return "%dm" % (d // 60)
+    if d < 86400:
+        return "%dh" % (d // 3600)
+    return "%dd" % (d // 86400)
+
+
+def collect(view, scope=""):
+    """(rows, note, newest_ts). `note` is a STATED ABSENCE, never silence."""
+    lines = bus_lines()
+    newest = 0
+    if view == "asks":
+        rows = []
+        for r in C.open_asks(lines):
+            rows.append({"id": r["id"], "project": r["project"] or "-",
+                         "age": ago(r.get("opened")), "state": r["state"],
+                         "text": r["text"] or "(no text)",
+                         "ts": r.get("opened") or 0})
+            newest = max(newest, r.get("opened") or 0)
+        return _scoped(rows, scope, "project"), \
+            ("" if rows else "nothing is waiting on you"), newest
+    if view == "fleet":
+        reply, why = C.daemon({"op": "fleet"})
+        if not reply or "agents" not in reply:
+            # ABSENT IS NOT EMPTY. A daemon that is down must never render as
+            # a fleet of zero sessions.
+            return [], "stemd is not answering (%s) — ABSENT, not empty" \
+                % (why or "no reply"), 0
+        rows = []
+        for a in reply["agents"]:
+            rows.append({"id": a.get("session") or "?",
+                         "pane": a.get("pane") or "-",
+                         "quiet": ("%.1fs" % a["quiet_for"])
+                                  if a.get("quiet_for") is not None else "-",
+                         "note": (a.get("note") or a.get("why") or "").strip(),
+                         "ts": a.get("seen_at") or 0})
+            newest = max(newest, a.get("seen_at") or 0)
+        return _scoped(rows, scope, "id"), "", newest
+    runners, jobs = scan(lines)
+    if view == "runners":
+        for name, labels in inventory().items():
+            r = runners.setdefault(name, {"id": name, "state": "never-seen",
+                                          "ts": 0, "jobs": 0, "labels": ""})
+            if not r["labels"]:
+                r["labels"] = labels
+        rows = sorted(runners.values(), key=lambda r: r["id"])
+        for r in rows:
+            r["seen"] = ago(r["ts"])
+            newest = max(newest, r["ts"])
+        return _scoped(rows, scope, "id"), \
+            ("" if rows else "no runner has ever spoken on this bus"), newest
+    rows = sorted(jobs.values(), key=lambda j: j["ts"], reverse=True)
+    for j in rows:
+        j["age"] = ago(j["ts"])
+        j["why"] = j["why"] or j["repo"]
+        newest = max(newest, j["ts"])
+    return _scoped(rows, scope, "runner"), \
+        ("" if rows else "no job has ever been posted on this bus"), newest
+
+
+def _scoped(rows, scope, key):
+    return [r for r in rows if scope.lower() in str(r.get(key, "")).lower()] \
+        if scope else rows
+
+
+def pane_lines(session, rows):
+    """The rendered screen of one session, or a stated absence."""
+    reply, why = C.daemon({"op": "pane", "session": session,
+                           "lines": rows, "esc": True})
+    if not reply or "lines" not in reply:
+        return ["", "  %s is not readable: %s" % (session, why or
+                                                  reply.get("error", "?"))]
+    return reply["lines"]
+
+
+# ----- the screen ------------------------------------------------------------
+
+
+def run(first_view):
+    import curses
+    import _stem_screen as S
+    import _stem_paint as P
+
+    def go(stdscr):
+        S.init_colors()
+        curses.curs_set(0)
+        stdscr.nodelay(True)
+        stdscr.keypad(True)
+        scr = S.Screen(stdscr)
+        stack = T.Stack()
+        stack.push(VIEWS[first_view]["title"])
+        view = first_view
+        rows, note, newest = [], "", 0
+        cursor, pulled, deltas, marks = 0, 0.0, T.Deltas(), {}
+        prompt, buf = None, ""
+        # panes: None, or {"left": name, "right": name or None, "focus": side}
+        panes = None
+        pane_cache, pane_at = {}, 0.0
+
+        def reload_now():
+            nonlocal rows, note, newest, marks, cursor, pulled
+            want = rows[cursor]["id"] if 0 <= cursor < len(rows) else None
+            raw, note, newest = collect(view, stack.top["scope"])
+            marks = deltas.diff(raw)
+            shown, err = T.apply_filter(raw, stack.top["filter"])
+            if err:
+                scr.flash(err, "red")
+            rows = shown
+            # BY ID, THEN BY INDEX. k9s restores by index alone, so a row
+            # inserted above the cursor silently moves it onto a different
+            # object. The id is already on the row.
+            cursor = T.restore_selection(rows, want, cursor)
+            pulled = time.time()
+            return len(raw)
+
+        def goto(name, scope="", filt=""):
+            nonlocal view, cursor, total, panes
+            view, panes = name, None
+            stack.push(VIEWS[name]["title"], scope)
+            stack.top["filter"] = filt
+            cursor = 0
+            total = reload_now()
+
+        total = reload_now()
+        while True:
+            now = time.time()
+            if now - pulled >= REFRESH:
+                total = reload_now()
+            h, w = stdscr.getmaxyx()
+            stdscr.erase()      # erase(), never clear() — clear() flickers
+            hmode = S.header_mode(w, h)
+            ctx = [("stem", "read only"),
+                   ("view", "panes" if panes else view),
+                   ("rows", str(len(rows))),
+                   ("scope", stack.top["scope"] or "all"),
+                   ("filter", stack.top["filter"] or "none"),
+                   ("director", DIRECTOR),
+                   ("refresh", "%gs" % (PANE_REFRESH if panes else REFRESH))]
+            y = scr.draw_header(0, w, ctx, hmode)
+            if prompt:
+                scr.draw_prompt(y, w, prompt, buf,
+                                T.complete(buf) if prompt == ":" else "")
+                y += S.PROMPT_H
+            box_h = max(3, h - y - 2)
+
+            if panes:
+                if now - pane_at >= PANE_REFRESH:
+                    for side in ("left", "right"):
+                        name = panes[side]
+                        if name:
+                            pane_cache[name] = pane_lines(name, box_h)
+                    pane_at = now
+                names = [panes["left"]] + ([panes["right"]] if panes["right"] else [])
+                each = (w // len(names)) if len(names) > 1 else w
+                for i, name in enumerate(names):
+                    side = "left" if i == 0 else "right"
+                    focused = panes["focus"] == side
+                    scr.draw_box(y, i * each, box_h, each,
+                                 " %s%s " % (name, "" if focused else " ·"),
+                                 focused)
+                    P.draw(stdscr, y + 1, i * each + 1, box_h - 2, each - 2,
+                           pane_cache.get(name, []), dim=not focused)
+            else:
+                spec = VIEWS[view]
+                scr.draw_box(y, 0, box_h, w, T.title(stack.top, len(rows), total))
+                pads = T.compute_pads(spec["columns"], rows)
+                keep = T.fit(spec["columns"], pads, w - 4)
+                scr.draw_table(y + 1, 2, box_h - 2, w - 4, spec["columns"],
+                               rows, pads, keep, cursor, marks,
+                               spec["kind"], spec["state"])
+                if not rows and note:
+                    S.put(stdscr, y + 2, 3, note, "amber")
+            scr.draw_crumbs(h - 2, w, stack.crumbs() + (["panes"] if panes else []),
+                            T.staleness(newest, now))
+            scr.draw_flash(h - 1, w)
+            stdscr.noutrefresh()
+            curses.doupdate()
+
+            ch = stdscr.getch()
+            if ch == -1:
+                time.sleep(TICK)
+                continue
+
+            if prompt:                     # ---- the prompt owns the keyboard
+                if ch == 27:
+                    prompt, buf = None, ""
+                elif ch in (10, 13):
+                    if prompt == "/":
+                        stack.top["filter"] = buf
+                        reload_now()
+                    else:
+                        got = T.parse_command(buf)
+                        if got.get("error"):
+                            scr.flash("%s — %s" % (got["error"], got.get("hint", "")),
+                                      "red")
+                        elif got["view"] == "quit":
+                            return
+                        elif got["view"] == "help":
+                            scr.flash("  ".join("%s %s" % kv for kv in S.HINTS), "cyan")
+                        else:
+                            goto(got["view"], got["scope"], got["filter"])
+                    prompt, buf = None, ""
+                elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                    buf = buf[:-1]
+                elif ch in (9, curses.KEY_RIGHT) and prompt == ":":
+                    buf += T.complete(buf)
+                elif ch == 21:
+                    buf = ""
+                elif 32 <= ch < 127:
+                    buf += chr(ch)
+                continue
+
+            if ch == ord(":"):
+                prompt, buf = ":", ""
+            elif ch == ord("/") and not panes:
+                prompt, buf = "/", ""
+            elif ch == ord("d"):
+                # THE DIRECTOR, ONE KEY FROM ANYWHERE. This is the whole point
+                # of the pane layer: it is never more than one keystroke away,
+                # whatever you were looking at.
+                panes = {"left": DIRECTOR, "right": None, "focus": "left"}
+                pane_at = 0.0
+            elif ch == 27:
+                if panes:
+                    panes = None
+                else:
+                    what = stack.back()
+                    if what == "pop":
+                        view = _view_for(stack.top["name"])
+                    elif what == "none":
+                        scr.flash("nowhere back — `:q` quits", "dim")
+                    cursor = 0
+                    total = reload_now()
+            elif panes and ch == 9:        # tab: which pane has the keyboard
+                if panes["right"]:
+                    panes["focus"] = "right" if panes["focus"] == "left" else "left"
+            elif ch in (ord("j"), curses.KEY_DOWN):
+                cursor = min(cursor + 1, max(0, len(rows) - 1))
+            elif ch in (ord("k"), curses.KEY_UP):
+                cursor = max(cursor - 1, 0)
+            elif ch == ord("g"):
+                cursor = 0
+            elif ch == ord("G"):
+                cursor = max(0, len(rows) - 1)
+            elif ch == 18:                 # ctrl-r
+                total = reload_now()
+                pane_at = 0.0
+                scr.flash("refreshed", "green")
+            elif ch == ord("?"):
+                scr.flash("  ".join("%s %s" % kv for kv in S.HINTS), "cyan")
+            elif ch in (ord("a"), ord("f"), ord("r")):
+                goto({"a": "asks", "f": "fleet", "r": "runners"}[chr(ch)])
+            elif ch == ord("J"):
+                goto("jobs")
+            elif ch == 3:                  # ctrl-c
+                # NOT A QUIT PATH. In a terminal full of agent sessions ctrl-c
+                # is muscle memory for "interrupt that agent", and a cockpit
+                # that exits on it trains exactly the wrong reflex.
+                scr.flash("ctrl-c does nothing here — `:q` to quit", "amber")
+            elif ch in (10, 13) and rows and not panes:
+                if view == "fleet":
+                    # BESIDE THE DIRECTOR, not instead of it.
+                    panes = {"left": DIRECTOR, "right": rows[cursor]["id"],
+                             "focus": "right"}
+                    pane_at = 0.0
+                else:
+                    scr.flash(_detail(rows[cursor]), "cyan")
+    curses.wrapper(go)
+
+
+def _view_for(title_text):
+    for key, spec in VIEWS.items():
+        if spec["title"] == title_text:
+            return key
+    return "asks"
+
+
+def _detail(row):
+    return " · ".join("%s=%s" % (k, v) for k, v in sorted(row.items())
+                      if k != "ts" and v not in ("", None))
+
+
+# ----- non-interactive -------------------------------------------------------
+
+
+def render_once(view, scope, as_json):
+    rows, note, _newest = collect(view, scope)
+    if as_json:
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+        return 0
+    cols = VIEWS[view]["columns"]
+    pads = T.compute_pads(cols, rows)
+    print(" ".join(T.pad(c["title"].upper(), pads[i])
+                   for i, c in enumerate(cols)).rstrip())
+    for row in rows:
+        print(" ".join(T.pad(str(row.get(c["key"], "")), pads[i])
+                       for i, c in enumerate(cols)).rstrip())
+    if note:
+        print("\n%s: %s" % (PROG, note))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="read-only fleet viewer")
+    ap.add_argument("view", nargs="?", default="asks", choices=sorted(VIEWS))
+    ap.add_argument("--scope", default="", help="narrow to a project or runner")
+    ap.add_argument("--once", action="store_true", help="print and exit")
+    ap.add_argument("--json", action="store_true", help="machine-readable rows")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    if a.once or a.json or not sys.stdout.isatty():
+        return render_once(a.view, a.scope, a.json)
+    run(a.view)
+    return 0
+
+
+def _selftest():
+    """Pure functions against fabricated bus lines — no screen, no network."""
+    base = {"ts": 1787000000, "session": "", "window": "", "msg": "", "cwd": "",
+            "ntype": "", "source": "", "last_msg": ""}
+
+    def ev(**kw):
+        e = dict(base)
+        e.update(kw)
+        return json.dumps(e)
+
+    # 1) A RUNNER IS UP IF IT IS SPEAKING.
+    lines = [ev(state="runner-health", source="runner/vm", fab={"jobs_running": 2}),
+             ev(state="runner-online", source="runner/mac"),
+             ev(state="runner-offline", source="runner/old")]
+    runners, jobs = scan(lines)
+    assert runners["vm"]["state"] == "online" and runners["vm"]["jobs"] == 2
+    # 1b) bus_lines() streams only what collect() folds, and folds the same:
+    #     runner and job states and asks kept, the rest of the bus left on disk.
+    import tempfile
+    _d = tempfile.mkdtemp(prefix="stem-selftest-")
+    _bus = os.path.join(_d, "events.jsonl")
+    _job = ev(state="job-queued", session="job/j1", source="conductor",
+              job={"id": "j1", "runner": "vm"})
+    _noise = ev(state="working", session="x", msg="prose about a runner")
+    with open(_bus, "w") as f:
+        f.write("\n".join(lines + [_job, _noise]) + "\n")
+    _prev = C.events_path
+    C.events_path = lambda: _bus
+    try:
+        _got = bus_lines()
+        assert all(l.rstrip("\n") != _noise for l in _got), "noise left on disk"
+        assert scan(_got) == scan(lines + [_job]), "the same fold either way"
+    finally:
+        C.events_path = _prev
+        import shutil
+        shutil.rmtree(_d, ignore_errors=True)
+    assert runners["mac"]["state"] == "online" and runners["old"]["state"] == "offline"
+    assert jobs == {}
+
+    # 1c) THE INVENTORY NEVER SHOWS A FULL PIN (blocker #4, C4).
+    import _stem_fedbearer as FB
+    global FABRIC_STATE
+    _d, _keep = tempfile.mkdtemp(prefix="stem-selftest-"), FABRIC_STATE
+    try:
+        FABRIC_STATE = _d
+        FB._write_runners_fixture(os.path.join(_d, "runners"),
+                                  ["fp1 peer1 host=10.0.0.2,bearer=pin:%s,os=linux" % ("ab" * 32)])
+        _inv = inventory()
+        assert _inv == {"peer1": "host=10.0.0.2,bearer=pin:%s...,os=linux" % ("ab" * 8)}, _inv
+    finally:
+        FABRIC_STATE = _keep
+        shutil.rmtree(_d, ignore_errors=True)
+
+    # 2) A JOB'S LAST WORD WINS, and the reason rides with it.
+    jid = "20260817-120000-abcdef"
+    lines += [ev(state="job-queued", source="conductor",
+                 job={"job_id": jid, "repo": "/x/orchard"}),
+              ev(state="job-claimed", source="runner/vm",
+                 job={"job_id": jid, "assignee": {"name": "vm"}}),
+              ev(state="job-failed", source="runner/vm", ts=1787000100,
+                 job={"job_id": jid, "reason": "timeout"})]
+    _r, jobs = scan(lines)
+    assert jobs[jid]["state"] == "failed" and jobs[jid]["runner"] == "vm"
+    assert jobs[jid]["why"] == "timeout"
+
+    # 3) EVERY VIEW HAS ONE IDENTIFYING COLUMN A NARROW TERMINAL MAY NOT DROP.
+    for name, spec in VIEWS.items():
+        keeps = [c for c in spec["columns"] if c.get("keep")]
+        assert len(keeps) == 1 and keeps[0]["key"] == "id", (name, keeps)
+        # ...and it survives at ANY width. `fit` keeps whatever else it can,
+        # which is right; what must never happen is the identifying column
+        # being dropped, leaving a table of indistinguishable rows.
+        pads = T.compute_pads(spec["columns"], [])
+        for w in (1, 6, 10, 24, 60, 200):
+            assert 0 in T.fit(spec["columns"], pads, w), (name, w)
+
+    # 4) SEVERITY IS DECIDED FOR EVERY STATE A VIEW CAN PRODUCE, so no row
+    #    renders in the neutral colour by accident rather than by decision.
+    for st in ("dead", "stalled", "dialog", "prompt-idle", "working",
+               "unknown", "never-started"):
+        assert T.severity("pane", st) != "fg", st
+    for st in ("failed", "refused", "done", "running", "claimed", "queued",
+               "cancelled", "unassigned"):
+        assert T.severity("job", st) != "fg", st
+    for st in ("online", "offline", "never-seen"):
+        assert T.severity("runner", st) != "fg", st
+
+    # 5) THE SGR PARSER, against the shapes a real capture carries. Checked
+    #    without curses by faking the attribute constants — the parse is the
+    #    part that can be wrong; the constants are the library's problem.
+    import types
+    fake = types.ModuleType("curses")
+    for i, n in enumerate(("A_BOLD", "A_DIM", "A_UNDERLINE", "A_REVERSE",
+                           "A_ITALIC")):
+        setattr(fake, n, 1 << i)
+    fake.COLOR_PAIRS = 32767
+    fake.color_pair = lambda n: 0
+    fake.error = Exception
+    fake.init_pair = lambda *a: None
+    sys.modules["curses"] = fake
+    try:
+        import _stem_paint as P
+        got = P.runs("\x1b[38;5;174m✳\x1b[39m plain\x1b[1m bold\x1b[0m")
+        assert [t for t, _f, _b, _a in got] == ["✳", " plain", " bold"], got
+        assert got[0][1] == 174 and got[1][1] is None, got
+        assert got[2][3] & fake.A_BOLD, got
+        # an OSC hyperlink carries no glyph and must not print its own bytes
+        assert P.runs("\x1b]8;;http://x\x07label\x1b]8;;\x07")[0][0] == "label"
+    finally:
+        del sys.modules["curses"]
+        sys.modules.pop("_stem_paint", None)
+
+    # 6) READ-ONLY IS STRUCTURAL. Assembled from pieces so the scan cannot
+    #    match its own list — the first version of this check failed on the
+    #    literal in the tuple below, a small joke and a real lesson about
+    #    scanners that match themselves.
+    src = open(os.path.realpath(__file__), encoding="utf-8").read()
+    body = src[:src.index("def _selftest")]
+    #    THE LIST WAS NINE TOKENS AND ALL NINE WERE ABOUT TYPING OR POSTING.
+    #    Mutation-tested 2026-08-25: `send-keys` in the body fails this, and
+    #    `open("/tmp/x", "w").write("x")` passes it. A viewer that cannot type
+    #    into a pane but can rewrite the bus, delete a plan or open a socket is
+    #    not read-only, and "structurally" was doing a lot of work in the
+    #    header comment above.
+    #
+    #    Every token below was checked against the current body first: only
+    #    `open(` appears at all, twice, both reads — so banning a write MODE
+    #    rather than the call keeps the reads legal. Assembled from pieces for
+    #    the reason the joke above records.
+    for bad in ("send" + "-keys", "send" + "_keys", "sub" + "process",
+                "os." + "system", "append" + "_event", "write" + "_cursor",
+                "PO" + "ST", "\"type\"", "'type'",
+                # the filesystem
+                "os." + "remove", "os." + "unlink", "os." + "rename",
+                "os." + "replace", "os." + "mkdir", "os." + "makedirs",
+                "shu" + "til.", "." + "write(",
+                ", \"w\"", ", 'w'", ", \"a\"", ", 'a'",
+                # the network, and this module's own persistence helpers
+                "url" + "lib", "soc" + "ket", "save" + "_",
+                # tmux state, which is as much a write as a keystroke is
+                "set-" + "option", "kill" + "-"):
+        assert bad not in body, ("a mutation path appeared in a read-only "
+                                 "viewer", bad)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

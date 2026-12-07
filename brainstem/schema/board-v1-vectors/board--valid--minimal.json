@@ -1,0 +1,19 @@
+{
+  "schema": "snapshot/1",
+  "version": 1,
+  "generated_at": "2026-10-23T12:00:00Z",
+  "expected_every_minutes": 15,
+  "initiatives": [
+    {
+      "id": "a",
+      "title": "Alpha",
+      "project": "overview",
+      "owner": "steward-a",
+      "status": "moving",
+      "last_activity_at": "2026-10-23T12:00:00Z"
+    }
+  ],
+  "asks": [],
+  "sessions": [],
+  "dust": []
+}

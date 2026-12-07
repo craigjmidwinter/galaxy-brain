@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""stem-report — the Daily Report rollup (panel platform, Phase 2).
+
+  stem-report [--hours 24] [--stdout]       write today's report, print its path
+  stem-report --if-due                      ...only when today's is not written yet
+  stem-report --selftest
+
+Folds the bus and the board into ONE derived JSON document the overview can
+consume, grouped by project, newest first:
+
+  {"schema": "panel-report/1", "generated": ISO, "since": ISO, "window_hours": 24,
+   "projects": [{"project": P, "artifacts": [{id,title,kind,summary,created}],
+                 "requests": [{id,kind,text,opened}]}],
+   "totals": {"projects": N, "artifacts": N, "requests": N}}
+
+Written to `<state>/reports/YYYYMMDD.json` and `<state>/reports/latest.json`,
+atomically. Nothing is pushed anywhere: the overview reads the file (or
+whatever carries it) — rendering and transport are the overview's to build.
+
+DERIVED FIELDS ONLY. Artifacts come from `artifact-published` events, which
+never carried a body; a request is its id, kind and the question as it was
+minted. No file contents, no paths, no response text, and an enter-secret
+request is listed by its question alone — not by its name or sink.
+
+"Requests" are everything `stem-request list` shows (open asks and unanswered
+board decisions), plus `todo` pins on the board: the things the operator has agreed to
+do. Board items carry no project, so they group under "(board)".
+
+NOT WIRED INTO THE SWEEP. `--if-due` exists so a cron or a sweep hook can call
+it every pass and have it write once a day; hooking it up is a separate step.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_request as R  # noqa: E402
+
+PROG = "stem-report"
+SCHEMA = "panel-report/1"
+
+
+def iso(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def reports_dir():
+    return os.path.join(C.state_home(), "reports")
+
+
+def build(lines, board, now, hours=24):
+    since = now - hours * 3600
+    groups = {}
+
+    def group(p):
+        return groups.setdefault(p or "-", {"project": p or "-", "artifacts": [], "requests": []})
+
+    seen = set()
+    for line in lines:
+        ev = C.parse_event(line)
+        if ev is None or ev.get("state") != "artifact-published":
+            continue
+        art, ts = ev.get("artifact"), ev.get("ts") or 0
+        if not isinstance(art, dict) or not art.get("id") or ts < since or ts > now:
+            continue
+        if (art.get("project"), art["id"]) in seen:
+            continue
+        seen.add((art.get("project"), art["id"]))
+        group(art.get("project"))["artifacts"].append(
+            {"id": art["id"], "title": art.get("title", ""), "kind": art.get("kind", ""),
+             "summary": art.get("summary", ""), "created": iso(ts), "_ts": ts})
+    for r in R.collect(lines, board):
+        item = {"id": r["id"], "kind": r["kind"], "text": r["text"],
+                "opened": iso(r["opened"]), "_ts": r["opened"]}
+        pr = R.public_item(r).get("priority")      # the object, or the board's bare integer
+        if pr:
+            item["priority"] = pr
+        group(r["project"])["requests"].append(item)
+    for r in C.fold_board(board).values():
+        if r["open"] and r["kind"] == C.BOARD_TODO:
+            group(R.BOARD_PROJECT)["requests"].append(
+                {"id": r["id"], "kind": "todo", "text": R._clean(r["text"]),
+                 "opened": iso(r.get("pinned") or 0), "_ts": r.get("pinned") or 0})
+    projects = []
+    for g in groups.values():
+        if not g["artifacts"] and not g["requests"]:
+            continue
+        for k in ("artifacts", "requests"):
+            g[k].sort(key=lambda x: (-x["_ts"], x["id"]))
+        g["_ts"] = max([x["_ts"] for k in ("artifacts", "requests") for x in g[k]] or [0])
+        projects.append(g)
+    projects.sort(key=lambda g: (-g["_ts"], g["project"]))
+    for g in projects:
+        del g["_ts"]
+        for k in ("artifacts", "requests"):
+            for x in g[k]:
+                del x["_ts"]
+    return {"schema": SCHEMA, "generated": iso(now), "since": iso(since),
+            "window_hours": hours, "projects": projects,
+            "totals": {"projects": len(projects),
+                       "artifacts": sum(len(g["artifacts"]) for g in projects),
+                       "requests": sum(len(g["requests"]) for g in projects)}}
+
+
+def write(doc, now):
+    d = reports_dir()
+    os.makedirs(d, exist_ok=True)
+    day = os.path.join(d, time.strftime("%Y%m%d", time.localtime(now)) + ".json")
+    for path in (day, os.path.join(d, "latest.json")):
+        tmp = path + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(doc, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    return day
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="the Daily Report rollup")
+    ap.add_argument("--hours", type=int, default=24, help="look-back window (default 24)")
+    ap.add_argument("--stdout", action="store_true", help="print the JSON, write nothing")
+    ap.add_argument("--if-due", action="store_true", help="skip when today's report exists")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    now = time.time()
+    day = os.path.join(reports_dir(), time.strftime("%Y%m%d", time.localtime(now)) + ".json")
+    if a.if_due and os.path.exists(day):
+        print("%s: today's report is already written (%s)" % (PROG, day))
+        return 0
+    doc = build(report_lines(), C.board_lines(), now, a.hours)
+    if a.stdout:
+        print(json.dumps(doc, ensure_ascii=False, indent=2))
+        return 0
+    try:
+        print(write(doc, now))
+    except OSError as e:
+        C.die(PROG, "could not write the report: %s" % e)
+    return 0
+
+
+def report_lines():
+    """The lines build() reads, streamed: asks and request-responded (for
+    R.collect) and artifact-published. Not R.bus_lines(), which since
+    2b8358f holds only the first two: the artifacts would come back empty."""
+    return C.ask_lines(extra=('"request-responded"', '"artifact-published"'))
+
+
+def _selftest():
+    tmp = tempfile.mkdtemp(prefix="stem-report-selftest-")
+    me = os.path.realpath(__file__)
+    try:
+        home = os.path.join(tmp, "cockpit")
+        os.makedirs(home)
+        env = dict(os.environ, CC_COCKPIT_STATE=home)
+        env.pop("COCKPIT_TMUX", None)
+        now = 1_800_000_000
+        H = 3600
+
+        def art(project, aid, ts, title="T"):
+            return json.dumps({"ts": ts, "session": project, "state": "artifact-published",
+                               "source": "stem-artifact", "msg": title,
+                               "artifact": {"id": aid, "title": title, "kind": "report",
+                                            "project": project, "summary": "s"}})
+
+        lines = [art("operator-b", "old", now - 30 * H),               # outside the window
+                 art("operator-b", "k1", now - 5 * H, "first"),
+                 art("operator-b", "k1", now - 5 * H, "first"),        # duplicate line
+                 art("operator-b", "k2", now - H // 2, "second"),
+                 art("fitness", "f1", now - 3 * H),
+                 json.dumps(C.ask_event("a1", C.ASK_OPEN, "fitness", "force-push?", now=now - 2 * H)),
+                 json.dumps(C.ask_event("a2", C.ASK_OPEN, "operator-b", "done", now=now - 2 * H)),
+                 json.dumps(C.ask_event("a2", C.ASK_RESOLVED, "operator-b", "ok", now=now - H)),
+                 "garbage", '{"state": "artifact-published", "artifact": "nope", "ts": 1}']
+        board = [json.dumps(C.board_pin_op("t1", "todo", "pay the invoice", now=now - H)),
+                 json.dumps(C.board_pin_op("n1", "alert", "not a todo", now=now - H)),
+                 json.dumps(C.board_decide_op("d1", "burn ep 41?", ["yes", "no"], now=now - H))]
+        doc = build(lines, board, now)
+
+        # 1) GROUPED BY PROJECT, NEWEST PROJECT FIRST, NEWEST ITEM FIRST.
+        names = [g["project"] for g in doc["projects"]]
+        assert names == ["operator-b", "(board)", "fitness"], names
+        operator_b = doc["projects"][0]
+        assert [x["id"] for x in operator_b["artifacts"]] == ["k2", "k1"], operator_b
+        assert operator_b["requests"] == [], "a resolved ask is not waiting on the operator"
+        # 2) WINDOW, DEDUPE, AND THE JUNK LINES.
+        assert all(x["id"] != "old" for g in doc["projects"] for x in g["artifacts"])
+        # 3) REQUESTS: open asks, unanswered decisions, todo pins — not alerts.
+        fit = doc["projects"][2]
+        assert [r["id"] for r in fit["requests"]] == ["a1"] and fit["requests"][0]["kind"] == "answer"
+        kinds = {r["id"]: r["kind"] for r in doc["projects"][1]["requests"]}
+        assert kinds == {"t1": "todo", "d1": "choose"}, kinds
+        assert doc["totals"] == {"projects": 3, "artifacts": 3, "requests": 3}, doc["totals"]
+        assert doc["schema"] == SCHEMA and doc["window_hours"] == 24
+        # 4) DERIVED FIELDS ONLY — the exact key sets, so a new field has to be
+        #    added here on purpose.
+        assert set(operator_b["artifacts"][0]) == {"id", "title", "kind", "summary", "created"}
+        assert set(fit["requests"][0]) == {"id", "kind", "text", "opened"}
+        assert set(doc) == {"schema", "generated", "since", "window_hours", "projects", "totals"}
+        # 5) A SECRET REQUEST SHOWS ITS QUESTION, NOT ITS NAME OR SINK.
+        sec = C.ask_event("s1", C.ASK_OPEN, "fitness", "deploy needs the token", now=now - H)
+        sec["ask"].update(kind="enter-secret", spec={"name": "FLY_TOKEN", "sink": "fabric:/x"})
+        d2 = build(lines + [json.dumps(sec)], board, now)
+        text = json.dumps(d2)
+        assert "deploy needs the token" in text and "FLY_TOKEN" not in text and "fabric:/x" not in text
+        # 6) AN EMPTY WORLD IS A VALID REPORT.
+        assert build([], [], now)["projects"] == []
+
+        # 7) THE CLI WRITES ATOMICALLY, ONCE A DAY WITH --if-due, AND latest.json FOLLOWS.
+        def run(args):
+            r = subprocess.run([sys.executable, me] + args, env=env, capture_output=True, text=True)
+            return r.returncode, r.stdout.strip(), r.stderr
+        rc, out, err = run([])
+        assert rc == 0 and os.path.isfile(out) and out.endswith(".json"), (rc, out, err)
+        assert json.load(open(out)) == json.load(open(os.path.join(home, "reports", "latest.json")))
+        assert json.load(open(out))["schema"] == SCHEMA
+        stamp = os.path.getmtime(out)
+        rc, out2, err = run(["--if-due"])
+        assert rc == 0 and "already written" in out2 and os.path.getmtime(out) == stamp
+        rc, out3, err = run(["--stdout"])
+        assert json.loads(out3)["schema"] == SCHEMA
+        # 8) THE CLI READS THE BUS ITSELF, artifacts included: the same lines on
+        #    disk give the same totals as build() handed them (2b8358f narrowed
+        #    R.bus_lines() to asks, which would have emptied the artifacts).
+        with open(os.path.join(home, "events.jsonl"), "w") as f:
+            f.write("\n".join(art(p, i, int(time.time()) - H, t)
+                              for p, i, t in (("operator-b", "k9", "x"), ("fitness", "f9", "y")))
+                    + "\n" + "\n".join(lines[5:8]) + "\n")
+        rc, out4, err = run(["--stdout"])
+        got = json.loads(out4)
+        assert rc == 0 and got["totals"]["artifacts"] == 2, (rc, got.get("totals"), err)
+        assert got["totals"]["requests"] == 1, got["totals"]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

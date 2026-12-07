@@ -1,0 +1,105 @@
+{
+  "schema": "snapshot/1",
+  "version": 1,
+  "generated_at": "2026-10-23T12:00:00Z",
+  "expected_every_minutes": 15,
+  "initiatives": [
+    {
+      "id": "a",
+      "title": "Alpha",
+      "project": "overview",
+      "owner": "steward-a",
+      "status": "moving",
+      "last_activity_at": "2026-10-23T12:00:00Z",
+      "links": [
+        {
+          "kind": "pr",
+          "ref": "example/board#1"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#2"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#3"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#4"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#5"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#6"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#7"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#8"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#9"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#10"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#11"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#12"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#13"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#14"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#15"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#16"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#17"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#18"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#19"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#20"
+        },
+        {
+          "kind": "pr",
+          "ref": "example/board#21"
+        }
+      ]
+    }
+  ],
+  "asks": [],
+  "sessions": [],
+  "dust": []
+}

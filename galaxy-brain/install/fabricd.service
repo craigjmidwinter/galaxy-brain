@@ -1,0 +1,113 @@
+# agent fabric runner daemon — systemd --user unit.
+#
+# Installed by install/install.sh to ~/.config/systemd/user/fabricd.service with the
+# @PLACEHOLDERS@ substituted. The installer writes it and stops there: it does not run
+# `daemon-reload`, `enable`, or `start`. See the restart note below for why that matters.
+#
+# --user, not --system, deliberately: the runner runs as the operator's own user because that is
+# the user whose `~/.claude/.credentials.json` the `claude` CLI reads (PROPOSALS §2.1 — the
+# fabric never distributes agent auth). A system unit would run as root or a service
+# account with no agent auth at all, and the first job would die on login.
+#
+# THE CONSTRAINT NOBODY REMEMBERS: a --user unit dies at logout and does not start at boot
+# unless lingering is enabled for that user. host-a has no interactive login most of the
+# time, so without this the daemon simply is not running:
+#
+#     loginctl enable-linger $(id -un)
+#     loginctl show-user $(id -un) --property=Linger    # expect Linger=yes
+#
+# Measured target: Ubuntu 20.04.6, systemd 245. `StandardOutput=append:` needs systemd 240+
+# and 245 has it. On anything older, replace the two Standard* lines with `journal` and read
+# the log with `journalctl --user -u fabricd`.
+
+[Unit]
+Description=agent fabric runner daemon (fabricd)
+Documentation=file://@LIBDIR@/docs/INSTALL.md
+
+# network-online rather than network: the daemon binds a LAN address (transport.resolve_bind
+# plus the explicit --bind below), and that address does not exist until the interface is up.
+# Best-effort ordering, not a guarantee — a start before the address is configured is normal
+# and is handled by the refuse-and-stay-down behaviour below, not by ordering.
+#
+# SUPERSEDED WORDING, corrected 2026-08-31. This read "resolves its bind address from the
+# TAILNET interface ... a tailnet address does not exist until the interface is up ...
+# tailscaled comes up on its own schedule". Tailnet was superseded by LAN-primary transport on
+# 2026-08-17 (CONTRACT §16.1, with §16.1-OLD kept as the record). The ordering requirement
+# survives the change unaltered; only the reason for it was stale.
+After=network-online.target
+Wants=network-online.target
+
+# Rate limiting lives in [Unit] since systemd 230. Read this with Restart= below — the two
+# together are the whole policy.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# The bind and port are written EXPLICITLY, even for the loopback default, so the address this
+# daemon listens on is visible in the unit rather than implied by an absent flag. Before
+# 2026-08-25 this line was bare `@BINDIR@/gbd`, so the unit could not carry a bind at all: a
+# fleet member started by systemd reverted to loopback on every restart while README.md's fleet
+# instructions said otherwise. Change the values here, then reload and restart the user unit.
+ExecStart=@BINDIR@/gbd --bind @BIND@ --port @PORT@
+WorkingDirectory=@STATE@
+
+Environment=GB_STATE=@STATE@
+# An explicit PATH because a --user unit inherits almost nothing. @BINDIR@ first so
+# `claude` at ~/.local/bin/claude is found — measured: that is exactly where it lives on
+# host-a, and `node` is not on PATH at all (the CLI bundles its own runtime, so this is
+# fine, but it does mean PATH cannot be assumed to look like a login shell's).
+Environment=PATH=@BINDIR@:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# --- the restart policy, and why it is this one ---------------------------------------
+#
+# Two failure modes have to be told apart, and only the burst limit can tell them apart:
+#
+#   a crash          — the daemon was working and died. Restart it. RestartSec=10 rather
+#                      than 0 so a crash loop cannot saturate the box; host-a also runs
+#                      unrelated media workloads and is not ours to starve.
+#   a refusal        — the machine legitimately cannot run a runner: transport.resolve_bind
+#                      raises BindRefused and the daemon exits nonzero every single time, so
+#                      retrying is pointless.
+#
+#                      SUPERSEDED WORDING, corrected 2026-08-31. This read "no tailnet, so
+#                      ... Measured today: `tailscale` is installed on NEITHER machine, so
+#                      this is the DEFAULT state, not an edge case." Under LAN-primary
+#                      (CONTRACT §16.1, ruled 2026-08-17) resolve_bind returns loopback with
+#                      no explicit address, so refusal is now RARE rather than the default —
+#                      realistically a --bind outside the operator's trusted-networks CIDRs.
+#                      `preflight.check_bind`'s docstring already carried the re-ruling; this
+#                      file did not. The throttling below is unchanged and still correct.
+#
+# Restart=on-failure alone would retry the refusal forever — an infinite flap that fills the
+# journal and, worse, reads as "something is happening" when nothing is. StartLimitBurst=5
+# in StartLimitIntervalSec=300 stops after five attempts and leaves the unit in `failed`,
+# where it STAYS: down, and visible in `systemctl --user status fabricd` with the exit
+# status that put it there. A refusing runner should be a red line in a status output, not
+# a moving target.
+#
+# The cost, stated: five restarts inside five minutes for any reason exhausts the budget, so
+# a genuine crash loop also lands in `failed` and needs `systemctl --user reset-failed
+# fabricd` before it will start again. That is the right trade — a daemon that cannot stay
+# up for two minutes needs a human either way.
+Restart=on-failure
+RestartSec=10
+
+# Both streams to one file under GB_STATE (set above; the legacy FABRIC_STATE is still read
+# as a fallback by the code, but this unit sets the current name), which is 0700, and the
+# same path the launchd
+# plist uses so the docs can name one location for both platforms. This is the DAEMON's log;
+# a job's stdout goes to jobs/<job_id>.log and never through here (CONTRACT §4.3).
+StandardOutput=append:@STATE@/fabricd.log
+StandardError=append:@STATE@/fabricd.log
+SyslogIdentifier=fabricd
+
+# Modest hardening. Not a sandbox: the daemon must create git worktrees, spawn `claude`, and
+# read ~/.claude, so the aggressive options (ProtectHome, PrivateTmp with a strict
+# ReadWritePaths set) would break it. These three cost nothing and close the easy mistakes.
+NoNewPrivileges=true
+PrivateTmp=false
+ProtectSystem=false
+
+[Install]
+WantedBy=default.target

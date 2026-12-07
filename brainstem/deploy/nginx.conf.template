@@ -1,0 +1,139 @@
+# Reverse proxy: cockpit.example.com -> stemd on the operator's Mac.
+#
+# Copied from job-search/deploy/nginx.conf.template, which is the pattern the operator
+# asked for by name. The container holds no cockpit state and cannot: the fleet
+# is a dict in the daemon's memory on the Mac, and this forwards to it. There is
+# nothing here worth reading, so the blast radius of the container is a wrong
+# proxy_pass.
+#
+# MAC_WIRED and MAC_WIFI (host:port), and TRAEFIK_FROM (see the map below), are
+# substituted at container start by the nginx image's own envsubst step, so changing an address is an env var and a
+# restart, not a rebuild. That step is passed an explicit list of the defined
+# environment variables, so only those are replaced — which is why $host,
+# $remote_addr, $proxy_add_x_forwarded_for, $scheme and the map below reach
+# nginx untouched.
+#
+# Two addresses because the Mac is a laptop and is not always on ethernet. Both
+# live on one flat 192.168.0.0/16 — en0 (Wi-Fi) and en7 (wired) each carry a /16
+# netmask and the same default gateway, and the lab box resolves to the same MAC
+# from both. This is a which-interface-is-up problem, not a routing one; reading
+# subnet boundaries off the third octet is what makes it look otherwise. Wired is
+# primary, Wi-Fi is `backup`, so nginx only tries the second when the first
+# refuses or times out.
+#
+# Keep them IPs. proxy_pass resolves an upstream's names once at config load
+# using the system resolver, so a name that does not answer at that instant
+# fails the entire config rather than one request — and mDNS (.local) does not
+# resolve from this container at all. Give both interfaces a DHCP reservation on
+# the router; that is what makes the pair stable.
+
+upstream mac_cockpit {
+    server ${MAC_WIRED} max_fails=1 fail_timeout=10s;
+    server ${MAC_WIFI} backup;
+}
+
+# WHAT STEMD SEES AS THE SCHEME. Traefik terminates TLS and forwards to this
+# container over plain http, so $scheme here is always "http"; passing only
+# that on would tell stemd the request arrived unencrypted even when the browser
+# used https. stemd uses it for the session cookie: `__Host-stem_session` with
+# Secure over TLS, the plain name without. It believes the header only from a
+# socket peer listed in its own stemd-trusted-proxies file (this container's
+# address, written by the operator at rollout).
+#
+# THE HEADER IS SET HERE, NEVER PASSED THROUGH FROM A CLIENT (security review Q3 on
+# blocker 5). Only a request whose peer is Traefik (TRAEFIK_FROM, an address
+# or CIDR substituted at container start like MAC_WIRED) may say https, and
+# only the exact value "https" is carried. Anyone else, such as a LAN client
+# hitting :8082 directly with its own X-Forwarded-Proto, gets this
+# container's own $scheme, which is http.
+geo $from_traefik {
+    default         0;
+    ${TRAEFIK_FROM} 1;
+}
+map "$from_traefik:$http_x_forwarded_proto" $fwd_proto {
+    default   $scheme;
+    "1:https" https;
+}
+
+server {
+    # 8080, not 80, because that is what Coolify routes to — the app's "Ports
+    # Exposes" is 8080. The port mapping is 8082:8080 (jobs owns 8081), which is
+    # where the documented http://192.0.2.30:8082/ address comes from.
+    # Changing this means changing fields in a UI nobody can diff; changing the
+    # image keeps the contract in git.
+    listen 8080;
+    server_name _;
+
+    # THIS FORWARDS TO A DAEMON THAT CAN TYPE INTO LIVE CLAUDE SESSIONS running
+    # with bypass-permissions. stemd requires a bearer token from every peer
+    # that is not 127.0.0.1, and this proxy is not 127.0.0.1 — it is a LAN
+    # client like any other and gets no exemption. Do not add one: an
+    # X-Forwarded-For here would not create one either, because the daemon
+    # decides on the socket peer and ignores that header. LAN only — never put a
+    # WAN forward in front of this.
+    location / {
+        proxy_pass http://mac_cockpit;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $fwd_proto;
+
+        # stemd sends no CORS headers, deliberately. Proxying keeps the
+        # browser on a single origin, so the GUI's fetches and its session
+        # cookie (SameSite=Strict, host-only) work here without anything
+        # cross-origin ever being allowed.
+
+        # A sleeping laptop should fail fast rather than hang the tab. 2s
+        # because the failover can pay it twice before giving up on both.
+        proxy_next_upstream error timeout http_502 http_504;
+        proxy_connect_timeout 2s;
+        proxy_send_timeout   30s;
+        proxy_read_timeout   60s;
+
+        # The GUI streams a rendered pane and posts pasted screenshots; neither
+        # wants a trip through a disk buffer. 25m matches the daemon's own
+        # MAX_UPLOAD, so an oversized paste is refused by the thing that can
+        # explain why rather than by nginx.
+        proxy_buffering off;
+        client_max_body_size 25m;
+    }
+
+    # SSE, AND THE REASON THIS FILE IS NOT A STRAIGHT COPY OF THE JOBS ONE.
+    # /events is a response that stays open forever and is silent between
+    # events; the daemon sends a `: keepalive` comment every 15s, which is well
+    # inside the 60s above, but any read timeout at all means the stream is
+    # living on that heartbeat. An hour gives it room, and buffering off is not
+    # optional here — with it on, nginx holds each event until its buffer fills
+    # and the live fleet arrives in batches, looking exactly like a daemon that
+    # has stopped surveying.
+    location = /events {
+        proxy_pass http://mac_cockpit;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $fwd_proto;
+        # Empty, not "keep-alive": nginx would otherwise send `Connection: close`
+        # upstream and Last-Event-ID resumption pays a reconnect it need not.
+        proxy_set_header Connection        "";
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+    }
+
+    # The Mac sleeps on battery, and when it does this is the whole site. Say so
+    # plainly instead of showing nginx's default 502.
+    #
+    # 401 IS DELIBERATELY NOT IN THIS LIST. That is the daemon's unlock page —
+    # the one thing it serves without a token — and swallowing it into an
+    # offline page would turn "paste your token" into "the Mac is asleep".
+    error_page 502 503 504 /_offline.html;
+    location = /_offline.html {
+        internal;
+        root /usr/share/nginx/html;
+    }
+}

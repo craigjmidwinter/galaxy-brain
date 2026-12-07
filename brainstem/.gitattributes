@@ -1,0 +1,9 @@
+# Pin LF on checkout everywhere, Windows included: the classifier is pinned by its hash
+# (fleet RFC S2/S7), and the Python tools are run, not edited, on Windows runners.
+bin/*.py text eol=lf
+bin/stem-* text eol=lf
+bin/stemd text eol=lf
+
+# Byte-exact fixtures: never line-ending converted (Windows tier 0, row 18): git on Windows checks text out as
+# CRLF by default, and fixtures then fail their manifest sha256 (same rule as galaxy-brain's root .gitattributes).
+fixtures/** -text

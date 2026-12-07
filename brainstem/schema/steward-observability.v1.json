@@ -1,0 +1,245 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "steward-observability/v1",
+  "title": "Brainstem steward observability, v1",
+  "description": "The read projection a supervising session (a steward) consumes. Contract: this schema plus the rules in bin/_stem_observe.py's docstring. Plan: docs/history/2026-09-26-observability-v1.md. A measurement's `status` is the one field that says what its `value` means: a number appears only under fresh or stale, and every null carries a `missing` reason, so the seven states (fresh, stale, unknown, unavailable, unauthorised, invalid, measured zero) are told apart without a second field that could disagree. Validated by bin/_stem_observe.py validate(), which implements exactly the keywords used here and `stem-steward --selftest` fails if this file uses one it does not.",
+  "$ref": "#/$defs/envelope",
+  "$defs": {
+    "timestamp": {
+      "description": "RFC 3339, UTC, millisecond precision. Raw: a source clock that is ahead is kept as written, never clamped.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3})?Z$"
+    },
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "status": {
+      "description": "Contract section 3, exactly. Measured zero is not a status: it is fresh or stale with the value 0.",
+      "enum": ["fresh", "stale", "unknown", "unavailable", "unauthorised", "invalid"]
+    },
+    "missing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason", "explanation"],
+      "properties": {
+        "reason": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,47}$"},
+        "explanation": {"type": "string", "minLength": 1, "maxLength": 300}
+      }
+    },
+    "missing_or_null": {
+      "anyOf": [{"type": "null"}, {"$ref": "#/$defs/missing"}]
+    },
+    "freshness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "age_seconds", "stale_after_seconds", "reason"],
+      "properties": {
+        "state": {"$ref": "#/$defs/status"},
+        "age_seconds": {"type": ["number", "null"], "minimum": 0},
+        "stale_after_seconds": {"type": ["number", "null"], "minimum": 0},
+        "reason": {"type": ["string", "null"], "maxLength": 300}
+      }
+    },
+    "measurement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["metric_id", "scope", "value", "unit", "status", "missing"],
+      "properties": {
+        "metric_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"},
+        "scope": {
+          "description": "What the value is about. A name, never a path.",
+          "type": "string",
+          "pattern": "^(fleet|board|project:[A-Za-z0-9._-]{1,64}|session:[A-Za-z0-9._-]{1,64})$"
+        },
+        "value": {
+          "description": "Counts and enums only. An object is a count per enum member.",
+          "type": ["integer", "number", "string", "boolean", "object", "null"],
+          "minimum": 0,
+          "maxLength": 32,
+          "additionalProperties": {"type": "integer", "minimum": 0}
+        },
+        "unit": {"enum": ["count", "count_by_state", "seconds", "enum", "boolean"]},
+        "status": {"$ref": "#/$defs/status"},
+        "missing": {"$ref": "#/$defs/missing_or_null"},
+        "provenance": {
+          "description": "Only when it differs from the snapshot's.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["source_ref"],
+          "properties": {
+            "source_ref": {"type": "string", "minLength": 1, "maxLength": 200},
+            "source_observed_at": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/timestamp"}]}
+          }
+        }
+      },
+      "if": {"properties": {"status": {"enum": ["fresh", "stale"]}}},
+      "then": {"properties": {"value": {"not": {"type": "null"}}, "missing": {"type": "null"}}},
+      "else": {"properties": {"value": {"type": "null"}, "missing": {"$ref": "#/$defs/missing"}}}
+    },
+    "snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "steward_id", "adapter_id", "adapter_version",
+                   "source_owner", "source_ref", "source_observed_at", "collected_at",
+                   "clock_skew_seconds", "clock_skew_reason", "freshness",
+                   "classification", "measurements", "missing"],
+      "properties": {
+        "schema_version": {"const": "steward-observability/v1"},
+        "steward_id": {
+          "description": "The steward whose mission view asked. Null in the operator's all-metrics view, which no steward asked for.",
+          "anyOf": [{"type": "null"}, {"$ref": "#/$defs/slug"}]
+        },
+        "adapter_id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$"},
+        "adapter_version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+        "source_owner": {"type": "string", "minLength": 1, "maxLength": 64},
+        "source_ref": {
+          "description": "Enough to re-check the fact: a store name and byte offset, a daemon op. Never a credential-bearing URL and never a filesystem path.",
+          "type": "string", "minLength": 1, "maxLength": 200
+        },
+        "source_observed_at": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/timestamp"}]},
+        "collected_at": {"$ref": "#/$defs/timestamp"},
+        "clock_skew_seconds": {
+          "description": "source_observed_at minus collected_at when the source is ahead; positive and unclamped. Null when no skew was seen.",
+          "type": ["number", "null"]
+        },
+        "clock_skew_reason": {"type": ["string", "null"], "maxLength": 300},
+        "freshness": {"$ref": "#/$defs/freshness"},
+        "classification": {"enum": ["fleet", "restricted", "pii"]},
+        "measurements": {"type": "array", "items": {"$ref": "#/$defs/measurement"}},
+        "missing": {"$ref": "#/$defs/missing_or_null"}
+      },
+      "if": {"properties": {"missing": {"type": "null"}}},
+      "then": {"properties": {"measurements": {"minItems": 1}}}
+    },
+    "envelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "kind", "generated_at", "revision", "subject",
+                   "service", "snapshots", "missing_sources"],
+      "properties": {
+        "schema_version": {"const": "steward-observability/v1"},
+        "kind": {"const": "view"},
+        "generated_at": {"$ref": "#/$defs/timestamp"},
+        "revision": {
+          "description": "sha256 over the canonical envelope with every WHEN field removed (generated_at, collected_at, source_observed_at, age_seconds, clock_skew_seconds). The ETag. Same facts, same revision, in any process.",
+          "type": "string", "pattern": "^[0-9a-f]{64}$"
+        },
+        "subject": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "id", "via"],
+          "properties": {
+            "type": {"enum": ["operator", "steward"]},
+            "id": {"type": "string", "minLength": 1, "maxLength": 64},
+            "via": {"enum": ["cli", "loopback", "lan"]}
+          }
+        },
+        "service": {
+          "description": "Process health, shown apart from data freshness: a healthy process says nothing about whether a source is fresh.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["process", "build", "commit", "healthy"],
+          "properties": {
+            "process": {"type": "string", "minLength": 1, "maxLength": 32},
+            "build": {"type": "string", "pattern": "^([0-9a-f]{12}|unknown)$"},
+            "commit": {"type": "string", "maxLength": 40},
+            "healthy": {"type": "boolean"}
+          }
+        },
+        "snapshots": {"type": "array", "items": {"$ref": "#/$defs/snapshot"}},
+        "missing_sources": {
+          "description": "Every adapter whose snapshot is not a full reading, by id. An adapter that failed is named here, never dropped.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["adapter_id", "status", "reason"],
+            "properties": {
+              "adapter_id": {"type": "string", "minLength": 1, "maxLength": 64},
+              "status": {"$ref": "#/$defs/status"},
+              "reason": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,47}$"}
+            }
+          }
+        }
+      }
+    },
+    "manifest": {
+      "description": "Contract section 7. Closed at every level: a manifest cannot carry a command, a URL, or any key this schema does not name, and one that does is invalid rather than partly honoured.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adapter_id", "version", "source_owner", "maintainer", "schema_version",
+                   "source_type", "implementation_ref", "metrics", "collection",
+                   "classification", "pii_fields", "aggregation", "retention",
+                   "credential_refs", "fixtures"],
+      "properties": {
+        "adapter_id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$"},
+        "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+        "source_owner": {"type": "string", "minLength": 1, "maxLength": 64},
+        "maintainer": {"type": "string", "minLength": 1, "maxLength": 64},
+        "schema_version": {"const": "steward-observability/v1"},
+        "source_type": {"enum": ["native", "owner-json-file"]},
+        "implementation_ref": {
+          "description": "The reviewed implementation, named. Looked up in code; never executed from here.",
+          "type": "string", "pattern": "^[A-Za-z0-9_./-]+:[a-z_][a-z0-9_]*$"
+        },
+        "metrics": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["metric_id", "unit", "dimensions", "relevance"],
+            "properties": {
+              "metric_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"},
+              "unit": {"enum": ["count", "count_by_state", "seconds", "enum", "boolean"]},
+              "dimensions": {"type": "array", "items": {"enum": ["fleet", "board", "project", "session"]}},
+              "values": {"type": "array", "items": {"type": "string", "maxLength": 32}},
+              "relevance": {"type": "string", "minLength": 1, "maxLength": 300}
+            }
+          }
+        },
+        "collection": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "timeout_seconds", "stale_after_seconds", "failure_mapping"],
+          "properties": {
+            "mode": {"enum": ["on-request"]},
+            "timeout_seconds": {"type": "number", "minimum": 0},
+            "stale_after_seconds": {"type": "number", "minimum": 0},
+            "failure_mapping": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["missing_file", "permission_error", "os_error", "parse_error"],
+              "properties": {
+                "missing_file": {"enum": ["measured-zero", "unavailable"]},
+                "permission_error": {"enum": ["unauthorised"]},
+                "os_error": {"enum": ["unavailable"]},
+                "parse_error": {"enum": ["invalid"]}
+              }
+            }
+          }
+        },
+        "classification": {"enum": ["fleet", "restricted", "pii"]},
+        "pii_fields": {"type": "array", "items": {"type": "string"}},
+        "aggregation": {"type": "string", "minLength": 1, "maxLength": 200},
+        "retention": {"type": "string", "minLength": 1, "maxLength": 200},
+        "credential_refs": {
+          "description": "Names of credentials, never values.",
+          "type": "array", "items": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$"}
+        },
+        "required_scopes": {"type": "array", "items": {"type": "string", "maxLength": 64}},
+        "fixtures": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["positive", "missing", "unauthorised"],
+          "properties": {
+            "positive": {"type": "string", "pattern": "^fixtures/observability/[A-Za-z0-9_./-]+#[a-z0-9_-]+$"},
+            "missing": {"type": "string", "pattern": "^fixtures/observability/[A-Za-z0-9_./-]+#[a-z0-9_-]+$"},
+            "unauthorised": {"type": "string", "pattern": "^fixtures/observability/[A-Za-z0-9_./-]+#[a-z0-9_-]+$"}
+          }
+        }
+      }
+    }
+  }
+}

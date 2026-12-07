@@ -1,0 +1,285 @@
+name: ci
+
+# ONE WORKFLOW FOR THE WHOLE STACK (monorepo M3). Every layer runs in every cell,
+# and there are NO path filters on tests: a change passes only if the layers it
+# could break were built. That is the unverified-combination gap the monorepo
+# exists to close. The only path-filtered workflow is pages.yml, a publish
+# trigger, not a test.
+on:
+  # HOSTED RUNNERS ARE OFF (2026-12-01, cost): manual dispatch only. The gates run on the
+  # fleet node and EC2 testboxes instead. Restore push/pull_request only by an explicit decision.
+  workflow_dispatch:
+  workflow_call:      # release.yml runs this whole matrix before publishing
+
+jobs:
+  suite:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false          # one cell's failure must not hide another's
+      matrix:
+        # Linux carries the version range: 3.8 is galaxy-brain's earned floor
+        # (the oldest runner measured runs 3.8.10), 3.12 is the main development host's Python, 3.14 is the newest.
+        #
+        # THE RULE (rewritten 2026-09-28 alongside the macOS trim, a maintainer's
+        # sustained dissent on d0bbeb): cells may be TRIMMED FOR COST,
+        # deliberately and on the record, by a ruling that names the cost. A cell
+        # is NEVER dropped because it fails. A failing cell gets the layer fixed.
+        # The macOS and Windows removal below is a cost ruling, not precedent for removing
+        # a red cell.
+        os: [ubuntu-latest]
+        # 3.8 is NOT here, and it is NOT dropped: it runs in suite-py38 below,
+        # in a python:3.8 container, because setup-python no longer installs
+        # 3.8 on ubuntu-latest (main red from 2026-10-23, runs 39997382739 and
+        # before). Moved for availability, under THE RULE: never dropped.
+        python: ["3.12", "3.14"]
+        # NO macOS OR WINDOWS CELL HERE (2026-12-03). The macOS suite runs on a maintainer's own Mac,
+        # by hand, from mac.yml on a one-job runner; Windows is covered by the job scripts run on a real
+        # Windows host as galaxy-brain jobs, not by Actions. Both are cost rulings, not failures.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: install tmux
+        run: |
+          sudo apt-get update && sudo apt-get install -y tmux
+      - name: versions
+        run: python3 --version && tmux -V && python3 tools/release.py versions && python3 tools/release.py manifest
+      # Each layer runs even when an earlier one failed (`!cancelled()`): one red
+      # layer must not hide whether the others are green in the same cell. The
+      # first monorepo run (48029d7) stopped at galaxy-brain on Windows and never
+      # ran brainstem or minds-eye there at all.
+      - name: galaxy-brain
+        run: cd galaxy-brain && ./run-tests.sh -q   # unittest discover + the tmux leak check
+      - name: brainstem
+        if: ${{ !cancelled() }}
+        run: cd brainstem && ./run-tests.sh
+      # The Windows control path (keyed tcp), guarded on every push without a
+      # Windows runner. One Linux cell is enough; three would triple its cost.
+      - name: brainstem over the tcp control transport
+        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.python == '3.12' }}
+        run: cd brainstem && STEM_TRANSPORT=tcp ./run-tests.sh
+      - name: minds-eye
+        if: ${{ !cancelled() }}
+        run: cd minds-eye && python3 -m unittest discover -s tests -q
+      # The example client (OSS C5) against a throwaway stemd in a temp state home: it must list
+      # an ask the CLI just minted, over the stable routes only.
+      - name: brainstem example client
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: sh brainstem/examples/client/ci_check.sh
+      # The live example client: live_feed.py follows GET /events; no token is refused off loopback,
+      # a line appended through the CLI is printed, and the client resumes after stemd restarts.
+      - name: the example live feed follows the bus
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: sh brainstem/examples/client/ci_feed_check.sh
+      # OSS C5: answer an ask over HTTP, signed with an operator-listed key; a wrong key is refused.
+      - name: the example client answers an ask over HTTP
+        if: ${{ !cancelled() }}
+        run: sh brainstem/examples/client/ci_answer_check.sh
+      # Console slice C (a): the LOCAL key holder signs with openssl from a private 0600 seed file;
+      # a wrong key, an unsafe seed and a wrong token are refused and the ask stays open.
+      - name: the local key holder answers an ask (stem-answer-sign)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: python3 brainstem/bin/stem-answer-sign --selftest && sh brainstem/examples/client/ci_answer_sign_check.sh
+      # OSS A2: the root README's One machine quickstart, extracted and run as written.
+      - name: the README quickstart runs as written
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: sh tools/readme_quickstart_check.sh
+      # OSS I1: the reboot check's logic, against a stub systemctl (the real reboot is run by a maintainer).
+      - name: the I1 systemd check's own selftest
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: sh tools/check_i1_systemd_selftest.sh
+      # OSS A6: install then uninstall in a temp HOME; the user's own files come back byte-identical.
+      - name: install then uninstall, byte-identical
+        if: ${{ !cancelled() }}
+        run: sh tools/stack_install_check.sh
+      # OSS A5: the install, `gb preflight` and --help output carry no fleet jargon.
+      - name: no fleet jargon in install and preflight output
+        if: ${{ !cancelled() }}
+        run: sh tools/stack_output_check.sh --selftest && sh tools/stack_output_check.sh
+      # OSS A4: the installer names this machine's package manager, never brew on Linux.
+      - name: prerequisite hints name the distro's package manager
+        if: ${{ !cancelled() }}
+        run: sh tools/pkg_hint_check.sh
+      # OSS C1/C3: stemd's served routes against the route table in brainstem/docs/API.md, both ways.
+      - name: route drift, stemd vs API.md
+        if: ${{ !cancelled() }}
+        run: python3 tools/route_drift.py --selftest && python3 tools/route_drift.py
+      # Row 19 at the tool level: stem-send, stem-stop and the stemd channels reach the named session. On tmux the
+      # ids are unique, so this is the dry run of the Windows job (--unique-ids-ok); private tmux server, scratch.
+      - name: psmux send probe, dry run on a private tmux server
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: python3 tools/psmux_send_probe.py "$RUNNER_TEMP/sendprobe" --unique-ids-ok
+      # OSS #4b (security review C3): stemd's ported peer-creds file name == gbd's, for every fingerprint shape.
+      - name: peer-creds file name parity, stemd vs gbd
+        if: ${{ !cancelled() }}
+        run: python3 tools/peercreds_parity.py --selftest && python3 tools/peercreds_parity.py
+      # The two-machine rig never uses a fixed port (8787 is where a real fleet's gbd lives) and refuses a port that already answers.
+      - name: the two-machine rig picks free ports and refuses a busy one
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: python3 tools/keystrokes_ports_test.py
+      # The release tarball is reproducible on the real tree: two builds of this commit from a scratch clone give one sha256.
+      # And it holds what MANIFEST.json says: built from a scratch clone, the tarball's own members checked (an export-ignore can drop a tracked path).
+      - name: the release tarball holds what MANIFEST.json names (and nothing forbidden)
+        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.python == '3.12' }}
+        run: python3 tools/release.py shipped
+      - name: the release tarball is reproducible (two builds, same sha256)
+        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.python == '3.12' }}
+        run: python3 tools/release.py reproducible
+      # The cut leaves no dangling @import in a shipped file (the manager charter's is export-ignored): tarball, snapshot and rc_check agree.
+      - name: the cut fix-ups (no dangling import in the tarball or the snapshot)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: python3 tools/cut_fixups_test.py
+      # Windows tier 1 for eye: the probe on a private tmux server (the psmux run is a Windows host's job).
+      - name: eye probe on a private tmux server
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: python3 tools/eye_probe.py "$RUNNER_TEMP/eyeprobe"
+      # J1: gb up twice leaves one live session, gb down ends it. Scratch HOME and state, private tmux server.
+      - name: gb up twice then down, in scratch
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: tools/j1_up_down.sh
+      # The operator console (slice A): read-only by test, its rules in node, and the page against a real stemd.
+      - name: the operator console stays read only
+        if: ${{ !cancelled() }}
+        run: python3 tools/console_check.py --selftest && python3 tools/console_check.py
+      - name: the operator console stays accessible (contrast in both themes, landmarks, names, focus)
+        if: ${{ !cancelled() }}
+        run: python3 tools/console_a11y_check.py --selftest && python3 tools/console_a11y_check.py
+      - name: the operator console's model and demo render, and the cockpit rail's order (node)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: node --test tools/console_model_test.js tools/rail_model_test.js
+      - name: the operator console against a throwaway stemd
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: sh tools/console_live_check.sh
+      - name: boundary gate — proven to fire
+        if: ${{ !cancelled() }}
+        run: python3 tools/boundaries.py --selftest
+      - name: the windows ratchet — its own selftest
+        if: ${{ !cancelled() && matrix.python == '3.12' }}
+        run: python3 tools/windows_ratchet.py --selftest
+      # THE REAL TREE, AGAINST THE MAP, EVERY PUSH (M2 item 5, moved to
+      # M3). The map is docs/BOUNDARIES.md, repo-owned and hash-pinned (tools/boundaries.json
+      # pins its sha256; an edit to it fails here), so this needs no secret and
+      # fails for one reason only: a boundary or a citation is wrong.
+      - name: boundary gate — the real tree, citations verified against the map
+        if: ${{ !cancelled() }}
+        run: python3 tools/boundaries.py check . --map docs/BOUNDARIES.md
+
+  # THE 3.8 FLOOR, IN A CONTAINER. galaxy-brain's earned floor (host-a runs
+  # 3.8.10). setup-python stopped providing 3.8 on ubuntu-latest, so the cell
+  # takes its interpreter from the official python:3.8 image instead of being
+  # dropped (the rule above). Same layers, same order, same !cancelled() rule.
+  suite-py38:
+    runs-on: ubuntu-latest
+    container: python:3.8-bookworm
+    steps:
+      - name: install git and tmux
+        run: apt-get update && apt-get install -y --no-install-recommends git tmux
+      - uses: actions/checkout@v4
+      - name: versions
+        run: python3 --version && tmux -V && python3 tools/release.py versions && python3 tools/release.py manifest
+      - name: galaxy-brain
+        run: cd galaxy-brain && ./run-tests.sh -q   # unittest discover + the tmux leak check
+      - name: brainstem
+        if: ${{ !cancelled() }}
+        run: cd brainstem && ./run-tests.sh
+      - name: minds-eye
+        if: ${{ !cancelled() }}
+        run: cd minds-eye && python3 -m unittest discover -s tests -q
+      - name: boundary gate — proven to fire
+        if: ${{ !cancelled() }}
+        run: python3 tools/boundaries.py --selftest
+      - name: boundary gate — the real tree, citations verified against the map
+        if: ${{ !cancelled() }}
+        run: python3 tools/boundaries.py check . --map docs/BOUNDARIES.md
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install ruff
+      - name: ruff — galaxy-brain
+        run: cd galaxy-brain && ruff check --config ruff.toml .
+      - name: ruff — minds-eye
+        run: cd minds-eye && ruff check --config ruff.toml .
+
+  # NO STALE OR BROKEN DOCS (OSS D2, lap 4). Every relative link in the
+  # current docs must resolve, anchors included. No network: external URLs are
+  # not fetched, and dated history (katra, receipts, READINESS reports) is left
+  # as it was written. The selftest proves the check fires before it is trusted.
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: link check — proven to fire
+        run: python3 tools/linkcheck.py --selftest
+      - name: link check — every relative link in the current docs
+        run: python3 tools/linkcheck.py
+      - name: citation check — every path:line in the docs names a file and lines inside it, proven to fire
+        run: python3 tools/doc_cites_check.py --selftest && python3 tools/doc_cites_check.py
+      - name: 9b note — the checklist's swept-file count never overstates what f3_gate sweeps, proven to fire
+        run: python3 tools/swept_note_check.py --selftest && python3 tools/swept_note_check.py
+      - name: A3b bar — timed_a3b.sh runs 20 commands or fewer and agrees with the README's step 4, proven to fire
+        run: python3 tools/a3b_bar_check.py --selftest && python3 tools/a3b_bar_check.py
+      - name: Windows counts — recounted from WINDOWS.md's status column, proven to fire
+        run: python3 tools/windows_counts_check.py --selftest && python3 tools/windows_counts_check.py
+
+  # THE PUBLIC SURFACE IS REVIEWED, NOT DISCOVERED (STABILITY.md, How this is checked).
+  # docs/SURFACE.json is generated from the code (MANIFEST entry points, argparse trees, the gbd
+  # and stemd route tables); a flag or route added or removed without regenerating it fails here,
+  # with the diff. One pinned Python, so argparse's own internals cannot move the file between
+  # cells. The fault test (an added flag and an added route both fail) runs first.
+  surface:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0        # the tags, for the comparison with the last release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: surface gate — fault test (an added flag, route or state; the release rules)
+        run: python3 tools/stability.py --selftest
+      - name: surface gate — docs/SURFACE.json matches the code
+        run: python3 tools/stability.py check
+      - name: surface gate — against the last release (PATCH, Added, Deprecated)
+        run: python3 tools/stability.py compare
+
+  # NO PRIVATE INFRASTRUCTURE SHIPS (OSS rubric F3, spec 2026-11-28). The recorded
+  # pattern (domain, handle, home paths, fleet IPs and hosts, the old host-key fingerprint) over
+  # every tracked file. Known debt is tools/f3-baseline.json and only shrinks: above it fails,
+  # and below it fails too until the baseline is lowered. Exemptions by design, each with a
+  # reason, are tools/f3-allow.json. The fault test runs first.
+  f3:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: F3 gate — fault test (every pattern and rule fires)
+        run: python3 -I tools/f3_gate.py --selftest
+      - name: F3 gate — nothing beyond the baseline
+        run: python3 -I tools/f3_gate.py
+      # The release-candidate check (tools/rc_check.py) runs on the snapshot only at release time,
+      # with private digest files read from outside the repo; CI runs its fault test.
+      - name: RC check — fault test (address, key, metadata and shape findings fire)
+        run: python3 -I tools/rc_check.py --selftest
+
+  minds-eye-brand:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: contrast ratios
+        run: cd minds-eye && python3 branding/contrast.py --check
+      - name: derived rasters against the mark
+        run: cd minds-eye && python3 branding/build.py --check

@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:panel-ops:contract:1:ops-lookup",
+  "title": "ops lookup (panel ops, ops-lookup/1)",
+  "description": "The door's way to ask what happened to one request WITHOUT sending it again (PANEL-OPS.md D2; Daisy's broker spec). The answer is an ops-result/1: the stored result, or status not_seen (A1). Closed: no other field.",
+  "type": "object",
+  "required": ["schema", "panel", "request_id"],
+  "properties": {
+    "schema": { "const": "ops-lookup/1" },
+    "panel": { "type": "string", "maxLength": 31, "pattern": "^[a-z][a-z0-9-]{0,30}$" },
+    "request_id": { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[A-Za-z0-9._:-]{8,64}$" }
+  },
+  "additionalProperties": false
+}

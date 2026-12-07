@@ -1,0 +1,1069 @@
+#!/usr/bin/env python3
+"""stem-artifact — publish, list and show a project's artifacts (panel platform, Phase 1).
+
+An ARTIFACT is a substantive deliverable — a report, an analysis, a decision —
+that used to die in a pane, a chat turn or an unindexed file. It is OWNED BY THE
+PROJECT that made it: the file and its manifest live in that project's repo, and
+nothing central holds a copy. See docs/panel-platform.md.
+
+  stem-artifact publish FILE --title T --kind KIND [--summary S] [--project P]
+                         [--store DIR] [--in-place] [--no-push]  # prints [artifact:<id>]
+  stem-artifact list [--project P] [--store DIR] [--json]
+  stem-artifact show ID [--project P] [--store DIR] [--json]
+  stem-artifact --selftest
+
+WHERE IT LIVES. `<project-root>/artifacts/` holds the files and `index.json`,
+the manifest. The project root is the git toplevel of the cwd (the cwd itself
+outside a repo), and the project name is its directory name unless `--project`
+says otherwise. The manifest is git-backed by living in the repo, which is what
+makes it versioned and reversible without this tool doing anything about it.
+A --store OUTSIDE the cwd's project (another repo's artifacts/) makes THAT
+store's project the root, so every manifest `path` is relative to the root the
+store lives in and never starts with `../` (the push client refuses those).
+
+AFTER A PUBLISH, THE PROJECT'S COMPLETE INDEX IS PUSHED TO OVERVIEW — but only
+for a project the fleet's push config lists ($STEM_ARTIFACT_PUSH_CONFIG, default
+~/.config/fleet/artifact-push.json, read on every publish and owned by the push-config owner):
+  {"client": ABS PATH, "sha256": 64 hex, "url": optional,
+   "projects": {NAME: {"root": ABS, "manifest": REL, "token_file": ABS}}}
+and only when this publish's root IS that project's configured root. The push
+runs a private copy of the client whose sha256 matches the pin, as
+`python3 -B -I COPY MANIFEST --root ROOT --project NAME`, with no shell, stdin
+/dev/null, a 90 s timeout, and an environment of PATH, HOME, LANG and the one
+token. The token is read from token_file (a regular 0600 file owned by this uid,
+never a symlink) into the CHILD's environment only, as
+ARTIFACTS_TOKEN_<NAME, non-alphanumerics to _, uppercased>; it is never printed,
+logged or put in argv, and the parent's own ARTIFACTS_TOKEN_* never reach it.
+A manifest with fewer than half the entries last pushed is not pushed (a
+truncated index would withdraw the rest). THE PUSH NEVER FAILS THE PUBLISH: a
+failure prints one stderr line and appends `artifact-push-failed` carrying the
+project, the artifact id and a fixed reason only. `--no-push` or
+STEM_ARTIFACT_PUSH=0 skips it. Fabric only: no other node holds these tokens.
+The id is printed (and flushed) BEFORE the push, and any error in the push,
+expected or not, is reported the same way and leaves the exit code 0.
+
+THE SHRINK GUARD'S WAY OUT. The baseline is $CC_COCKPIT_STATE/artifact-push-last.json
+({project: entries last pushed}). A deliberate prune below half blocks every
+push for that project until the Conductor (or whoever owns the push config)
+deletes that project's key; the next push sets a new baseline.
+
+A STORE IN ANOTHER REPO. An absolute --store outside this project makes the
+store's repo the root for publish, list and show alike, and the project defaults
+to that repo's name. A --store outside this project and in no git repo is
+refused. --in-place with such a store is refused too: the file must live in the
+store's repo, since its path is relative to that root.
+
+--in-place INDEXES THE FILE WHERE IT LIVES instead of copying it into the store.
+FILE must be inside the project root. The entry records `source` (root-relative),
+`source_commit` (the last commit that touched it, "" if untracked) and `sha256`
+of the bytes at publish time, so "changed since published" is computable from the
+manifest alone. Publishing the SAME source again UPDATES its entry — same id,
+version + 1, new `updated`, hash and commit — rather than minting a new id that
+is unlinked to the first, which is how a published article went stale silently.
+Copy mode (the default) and every existing entry are unchanged.
+
+THE MANIFEST ONLY GROWS, AND EDITS ONE ENTRY ONLY ON AN IN-PLACE REPUBLISH. Copy
+mode appends an entry and never touches another. `--in-place` republishing the
+same source updates THAT one entry (version + 1, new hash and commit, same id)
+and leaves every other untouched. Nothing is ever removed. (The file is rewritten
+whole, atomically, since it is one JSON document; every other entry is carried
+over as it was.)
+
+THE BUS EVENT CARRIES DERIVED FIELDS ONLY — id, title, kind, project, summary.
+Never the body and never the path of anything outside the repo. The store is
+written FIRST and the bus second: the manifest is the truth, the event is the
+tap on the shoulder, and a full disk costs the tap and not the artifact.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-artifact"
+STATE = "artifact-published"
+DEFAULT_STORE = "artifacts"
+INDEX = "index.json"
+# The kinds the spec names. Open-ended on purpose ("extensible"): any slug is
+# accepted, and this list is what --help shows, not a gate.
+KINDS = ("report", "analysis", "dashboard", "snapshot", "decision", "doc")
+KIND_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+SUMMARY_MAX = 400
+TITLE_MAX = 200
+PUSH_CONFIG_ENV = "STEM_ARTIFACT_PUSH_CONFIG"
+PUSH_CONFIG_DEFAULT = "~/.config/fleet/artifact-push.json"
+PUSH_FAILED = "artifact-push-failed"
+PUSH_LAST = "artifact-push-last.json"     # in the state home: entries last pushed, per project
+PUSH_TIMEOUT = 90
+PUSH_ENV_KEEP = ("PATH", "HOME", "LANG")
+# The only words a push failure ever carries onto the bus or stderr.
+PUSH_REASONS = {
+    "config": "the push config is unreadable or malformed",
+    "manifest": "the configured manifest is unreadable or outside its root",
+    "shrunk": "the manifest has fewer than half the entries last pushed",
+    "token": "the token file is missing, or not a 0600 regular file owned by this user",
+    "client": "the pinned client is missing or could not be staged",
+    "pin": "the client does not match its pinned sha256",
+    "timeout": "the push did not finish in %d s" % PUSH_TIMEOUT,
+    "refused": "the client refused it before sending (exit 1)",
+    "trouble": "a usage, token or network error (exit 2)",
+    "rejected": "Overview rejected the push (exit 3)",
+    "exit": "the client exited with an unexpected code",
+    "internal": "an unexpected error in stem-artifact itself (TMPDIR full, a bad config value, ...)",
+}
+
+
+def project_root(cwd=None):
+    """The git toplevel of `cwd`, or `cwd` itself outside a repo."""
+    cwd = os.path.realpath(cwd or os.getcwd())
+    try:
+        out = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, timeout=10)
+        if out.returncode == 0 and out.stdout.strip():
+            return os.path.realpath(out.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return cwd
+
+
+def store_dir(root, store=None):
+    s = store or DEFAULT_STORE
+    return s if os.path.isabs(s) else os.path.join(root, s)
+
+
+def under(path, root):
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def resolve_root(store=None, cwd=None):
+    """The project root a publish writes under. Normally the cwd's git toplevel;
+    a store OUTSIDE it (an absolute --store into another repo) belongs to that
+    repo instead, so the manifest's paths stay root-relative with no `../`."""
+    root = project_root(cwd)
+    sdir = os.path.realpath(store_dir(root, store))
+    if under(sdir, root):
+        return root
+    probe = sdir
+    while not os.path.isdir(probe) and os.path.dirname(probe) != probe:
+        probe = os.path.dirname(probe)
+    other = project_root(probe)
+    if other == os.path.realpath(probe) and not os.path.exists(os.path.join(other, ".git")):
+        raise ValueError("--store %s is outside this project and in no git repo; "
+                         "a store belongs to a repo" % store)
+    return other
+
+
+def root_relative(path, root):
+    """`path` relative to `root`, refusing anything that would climb out: the
+    push client refuses an index path that is absolute or holds `..`."""
+    rel = os.path.relpath(os.path.realpath(path), os.path.realpath(root)).replace(os.sep, "/")
+    if rel.startswith("/") or ".." in rel.split("/"):
+        raise ValueError("%s is outside the project root %s" % (path, root))
+    return rel
+
+
+def slugify(text):
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return s[:60].strip("-") or "artifact"
+
+
+def utc(now=None):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now or time.time()))
+
+
+def load_index(sdir):
+    """The manifest, or an empty one. A damaged manifest is an error rather than
+    an empty list: publishing over it would silently erase every entry."""
+    path = os.path.join(sdir, INDEX)
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except FileNotFoundError:
+        return {"artifacts": []}
+    except (OSError, ValueError) as e:
+        C.die(PROG, "%s is unreadable (%s) — refusing to overwrite it" % (path, e))
+    if not isinstance(doc, dict) or not isinstance(doc.get("artifacts"), list):
+        C.die(PROG, "%s has no `artifacts` list — refusing to overwrite it" % path)
+    return doc
+
+
+def save_index(sdir, doc):
+    path = os.path.join(sdir, INDEX)
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def new_id(title, taken, now=None):
+    """`20261018-willow-exec-assessment` — the day, then the slug. A second
+    artifact with the same title on the same day takes `-2`, `-3`… so an id
+    never points at two things."""
+    base = "%s-%s" % (time.strftime("%Y%m%d", time.localtime(now or time.time())),
+                      slugify(title))
+    aid, n = base, 1
+    while aid in taken:
+        n += 1
+        aid = "%s-%d" % (base, n)
+    return aid
+
+
+def artifact_event(entry):
+    """One bus line. DERIVED FIELDS ONLY: the `artifact` payload is built from
+    named keys, never from the entry wholesale, so a field added to the manifest
+    later does not leak onto the bus until someone decides it should."""
+    art = {k: entry.get(k, "") for k in ("id", "title", "kind", "project", "summary")}
+    return {"ts": int(time.time()), "session": entry["project"], "window": "",
+            "state": STATE,
+            "msg": ("%s (%s)" % (entry["title"], entry["kind"]))[:400],
+            "cwd": "", "ntype": "", "source": PROG, "last_msg": "",
+            "artifact": art}
+
+
+def file_sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def last_commit(root, rel):
+    """The last commit that touched `rel`, or "" (untracked, no repo, no git)."""
+    try:
+        out = subprocess.run(["git", "-C", root, "log", "-1", "--format=%H", "--", rel],
+                             capture_output=True, text=True, timeout=10)
+        return out.stdout.strip() if out.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def publish_in_place(src, title, kind, summary, project, root, store=None, now=None):
+    """Index `src` where it is; no copy. A source already in the manifest is
+    UPDATED (id kept, version + 1); otherwise a new entry is appended."""
+    title, summary = (title or "").strip(), (summary or "").strip()
+    if not title:
+        raise ValueError("an artifact needs a --title")
+    if not KIND_RE.match(kind or ""):
+        raise ValueError("--kind must be a lowercase slug (e.g. %s)" % ", ".join(KINDS))
+    if not os.path.isfile(src):
+        raise ValueError("%s is not a file" % src)
+    real, rroot = os.path.realpath(src), os.path.realpath(root)
+    if not real.startswith(rroot + os.sep):
+        raise ValueError("--in-place needs a file inside the project (%s)" % root)
+    rel = root_relative(real, rroot)
+    sdir = store_dir(root, store)
+    root_relative(sdir, rroot)          # the store too: no index outside the root
+    os.makedirs(sdir, exist_ok=True)
+    doc = load_index(sdir)
+    stamp = utc(now)
+    facts = {"source": rel, "source_commit": last_commit(rroot, rel), "sha256": file_sha256(real)}
+    for entry in doc["artifacts"]:
+        if entry.get("source") == rel:
+            entry.update({"title": title[:TITLE_MAX], "kind": kind, "project": project,
+                          "author_session": C.actor(), "updated": stamp,
+                          "summary": summary[:SUMMARY_MAX], "path": rel,
+                          "version": int(entry.get("version") or 1) + 1}, **facts)
+            save_index(sdir, doc)
+            return entry
+    aid = new_id(title, {a.get("id") for a in doc["artifacts"]}, now)
+    entry = {"id": aid, "title": title[:TITLE_MAX], "kind": kind,
+             "project": project, "author_session": C.actor(),
+             "created": stamp, "updated": stamp, "summary": summary[:SUMMARY_MAX],
+             "path": rel, "version": 1}
+    entry.update(facts)
+    doc["artifacts"].append(entry)
+    save_index(sdir, doc)
+    return entry
+
+
+def publish(src, title, kind, summary, project, root, store=None, now=None):
+    """Copy `src` into the store and append its manifest entry. Returns the
+    entry. Raises ValueError on bad input so the CLI and the selftest share it."""
+    title, summary = (title or "").strip(), (summary or "").strip()
+    if not title:
+        raise ValueError("an artifact needs a --title")
+    if not KIND_RE.match(kind or ""):
+        raise ValueError("--kind must be a lowercase slug (e.g. %s)" % ", ".join(KINDS))
+    if not os.path.isfile(src):
+        raise ValueError("%s is not a file" % src)
+    sdir = store_dir(root, store)
+    root_relative(sdir, root)           # refused before anything is created
+    os.makedirs(sdir, exist_ok=True)
+    doc = load_index(sdir)
+    aid = new_id(title, {a.get("id") for a in doc["artifacts"]}, now)
+    ext = os.path.splitext(src)[1].lower()
+    dest = os.path.join(sdir, aid + ext)
+    # relative to the project root, so the manifest survives a clone; checked
+    # BEFORE the copy so a store outside the root writes nothing
+    rel = root_relative(dest, root)
+    shutil.copyfile(src, dest)
+    stamp = utc(now)
+    entry = {"id": aid, "title": title[:TITLE_MAX], "kind": kind,
+             "project": project, "author_session": C.actor(),
+             "created": stamp, "updated": stamp, "summary": summary[:SUMMARY_MAX],
+             "path": rel,
+             "version": 1}
+    doc["artifacts"].append(entry)
+    save_index(sdir, doc)
+    return entry
+
+
+# ----- the push to Overview ---------------------------------------------------
+
+
+class PushFail(Exception):
+    """A push that did not happen for a reason worth reporting. The argument is
+    a key of PUSH_REASONS: fixed words, never text from a file or the client."""
+
+
+def token_var(project):
+    return "ARTIFACTS_TOKEN_" + re.sub(r"[^A-Za-z0-9]", "_", project).upper()
+
+
+def read_token(path):
+    """The token from a regular 0600 file owned by this uid, never through a
+    symlink. Any doubt is PushFail("token"), which names no path and no bytes."""
+    import stat
+    try:
+        if os.name == "nt" and os.path.islink(path):   # no O_NOFOLLOW there (finding 9)
+            raise PushFail("token")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except (OSError, TypeError, ValueError):
+        raise PushFail("token")
+    try:
+        st = os.fstat(fd)
+        import _stem_winacl as WACL
+        if not stat.S_ISREG(st.st_mode):
+            raise PushFail("token")
+        if os.name == "nt":
+            # mode bits mean nothing there: the owner and ACL by SID (finding 9)
+            if WACL.private_problem(st, path):
+                raise PushFail("token")
+        elif st.st_uid != WACL.uid() or (st.st_mode & 0o777) != 0o600:
+            raise PushFail("token")
+        raw = os.read(fd, 8192)
+    except OSError:
+        raise PushFail("token")
+    finally:
+        os.close(fd)
+    try:
+        value = raw.decode("ascii").rstrip()
+    except UnicodeDecodeError:
+        raise PushFail("token")
+    if not value:
+        raise PushFail("token")
+    return value
+
+
+def load_push_config(path):
+    """The config, None when there is none, PushFail("config") when it is
+    there but unusable — a broken config is news, an absent one is not."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        raise PushFail("config")
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("projects"), dict) \
+            or not isinstance(cfg.get("client"), str) \
+            or not re.match(r"^[0-9a-f]{64}$", str(cfg.get("sha256") or "")):
+        raise PushFail("config")
+    return cfg
+
+
+def _last_path():
+    return os.path.join(C.state_home(), PUSH_LAST)
+
+
+def last_pushed(project):
+    try:
+        with open(_last_path(), encoding="utf-8") as f:
+            n = json.load(f).get(project)
+        return n if isinstance(n, int) and n > 0 else 0
+    except (OSError, ValueError, AttributeError):
+        return 0
+
+
+def record_pushed(project, n):
+    path = _last_path()
+    try:
+        try:
+            with open(path, encoding="utf-8") as f:
+                doc = json.load(f)
+            if not isinstance(doc, dict):
+                doc = {}
+        except (OSError, ValueError):
+            doc = {}
+        doc[project] = n
+        tmp = path + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(doc, f, sort_keys=True)
+        os.replace(tmp, path)
+    except OSError:
+        pass        # the shrink guard loses a baseline; the push itself happened
+
+
+def push_project(project, root, environ=None, run=subprocess.run):
+    """Push `project`'s configured complete index. Returns a one-line note for
+    stderr; raises PushFail on anything to report. None of the config, the
+    token file or the client's output decides any word the bus carries."""
+    import hashlib
+    environ = os.environ if environ is None else environ
+    cfg = load_push_config(os.path.expanduser(environ.get(PUSH_CONFIG_ENV) or PUSH_CONFIG_DEFAULT))
+    if cfg is None:
+        return "published; not pushed: no artifact-push configured"
+    entry = cfg["projects"].get(project)
+    if entry is None:
+        return "published; not pushed: %s is not in the push config" % project
+    if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) and entry.get(k)
+                                              for k in ("root", "manifest", "token_file")):
+        raise PushFail("config")
+    croot = os.path.realpath(entry["root"])
+    if croot != os.path.realpath(root):
+        return "published; not pushed: this is not %s's configured root" % project
+    try:
+        manifest = os.path.join(croot, root_relative(os.path.join(croot, entry["manifest"]), croot))
+        with open(manifest, encoding="utf-8") as f:
+            count = len(json.load(f)["artifacts"])
+    except (OSError, ValueError, KeyError, TypeError):
+        raise PushFail("manifest")
+    before = last_pushed(project)
+    if before and count * 2 < before:
+        raise PushFail("shrunk")
+    token = read_token(entry["token_file"])
+    tmp = tempfile.mkdtemp(prefix="stem-artifact-push-")       # 0700
+    try:
+        copy = os.path.join(tmp, "artifact-push.py")
+        try:
+            shutil.copyfile(cfg["client"], copy)
+            with open(copy, "rb") as f:
+                got = hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            raise PushFail("client")
+        if got != cfg["sha256"]:
+            raise PushFail("pin")
+        env = {k: environ[k] for k in PUSH_ENV_KEEP if k in environ}
+        env[token_var(project)] = token
+        argv = [sys.executable, "-B", "-I", copy, manifest, "--root", croot, "--project", project]
+        if isinstance(cfg.get("url"), str) and cfg["url"]:
+            argv += ["--url", cfg["url"]]
+        try:
+            r = run(argv, env=env, cwd=tmp, stdin=subprocess.DEVNULL, capture_output=True,
+                    text=True, errors="replace", timeout=PUSH_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise PushFail("timeout")
+        except OSError:
+            raise PushFail("client")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    # The client's own lines go to THIS terminal only (they are its documented
+    # ASCII diagnostics and never carry the token); the bus gets the reason word.
+    for line in (r.stderr or "").splitlines()[-20:]:
+        sys.stderr.write("%s: push: %s\n" % (PROG, line))
+    if r.returncode in (0, 4):
+        record_pushed(project, count)
+        return "pushed to Overview: %s (%d artifacts)" % (project, count)
+    raise PushFail({1: "refused", 2: "trouble", 3: "rejected"}.get(r.returncode, "exit"))
+
+
+def push_failed_event(entry, reason):
+    """Identifiers and a fixed reason word only (the rule for stemd- and
+    tool-authored events): no config value, no path, no client text."""
+    return {"ts": int(time.time()), "session": entry["project"], "window": "",
+            "state": PUSH_FAILED,
+            "msg": "artifact push failed: %s" % reason,
+            "cwd": "", "ntype": "", "source": PROG, "last_msg": "",
+            "artifact": {"id": entry["id"], "project": entry["project"]},
+            "reason": reason}
+
+
+def render(entries):
+    if not entries:
+        return "no artifacts"
+    rows = [(e.get("id", ""), e.get("kind", ""), (e.get("created") or "")[:10],
+             e.get("title", "")) for e in entries]
+    w = max(len(r[0]) for r in rows)
+    return "\n".join("%-*s  %-9s %s  %s" % (w, *r) for r in rows)
+
+
+def find(doc, aid):
+    for e in doc["artifacts"]:
+        if e.get("id") == aid:
+            return e
+    return None
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="a project's published artifacts")
+    sub = ap.add_subparsers(dest="cmd")
+
+    def common(p):
+        p.add_argument("--project", help="project name (default: the repo directory's name)")
+        p.add_argument("--store", help="store directory, absolute or relative to the "
+                                       "project root (default: %s/)" % DEFAULT_STORE)
+        p.add_argument("--json", action="store_true", help="machine-readable")
+
+    p = sub.add_parser("publish", help="record a file as an artifact")
+    p.add_argument("file")
+    p.add_argument("--title", required=True)
+    p.add_argument("--kind", required=True, help="one of %s (any slug is accepted)"
+                                                  % ", ".join(KINDS))
+    p.add_argument("--summary", default="", help="one line; sent on the bus")
+    p.add_argument("--in-place", action="store_true",
+                   help="index FILE where it is (no copy); records source, source_commit and "
+                        "sha256, and republishing the same file updates the entry")
+    p.add_argument("--no-push", action="store_true",
+                   help="do not push the project's index to Overview afterwards "
+                        "(STEM_ARTIFACT_PUSH=0 does the same for a whole session)")
+    common(p)
+    p = sub.add_parser("list", help="the manifest as a table")
+    common(p)
+    p = sub.add_parser("show", help="one artifact's metadata and path")
+    p.add_argument("id")
+    common(p)
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    if not a.cmd:
+        ap.print_help()
+        return 2
+
+    # Every command, not only publish: a cross-repo entry's path is relative to
+    # the STORE's repo, so show and list must join it there too (review R2).
+    try:
+        root = resolve_root(a.store)
+    except ValueError as e:
+        C.die(PROG, str(e))
+    project = a.project or os.path.basename(root)
+    sdir = store_dir(root, a.store)
+
+    if a.cmd == "publish":
+        try:
+            fn = publish_in_place if a.in_place else publish
+            entry = fn(a.file, a.title, a.kind, a.summary, project, root, a.store)
+        except ValueError as e:
+            C.die(PROG, str(e))
+        # The store is written; the bus is the tap on the shoulder. A failed
+        # append costs the notice, not the artifact, so it warns and still
+        # prints the token.
+        if not C.append_event(artifact_event(entry)):
+            sys.stderr.write("%s: published, but could not write the bus — "
+                             "no artifact-published event\n" % PROG)
+        # The id goes out FIRST and flushed: the push can take 90 s, and a
+        # caller killed in that window must still know what it published.
+        if a.json:
+            print(json.dumps(entry, ensure_ascii=False, indent=1))
+        else:
+            print("[artifact:%s]" % entry["id"])
+        sys.stdout.flush()
+        # Then the push. It never changes the exit code: the manifest is the
+        # truth and is already written. A failure is reported, twice: here
+        # and on the bus. EVERY exception counts, not only PushFail — a full
+        # TMPDIR or a bad config value must not turn a publish into rc 1 and a
+        # retry that mints a second entry (review R1).
+        if a.no_push or os.environ.get("STEM_ARTIFACT_PUSH") == "0":
+            sys.stderr.write("%s: published; not pushed (--no-push)\n" % PROG)
+        else:
+            try:
+                sys.stderr.write("%s: %s\n" % (PROG, push_project(entry["project"], root)))
+            except Exception as e:      # noqa: BLE001 — the guarantee is structural
+                reason = "internal"
+                if isinstance(e, PushFail) and e.args and e.args[0] in PUSH_REASONS:
+                    reason = e.args[0]
+                try:
+                    sys.stderr.write("%s: published, but NOT pushed to Overview: %s\n"
+                                     % (PROG, PUSH_REASONS[reason]))
+                    if not C.append_event(push_failed_event(entry, reason)):
+                        sys.stderr.write("%s: and could not write the bus\n" % PROG)
+                except Exception:       # noqa: BLE001 — reporting must not fail it either
+                    pass
+        return 0
+
+    doc = load_index(sdir)
+    if a.cmd == "list":
+        if a.json:
+            print(json.dumps(doc["artifacts"], ensure_ascii=False, indent=1))
+        else:
+            print(render(doc["artifacts"]))
+        return 0
+
+    entry = find(doc, a.id)
+    if entry is None:
+        C.die(PROG, "no artifact %s in %s" % (a.id, sdir))
+    if a.json:
+        print(json.dumps(entry, ensure_ascii=False, indent=1))
+    else:
+        for k in ("id", "title", "kind", "project", "author_session", "created",
+                  "updated", "version", "summary", "source", "source_commit", "sha256"):
+            if k in ("source", "source_commit", "sha256") and k not in entry:
+                continue
+            print("%-15s %s" % (k, entry.get(k, "")))
+        print("%-15s %s" % ("path", os.path.join(root, entry.get("path", ""))))
+    return 0
+
+
+# ----- selftest --------------------------------------------------------------
+
+
+def _selftest():
+    tmp = tempfile.mkdtemp(prefix="stem-artifact-selftest-")
+    me = os.path.realpath(__file__)
+    try:
+        home = os.path.join(tmp, "cockpit")
+        repo = os.path.join(tmp, "willow-toolbox")
+        os.makedirs(home)
+        os.makedirs(repo)
+        env = dict(os.environ)
+        env["CC_COCKPIT_STATE"] = home
+        env["KATRA_AUTHOR"] = "operator-b-commercial-steward"
+        env.pop("COCKPIT_TMUX", None)
+        # NEVER the fleet's real push config: this repo is named willow-toolbox
+        env[PUSH_CONFIG_ENV] = os.path.join(tmp, "no-push-config.json")
+        env.pop("STEM_ARTIFACT_PUSH", None)
+        bus = os.path.join(home, "events.jsonl")
+        body = "# Exec assessment\n\nSECRET-BODY-TEXT that must never reach the bus.\n"
+        src = os.path.join(tmp, "assessment.md")
+        with open(src, "w") as f:
+            f.write(body)
+
+        def run(args, cwd=repo):
+            r = subprocess.run([sys.executable, me] + args, cwd=cwd, env=env,
+                               capture_output=True, text=True)
+            return r.returncode, r.stdout, r.stderr
+
+        # 1) PUBLISH prints the token, copies the file into the project, writes
+        #    the manifest. The project defaults to the directory's name.
+        rc, out, err = run(["publish", src, "--title", "Willow Toolbox — exec assessment",
+                            "--kind", "report", "--summary", "one line"])
+        assert rc == 0 and out.startswith("[artifact:") and out.strip().endswith("]"), (rc, out, err)
+        aid = out.strip()[len("[artifact:"):-1]
+        assert re.match(r"^\d{8}-willow-toolbox-exec-assessment$", aid), aid
+        sdir = os.path.join(repo, "artifacts")
+        doc = json.load(open(os.path.join(sdir, "index.json")))
+        assert len(doc["artifacts"]) == 1
+        e = doc["artifacts"][0]
+        assert set(e) == {"id", "title", "kind", "project", "author_session", "created",
+                          "updated", "summary", "path", "version"}, sorted(e)
+        assert e["id"] == aid and e["kind"] == "report" and e["version"] == 1
+        assert e["project"] == "willow-toolbox" and e["summary"] == "one line"
+        assert e["author_session"] == "operator-b-commercial-steward", e
+        assert e["created"] == e["updated"] and e["created"].endswith("Z")
+        assert e["path"] == "artifacts/%s.md" % aid, e["path"]
+        assert open(os.path.join(repo, e["path"])).read() == body
+
+        # 2) THE EVENT carries derived fields only. The body appears nowhere on
+        #    the bus, and the artifact payload has exactly the five keys.
+        lines = open(bus).read().splitlines()
+        assert len(lines) == 1, lines
+        ev = json.loads(lines[0])
+        assert ev["state"] == "artifact-published" and ev["source"] == "stem-artifact"
+        assert ev["session"] == "willow-toolbox", ev
+        assert ev["artifact"] == {"id": aid, "title": e["title"], "kind": "report",
+                                  "project": "willow-toolbox", "summary": "one line"}, ev
+        assert "SECRET-BODY-TEXT" not in open(bus).read()
+        # ...and the noise filter shows it: a new kind must never be hidden.
+        assert C.event_noise(ev) is None
+
+        # 3) A SECOND PUBLISH appends; it never rewrites the first. Same title
+        #    on the same day takes a suffix, so an id never means two things.
+        rc, out2, err = run(["publish", src, "--title", "Willow Toolbox — exec assessment",
+                             "--kind", "analysis", "--project", "toolkit"])
+        assert rc == 0, err
+        aid2 = out2.strip()[len("[artifact:"):-1]
+        assert aid2 == aid + "-2", aid2
+        doc2 = json.load(open(os.path.join(sdir, "index.json")))
+        assert doc2["artifacts"][0] == e and doc2["artifacts"][1]["project"] == "toolkit"
+
+        # 4) LIST and SHOW.
+        rc, out, err = run(["list"])
+        assert rc == 0 and aid in out and aid2 in out and "report" in out, out
+        rc, out, err = run(["list", "--json"])
+        assert [x["id"] for x in json.loads(out)] == [aid, aid2], out
+        rc, out, err = run(["show", aid])
+        assert rc == 0 and "kind            report" in out and e["path"] in out, out
+        rc, out, err = run(["show", "nope"])
+        assert rc != 0 and "no artifact nope" in err, (rc, err)
+
+        # 5) THE PROJECT ROOT IS THE GIT TOPLEVEL, so publishing from a
+        #    subdirectory lands in the repo's store and not under the cwd.
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        sub = os.path.join(repo, "deep", "dir")
+        os.makedirs(sub)
+        rc, out, err = run(["publish", src, "--title", "From below", "--kind", "doc"], cwd=sub)
+        assert rc == 0, err
+        assert not os.path.exists(os.path.join(sub, "artifacts")), "wrote under the cwd"
+        assert len(json.load(open(os.path.join(sdir, "index.json")))["artifacts"]) == 3
+
+        # 6) --store relocates the store; relative paths hang off the root.
+        rc, out, err = run(["publish", src, "--title", "Elsewhere", "--kind", "doc",
+                            "--store", "docs/out"])
+        assert rc == 0 and os.path.isfile(os.path.join(repo, "docs/out/index.json")), err
+        rc, out, err = run(["list", "--store", "docs/out"])
+        assert "Elsewhere" in out and "From below" not in out, out
+
+        # 7) BAD INPUT IS REFUSED AND WRITES NOTHING.
+        n = len(open(bus).read().splitlines())
+        for args in (["publish", src, "--title", "  ", "--kind", "doc"],
+                     ["publish", src, "--title", "x", "--kind", "Not A Slug"],
+                     ["publish", os.path.join(tmp, "missing.md"), "--title", "x",
+                      "--kind", "doc"]):
+            rc, out, err = run(args)
+            assert rc != 0 and not out, (args, rc, out)
+        assert len(open(bus).read().splitlines()) == n, "a refused publish hit the bus"
+
+        # 8) A DAMAGED MANIFEST IS NEVER OVERWRITTEN: publishing over it would
+        #    erase every entry in it.
+        with open(os.path.join(sdir, "index.json"), "w") as f:
+            f.write("{not json")
+        rc, out, err = run(["publish", src, "--title", "y", "--kind", "doc"])
+        assert rc != 0 and "refusing to overwrite" in err, (rc, err)
+        assert open(os.path.join(sdir, "index.json")).read() == "{not json"
+
+        # 9) A DEAD BUS COSTS THE EVENT, NOT THE ARTIFACT.
+        env["CC_COCKPIT_STATE"] = os.path.join(tmp, "a-file")
+        open(env["CC_COCKPIT_STATE"], "w").close()
+        os.remove(os.path.join(sdir, "index.json"))
+        rc, out, err = run(["publish", src, "--title", "Offline", "--kind", "doc"])
+        assert rc == 0 and out.startswith("[artifact:") and "could not write the bus" in err, (rc, err)
+        assert len(json.load(open(os.path.join(sdir, "index.json")))["artifacts"]) == 1
+
+        # 10) --in-place INDEXES WHERE IT LIVES: no copy, and the entry carries the
+        #     facts "changed since published" needs. Fresh repo, fresh bus.
+        import hashlib
+        env["CC_COCKPIT_STATE"] = home
+        repo2 = os.path.join(tmp, "katra-proj")
+        os.makedirs(os.path.join(repo2, "katra", "articles"))
+        subprocess.run(["git", "init", "-q", repo2], check=True)
+        art = os.path.join(repo2, "katra", "articles", "a.md")
+        open(art, "w").write("v1 body\n")
+        git = ["git", "-C", repo2, "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(git + ["add", "-A"], check=True)
+        subprocess.run(git + ["commit", "-qm", "article"], check=True)
+        c1 = subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        n = len(open(bus).read().splitlines())
+        rc, out, err = run(["publish", art, "--title", "The Article", "--kind", "doc", "--in-place",
+                            "--store", "katra/articles"], cwd=repo2)
+        assert rc == 0 and out.startswith("[artifact:"), (rc, err)
+        iid = out.strip()[len("[artifact:"):-1]
+        assert sorted(os.listdir(os.path.join(repo2, "katra", "articles"))) == ["a.md", "index.json"], \
+            os.listdir(os.path.join(repo2, "katra", "articles"))              # NO copy
+        ent = json.load(open(os.path.join(repo2, "katra/articles/index.json")))["artifacts"][0]
+        assert ent["source"] == "katra/articles/a.md" and ent["path"] == ent["source"], ent
+        assert ent["source_commit"] == c1 and ent["sha256"] == hashlib.sha256(b"v1 body\n").hexdigest()
+        assert ent["version"] == 1 and ent["id"] == iid
+        # the bus event is still the derived five keys, and the file body is nowhere on it
+        ev = json.loads(open(bus).read().splitlines()[n])
+        assert ev["artifact"] == {"id": iid, "title": "The Article", "kind": "doc",
+                                  "project": "katra-proj", "summary": ""}, ev
+        # republish the SAME source: same id, version + 1, new hash and commit, still one entry
+        open(art, "w").write("v2 body, edited\n")
+        subprocess.run(git + ["commit", "-qam", "edit"], check=True)
+        c2 = subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        rc, out, err = run(["publish", art, "--title", "The Article (rev)", "--kind", "doc", "--in-place",
+                            "--store", "katra/articles"], cwd=repo2)
+        assert rc == 0 and out.strip() == "[artifact:%s]" % iid, (out, err)
+        arts = json.load(open(os.path.join(repo2, "katra/articles/index.json")))["artifacts"]
+        assert len(arts) == 1 and arts[0]["id"] == iid and arts[0]["version"] == 2, arts
+        assert arts[0]["created"] == ent["created"] and arts[0]["title"] == "The Article (rev)"
+        assert arts[0]["sha256"] == hashlib.sha256(b"v2 body, edited\n").hexdigest()
+        assert arts[0]["source_commit"] == c2 != c1
+        assert sorted(os.listdir(os.path.join(repo2, "katra", "articles"))) == ["a.md", "index.json"]
+        # a different source in the same store is a new entry; show prints the new facts
+        b = os.path.join(repo2, "katra", "articles", "b.md")
+        open(b, "w").write("other\n")
+        rc, out, err = run(["publish", b, "--title", "Other", "--kind", "doc", "--in-place",
+                            "--store", "katra/articles"], cwd=repo2)
+        assert rc == 0, err
+        arts = json.load(open(os.path.join(repo2, "katra/articles/index.json")))["artifacts"]
+        assert len(arts) == 2 and arts[1]["source_commit"] == "", "an untracked file has no commit"
+        rc, out, err = run(["show", iid, "--store", "katra/articles"], cwd=repo2)
+        assert "sha256" in out and "source_commit" in out and c2 in out, out
+        # a file outside the project is refused and writes nothing
+        before = len(open(bus).read().splitlines())
+        rc, out, err = run(["publish", src, "--title", "x", "--kind", "doc", "--in-place"], cwd=repo2)
+        assert rc != 0 and "inside the project" in err and len(open(bus).read().splitlines()) == before
+        # COPY MODE IS UNCHANGED: the same file, no flag, still copies, still version 1, still no source keys
+        rc, out, err = run(["publish", art, "--title", "Copied", "--kind", "doc"], cwd=repo2)
+        cid = out.strip()[len("[artifact:"):-1]
+        ce = [x for x in json.load(open(os.path.join(repo2, "artifacts/index.json")))["artifacts"]][0]
+        assert os.path.isfile(os.path.join(repo2, ce["path"])) and ce["path"] != "katra/articles/a.md"
+        assert set(ce) == {"id", "title", "kind", "project", "author_session", "created",
+                           "updated", "summary", "path", "version"} and ce["version"] == 1, ce
+        rc, out, err = run(["publish", art, "--title", "Copied", "--kind", "doc"], cwd=repo2)
+        assert out.strip() != "[artifact:%s]" % cid, "copy mode still mints a new id"
+
+        # 11) A STORE IN ANOTHER REPO is rooted THERE: the path is artifacts/<file>,
+        #     never ../<project>/artifacts/<file> (22 such entries were written).
+        repo3 = os.path.join(tmp, "harbor")
+        os.makedirs(repo3)
+        subprocess.run(["git", "init", "-q", repo3], check=True)
+        rc, out, err = run(["publish", src, "--title", "Cross", "--kind", "doc", "--no-push",
+                            "--store", os.path.join(repo3, "artifacts")], cwd=repo2)
+        assert rc == 0, err
+        xe = json.load(open(os.path.join(repo3, "artifacts", "index.json")))["artifacts"][0]
+        assert xe["path"] == "artifacts/%s.md" % xe["id"] and xe["project"] == "harbor", xe
+        assert os.path.isfile(os.path.join(repo3, xe["path"]))
+        # ...and SHOW / LIST from the other repo resolve there too (review R2)
+        rc, out, err = run(["show", xe["id"], "--store", os.path.join(repo3, "artifacts")], cwd=repo2)
+        assert rc == 0 and ("path            %s" % os.path.join(os.path.realpath(repo3), xe["path"])) \
+            in out, out
+        rc, out, err = run(["list", "--store", os.path.join(repo3, "artifacts")], cwd=repo2)
+        assert rc == 0 and xe["id"] in out, out
+        # publish() itself refuses a store outside its root BEFORE creating it (N3)
+        stray = os.path.join(tmp, "stray", "artifacts")
+        try:
+            publish(src, "x", "doc", "", "katra-proj", repo2, stray)
+            raise AssertionError("publish wrote outside its root")
+        except ValueError:
+            assert not os.path.exists(stray), "the refused store was created"
+        # a store outside this project AND outside any repo is refused, creating nothing (N4)
+        loose = os.path.join(tmp, "loose", "artifacts")
+        rc, out, err = run(["publish", src, "--title", "Loose", "--kind", "doc", "--no-push",
+                            "--store", loose], cwd=repo2)
+        assert rc != 0 and "in no git repo" in err and not out and not os.path.exists(loose), (rc, err)
+        # --in-place into another repo's store is refused: the file is not in that repo (N5)
+        rc, out, err = run(["publish", art, "--title", "x", "--kind", "doc", "--in-place", "--no-push",
+                            "--store", os.path.join(repo3, "artifacts")], cwd=repo2)
+        assert rc != 0 and "inside the project" in err, (rc, err)
+        try:
+            root_relative(os.path.join(tmp, "elsewhere", "x.md"), repo3)
+            raise AssertionError("root_relative let ../ through")
+        except ValueError:
+            pass
+
+        # 12) THE PUSH. A fake client records its argv and environment; the
+        #     config pins its sha256; the token comes from a 0600 file.
+        import hashlib
+        rec = os.path.join(tmp, "client-ran.json")
+        codef = os.path.join(tmp, "client-code")
+        client = os.path.join(tmp, "fake-push.py")
+        open(client, "w").write(
+            "import json, os, sys\n"
+            "sys.stderr.write('fake client: a diagnostic line\\n')\n"
+            "json.dump({'argv': sys.argv[1:], 'env': dict(os.environ)}, open(%r, 'w'))\n"
+            "raise SystemExit(int(open(%r).read()))\n" % (rec, codef))
+        open(codef, "w").write("0")
+        TOKEN = "tok-SELFTEST-0123456789abcdef"
+        tokf = os.path.join(tmp, "token")
+        fd = os.open(tokf, os.O_WRONLY | os.O_CREAT, 0o600)
+        os.write(fd, (TOKEN + "\r\n").encode())
+        os.close(fd)
+        os.chmod(tokf, 0o600)
+        cfgp = os.path.join(tmp, "push.json")
+
+        def write_cfg(**over):
+            cfg = {"client": client, "sha256": hashlib.sha256(open(client, "rb").read()).hexdigest(),
+                   "projects": {"harbor": {"root": repo3, "manifest": "artifacts/index.json",
+                                              "token_file": tokf}}}
+            cfg.update(over)
+            open(cfgp, "w").write(json.dumps(cfg))
+
+        def ran():
+            if not os.path.exists(rec):
+                return None
+            d = json.load(open(rec))
+            os.remove(rec)
+            return d
+
+        def pub(*extra, cwd=repo3):
+            return run(["publish", src, "--title", "Pushed", "--kind", "report"] + list(extra), cwd=cwd)
+
+        def bus_lines():
+            return open(bus).read().splitlines()
+
+        env["LANG"] = "C.UTF-8"
+        env["ARTIFACTS_TOKEN_HARBOR"] = "PARENT-TOKEN-must-not-pass"
+        env["SOME_OTHER_SECRET"] = "PARENT-SECRET-must-not-pass"
+
+        # no config: published, one line, nothing run, no failure event
+        n = len(bus_lines())
+        rc, out, err = pub()
+        assert rc == 0 and out.startswith("[artifact:") and "no artifact-push configured" in err, err
+        assert ran() is None and all(PUSH_FAILED not in l for l in bus_lines()[n:])
+
+        # configured: the client runs once, on the CONFIGURED manifest, with the
+        # minimal env and the token from the file; the token is nowhere else
+        env[PUSH_CONFIG_ENV] = cfgp
+        write_cfg()
+        n = len(bus_lines())
+        rc, out, err = pub()
+        assert rc == 0 and out.startswith("[artifact:") and "pushed to Overview: harbor" in err, err
+        assert "fake client: a diagnostic line" in err
+        d = ran()
+        assert d["argv"] == [os.path.join(os.path.realpath(repo3), "artifacts", "index.json"), "--root",
+                             os.path.realpath(repo3), "--project", "harbor"], d["argv"]
+        # What the OS adds to every child, not what stem-artifact passes:
+        # LC_CTYPE (Python's locale coercion) and, on macOS, CoreFoundation's
+        # __CF_USER_TEXT_ENCODING (the laptop run, 2026-11-22).
+        assert set(d["env"]) - {"LC_CTYPE", "__CF_USER_TEXT_ENCODING"} == \
+            {"PATH", "HOME", "LANG", "ARTIFACTS_TOKEN_HARBOR"}, \
+            sorted(d["env"])
+        assert d["env"]["ARTIFACTS_TOKEN_HARBOR"] == TOKEN
+        assert TOKEN not in out + err and all(TOKEN not in l for l in bus_lines()), "token leaked"
+        assert TOKEN not in " ".join(d["argv"])
+        assert all(PUSH_FAILED not in l for l in bus_lines()[n:])
+        count = len(json.load(open(os.path.join(repo3, "artifacts", "index.json")))["artifacts"])
+        assert json.load(open(os.path.join(home, PUSH_LAST)))["harbor"] == count
+
+        # --no-push and STEM_ARTIFACT_PUSH=0 run nothing
+        rc, out, err = pub("--no-push")
+        assert rc == 0 and ran() is None and "not pushed" in err
+        env["STEM_ARTIFACT_PUSH"] = "0"
+        rc, out, err = pub()
+        assert rc == 0 and ran() is None
+        del env["STEM_ARTIFACT_PUSH"]
+
+        # a project not in the config, and a same-named repo that is not the
+        # configured root (a worktree, a test dir): published, not pushed, no event
+        n = len(bus_lines())
+        rc, out, err = run(["publish", src, "--title", "x", "--kind", "doc"], cwd=repo2)
+        assert rc == 0 and "katra-proj is not in the push config" in err and ran() is None, err
+        imp = os.path.join(tmp, "wt", "harbor")
+        os.makedirs(imp)
+        subprocess.run(["git", "init", "-q", imp], check=True)
+        rc, out, err = pub(cwd=imp)
+        assert rc == 0 and "not harbor's configured root" in err and ran() is None, err
+        assert all(PUSH_FAILED not in l for l in bus_lines()[n:])
+
+        def failed(reason, ran_client):
+            n = len(bus_lines())
+            rc, out, err = pub()
+            assert rc == 0 and out.startswith("[artifact:"), (reason, rc, err)
+            assert "NOT pushed to Overview: " + PUSH_REASONS[reason] in err, (reason, err)
+            assert (ran() is not None) == ran_client, reason
+            evs = [json.loads(l) for l in bus_lines()[n:]]
+            fe = [e for e in evs if e["state"] == PUSH_FAILED]
+            assert len(fe) == 1, (reason, evs)
+            fe = fe[0]
+            assert fe["reason"] == reason and fe["session"] == "harbor"
+            assert fe["artifact"] == {"id": out.strip()[len("[artifact:"):-1], "project": "harbor"}
+            assert set(fe) == {"ts", "session", "window", "state", "msg", "cwd", "ntype", "source",
+                               "last_msg", "artifact", "reason", "schema"}, sorted(fe)
+            assert C.event_noise(fe) is None, "a push failure must wake the Conductor"
+            blob = "".join(bus_lines()[n:])
+            for leak in (TOKEN, tokf, client, "diagnostic line"):
+                assert leak not in blob, (reason, leak)
+
+        # the home rejects (exit 3), the client refuses (1), trouble (2), odd code
+        for code, reason in (("3", "rejected"), ("1", "refused"), ("2", "trouble"), ("7", "exit")):
+            open(codef, "w").write(code)
+            failed(reason, True)
+        open(codef, "w").write("0")
+        # the pin: a changed client is never run
+        write_cfg(sha256="0" * 64)
+        failed("pin", False)
+        write_cfg(client=os.path.join(tmp, "gone.py"))
+        failed("client", False)
+        # the token file: wrong mode, a symlink, missing
+        write_cfg()
+        os.chmod(tokf, 0o644)
+        failed("token", False)
+        os.chmod(tokf, 0o600)
+        link = os.path.join(tmp, "token-link")
+        os.symlink(tokf, link)
+        cfg_link = json.load(open(cfgp))
+        cfg_link["projects"]["harbor"]["token_file"] = link
+        open(cfgp, "w").write(json.dumps(cfg_link))
+        failed("token", False)
+        cfg_link["projects"]["harbor"]["token_file"] = os.path.join(tmp, "no-token")
+        open(cfgp, "w").write(json.dumps(cfg_link))
+        failed("token", False)
+        # a broken config is reported; a manifest outside its root is refused
+        open(cfgp, "w").write("{broken")
+        failed("config", False)
+        write_cfg(projects={"harbor": {"root": repo3, "manifest": "../katra-proj/artifacts/index.json",
+                                          "token_file": tokf}})
+        failed("manifest", False)
+        # a manifest under half of what was last pushed is not pushed
+        write_cfg()
+        lp = json.load(open(os.path.join(home, PUSH_LAST)))
+        lp["harbor"] = 1000
+        open(os.path.join(home, PUSH_LAST), "w").write(json.dumps(lp))
+        failed("shrunk", False)
+        lp["harbor"] = 1
+        open(os.path.join(home, PUSH_LAST), "w").write(json.dumps(lp))
+        rc, out, err = pub()
+        assert rc == 0 and "pushed to Overview" in err and ran() is not None, err
+
+        # a client that hangs is cut off at the timeout (in-process, stubbed run)
+        def hang(*a, **k):
+            raise subprocess.TimeoutExpired(a[0], PUSH_TIMEOUT)
+        e_env = dict(C.scratch_home(tmp), PATH="/usr/bin", **{PUSH_CONFIG_ENV: cfgp})
+        prev = os.environ.get("CC_COCKPIT_STATE")
+        os.environ["CC_COCKPIT_STATE"] = home
+        try:
+            push_project("harbor", repo3, environ=e_env, run=hang)
+            raise AssertionError("a hung client was not a failure")
+        except PushFail as e:
+            assert e.args[0] == "timeout"
+        finally:
+            if prev is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = prev
+        assert token_var("willow-toolbox") == "ARTIFACTS_TOKEN_WILLOW_TOOLBOX"
+
+        # ANY error in the push is reported and leaves rc 0 with the id printed
+        # (review R1): a bad config value (a NUL in root) through the CLI...
+        write_cfg(projects={"harbor": {"root": repo3 + "\x00x", "manifest": "artifacts/index.json",
+                                          "token_file": tokf}})
+        failed("internal", False)
+        write_cfg()
+        # ...and a full TMPDIR, in process
+        import io
+        import contextlib
+        real_mk = tempfile.mkdtemp
+
+        seen = []
+
+        def full(*a, **k):
+            if str(k.get("prefix", "")).startswith("stem-artifact-push-"):
+                seen.append(o.getvalue())      # what stdout held when the push began
+                raise OSError(28, "No space left on device")
+            return real_mk(*a, **k)
+        saved = {k: os.environ.get(k) for k in ("CC_COCKPIT_STATE", PUSH_CONFIG_ENV, "STEM_ARTIFACT_PUSH")}
+        here = os.getcwd()
+        o, e = io.StringIO(), io.StringIO()
+        n = len(bus_lines())
+        try:
+            os.environ["CC_COCKPIT_STATE"] = home
+            os.environ[PUSH_CONFIG_ENV] = cfgp
+            os.environ.pop("STEM_ARTIFACT_PUSH", None)
+            os.chdir(repo3)
+            tempfile.mkdtemp = full
+            with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+                rc = main(["publish", src, "--title", "Full disk", "--kind", "doc"])
+        finally:
+            tempfile.mkdtemp = real_mk
+            os.chdir(here)
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        assert rc == 0 and o.getvalue().startswith("[artifact:"), (rc, o.getvalue(), e.getvalue())
+        assert PUSH_REASONS["internal"] in e.getvalue(), e.getvalue()
+        fe = [json.loads(l) for l in bus_lines()[n:] if PUSH_FAILED in l]
+        assert len(fe) == 1 and fe[0]["reason"] == "internal", fe
+        # the id was already printed when the push began (N2)
+        assert seen and seen[0].startswith("[artifact:"), seen
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""stem-note — a project owner's steward note for the Conductor board, as one bus event.
+
+  stem-note --project P --take TEXT [--recommendation TEXT] [--steward NAME]
+  stem-note --selftest
+
+Appends ONE `steward-note` event to this machine's bus. On fabric the board feed
+reads it directly; from any other machine fabric's peer mirror carries it there,
+with `origin` attached, so an owner on the laptop never writes a fabric file and
+no agent relays its words. The feed keeps the newest note per canonical project
+(a file at <state>/notes/<project>.md competes on time) and filters it exactly
+like a title. written_at is this event's own ts, so a note ages if its owner
+stops writing.
+
+  --project         the project, by any name the Conductor's registry knows
+  --take            plain text, at most 500 characters
+  --recommendation  plain text, at most 300 characters; text only, never an action
+  --steward         defaults to the tmux session this runs in (else KATRA_AUTHOR,
+                    which a session can inherit from whoever started it);
+                    self-asserted, and the board says so
+
+Owners never paste text the operator typed (a charter rule nothing here can check).
+
+NOT PROOF OF AUTHORSHIP: the bus has no authenticated sender, so any agent can
+post a note for any project under any steward name. The board labels the steward
+self-asserted for that reason, and nothing should read a note as more.
+"""
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-note"
+STATE = "steward-note"
+CAPS = {"take": 500, "recommendation": 300}
+PROJECT_MAX = 80
+
+
+def default_steward():
+    """(name, note): the tmux session this command runs in, else KATRA_AUTHOR.
+
+    The session first, and that order is the fix: KATRA_AUTHOR is INHERITED.
+    On 2026-10-23 the laptop's homelab session posted as 'willow-toolbox-2a',
+    because it was started from willow-toolbox's environment and carried that
+    session's KATRA_AUTHOR. The pane's own session is what actually ran the
+    command. Still self-asserted: --steward overrides both."""
+    pane = os.environ.get("TMUX_PANE")
+    author = (os.environ.get(C.AUTHOR_ENV) or "").strip()
+    if pane:
+        rc, out = C.tmux(["display-message", "-p", "-t", pane, "#{session_name}"])
+        name = out.strip() if rc == 0 else ""
+        if name:
+            note = ("" if not author or author == name else
+                    " (KATRA_AUTHOR says %s, probably inherited; using this tmux session)" % author)
+            return name, note
+    return author, ""
+
+
+def note_event(project, steward, take, recommendation, now=None):
+    note = {"project": project, "steward": steward}
+    if take:
+        note["take"] = take
+    if recommendation:
+        note["recommendation"] = recommendation
+    return {"ts": int(now or time.time()), "session": steward, "window": "",
+            "state": STATE, "msg": "steward note for %s" % project, "cwd": "",
+            "ntype": "", "source": PROG, "note": note}
+
+
+def check(project, steward, take, recommendation):
+    """The refusal, or None. Refused at the door rather than cut later: the
+    owner still has the text and can shorten it."""
+    if not project or len(project) > PROJECT_MAX or any(c.isspace() for c in project):
+        return "--project must be one word of at most %d characters" % PROJECT_MAX
+    if not steward:
+        return "no steward: pass --steward, or run inside a session with KATRA_AUTHOR set"
+    if len(steward) > 60:
+        return "--steward is longer than 60 characters"
+    if not (take or "").strip() and not (recommendation or "").strip():
+        return "a note needs --take, --recommendation or both"
+    for k, v in (("take", take), ("recommendation", recommendation)):
+        if v and len(v) > CAPS[k]:
+            return "--%s is %d characters; the board takes at most %d" % (k, len(v), CAPS[k])
+    return None
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="post a steward note to the board")
+    ap.add_argument("--project")
+    ap.add_argument("--take", default="")
+    ap.add_argument("--recommendation", default="")
+    ap.add_argument("--steward", default="")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return selftest()
+    note = ""
+    if a.steward:
+        steward = a.steward.strip()
+    else:
+        steward, note = default_steward()
+        steward = steward.strip()
+    why = check(a.project, steward, a.take.strip(), a.recommendation.strip())
+    if why:
+        sys.stderr.write("%s: %s\n" % (PROG, why))
+        return 2
+    C.append_event(note_event(a.project, steward, a.take.strip(), a.recommendation.strip()))
+    print("noted for %s (as %s, self-asserted)%s" % (a.project, steward, note))
+    return 0
+
+
+def selftest():
+    tmp = tempfile.mkdtemp(prefix="stem-note-test.")
+    old = os.environ.get("CC_COCKPIT_STATE")
+    os.environ["CC_COCKPIT_STATE"] = tmp
+    try:
+        bus = os.path.join(tmp, "events.jsonl")
+        assert main(["--project", "willow", "--steward", "operator-b", "--take", "on track",
+                     "--recommendation", "ship 0.4"]) == 0
+        ev = json.loads(open(bus).read().splitlines()[-1])
+        assert ev["state"] == STATE and ev["source"] == PROG, ev
+        assert ev["note"] == {"project": "willow", "steward": "operator-b", "take": "on track",
+                              "recommendation": "ship 0.4"}, ev
+        assert "last_msg" not in ev, "the note is in its own field, never in last_msg"
+        for project, steward, take, rec, frag in (
+                ("x", "k", "", "", "needs --take"),
+                ("two words", "k", "t", "", "one word"),
+                ("x", "", "t", "", "no steward"),
+                ("x", "k", "t" * 501, "", "at most 500"),
+                ("x", "k", "", "r" * 301, "at most 300")):
+            why = check(project, steward, take, rec)
+            assert why and frag in why, (project, steward, frag, why)
+        os.environ.pop(C.AUTHOR_ENV, None)
+        n = len(open(bus).read().splitlines())
+        assert main(["--project", "x", "--steward", "k"]) == 2
+        assert len(open(bus).read().splitlines()) == n, "a refused note writes nothing"
+        os.environ[C.AUTHOR_ENV] = "steward-from-env"
+        saved_pane, saved_tmux = os.environ.pop("TMUX_PANE", None), C.tmux
+        try:
+            assert main(["--project", "y", "--take", "t"]) == 0
+            assert json.loads(open(bus).read().splitlines()[-1])["note"]["steward"] == \
+                "steward-from-env", "outside tmux, KATRA_AUTHOR"
+            # inside tmux the pane's own session wins over an INHERITED author
+            os.environ["TMUX_PANE"] = "%9"
+            C.tmux = lambda args, timeout=10: (0, "homelab\n")
+            assert default_steward() == ("homelab", " (KATRA_AUTHOR says steward-from-env, "
+                                         "probably inherited; using this tmux session)")
+            assert main(["--project", "homelab", "--take", "t"]) == 0
+            assert json.loads(open(bus).read().splitlines()[-1])["note"]["steward"] == "homelab"
+            assert main(["--project", "homelab", "--take", "t", "--steward", "explicit"]) == 0
+            assert json.loads(open(bus).read().splitlines()[-1])["note"]["steward"] == "explicit"
+            C.tmux = lambda args, timeout=10: (1, "")       # tmux unreachable
+            assert default_steward() == ("steward-from-env", "")
+        finally:
+            C.tmux = saved_tmux
+            if saved_pane is None:
+                os.environ.pop("TMUX_PANE", None)
+            else:
+                os.environ["TMUX_PANE"] = saved_pane
+    finally:
+        os.environ.pop(C.AUTHOR_ENV, None)
+        if old is None:
+            os.environ.pop("CC_COCKPIT_STATE", None)
+        else:
+            os.environ["CC_COCKPIT_STATE"] = old
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

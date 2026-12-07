@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Operator console</title>
+<link rel="stylesheet" href="/ui/console.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to the panels</a>
+<!--
+  The operator console. Slice A is read-only; slice B adds ONE write: a message typed into a session of this
+  machine, through POST /api/send (queued behind the daemon's guard: refused on a dialog, held while a turn
+  runs), sent only when the button is pressed. No answers and no raw keys (later slices). It reads only
+  documented stemd routes (brainstem/docs/API.md): GET /api/fleet, /api/federation, /api/requests,
+  /api/queue, the /events stream, and, only while its box is ticked, GET /api/screen/<session> for the one
+  session chosen (read-only, shown as text), and likewise GET /api/transcript/<session> while its own box is ticked. Add ?demo=1 to see it on invented sample data, where nothing is sent.
+  tools/console_check.py fails the build if this page or its script gains any other write, an undocumented
+  route, an external URL or an innerHTML.
+-->
+<header id="bar">
+  <h1>OPERATOR CONSOLE</h1>
+  <span class="stat" id="stat-working"></span>
+  <span class="stat" id="stat-needs"></span>
+  <span class="stat" id="stat-silent"></span>
+  <span class="stat" id="stat-asks"></span>
+  <span class="stat" id="stat-runners"></span>
+  <span class="grow"></span>
+  <span class="dim" id="updated">loading</span>
+</header>
+<div id="banner" hidden></div>
+<main id="main">
+  <section id="tree" aria-labelledby="h-tree"><h2 id="h-tree">Agents</h2><div class="body"></div></section>
+  <section id="map" aria-labelledby="h-map"><h2 id="h-map">Fleet map</h2><div class="body"></div></section>
+  <section id="jobs" aria-labelledby="h-jobs"><h2 id="h-jobs">Job lifecycle</h2><div class="body"></div></section>
+  <section id="asks" aria-labelledby="h-asks"><h2 id="h-asks">Asks waiting on you</h2><div class="body"></div></section>
+  <section id="chat" aria-labelledby="h-chat">
+    <h2 id="h-chat">Send a message</h2>
+    <div class="body">
+      <label for="chat-session" class="dim">to</label>
+      <select id="chat-session"></select>
+      <textarea id="chat-text" rows="3" maxlength="2000" placeholder="typed into the session when it is free" aria-label="message"></textarea>
+      <div class="chat-row"><button type="button" id="chat-send">Send</button><span id="chat-status" class="dim" role="status"></span></div>
+      <div id="chat-queue"></div>
+    </div>
+  </section>
+  <section id="screen" aria-labelledby="h-screen">
+    <h2 id="h-screen">Screen (read-only)</h2>
+    <div class="body">
+      <input type="checkbox" id="screen-on"> <label for="screen-on" class="dim">read one session's screen (off by default)</label>
+      <label for="screen-session" class="dim">session</label>
+      <select id="screen-session"></select>
+      <span id="screen-status" class="dim" role="status"></span>
+      <pre id="screen-text"></pre>
+    </div>
+  </section>
+  <section id="transcript" aria-labelledby="h-transcript">
+    <h2 id="h-transcript">Transcript (read-only)</h2>
+    <div class="body">
+      <input type="checkbox" id="transcript-on"> <label for="transcript-on" class="dim">read one session's transcript (off by default)</label>
+      <label for="transcript-session" class="dim">session</label>
+      <select id="transcript-session"></select>
+      <span id="transcript-status" class="dim" role="status"></span>
+      <pre id="transcript-text"></pre>
+    </div>
+  </section>
+</main>
+<footer>
+  Read only except the message box, which queues one message to a session on this machine.
+  Answer an ask with <code>stem-ask --resolve</code> or from the main UI.
+  The agent tree is built from documented fields: the director is the session named <code>conductor</code>,
+  a manager is a session named for a project that has an open ask, and an agent belongs to the manager whose
+  project name starts its own (<code>project-x-reviewer</code> under <code>project-x</code>).
+  <a href="/">main UI</a>
+</footer>
+<script src="/ui/console-model.js"></script>
+<script src="/ui/console.js"></script>
+</body>
+</html>

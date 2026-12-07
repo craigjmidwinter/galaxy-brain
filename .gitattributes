@@ -1,0 +1,35 @@
+# Release tooling that must never ship in the public snapshot (git archive honours export-ignore).
+tools/rc_check.py export-ignore
+tools/rc_snapshot.sh export-ignore
+tools/rc-allow.json export-ignore
+# The maintainers' macOS workflow runs on a self-hosted runner (runs-on: [self-hosted, macOS, gb-mac]); a public
+# repository must not carry a self-hosted job a fork PR could aim at, so it and its runner script stay out of the cut.
+/.github/workflows/mac.yml export-ignore
+/tools/mac-ephemeral-runner.sh export-ignore
+# The fixture generators (Daisy's F3 conditions on the snapshot read of 56b9c2e): they write the synthetic
+# fixtures the tests read, and live outside the published tree.
+/tools/synth_brainstem_fixtures.py export-ignore
+/tools/synth_tui_bus.py export-ignore
+
+# The dated records that do not ship in the public snapshot (the RC plan, option A): they are kept as
+# written, so they still carry the private fleet's names, hosts and paths, and the public repository starts
+# from a single snapshot commit anyway. With these rules `git archive HEAD` alone yields the shipped tree;
+# they reproduce brainstem's dry-snapshot counts exactly (rc_check on 0b32081: f3 580, winhome 28).
+/katra export-ignore
+# The manager charter instance and the layer list of THIS development repo (a rendered charter that
+# stem-install --drift compares, and .stem/projects for the dev fleet's layers): not product, so not shipped.
+# No clean-cut test reads them (tests build their own .stem/projects in a temp dir).
+/.stem export-ignore
+# brainstem/.stem is the same thing for the brainstem layer: a rendered copy of the manager charter.
+brainstem/.stem export-ignore
+brainstem/katra export-ignore
+brainstem/docs/history export-ignore
+brainstem/docs/receipts export-ignore
+minds-eye/docs/receipts export-ignore
+# The katra skill writes into a katra/ that the public tree does not have (the OSS maintainers, ruling b).
+minds-eye/.claude/skills/katra export-ignore
+
+# Byte-exact fixtures: never line-ending converted (Windows tier 0, row 18, a real Windows run): git on
+# Windows checks text out as CRLF by default, and 39 of 382 brainstem fixtures then failed their manifest
+# sha256 (bytes-match-manifest-sha256). Every Windows clone hit this.
+brainstem/fixtures/** -text

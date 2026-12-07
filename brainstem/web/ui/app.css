@@ -1,0 +1,773 @@
+/* ============================================================================
+   TAKE 6 — conductor-first. Palette and metrics lifted from the mockup rather
+   than reinvented: near-black zinc, one cool accent for "alive", one warm for
+   "a human is required", and nothing else competing for attention.
+
+   The floor at /next earned its layout by making POSITION carry state. This
+   take makes CONVERSATION the surface and keeps the panels as what the
+   conversation writes to — ledger.md, on_deck, the fleet. Same discipline,
+   different centre of gravity.
+   ========================================================================= */
+
+:root {
+  /* LAP 1 tokens (2026-12-01). BRAND.md's observatory palette: deep-space indigo, starlight text,
+     instrument-violet accent, signal-cyan for measured facts only. Every text colour here is
+     >= 4.5:1 on --void, --panel and --raised, and the focus ring >= 3:1, checked by
+     tools/console_a11y_check.py (its app.css section). */
+  color-scheme: dark;         /* native scrollbars and form controls follow the dark page */
+  --void:    #0B0E1A;         /* the page, the conversation column */
+  --panel:   #171B2E;         /* rail, right panel, cards */
+  --raised:  #1E2339;         /* composer, buttons, an operator's own turn */
+  --text:    #E7E9F2;         /* starlight: primary text */
+  --muted:   #9AA0BE;         /* secondary text: labels, ages, states */
+  --accent:  #8B84F5;         /* instrument-violet: focus, the primary action, the asks badge */
+  --signal:  #5AD6E0;         /* signal-cyan: measured facts only (counts, timings) */
+  --star-12: rgba(231, 233, 242, .12);   /* hairline border */
+  --star-22: rgba(231, 233, 242, .22);   /* stronger border */
+  --accent-soft: rgba(139, 132, 245, .14); /* v2: a selected row, the asks button, a hovered row */
+  /* v2's six token names (LAP 5c, pass 2 gap 2), as aliases of the palette above: each resolves in the light theme
+     too, because the light copies override what they point at. New rules use these names. */
+  --bg:            var(--void);
+  --surface:       var(--panel);
+  --accent-ink:    var(--accent);      /* accent used as text or a link */
+  --on-accent:     var(--void);        /* text on an accent fill */
+  --border:        var(--star-12);
+  --border-strong: var(--star-22);
+
+  /* The older names, now aliases of the palette above, so every rule keeps its meaning. */
+  --rail:    var(--panel);
+  --chat:    var(--void);
+  --pane:    #080A14;         /* a session's terminal: dark in BOTH themes, since its text keeps the pane's own colours */
+  --pane-ink:#9AA0BE;         /* a terminal's uncoloured text, on --pane in both themes */
+  --sunk:    var(--panel);
+  --sunk-2:  var(--panel);
+  --raise:   var(--raised);
+  --line:    var(--star-12);
+  --line-2:  var(--star-22);
+  --ink:     var(--text);
+  --ink-2:   var(--text);
+  --ink-3:   var(--muted);
+
+  --live:    #4ec9e0;         /* working */
+  --c:       #86b8c2;         /* the Conductor's own voice (lightened: 4.5:1 on --raised) */
+  --amber:   #ffb020;         /* a human is required. Used nowhere else */
+  --amber-2: #ffcf7a;
+  --amber-bg:#221d12;
+  --red:     #e2919a;         /* silent: dead / stalled / never-started (lightened: 4.5:1 on --raised) */
+
+  --mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --display: 'Space Grotesk', system-ui, -apple-system, 'Segoe UI', sans-serif;  /* the wordmark and pane titles */
+
+  --rail-w: 256px;
+  --panel-w: 404px;
+}
+
+/* THE LIGHT THEME (LAP 4, Operator Console v2's light tokens). Written twice, as in console.css: for the OS preference
+   unless data-theme="dark", and for an explicit data-theme="light" (the theme button). The two copies must be identical;
+   tools/console_a11y_check.py measures every text colour in app.css against both themes. Amber and red stay amber and
+   red, darkened to read on a light page: what each colour means is unchanged. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+  color-scheme: light;
+  --void: #F7F8FB; --panel: #FFFFFF; --raised: #EEF0F6; --text: #14182A; --muted: #565D77;
+  --accent: #4B3FC4; --signal: #0B6F78; --star-12: rgba(20, 24, 42, .10); --star-22: rgba(20, 24, 42, .20);
+  --accent-soft: rgba(75, 63, 196, .09); --live: #0B6F78; --c: #1F5F6B;
+  --amber: #8A5A00; --amber-2: #6E4700; --amber-bg: #FBF1DC; --red: #A3303D;
+  }
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --void: #F7F8FB; --panel: #FFFFFF; --raised: #EEF0F6; --text: #14182A; --muted: #565D77;
+  --accent: #4B3FC4; --signal: #0B6F78; --star-12: rgba(20, 24, 42, .10); --star-22: rgba(20, 24, 42, .20);
+  --accent-soft: rgba(75, 63, 196, .09); --live: #0B6F78; --c: #1F5F6B;
+  --amber: #8A5A00; --amber-2: #6E4700; --amber-bg: #FBF1DC; --red: #A3303D;
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink-2);
+  font: 400 13px/1.5 var(--sans); -webkit-font-smoothing: antialiased;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.eyebrow { font: 600 11px var(--mono); letter-spacing: .06em; text-transform: uppercase;
+           color: var(--muted); }
+.eyebrow.amber { color: var(--amber); }
+
+/* ---------- bar ---------- */
+/* v2 (Operator Console v2): 52px, a hairline under it, the mark and wordmark at the left */
+#bar { flex: 0 0 auto; display: flex; align-items: center; gap: 14px;
+       padding: 0 16px; height: 52px; border-bottom: 1px solid var(--star-12); }
+#brand { flex: none; display: flex; align-items: center; gap: 10px; color: var(--text); }
+#brand .mark { flex: none; color: var(--text); }
+#brand .mark .lit { fill: var(--accent); }
+#brand .wm { font: 500 16px var(--display); letter-spacing: -.01em; white-space: nowrap; }
+#brand .chip { font: 500 11px var(--mono); color: var(--muted); padding: 2px 6px;
+               border: 1px solid var(--star-12); border-radius: 4px; }
+#tally { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+         font: 400 11px var(--mono); color: var(--muted); }
+#asks-chip { flex: none; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; white-space: nowrap;
+             font: 500 13px var(--sans); border-radius: 6px; border: 1px solid var(--star-22);
+             background: var(--amber-bg); color: var(--text); cursor: pointer; }
+/* ONE COLOUR FOR "WAITING ON YOU" (the ruling on ask d51e8e): the asks chip, the rail's badge, the ask links, the ask
+   card and its highlight are amber, the colour a dialog already has. Violet stays for non-urgent UI only. */
+#asks-chip:hover { border-color: var(--amber); }
+#asks-chip .dia { flex: none; width: 7px; height: 7px; border: 1.5px solid var(--amber); transform: rotate(45deg); }
+#asks-chip-n { font: 500 12px var(--mono); color: var(--amber-2); }
+/* the jump box (v2): a 32px field with its "/" key, its matches in a list under it */
+#jump { position: relative; flex: none; display: flex; align-items: center; gap: 8px; width: clamp(180px, 15vw, 260px); height: 32px; padding: 0 10px;
+        border: 1px solid var(--star-12); border-radius: 6px; }
+#jump:focus-within { border-color: var(--accent); }
+#jump .kbd { font: 500 11px var(--mono); color: var(--muted); padding: 1px 5px; border: 1px solid var(--star-12); border-radius: 3px; }
+#jump-q { flex: 1; min-width: 0; border: 0; outline: none; background: none; color: var(--text); font: 400 13px var(--sans); }
+#jump-q::placeholder { color: var(--muted); }
+#jump-list { position: absolute; z-index: 40; left: -1px; right: -1px; top: 36px; padding: 4px; border-radius: 8px;
+             background: var(--panel); border: 1px solid var(--star-22); box-shadow: 0 12px 32px rgba(0, 0, 0, .45); }
+#jump-list[hidden] { display: none; }
+#jump-list .jopt { display: flex; flex-direction: column; padding: 5px 8px; border-radius: 6px; cursor: pointer; }
+#jump-list .jopt[aria-selected="true"], #jump-list .jopt:hover { background: var(--accent-soft); }
+#jump-list .jl { font: 500 13px var(--sans); color: var(--text); }
+#jump-list .js, #jump-list .jnone { font: 400 11px var(--mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#jump-list .jnone { padding: 6px 8px; }
+/* the pane layout picker (v2) */
+#panes { flex: none; display: flex; align-items: center; gap: 8px; }
+#panes .lbl { font: 500 11px var(--mono); color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
+#panes button { width: 34px; height: 30px; border: 1px solid var(--star-12); background: none; color: var(--text);
+                font: 500 12px var(--mono); cursor: pointer; }
+#panes button + button { border-left: 0; }
+#panes button:nth-of-type(1) { border-radius: 6px 0 0 6px; }
+#panes button:nth-of-type(3) { border-radius: 0 6px 6px 0; }
+#panes button[aria-pressed="true"] { background: var(--accent-soft); }
+/* The view admitting it has stopped reading. Same idea as the daemon's own
+   `stale` field: a number that quietly stops rising is worse than an error. */
+#tally.stale { color: var(--muted); }
+#jumped { display: inline-flex; align-items: center; gap: 9px; font: 500 11.5px var(--mono);
+          padding: 6px 12px; border-radius: 7px; background: var(--amber-bg); color: var(--amber-2); }
+#jumped::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--amber); }
+#keys { margin-left: auto; display: flex; align-items: center; gap: 18px;
+        font: 500 11.5px var(--mono); color: var(--muted); }
+#hint-esc { color: var(--muted); }
+#clock { color: var(--muted); font-variant-numeric: tabular-nums; }
+#lock, #theme { font: 500 12px var(--mono); color: var(--muted); background: none; border: 1px solid var(--star-12);
+        border-radius: 6px; height: 32px; padding: 0 12px; cursor: pointer; white-space: nowrap; }
+#theme:hover, #lock:hover { color: var(--text); }
+#theme { display: flex; align-items: center; gap: 6px; }
+
+/* ---------- the stage: rail | chat (| session) | panel ---------- */
+main { flex: 1; min-height: 0;
+       display: grid; grid-template-columns: var(--rail-w) minmax(0,1fr) var(--panel-w); }
+/* ⌘J is a LAYOUT CHANGE, NOT A NAVIGATION — the chat column stays live with the
+   context it already gathered, and the session takes the rest. Nothing closes. */
+/* The mock puts the shrunken chat at 326px against a summarised conversation.
+   Ours carries the real pane, hard-wrapped at the tmux width, so 326 makes it
+   wrap a second time into rags. Wider, and a size down. */
+main[data-mode="session"] { grid-template-columns: var(--rail-w) 400px minmax(0,1fr); }
+main[data-mode="session"] #panel { display: none; }
+main[data-mode="session"] #session { display: flex; }
+/* v2 pane counts, wide screens only (under 1080px the view tabs choose one column) */
+/* LAP 5, the ruling on verifier pass 2 (gaps 7, 8): NO FIXED RIGHT COLUMN. The panes present are the conductor, the open
+   session and the Inbox (when the Asks button has opened it); PANES N shows the last N of those (app.js layout(), as
+   data-show). The Inbox is a pane like the others, at the panel's width. */
+@media (min-width: 1081px) {
+  main[data-show] #chat, main[data-show] #session, main[data-show] #panel { display: none; }
+  main[data-show~="chat"] #chat, main[data-show~="session"] #session, main[data-show~="inbox"] #panel { display: flex; }
+  main[data-show="chat"], main[data-show="session"], main[data-show="inbox"] { grid-template-columns: var(--rail-w) minmax(0,1fr); }
+  main[data-show="chat session"] { grid-template-columns: var(--rail-w) 400px minmax(0,1fr); }
+  main[data-show="chat inbox"], main[data-show="session inbox"] { grid-template-columns: var(--rail-w) minmax(0,1fr) var(--panel-w); }
+  main[data-show="chat session inbox"] { grid-template-columns: var(--rail-w) 360px minmax(0,1fr) var(--panel-w); }
+  main[data-show~="session"][data-show~="inbox"] #session { border-right: 1px solid var(--star-12); }
+  main[data-show="chat inbox"] #chat { border-right: 0; }
+}
+#panel > .pane-head { flex: none; }
+.pane-close { flex: none; width: 28px; height: 28px; padding: 0; border: 1px solid var(--star-12); border-radius: 6px;
+              background: none; color: var(--muted); font: 500 13px var(--mono); cursor: pointer; }
+.pane-close:hover { color: var(--text); border-color: var(--star-22); }
+
+/* ---------- rail ---------- */
+#rail { background: var(--void); border-right: 1px solid var(--star-12); display: flex; flex-direction: column;
+        min-height: 0; padding: 14px 0; }
+#rail > .eyebrow { padding: 0 16px; }
+#sessions { margin-top: 12px; display: flex; flex-direction: column; overflow-y: auto; min-height: 0; }
+/* A rail row is TWO LINES (LAP 1): the name in the body face, then the state word in muted mono. A shape
+   glyph leads, one per state, so colour is never the only cue (app.js GLYPH). */
+/* v2: a row is a rounded tile inset 8px from the rail's edges, at least 32px tall */
+.srow { display: flex; align-items: flex-start; gap: 8px; padding: 5px 8px; margin: 1px 8px; width: calc(100% - 16px);
+        min-height: 32px; border: 0; border-radius: 6px; background: none; text-align: left; cursor: pointer; color: var(--text); }
+.srow .glyph { flex: none; width: 12px; text-align: center; font: 400 12px/18px var(--mono); color: var(--muted); }
+.srow .lines { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.srow .nm { font: 400 13px/18px var(--sans); color: var(--text);
+            overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.srow .st { font: 400 11px/16px var(--mono); color: var(--muted);
+            overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.srow:hover { background: var(--accent-soft); }
+.srow:hover .nm { text-decoration: underline; text-decoration-color: var(--star-22); }
+.srow.is-working .glyph { color: var(--live); }
+.srow.is-dialog { background: var(--raised); box-shadow: inset 2px 0 0 var(--amber); }
+.srow.is-dialog .glyph { color: var(--amber); }
+.srow.is-silent .glyph { color: var(--red); }
+/* the asks badge: how many open asks name this session */
+.srow .asks-n { flex: none; align-self: center; min-width: 18px; padding: 1px 6px; border-radius: 9px;
+                background: var(--amber); color: var(--void); font: 600 11px/16px var(--mono); text-align: center; cursor: pointer; }
+.srow[aria-current="true"] { background: var(--accent-soft); color: var(--ink); }
+/* A CONTROL, not a caption — it used to be a bare div and there was no way to
+   reach the sessions it was counting. Styled as the affordance it now is. */
+.quiet-n { display: block; width: 100%; padding: 8px 16px; text-align: left;
+           font: 400 11px var(--mono); color: var(--muted);
+           background: none; border: 0; cursor: pointer; }
+.quiet-n:hover { color: var(--muted); background: var(--sunk); }
+.quiet-n:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* A quiet row shown because the group is open reads as secondary, so the bands
+   above it still carry the eye. */
+#sessions .srow.is-quiet .nm { color: var(--muted); }
+#bus { margin-top: auto; padding: 14px 16px 0; }
+#rail-keys { padding: 10px 16px 0; font: 400 11px var(--mono); color: var(--muted); }
+#bus-body { margin-top: 9px; font: 400 10.5px/1.7 var(--mono); color: var(--muted); }
+#bus-body .dim { color: var(--muted); }
+
+/* ---------- chat ---------- */
+#chat { background: var(--chat); display: flex; flex-direction: column; min-height: 0; }
+main[data-mode="session"] #chat { border-right: 1px solid var(--star-12); }
+/* A PANE HEAD (v2): a crumb line with the pane's kind at the right, then its title and one line of state. */
+.pane-head { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 12px 16px 12px;
+             border-bottom: 1px solid var(--star-12); }
+.crumbs { display: flex; align-items: center; gap: 6px; min-width: 0; font: 400 11px var(--mono); color: var(--muted); }
+.crumbs .kind { margin-left: auto; text-transform: uppercase; letter-spacing: .06em; }
+.ttl { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.ttl h2, #sess-head h2 { margin: 0; font: 500 18px var(--display); letter-spacing: -.01em; color: var(--text);
+                         white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ttl .meta { flex: 1; min-width: 0; font: 400 11px var(--mono); color: var(--muted);
+             white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* The pane is hard-wrapped at the tmux window's width, so the conversation has
+   a natural measure and cannot be reflowed without destroying the diffs and
+   code blocks inside it. Centre it on that measure instead of letting it sit
+   against the left edge of a column twice its width. */
+#transcript { flex: 1; min-height: 0; overflow: auto; padding: 16px 16px 8px; }
+#conv, #chat-form, .qline { max-width: 84ch; margin-left: auto; margin-right: auto; }
+/* The Conductor's real pane. Claude Code's own frame is stripped (see app.js)
+   so what is left reads as the conversation it is, but this is the TERMINAL —
+   not a reconstruction of it, and not a summary. */
+#conv { margin: 0; font: 400 12.5px/1.75 var(--mono); color: var(--ink);
+        white-space: pre-wrap; word-break: break-word; }
+/* the conductor's pane fallback (no transcript): terminal text with the pane's own colours, so on the terminal ground */
+#conv.is-screen { padding: 10px 12px; border-radius: 8px; background: var(--pane); color: var(--pane-ink); }
+#composer { padding: 6px 16px 14px; }
+/* THE COMPOSER (v2): one card, the text on top, the gate line and the send button beneath it. */
+#chat-form, #sess-form { display: flex; flex-wrap: wrap; align-items: center; gap: 0; padding: 0;
+             border-radius: 10px; border: 1px solid var(--star-22); background: var(--panel); }
+#chat-form .caret, #sess-form .caret { display: none; }
+#chat-form .caret { font: 500 12.5px var(--mono); color: var(--c); flex: none; padding-top: 1px; }
+#chat-text { flex: 1 0 100%; min-width: 0; resize: none; background: none; border: 0; padding: 10px 12px 4px;
+             font: 400 14px/1.5 var(--sans); color: var(--ink); max-height: 132px; }
+#chat-text:focus { outline: none; }
+#chat-text::placeholder { color: var(--muted); }
+.qline { margin-top: 8px; font: 400 10.5px var(--mono); color: var(--amber); }
+.qline:empty { display: none; }
+
+/* the chat column, once it has shrunk beside a session */
+main[data-mode="session"] #transcript { padding: 16px 16px 8px; }
+main[data-mode="session"] #composer { padding: 6px 16px 14px; }
+
+/* ---------- the session pane ---------- */
+/* the focused pane carries a 2px accent line along its top (v2) */
+#session { background: var(--void); flex-direction: column; min-height: 0; display: none;
+           box-shadow: inset 0 2px 0 var(--accent); }
+#sess-head { display: flex; align-items: center; gap: 10px; padding: 12px 16px 0; border-bottom: 1px solid var(--star-12); }
+#sess-head .crumbs { flex: 1 0 100%; order: 0; }
+#sess-head .back { order: 1; }
+#sess-head h2 { order: 2; }
+#sess-sub { order: 3; flex: 1 1 auto; }
+#sess-acts { order: 4; }
+#sess-tabs { order: 5; flex: 1 0 100%; }
+#sess-sub { font: 400 10.5px var(--mono); color: var(--muted); }
+#sess-acts { margin-left: auto; display: flex; align-items: center; gap: 10px; }
+.autonomy { display: flex; align-items: center; gap: 7px;
+            font: 600 11px var(--mono); letter-spacing: .06em; text-transform: uppercase;
+            color: var(--muted); }
+.autonomy select { background: var(--sunk); color: var(--ink-2); border: 1px solid var(--line-2);
+                   font: 400 10.5px var(--mono); padding: 4px 6px; border-radius: 6px;
+                   text-transform: none; letter-spacing: 0; }
+#sess-screen { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 6px 22px 0;
+               font: 400 12px/1.8 var(--mono); background: var(--pane); color: var(--pane-ink); white-space: pre; }
+#sess-foot { padding: 6px 16px 14px; }
+
+/* The rule, said where it is enforced. A dialog is the one place the daemon
+   refuses every automated caller, so the pane says so plainly and the keys
+   below it are the human channel that is allowed. */
+.rule { font: 400 10.5px/1.6 var(--mono); color: var(--muted); padding: 10px 22px 0; }
+.rule.hot { color: var(--muted); }
+
+/* The pane holds the keyboard, so it must LOOK like it does — an unfocused
+   terminal that silently eats keys is worse than no terminal. */
+#sess-screen { outline: none; }
+#session.drop, #chat.drop { box-shadow: inset 0 0 0 2px var(--live); }
+#session.lit #sess-screen { box-shadow: inset 0 0 0 1px rgba(78,201,224,.35); }
+#focusbar { display: flex; align-items: center; gap: 12px; padding: 11px 14px;
+            border-radius: 8px; background: #0d0e11; }
+#focusbar.on { background: var(--raise); box-shadow: inset 0 0 0 1px rgba(78,201,224,.3); }
+#focusbar .lit { font: 600 11px var(--mono); color: var(--live); flex: none; }
+#focusbar .tip { font: 400 10.5px/1.5 var(--mono); color: var(--muted); flex: 1; min-width: 0; }
+/* seen = the browser gave us the key; sent = the daemon took it. If one stops
+   moving you know which half died, instead of staring at a pane that ignores
+   you. Same reason refusals are shown rather than dropped. */
+#focusbar .meter { font: 500 10px var(--mono); color: var(--live); flex: none;
+                   padding: 3px 7px; border-radius: 5px; background: rgba(78,201,224,.1);
+                   font-variant-numeric: tabular-nums; }
+#focusbar .meter.bad { color: var(--red); background: rgba(194,112,122,.12); }
+#focusbar .kbtn { flex: none; }
+.kbtn { font: 500 11.5px var(--mono); padding: 7px 11px; border-radius: 7px;
+        background: var(--raise); color: var(--ink-2); border: 1px solid var(--line-2);
+        cursor: pointer; }
+.kbtn:hover { border-color: var(--amber); color: var(--amber-2); }
+.kbtn.prime { background: var(--amber); color: var(--void); border-color: var(--amber); font-weight: 600; }
+.kbtn.prime:hover { background: var(--amber); color: var(--void); filter: brightness(1.08); }
+.kbtn:disabled { opacity: .4; cursor: not-allowed; border-color: var(--line); }
+#keys-row .tip { font: 500 10.5px var(--mono); color: var(--muted); flex: none; }
+#sess-text { flex: 1 0 100%; min-width: 0; resize: none; background: none; border: 0; padding: 10px 12px 4px;
+             font: 400 14px var(--sans); color: var(--ink); }
+#sess-text:focus { outline: none; }
+#sess-text::placeholder { color: var(--muted); }
+#sess-form.refused { background: none; border-style: dashed; }
+#sess-form.refused #sess-text::placeholder { color: var(--red); opacity: .9; }
+
+/* ---------- the right panel ---------- */
+/* Each section owns its own scroll. Without this a long ledger pushes the queue
+   and loops off the bottom of the page entirely — the panel would be showing
+   one section and silently hiding two. */
+#panel { background: var(--void); border-left: 1px solid var(--star-12); display: flex; flex-direction: column;
+         min-height: 0; overflow: hidden; }
+.sec { padding: 14px 16px 14px; min-height: 0; flex: 0 1 auto; overflow-y: auto; }
+.sec + .sec { border-top: 1px solid var(--star-12); }
+#sec-asks { max-height: 40%; }
+#sec-board { max-height: 40%; }
+#sec-queue { max-height: 30%; }
+.sechd { display: flex; align-items: center; gap: 9px; }
+.sechd .sub { font: 400 10px var(--mono); color: var(--muted); }
+.sechd .count { margin-left: auto; font: 400 10px var(--mono); color: var(--muted); }
+.sechd .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
+.sechd .dot.amber { background: var(--amber); animation: breathe 2.2s ease-in-out infinite; }
+@keyframes breathe { 0%, 100% { opacity: .45 } 50% { opacity: 1 } }
+.sechd .dot.off { background: var(--line-2); animation: none; }
+
+.rows { margin-top: 13px; display: flex; flex-direction: column; gap: 10px; }
+.empty { margin-top: 12px; font: 400 11px/1.6 var(--mono); color: var(--muted); }
+.empty b { color: var(--muted); font-weight: 500; }
+
+/* an ask: the amber one is a decision, the plain one is a session out of work */
+.ask { padding: 10px 12px; border-radius: 8px; background: var(--sunk); border: 1px solid var(--star-12); }
+.ask.hot { background: var(--amber-bg); box-shadow: inset 0 0 0 1px rgba(255,176,32,.3); }
+.ask .txt { font: 400 13px/1.5 var(--sans); color: var(--ink-2); text-wrap: pretty; }
+.ask.hot .txt { color: var(--text); }
+.ask .who { color: var(--muted); }
+.ask .acts { margin-top: 9px; display: flex; align-items: center; gap: 8px; }
+.ask .age { margin-left: auto; font: 400 10px var(--mono); color: var(--muted); }
+.ask.hot .age { color: var(--muted); }
+.abtn { font: 600 11px var(--mono); padding: 7px 12px; border-radius: 7px; border: 0;
+        background: var(--raise); color: var(--ink-3); cursor: pointer; }
+.abtn:hover { color: var(--ink); }
+.abtn.prime { background: var(--amber); color: var(--void); }
+.abtn.prime:hover { background: var(--amber); color: var(--void); filter: brightness(1.08); }
+
+/* queue: one card per on_deck item, across every project */
+.qcard { display: flex; gap: 11px; padding: 10px 12px; border-radius: 8px; background: var(--sunk);
+         border: 1px solid var(--star-12); }
+.qcard.next { box-shadow: inset 0 0 0 1px var(--line-2); }
+.qcard .n { font: 500 10.5px var(--mono); color: var(--muted); flex: none; padding-top: 2px; }
+.qcard .body { min-width: 0; flex: 1; }
+.qcard .t { font: 400 13px/1.45 var(--sans); color: var(--ink-2); text-wrap: pretty;
+            display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.qcard.next .t { color: var(--ink); }
+.qcard .meta { margin-top: 6px; display: flex; flex-wrap: wrap; align-items: center; gap: 9px;
+               font: 400 10px var(--mono); color: var(--muted); }
+.qcard .meta .sess { color: var(--muted); }
+.qcard .meta .disp { color: var(--c); }
+.qcard .meta .conf { color: var(--muted); }
+.qcard .meta .watch { color: var(--muted); }
+
+.loop { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px;
+        background: var(--sunk-2); }
+.loop .g { font: 400 11px var(--mono); color: var(--muted); flex: none; }
+.loop .body { min-width: 0; flex: 1; }
+.loop .t { font: 400 11.5px var(--mono); color: var(--ink-3); }
+.loop .s { margin-top: 4px; font: 400 10px var(--mono); color: var(--muted); }
+.loop .state { font: 400 10px var(--mono); color: var(--muted); flex: none; }
+
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+@media (max-width: 1320px) { :root { --panel-w: 340px; } #clock { display: none; } }
+/* the bar gained the jump box and the pane picker (v2): its hints never wrap, and the ⌘J hint goes first */
+#keys > *, #jumped { white-space: nowrap; }
+/* RELIEF FOR A CROWDED BAR (LAP 4): under 1600px the hints the pane heads and the rail already carry go first:
+   the cmd-J and esc hints, the 'in <session>' chip (the open pane says it), and the word 'panes'. */
+@media (max-width: 1600px) {
+  #keys .wide-only, #keys #hint-esc, #jumped, #panes .lbl { display: none; }
+  #bar { gap: 12px; }
+  #keys { gap: 10px; }
+}
+
+/* ---------- the conversation, rendered from the transcript ---------- */
+/* The pane view is pre-wrapped by tmux and must not be reflowed; a transcript
+   turn is prose and must be, so the two are styled apart rather than one
+   pretending to be the other. */
+/* The transcript's body is prose in the body face, 14px/1.55, in every mode (LAP 1: no shrinking when a
+   session is open beside it). Tool calls, results and thinking stay mono and folded. */
+.tview.convo, #conv.convo { white-space: normal; font: 400 14px/1.55 var(--sans); color: var(--text); }
+/* A SESSION'S TRANSCRIPT (LAP 2): the same turns as the conductor's column, in the session view's own pane. */
+#sess-conv { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 6px 22px 0; max-width: 92ch; }
+#sess-conv[hidden], #sess-screen[hidden], #sess-ctx[hidden] { display: none; }
+/* context (v2): the plan, then where it runs */
+#sess-ctx { flex: 1; min-height: 0; overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 16px; }
+#sess-ctx .ctx-sec { display: flex; flex-direction: column; gap: 6px; }
+#sess-ctx .ctx-goal { font: 400 14px/1.5 var(--sans); color: var(--text); }
+#sess-ctx .ctx-item { font: 400 13px/1.5 var(--sans); color: var(--muted); }
+#sess-ctx .dim { color: var(--muted); font-style: italic; }
+#sess-ctx .bad { color: var(--amber-2); }
+/* row 15: inside Context, after RUNNER, the WORK line and the open-asks strip read as two more sections */
+#sess-ctx > #sess-work, #sess-ctx > #sess-asks { padding: 0; border: 0; background: none; }
+/* LAP 5c: a row and its + (open in a pane beside), the session pane's close, and the stop command in place of a button */
+.srow-wrap { display: flex; align-items: center; }
+.srow-wrap[hidden] { display: none; }
+.srow-wrap .srow { flex: 1; min-width: 0; width: auto; margin-right: 4px; }
+.rplus { flex: none; width: 22px; height: 22px; margin-right: 12px; padding: 0; border: 1px solid var(--border);
+         border-radius: 4px; background: none; color: var(--muted); font: 500 12px var(--mono); cursor: pointer; }
+.rplus:hover { color: var(--text); border-color: var(--border-strong); }
+#sess-close { order: 4; }
+.stopcmd { font: 400 11px var(--mono); color: var(--muted); white-space: nowrap; }
+.stopcmd code { font: inherit; color: var(--text); }
+#drawer-btn, #drawer-close { display: none; }
+#sess-ctx code { font: 400 12px var(--mono); color: var(--text); }
+#sess-ctx .ctx-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+#sess-ctx .ctx-chip { font: 400 11px var(--mono); color: var(--muted); padding: 2px 7px; border: 1px solid var(--star-12); border-radius: 4px; }
+/* v2: underlined tabs along the foot of the pane head */
+#sess-tabs { display: flex; gap: 2px; margin-bottom: -1px; }
+#sess-tabs button { height: 32px; padding: 0 10px; font: 500 12px var(--sans); border: 0; border-bottom: 2px solid transparent;
+                    border-radius: 0; background: none; color: var(--muted); cursor: pointer; }
+#sess-tabs button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+.tview .turn { margin: 0 0 16px; padding-left: 11px; border-left: 2px solid transparent; }
+/* v2 thread: an agent or system turn sits 36px in, its speaker's initial in a 26px ring at the left */
+.tview .turn:not(.is-user) { position: relative; padding-left: 36px; border-left: 0; }
+.tview .turn .av { position: absolute; left: 0; top: 0; width: 26px; height: 26px; border-radius: 50%;
+                   border: 1px solid var(--star-22); display: flex; align-items: center; justify-content: center;
+                   font: 600 11px var(--display); color: var(--text); }
+.tview .turn:not(.is-user) .who { line-height: 26px; margin-bottom: 0; }
+/* the operator's own turn sits on the right, on --raised, so who spoke is visible at a glance */
+/* your turn (LAP 5b): the bubble holds only your words; "you · HH:MM" sits under it, right-aligned */
+.tview .turn.is-user { margin-left: auto; max-width: 85%; width: fit-content; padding: 0; border-left: 0;
+                      display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.tview .turn.is-user .bubble { padding: 9px 12px; border: 1px solid var(--star-12); border-radius: 10px 10px 2px 10px;
+                               background: var(--raised); color: var(--text); }
+.tview .turn.is-user .bubble .p:last-child { margin-bottom: 0; }
+.tview .turn.is-user > .who { margin: 0; }
+/* a day line, centred between hairlines; a job line in mono with its time (pass 2, gaps 11 and 13) */
+.tview .dayline { display: flex; align-items: center; gap: 10px; margin: 0 0 14px; font: 500 11px var(--mono); color: var(--muted); }
+.tview .dayline::before, .tview .dayline::after { content: ""; flex: 1; height: 1px; background: var(--star-12); }
+.tview .evline { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin: 0 0 12px; padding-left: 36px;
+                 font: 400 11px var(--mono); color: var(--muted); }
+.tview .evline .t { width: 60px; flex: none; }
+.tview .evline .k { color: var(--text); }
+.tview .evline .f { color: var(--signal); }
+/* an open ask the thread names: the one card, read-only, in the thread (pass 2, gap 13) */
+.tview .askcard.inline.in-thread { margin: 0 0 16px 36px; }
+.askcard.inline.in-thread .ac-foot { display: block; }
+.tview .turn .who { font: 400 11px/1 var(--mono); color: var(--muted); margin-bottom: 5px; }
+.tview .turn.is-user .who { color: var(--muted); }
+.tview .turn .p { white-space: pre-wrap; margin: 0 0 8px; color: var(--text); }
+.tview .turn.is-user .p { color: var(--ink); }
+.tview .turn .tool { font: 400 12px var(--mono); color: var(--muted);
+                    margin: 0 0 4px; overflow: hidden; text-overflow: ellipsis;
+                    white-space: nowrap; }
+.tview .turn .tool .tn { color: var(--muted); }
+.tview details { margin: 0 0 6px; font: 400 12px var(--mono); }
+.tview details.calls { padding: 6px 10px; border: 1px solid var(--star-12); border-radius: 8px; background: var(--panel); }
+.tview details.calls > .tool, .tview details.calls > details { margin-left: 12px; }
+.tview details.calls > summary { color: var(--muted); }
+.tview details summary { color: var(--muted); cursor: pointer; list-style: none;
+                        overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tview details summary::-webkit-details-marker { display: none; }
+.tview details summary:hover { color: var(--muted); }
+.tview details .b { white-space: pre-wrap; margin: 6px 0 0; padding: 8px 10px;
+                   background: var(--sunk); border-radius: 4px; color: var(--muted);
+                   max-height: 340px; overflow: auto; }
+.tview details.err summary { color: var(--muted); }
+/* Paging further back, and the note that says which file this came from. */
+.tview .earlier { display: block; width: 100%; margin: 0 0 14px; padding: 7px;
+                 font: 400 11px var(--mono); color: var(--muted);
+                 background: var(--sunk); border: 0; border-radius: 4px; cursor: pointer; }
+.tview .earlier:hover { color: var(--ink-2); }
+#chat-job { flex: none; margin: 12px 26px 0; padding: 7px 9px; border-radius: 4px;
+            background: var(--sunk); color: var(--ink-2);
+            font: 400 10.5px/1.6 var(--mono); }
+#chat-job[hidden] { display: none; }
+.tview .srcnote { margin: 0 0 14px; padding: 7px 9px; border-radius: 4px;
+                 background: var(--sunk); color: var(--muted);
+                 font: 400 10.5px/1.6 var(--mono); white-space: normal; }
+
+/* The conductor's empty state: a card, never a blank column (LAP 1). */
+.empty-card { max-width: 60ch; margin: 8px 0; padding: 16px 18px; border-radius: 10px; background: var(--panel);
+              box-shadow: inset 0 0 0 1px var(--star-12); font: 400 12px/1.6 var(--mono); color: var(--muted); }
+.empty-card .h { font: 600 14px/1.4 var(--sans); color: var(--text); margin-bottom: 8px; }
+.empty-card .row { color: var(--text); }
+.empty-card .job { padding-left: 12px; color: var(--signal); }
+.empty-card .hint { margin-top: 10px; color: var(--muted); }
+
+/* ---------- ledger entries are paragraphs ---------- */
+/* Clamped, never truncated and never hidden behind a count: the ask is always
+   on screen and "full text" opens the rest. The Conductor writes six and eight
+   line entries into ledger.md and they are the reason this panel exists. */
+.ask .txt.clamp { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical;
+                  overflow: hidden; }
+.ask .txt { white-space: normal; }
+/* `out of work` is a suggestion, so it sits back from the asks above it. */
+#sec-idle .ask { opacity: .82; }
+#sec-idle .ask .txt { color: var(--muted); }
+
+/* ---------- the work axis ---------- */
+/* Deliberately quiet: the process axis is what needs the eye in a hurry, and
+   the work axis is context. Absent is styled as absent, never as zero. */
+#sess-work { padding: 0 0 8px; }
+.work { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px;
+        padding: 8px 12px; border-radius: 6px; background: var(--sunk);
+        font: 400 11px var(--mono); }
+.work .wk { color: var(--muted); letter-spacing: .06em; text-transform: uppercase;
+            font: 500 11px var(--mono); }
+.work .wv { color: var(--muted); }
+.work .wv.dim { color: var(--muted); font-style: italic; }
+.work .wv.doing { color: var(--ink-2); }
+.work .wv.claim { color: var(--muted); }
+.work .wv.bad { color: var(--amber-2); }
+.work.absent { background: none; }
+.work.absent .wv { color: var(--muted); font-style: italic; }
+
+/* ============================================================================
+   THE FLEET-WIDE COCKPIT — additions for federation, the board, the queued
+   composer, and a page that has to work on a phone.
+   ========================================================================= */
+
+/* Text is for reading AND copying. Nothing on this page takes the keyboard,
+   so nothing needs to stop a selection. */
+#conv, #sess-conv, #sess-screen, #sess-remote, .ask .txt, .pin .txt, .qcard .t { user-select: text; -webkit-user-select: text; }
+
+/* one heading per runner in the rail */
+/* A machine's group head: its name on one line, then its counts, wrapping under it rather than cut off. */
+.rgrp { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 14px 16px 4px; }
+.rgrp:first-child { padding-top: 0; }
+.rgrp .eyebrow { white-space: nowrap; }
+.rgrp .sub { font: 400 11px var(--mono); color: var(--muted); }
+.srow.is-gone .nm { color: var(--muted); }
+#sessions { margin-top: 0; flex: 1 1 auto; }
+#bus { flex: none; }
+#jumped[hidden], .srow[hidden] { display: none; }
+
+/* the send button beside both composers */
+.sendbtn { order: 3; flex: none; align-self: center; height: 30px; margin: 4px 6px 6px 0; font: 600 12px var(--sans);
+           padding: 0 14px; border-radius: 6px; border: 0; background: var(--accent); color: var(--on-accent); cursor: pointer; }
+.sendbtn:hover { background: var(--accent); color: var(--on-accent); filter: brightness(1.08); }
+/* the gate line inside each form: a dot (ok / waits / refused) and what the queue will do */
+.gate { order: 2; flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 4px 8px 6px 12px;
+        font: 400 11px/1.5 var(--mono); color: var(--muted); }
+.gate .gdot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--live); }
+.gate.is-hold .gdot { background: var(--amber); }
+.gate.is-refuse .gdot { background: var(--red); }
+#sess-text { max-height: 160px; line-height: 1.5; }
+#sess-rule { padding: 0; }
+
+/* back is for the one-column layout; on a wide screen the rail is right there */
+#sess-head .back { display: none; }
+#sess-head { flex-wrap: wrap; row-gap: 6px; }
+#sess-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* a remote session: its last words, its recent events, where it runs */
+#sess-remote { flex: 1; min-height: 0; overflow: auto; padding: 4px 22px 22px; }
+#sess-remote .said { margin: 0 0 18px; }
+#sess-remote .said .eyebrow { margin-bottom: 8px; }
+#sess-remote .prose { font: 400 12.5px/1.65 var(--mono); color: var(--ink); white-space: pre-wrap;
+                      word-break: break-word; max-width: 96ch; }
+#sess-remote .ev { font: 400 11px/1.7 var(--mono); color: var(--muted); word-break: break-word; }
+#sess-remote .ev .t { color: var(--muted); }
+#sess-remote .ev .s { color: var(--ink-3); }
+#sess-remote .brief summary { cursor: pointer; color: var(--muted); font: 400 11px var(--mono); margin-top: 6px; }
+#sess-remote .brief .prose { font-size: 11px; color: var(--muted); margin-top: 6px; }
+#sess-remote .rule { padding: 0; }
+#sess-remote #rscreen { margin: 0 0 6px; padding: 8px 10px; overflow: auto; max-height: 60vh;
+                        background: var(--pane); border: 1px solid var(--line-2); border-radius: 6px;
+                        font: 400 12px/1.45 var(--mono); color: var(--pane-ink); white-space: pre;
+                        user-select: text; -webkit-user-select: text; }
+
+/* the board: pins and decisions */
+.pin { padding: 10px 12px; border-radius: 8px; background: var(--sunk); border: 1px solid var(--star-12); }
+.pin.pri { box-shadow: inset 2px 0 0 var(--amber); }
+.pin.is-decision { background: var(--amber-bg); }
+.pin .txt { font: 400 13px/1.5 var(--sans); color: var(--ink-2); white-space: normal; text-wrap: pretty; }
+.pin .txt.clamp { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.pin .kind { font: 600 11px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.pin.is-decision .kind, .pin.pri .kind { color: var(--amber); }
+.pin .opts { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 7px; }
+.pin .opts .abtn { background: var(--raise); color: var(--ink-2); text-align: left; }
+.pin .opts .abtn:hover:not(:disabled) { background: var(--amber); color: var(--void); }
+.pin .opts .abtn:disabled { opacity: .45; cursor: default; }
+.pin .opts .abtn.chosen { opacity: 1; background: var(--amber); color: var(--void); }
+.pin .acts { margin-top: 9px; display: flex; align-items: center; gap: 8px; }
+.pin .age { margin-left: auto; font: 400 10px var(--mono); color: var(--muted); }
+
+/* ---------- tabs: one column under 1080px ---------- */
+#tabs { display: none; }
+@media (max-width: 1080px) {
+  body { height: 100dvh; }
+  #tabs { display: flex; flex: 0 0 auto; gap: 2px; padding: 0 12px; border-bottom: 1px solid var(--star-12); }
+  #tabs button { flex: 1; height: 40px; font: 500 13px var(--sans); padding: 0 6px; margin-bottom: -1px; border: 0;
+                 border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--muted); cursor: pointer; }
+  #tabs button[aria-current="true"] { color: var(--text); border-bottom-color: var(--accent); }
+  #rail, #panel { border: 0; }
+  main, main[data-mode="session"] { grid-template-columns: minmax(0,1fr); }
+  #rail, #chat, #panel, main[data-mode="session"] #session { display: none; }
+  main[data-tab="fleet"] #rail { display: flex; }
+  main[data-tab="chat"] #chat { display: flex; }
+  main[data-tab="board"] #panel { display: flex; overflow-y: auto; }
+  main[data-tab="session"] #session { display: flex; }
+  #panel .sec { max-height: none; overflow: visible; flex: 0 0 auto; }
+  #sess-head .back { display: inline-block; }
+  #hint-esc, .wide-only, #jump, #panes, .pane-close { display: none; }
+  .srow { padding: 10px 16px; }
+}
+/* a phone */
+@media (max-width: 760px) {
+  /* THE DRAWER (LAP 5c): the sessions leave the view tabs and open full-screen from the bar's button */
+  #drawer-btn { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 32px; height: 32px;
+                padding: 0; border: 1px solid var(--border); border-radius: 6px; background: none; color: var(--text); cursor: pointer; }
+  #tabs button[data-tab="fleet"] { display: none; }
+  main[data-drawer="open"] #rail { display: flex; position: fixed; inset: 0; z-index: 70; background: var(--bg); padding-top: 52px; }
+  main[data-drawer="open"] #drawer-close { display: block; position: absolute; top: 10px; right: 12px; width: 32px; height: 32px;
+                padding: 0; border: 1px solid var(--border); border-radius: 6px; background: none; color: var(--text); font: 500 14px var(--mono); }
+  .stopcmd { display: none; }
+  #bar { padding: 0 12px; gap: 10px; height: 48px; }
+  /* the mark alone on a phone, so the tally keeps the room (it was squeezed to a sliver beside the wordmark) */
+  #brand .chip, #brand .wm, #clock, #theme .tl { display: none; }
+  #theme, #lock { padding: 0 10px; }
+  #asks-chip { padding: 0 10px; gap: 6px; }
+  /* LAP 5c: the tally takes its own line under the bar's controls, whole, instead of a cut "6 sessions · 0 worki…" */
+  #bar { flex-wrap: wrap; height: auto; min-height: 48px; row-gap: 0; padding-top: 8px; padding-bottom: 6px; }
+  #tally { order: 10; flex: 1 0 100%; white-space: normal; overflow: visible; min-width: 0; line-height: 1.4; }
+  #jumped { display: none; }
+  #tabs { padding: 0 8px 6px; }
+  #transcript { padding: 14px 12px 6px; }
+  #composer, main[data-mode="session"] #composer { padding: 8px 10px calc(10px + env(safe-area-inset-bottom)); }
+  /* 16px: anything smaller and iOS zooms the page on focus */
+  #chat-text, #sess-text { font-size: 16px; }
+  #sess-head { padding: 10px 12px 0; gap: 8px; }
+  #sess-sub { flex-basis: 100%; order: 3; }
+  #sess-acts { margin-left: auto; }
+  #sess-screen { padding: 6px 14px 0; font-size: 10.5px; line-height: 1.6; }
+  #sess-remote { padding: 4px 14px 18px; }
+  #sess-foot { padding: 10px 10px calc(12px + env(safe-area-inset-bottom)); }
+  .sec { padding: 14px 14px 12px; }
+  .ask .txt, .pin .txt { font-size: 13px; }
+  .abtn { padding: 9px 12px; }
+}
+
+/* ---- ask links and the ask card (app.js fillLinked / askCard); the card lives in the Inbox ---- */
+.asklink { font: inherit; color: var(--text); background: none; border: 0; padding: 0; margin: 0; cursor: pointer;
+           border-bottom: 1px dotted var(--amber); }
+.asklink:hover { border-bottom-style: solid; }
+.askcard { position: fixed; z-index: 50; left: 16px; top: 80px; width: min(420px, calc(100vw - 32px));
+           max-height: 70vh; overflow: auto; padding: 14px 16px; border-radius: 10px;
+           background: var(--panel); color: var(--text); border: 1px solid var(--amber);
+           box-shadow: 0 12px 32px rgba(0, 0, 0, .45); font: 400 13px/1.5 var(--sans); }
+.askcard[hidden] { display: none; }
+.askcard .ac-head { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.askcard .ac-title { font: 500 12px var(--mono); color: var(--muted); background: var(--panel); }
+.askcard .ac-status { font: 500 11.5px var(--mono); color: var(--muted); background: var(--panel); margin: 6px 0 8px; }
+.askcard .ac-status.is-open, .askcard .ac-status.is-seen { color: var(--amber); background: var(--panel); }
+.askcard .ac-q { white-space: pre-wrap; color: var(--text); background: var(--panel); margin: 0 0 10px; font-size: 14px; }
+/* v2 (the design's choose card): a diamond before the ask id, options as numbered bordered rows */
+.askcard .ac-title { display: flex; align-items: center; gap: 8px; }
+.askcard .ac-title::before { content: ""; flex: none; width: 7px; height: 7px; border: 1.5px solid var(--amber); transform: rotate(45deg); }
+.askcard ul.ac-opts { list-style: none; padding: 0; counter-reset: ac-opt; display: flex; flex-direction: column; gap: 8px; }
+.askcard .ac-opts li { counter-increment: ac-opt; display: flex; align-items: center; gap: 10px; min-height: 38px; font: 400 13px var(--sans);
+                       padding: 6px 10px; border: 1px solid var(--star-22); border-radius: 6px; }
+.askcard .ac-opts li::before { content: counter(ac-opt); flex: none; width: 12px; font: 500 11px var(--mono); color: var(--muted); }
+/* the same card set inline in the asks panel, not floating */
+.askcard.inline { position: static; z-index: auto; width: auto; max-height: none; box-shadow: none; padding: 10px 12px; }
+.askcard.inline .ac-media:empty { display: none; }
+.askcard.inline .ac-q.clamp { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.askcard.inline .acts { display: flex; gap: 8px; }
+.askcard .ac-media { color: var(--muted); background: var(--panel); font: 400 12px var(--mono); }
+.askcard .ac-media img { display: block; max-width: 100%; max-height: 200px; margin: 0 0 8px; border-radius: 6px; }
+.askcard .ac-opts { margin: 0 0 8px; padding-left: 18px; color: var(--text); background: var(--panel); }
+.askcard .ac-foot { margin-top: 10px; color: var(--muted); background: var(--panel); font: 400 12px var(--sans); }
+#sess-asks { padding: 8px 16px; border-bottom: 1px solid var(--line); background: var(--void); }
+#sess-asks[hidden] { display: none; }
+#sess-asks .sa-list { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin-top: 4px; }
+#sess-asks .sa-item { font: 400 12.5px var(--sans); text-align: left; }
+/* one line per ask (LAP 5): an ask never wraps mid-sentence with its dotted underline; the card holds the full text */
+#sess-asks .sa-list { align-items: stretch; }
+#sess-asks .sa-item { display: block; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---------- the sidebar foot: the Runners block (cloud, then the bus). Read only. Tokens only, so the 4.5:1 check covers it ---------- */
+#runners { margin-top: auto; flex: none; }
+#runners #bus { margin-top: 0; }
+#sec-cloud { padding: 14px 16px 0; }
+#sec-cloud .sechd { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+#sec-cloud .sechd .sub { font: 400 10px var(--mono); color: var(--muted); }
+#sec-cloud .sechd .count { margin-left: auto; font: 400 10px var(--mono); color: var(--muted); }
+#cloud { max-height: 38vh; overflow-y: auto; }
+#cloud .rows { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
+#cloud .empty { margin-top: 10px; font: 400 11px/1.6 var(--mono); color: var(--muted); }
+#sec-cloud .sechd .cloud-upd { color: var(--signal); }
+#sec-cloud .sechd .cloud-upd.stale { color: var(--muted); }
+.cbar { margin-top: 12px; height: 8px; display: flex; background: var(--raised); border: 1px solid var(--line-2);
+        border-radius: 4px; overflow: hidden; }
+.cbar .spent { background: var(--accent); }
+.cbar .committed { background: var(--line-2); }
+.cbar.over { border-color: var(--red); }
+.cnums { margin-top: 6px; font: 400 11px/1.5 var(--mono); color: var(--text); }
+.cerr { margin-top: 8px; font: 600 11px var(--mono); color: var(--red); }
+.cbox { padding: 8px 10px; background: var(--raised); border-radius: 6px; }
+.ctop { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.cname { font: 600 12px var(--mono); color: var(--text); overflow-wrap: anywhere; }
+.cttl { font: 400 11px var(--mono); color: var(--signal); white-space: nowrap; }
+.cttl.low { color: var(--amber); }
+.cmeta { margin-top: 3px; display: flex; flex-wrap: wrap; gap: 2px 10px; font: 400 10px/1.5 var(--mono); color: var(--muted); }
+.cmeta .cid { overflow-wrap: anywhere; }
+
+/* ---- finding an ask in the Inbox (cockpit asks, Part A): the search, the chips, the card's own links ---- */
+#asks-find { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+#asks-find .find-lbl { font: 500 11px var(--mono); color: var(--muted); }
+#asks-q { width: 100%; height: 32px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--star-22);
+          background: var(--raised); color: var(--text); font: 400 13px var(--sans); }
+#asks-q::placeholder { color: var(--muted); }
+#asks-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+#asks-chips button { height: 28px; padding: 0 10px; border-radius: 14px; border: 1px solid var(--star-22); background: none;
+                     color: var(--muted); font: 500 11.5px var(--mono); cursor: pointer; }
+/* pressed is said by a tick and a solid border as well as the fill, never by colour alone */
+#asks-chips button[aria-pressed="true"] { color: var(--text); border-color: var(--amber); background: var(--amber-bg); }
+#asks-chips button[aria-pressed="true"]::before { content: "\2713  "; }
+#asks-chips button:disabled { opacity: .5; cursor: not-allowed; }
+#asks-note { font: 400 11px/1.5 var(--mono); color: var(--muted); }
+#asks-note:empty { display: none; }
+.askcard .ac-head { flex-wrap: wrap; }
+.askcard .ac-links { display: flex; align-items: center; gap: 8px; }
+.askcard .ac-self { font: 400 11px var(--mono); color: var(--muted); background: var(--panel); }
+.askcard .ac-ov { color: var(--amber); background: var(--panel); font-weight: 600; }
+.askcard .ac-copybox { width: 100%; margin-top: 6px; font: 400 11px var(--mono); color: var(--text); background: var(--raised);
+                       border: 1px solid var(--star-22); border-radius: 4px; padding: 4px 6px; }
+.askcard .ac-kept { font: 400 11px var(--mono); color: var(--muted); background: var(--panel); margin: 4px 0 0; }
+/* THE ASK YOU OPENED: a thick outline (a shape, not only a colour) and the words "the ask you opened", for 2 s */
+.askcard.inline.is-flash { outline: 3px solid var(--amber); outline-offset: 2px; }
+.askcard .ac-mark { font: 600 11px var(--mono); color: var(--amber); background: var(--panel); margin: 0 0 6px; }
+.askcard.inline[aria-current="true"] { border-width: 2px; }
+@media (prefers-reduced-motion: no-preference) { .askcard.inline { transition: outline-color .4s; } }
+.cstopbtn { margin-top: 6px; font: 600 10px var(--mono); letter-spacing: .06em; text-transform: uppercase;
+            color: var(--text); background: transparent; border: 1px solid var(--line-2); border-radius: 5px; padding: 3px 9px; cursor: pointer; }
+.cstopbtn:hover { border-color: var(--red); color: var(--red); }
+.cstopnote { margin-top: 6px; font: 400 10px var(--mono); color: var(--amber); }
+.cstop { margin-top: 8px; padding: 8px; background: var(--void); border: 1px solid var(--line-2); border-radius: 6px; }
+.cstop .cq { font: 400 11px/1.5 var(--mono); color: var(--text); }
+.cstop .cq.dim { color: var(--muted); margin-top: 4px; }
+.cstop .cin { margin-top: 6px; width: 100%; font: 400 12px var(--mono); color: var(--text); background: var(--raised);
+              border: 1px solid var(--line-2); border-radius: 4px; padding: 6px 8px; }
+.cstop .crow { margin-top: 8px; display: flex; gap: 8px; }
+.cstop button { font: 600 11px var(--mono); border-radius: 5px; padding: 5px 10px; cursor: pointer; }
+.cstop .cgo { color: var(--void); background: var(--red); border: 1px solid var(--red); }
+.cstop .cgo:disabled { color: var(--muted); background: var(--raised); border-color: var(--line-2); cursor: not-allowed; }
+.cstop .cno { color: var(--text); background: transparent; border: 1px solid var(--line-2); }
+#sec-cloud.confirming #cloud { max-height: none; }   /* the cap is lifted while a stop is confirmed, so its buttons are not clipped */

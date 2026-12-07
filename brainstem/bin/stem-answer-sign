@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""stem-answer-sign: the operator's LOCAL KEY HOLDER for answering an ask. Never a browser.
+
+    stem-answer-sign <ask id> <choice index | approve|deny|grant | answer text...>
+    stem-answer-sign --check          what is configured, with reason words only
+    stem-answer-sign --selftest
+
+Operator Console slice C (answer asks in the browser), design option (a). The browser must never
+hold the ed25519 seed. This tool does, on the operator's own machine, and nothing else does:
+
+  * the seed is `$CC_COCKPIT_STATE/answer-seed.pem` (a PKCS#8 Ed25519 key; `openssl genpkey -algorithm
+    ED25519 -out answer-seed.pem`), regular, owned by you, mode 0600 (NO group or other bit at all:
+    this is a private key), at most 4 KiB, never a symlink. It is opened with O_NOFOLLOW|O_NONBLOCK,
+    validated with fstat on the open descriptor, and handed to `openssl` as /dev/fd/N. The seed is
+    never read into this process, never in argv, the environment, a log, the bus, a file we write, or
+    any output. `openssl` signs, so the signature is constant-time (the pure-Python signer in
+    examples/client/answer_ask.py is an illustration and is not);
+  * the signed object is built by `_stem_answersig.answer_object`, the SAME module stemd verifies
+    with, from the open ask as `GET /api/requests` serves it right now, so it binds the ask as it
+    stands (a changed ask answers 409 `version_changed`); `for` and `resolver` come from the
+    trusted `operator.json`;
+  * the key must be one the operator listed in `answer-keys.json`; a key that is not is refused by
+    stemd (422 `bad_attest`) and the ask stays open;
+  * the respond token is read from `$CC_COCKPIT_STATE/answer-token` (0600, same reader), sent only
+    as `Authorization: Bearer`, and is never printed. stemd keeps only its hash.
+
+Exit: 0 answered (200), 1 refused (status and code printed, no secret), 2 usage or not configured.
+POSIX only (it relies on /dev/fd); Windows reports a named SKIP and refuses.
+"""
+import base64
+import errno
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+
+def _json_body(raw):
+    """A reply body as a dict; anything that is not a JSON object (an HTML error page from a
+    proxy, a truncated body) is an empty one, so the status code still decides."""
+    try:
+        out = json.loads(raw.decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return {}
+    return out if isinstance(out, dict) else {}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 3xx is an answer, never followed: urllib would copy the answer token to whatever host Location names."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+# UTF-8 on stdout and stderr on every OS, as _stem.utf8_stdio() does for the tools that import _stem at load time
+# (a Windows pipe defaults to cp1252; the real Windows run of rows 24/21). This tool does not import it at load.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import _stem_answersig as AS  # noqa: E402
+import _stem_operator as OP  # noqa: E402
+
+SEED_CAP = 4096
+TOKEN_CAP = 512
+WINDOWS = "SKIPPED on Windows: the seed's owner and mode are not checked (no /dev/fd either)"
+# PKCS#8 header of an Ed25519 private key: the 32 seed bytes follow. Only the SHAPE is checked here;
+# the bytes are never read.
+_REFUSE = {"absent": "no seed file", "unsafe": "seed file is not private to this user",
+           "unreadable": "seed file is unreadable", "windows": WINDOWS}
+
+
+def home():
+    return os.environ.get("CC_COCKPIT_STATE") or os.path.expanduser("~/.cockpit")
+
+
+def seed_path():
+    return os.environ.get("STEM_ANSWER_SEED_FILE") or os.path.join(home(), "answer-seed.pem")
+
+
+def token_path():
+    return os.environ.get("STEM_ANSWER_TOKEN_FILE") or os.path.join(home(), "answer-token")
+
+
+def open_private(path, cap):
+    """(fd, "") for a private regular file validated on the OPEN descriptor, else (None, reason).
+    No group or other permission bit at all, owned by us, not a symlink, not a FIFO, within `cap`."""
+    if os.name == "nt":
+        return None, "windows"
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None, "absent"
+    except OSError as e:
+        return None, "unsafe" if e.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)) else "unreadable"
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+                or st.st_mode & 0o077 or st.st_size > cap or st.st_size == 0):
+            os.close(fd)
+            return None, "unsafe"
+    except OSError:
+        os.close(fd)
+        return None, "unreadable"
+    return fd, ""
+
+
+def read_token():
+    """(token, "") or ("", reason). The value goes to the Authorization header and nowhere else."""
+    fd, why = open_private(token_path(), TOKEN_CAP)
+    if fd is None:
+        return "", why
+    try:
+        value = os.read(fd, TOKEN_CAP + 1).decode("ascii", "ignore").strip()
+    except OSError:
+        return "", "unreadable"
+    finally:
+        os.close(fd)
+    return (value, "") if re.fullmatch(r"[A-Za-z0-9._~+/=-]{16,512}", value) else ("", "unsafe")
+
+
+class Key(object):
+    """The seed, held as an open descriptor. `openssl` reads it as /dev/fd/N."""
+
+    def __init__(self, fd):
+        self.fd = fd
+
+    def _openssl(self, args, data=None):
+        path = "/dev/fd/%d" % self.fd
+        # Rewind first. On Linux /dev/fd/N reopens the file (its own offset), but on macOS and the
+        # BSDs opening /dev/fd/N DUPLICATES the descriptor, so the offset is shared: the first
+        # openssl read the seed to EOF and the second saw an empty key ("not an ed25519 private key"
+        # on the second public() of the real-Mac selftest, 2026-12-03).
+        os.lseek(self.fd, 0, os.SEEK_SET)
+        p = subprocess.run(["openssl"] + [a.replace("{key}", path) for a in args],
+                           input=data, capture_output=True, pass_fds=(self.fd,), timeout=20)
+        return p.returncode, p.stdout
+
+    def public(self):
+        rc, out = self._openssl(["pkey", "-in", "{key}", "-pubout", "-outform", "DER"])
+        if rc != 0 or len(out) < 32:
+            raise ValueError("not an ed25519 private key")
+        return out[-32:]
+
+    def sign(self, msg):
+        d = tempfile.mkdtemp(prefix="stem-sign-")
+        try:
+            m = os.path.join(d, "m")
+            with open(m, "wb") as f:                    # the message is public (it is signed to be posted)
+                f.write(msg)
+            rc, out = self._openssl(["pkeyutl", "-sign", "-inkey", "{key}", "-rawin", "-in", m])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        if rc != 0 or len(out) != 64:
+            raise ValueError("openssl did not sign")
+        return out
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+# RFC 8032 section 7.1 TEST 1 (seed, public key, signature of the EMPTY message): the selftest's key.
+_T1_SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+_T1_PUB = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+_T1_SIG = ("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+           "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+# RFC 8032 section 7.1 TEST 2 (message 0x72): a PUBLIC vector, the only key the capability probe ever
+# hands openssl, and the probe must produce EXACTLY its signature. TEST 2 and not TEST 1 because
+# OpenSSL 3.0's `pkeyutl -rawin` cannot sign an empty message ("Could not allocate 0 bytes for oneshot
+# sign/verify buffer", measured on 3.0.13): a TEST 1 probe refused every real OpenSSL 3.0.
+_PROBE_SEED = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+_PROBE_PUB = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+_PROBE_MSG = b"\x72"
+_PROBE_SIG = ("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+              "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")
+NO_ED25519 = ("this openssl cannot sign ed25519 (LibreSSL, or OpenSSL before 3.0, has no pkeyutl -rawin): "
+              "put OpenSSL 3 first on PATH")
+
+
+def _pem(seed):
+    return (b"-----BEGIN PRIVATE KEY-----\n"
+            + base64.encodebytes(bytes.fromhex("302e020100300506032b657004220420") + seed)
+            + b"-----END PRIVATE KEY-----\n")
+
+
+def openssl_problem():
+    """"" when the openssl on PATH derives the RFC 8032 TEST 2 public key AND signs TEST 2's message
+    to exactly TEST 2's signature, else a reason.
+    Fail closed: anything but a clean pass is a refusal, never a fallback signer (the seed is never
+    read into this process, so there is no in-process signer to fall back to)."""
+    if shutil.which("openssl") is None:
+        return "openssl is not installed"
+    try:
+        d = tempfile.mkdtemp(prefix="stem-sign-probe-")
+    except OSError:
+        return "could not run the openssl probe (no temp dir)"
+    try:
+        k, m = os.path.join(d, "k.pem"), os.path.join(d, "m")
+        with open(k, "wb") as f:
+            f.write(_pem(_PROBE_SEED))
+        with open(m, "wb") as f:
+            f.write(_PROBE_MSG)
+        pub = subprocess.run(["openssl", "pkey", "-in", k, "-pubout", "-outform", "DER"],
+                             capture_output=True, timeout=20)
+        sig = subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", k, "-rawin", "-in", m],
+                             capture_output=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return NO_ED25519
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    if (pub.returncode != 0 or pub.stdout[-32:].hex() != _PROBE_PUB
+            or sig.returncode != 0 or sig.stdout.hex() != _PROBE_SIG):
+        return NO_ED25519
+    return ""
+
+
+def load_key():
+    """(Key, "") or (None, reason)."""
+    if shutil.which("openssl") is None:
+        return None, "openssl is not installed"
+    fd, why = open_private(seed_path(), SEED_CAP)
+    if fd is None:
+        return None, _REFUSE[why]
+    try:
+        why = openssl_problem()
+    except BaseException:
+        os.close(fd)                                    # never leak the seed fd, whatever the probe did
+        raise
+    if why:
+        os.close(fd)
+        return None, why
+    key = Key(fd)
+    try:
+        key.public()
+    except (ValueError, OSError, subprocess.SubprocessError):
+        key.close()
+        return None, "seed file is not a PKCS#8 ed25519 private key"
+    return key, ""
+
+
+def build_body(key, item, operator, resolver, *, answer, now, seq=1):
+    """The /respond body for `item`, signed by `key`. `answer` is the argv tail."""
+    kw = {}
+    out = {}
+    if item["kind"] == "choose":
+        kw["choice"] = int(answer[0])
+    elif item["kind"] == "answer":
+        kw["text"] = " ".join(answer).strip()
+    else:
+        kw["decision"] = answer[0]
+    pub = key.public()
+    kid = AS.kid_of(pub)
+    h = AS.ask_sha256(item)
+    obj = AS.answer_object(kid, item, ask_hash=h, answered_at=now, seq=seq, for_=operator,
+                           resolver=resolver, **kw)
+    sig = key.sign(AS.message(obj))
+    if "choice" in kw:
+        out["choice"] = kw["choice"]
+        out["option_key"] = obj["choice"]
+    if "decision" in kw:
+        out["decision"] = kw["decision"]
+    if "text" in kw:
+        out["text"] = kw["text"]
+    out.update(resolver=resolver, version=item["version"], kind=item["kind"],
+               attest={"alg": "ed25519", "kid": kid, "sig": base64.urlsafe_b64encode(sig).rstrip(b"=").decode()},
+               answered_at=now, seq=seq, ask_sha256=h, **{"class": obj["class"]})
+    return out
+
+
+def status():
+    """Reason words only: what is configured. Never a value."""
+    out = {}
+    out["operator"] = "ok" if OP.operator(home(), note="quiet")["trusted"] else "not-configured"
+    key, why = load_key()
+    out["seed"] = "ok" if key else why
+    if key:
+        key.close()
+    tok, why2 = read_token()
+    out["token"] = "ok" if tok else _REFUSE.get(why2, why2)
+    return out
+
+
+def main(argv):
+    if argv == ["--selftest"]:
+        return selftest()
+    if argv in (["--help"], ["-h"]):
+        sys.stdout.write(__doc__)
+        return 0
+    if argv == ["--check"]:
+        for k, v in status().items():
+            print("%s: %s" % (k, v))
+        return 0
+    if len(argv) < 2:
+        sys.stderr.write(__doc__)
+        return 2
+    if os.name == "nt":
+        sys.stderr.write("stem-answer-sign: " + WINDOWS + "\n")
+        return 2
+    base = os.environ.get("STEMD_URL", "http://127.0.0.1:7431")
+    if not OP.operator(home(), note="quiet")["trusted"]:
+        sys.stderr.write("stem-answer-sign: operator.json is not configured or not private\n")
+        return 2
+    token, why = read_token()
+    if not token:
+        sys.stderr.write("stem-answer-sign: answer-token: %s\n" % _REFUSE.get(why, why))
+        return 2
+    key, why = load_key()
+    if key is None:
+        sys.stderr.write("stem-answer-sign: answer-seed.pem: %s\n" % why)
+        return 2
+    try:
+        rid, answer = argv[0], argv[1:]
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open(base + "/api/requests", timeout=5) as r:
+            items = {i["id"]: i for i in json.load(r)["requests"]}
+        if rid not in items:
+            print("stem-answer-sign: no open ask %s" % rid)
+            return 1
+        body = build_body(key, items[rid], OP.trusted_name(home()), OP.resolver(home()),
+                          answer=answer, now=int(time.time()))
+    except (ValueError, KeyError, IndexError, OSError, subprocess.SubprocessError, AS.JCSError) as exc:
+        sys.stderr.write("stem-answer-sign: could not build the answer (%s)\n" % type(exc).__name__)
+        return 1
+    finally:
+        key.close()
+    req = urllib.request.Request(base + "/api/requests/%s/respond" % rid, data=json.dumps(body).encode(),
+                                 method="POST", headers={"Authorization": "Bearer " + token,
+                                                         "Content-Type": "application/json",
+                                                         "Idempotency-Key": rid})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open(req, timeout=5) as r:
+            code, out = r.status, _json_body(r.read())
+    except urllib.error.HTTPError as exc:
+        code, out = exc.code, _json_body(exc.read())
+    print("answer %s -> %s %s" % (rid, code, json.dumps({k: out[k] for k in ("code", "ok") if k in out},
+                                                         sort_keys=True)))
+    return 0 if code == 200 else 1
+
+
+# ----- selftest --------------------------------------------------------------------
+
+class _Skip(Exception):
+    pass
+
+
+def selftest():
+    """The reader's gates and the signer against the RFC 8032 vector. The end-to-end proof (wrong
+    key refused, ask stays open) is examples/client/ci_answer_sign_check.sh, on a throwaway stemd."""
+    if os.name == "nt":
+        print(WINDOWS)
+        return 0
+    if shutil.which("openssl") is None:
+        print("SKIPPED: openssl is not installed")
+        return 0
+    seed = _T1_SEED
+    pem = _pem(seed)
+    unavailable = openssl_problem()
+    root = tempfile.mkdtemp(prefix="stem-answer-sign-")
+    keep = {k: os.environ.get(k) for k in ("CC_COCKPIT_STATE", "STEM_ANSWER_SEED_FILE", "STEM_ANSWER_TOKEN_FILE")}
+    try:
+        p = os.path.join(root, "answer-seed.pem")
+
+        def put(path, data, mode=0o600):
+            with open(path, "wb") as f:
+                f.write(data)
+            os.chmod(path, mode)
+        os.environ["STEM_ANSWER_SEED_FILE"] = p
+        put(p, pem)
+        key, why = load_key()
+        if unavailable:
+            # Fail closed, and say so by name: no key is handed out, so nothing can be signed here.
+            assert key is None and why == unavailable, why
+            # ... but never on a real OpenSSL 3, which must pass the probe (a probe that refused every
+            # OpenSSL 3.0 once read here as "unavailable" and stayed green)
+            ver = subprocess.run(["openssl", "version"], capture_output=True, timeout=20).stdout
+            assert not ver.startswith(b"OpenSSL 3"), "the probe refuses %r" % ver[:40]
+            print("stem-answer-sign selftest: SIGNING UNAVAILABLE here (refusal checked): " + unavailable)
+        else:
+            assert key is not None, why
+        try:
+            if key is None:
+                raise _Skip()
+            assert key.public().hex() == _T1_PUB
+            assert key.public().hex() == _T1_PUB, "a second read of the seed (the macOS /dev/fd offset)"
+            # what openssl signed verifies, and a tampered signature or message never does
+            s1 = key.sign(b"x")
+            assert AS.ed25519_verify(key.public(), b"x", s1)
+            bad = bytes([s1[0] ^ 1]) + s1[1:]
+            assert not AS.ed25519_verify(key.public(), b"x", bad), "a bad signature is rejected"
+            assert not AS.ed25519_verify(key.public(), b"y", s1), "a changed message is rejected"
+            # openssl's signature is the pure-Python reference's (Ed25519 is deterministic)
+            import importlib.util
+            ex = os.path.join(os.path.dirname(HERE), "examples", "client", "answer_ask.py")
+            if os.path.exists(ex):
+                spec = importlib.util.spec_from_file_location("answer_ask_ref", ex)
+                ref = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(ref)
+                for msg in (b"x", AS.DOMAIN + b'{"a":1}'):
+                    assert key.sign(msg) == ref.sign(seed, msg), "openssl and the RFC 8032 reference differ"
+        except _Skip:
+            pass
+        finally:
+            if key is not None:
+                key.close()
+        # the seed's gates: every refusal is a reason word and never returns a key
+        for mode in (0o640, 0o604, 0o660, 0o644, 0o666, 0o770, 0o607):
+            os.chmod(p, mode)
+            k, why = load_key()
+            assert k is None and why == _REFUSE["unsafe"], (oct(mode), why)
+        os.chmod(p, 0o600)
+        os.unlink(p)
+        assert load_key() == (None, _REFUSE["absent"])
+        real = os.path.join(root, "real.pem")
+        put(real, pem)
+        os.symlink(real, p)
+        assert load_key() == (None, _REFUSE["unsafe"]), "a symlink is never followed"
+        os.unlink(p)
+        os.mkfifo(p)
+        assert load_key() == (None, _REFUSE["unsafe"]), "a FIFO neither hangs nor opens"
+        os.unlink(p)
+        put(p, b"")
+        assert load_key() == (None, _REFUSE["unsafe"]), "an empty file"
+        put(p, b"A" * (SEED_CAP + 1))
+        assert load_key() == (None, _REFUSE["unsafe"]), "oversize"
+        put(p, b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n")
+        k, why = load_key()
+        assert k is None and "ed25519" in why, why
+        # the verifier refuses a bad signature whatever openssl can do here (stdlib backend always)
+        s0 = bytes.fromhex(_T1_SIG)
+        pub0 = bytes.fromhex(_T1_PUB)
+        assert AS.ed25519_verify(pub0, b"", s0, use="stdlib"), "RFC 8032 test 1 verifies"
+        assert AS.ed25519_verify(bytes.fromhex(_PROBE_PUB), _PROBE_MSG, bytes.fromhex(_PROBE_SIG),
+                                 use="stdlib"), "the probe's RFC 8032 test 2 vector verifies"
+        assert not AS.ed25519_verify(pub0, b"", s0[:63] + bytes([s0[63] ^ 1]), use="stdlib")
+        assert not AS.ed25519_verify(pub0, b"x", s0, use="stdlib")
+        # the token reader, same rules; a value that is not token-shaped is unsafe
+        t = os.path.join(root, "answer-token")
+        os.environ["STEM_ANSWER_TOKEN_FILE"] = t
+        put(t, b"A" * 40 + b"\n")
+        assert read_token() == ("A" * 40, "")
+        os.chmod(t, 0o640)
+        assert read_token() == ("", "unsafe")
+        os.chmod(t, 0o600)
+        put(t, b"short\n")
+        assert read_token() == ("", "unsafe")
+        os.unlink(t)
+        assert read_token() == ("", "absent")
+        # no secret in any reason word
+        assert "BEGIN" not in json.dumps(_REFUSE) and "A" * 40 not in json.dumps(_REFUSE)
+        print("stem-answer-sign selftest: ok" + (" (reader and refusal only: signing unavailable here)"
+                                                 if unavailable else ""))
+        return 0
+    finally:
+        for k, v in keep.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,27 @@
+{
+  "schema": "ops-manifest/1",
+  "panel": "pac",
+  "capabilities": [
+    {
+      "id": "file.upload",
+      "effect": "write",
+      "params": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "string",
+            "x-encoding": "base64",
+            "maxLength": 14680064
+          }
+        },
+        "additionalProperties": false
+      },
+      "dry_run": true,
+      "summary": "Attach a receipt file to an expense",
+      "max_bytes": 14680064
+    }
+  ]
+}

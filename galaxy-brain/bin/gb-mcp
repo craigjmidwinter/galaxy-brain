@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+"""`fabric-mcp` — the fabric over MCP, stdio, read-only. CONTRACT §12.
+
+The operator's requirement 5: expose the fabric so agents and tools can drive it. This is that
+surface, and the most important thing about it is what it does not contain.
+
+EIGHT READ TOOLS SHIP. THE TWO WRITE TOOLS DO NOT, AND THEY ARE NOT HERE IN ANY FORM.
+CONTRACT §12 registers exactly `fabric_health`, `fabric_preflight`, `fabric_list_runners`,
+`fabric_list_jobs`, `fabric_get_job`, `fabric_job_log`, `fabric_list_sessions`,
+`fabric_session_output`. A job-posting tool and a job-cancelling tool are **deliberately
+absent**, because an agent posting a job through MCP *is* a session posting a job, which is
+precisely what OPEN-QUESTIONS #4 gates — "which sessions may post jobs, with what selectors,
+at what spend?" — and #5 leaves unanswered where the result would be delivered. Registering
+one would ship sessions-as-requesters through the back door: unauthorized, unmetered, and
+while the plan still says it is gated (CONTRACT §8 names it as not built).
+
+So there is no handler for them, no commented-out registration, and no flag that turns one
+on. Their identifiers are not spelled anywhere in this file **on purpose**: an absence a
+person can undo by deleting a `#` is not a gate, and a grep for the tool name should find
+nothing here to revive. `docs/MCP.md` names them in full, states the gate, and says what
+would have to be answered first — the omission is a decision on the record, not an oversight.
+Posting and cancelling remain what CONTRACT §10.2 makes them: local acts on the conductor
+machine, `gb post` / `gb cancel`, loopback only, run by the operator.
+
+WHY THE PAYLOADS ARE IMPORTED RATHER THAN WRITTEN. Every tool that mirrors an HTTP route
+returns the *same* payload function `api.py` serves (`health_payload`, `jobs_payload`,
+`job_payload`, `sessions_payload`, `read_file_from`). CONTRACT §16.24's reasoning applies
+verbatim: a second hand-written shape drifts from what consumers actually receive, and it
+drifts silently, in another repo, where nobody can ask. This file is transport and
+description; it computes no fabric state of its own.
+
+TWO EXPOSURES, STATED HERE AND IN THE TOOL DESCRIPTIONS. `fabric_job_log` and
+`fabric_session_output` can carry a credential a job or a session printed. CONTRACT §16.20
+rules that the log route ships and that the boundary on that file is the bearer token and the
+tailnet, **not** its 0600 mode; it also explicitly rejects redacting known `needs:` values,
+because that would mean holding the values to compare against and partial redaction buys
+false confidence. So no redaction is attempted here either. Everything else in this file is
+built the other way round: it never opens `runner.env`, never reads the bearer token (the
+`api.Context` is constructed with `token=""` so no code path can), and reports agent auth as
+`creds.agent_auth_expiry()` timestamps only.
+
+NOTHING HERE WRITES. No bus append, no claim, no done record, no session created or ended,
+no identity generated — in particular this server does **not** call
+`transport.ensure_identity()`, which would mint a keypair as a side effect of a health read.
+It reads `peer/fingerprint` if it exists and reports an empty fingerprint if it does not. It
+creates no directory either: the shared path helpers used to be `ensure_dir()` around a
+`join`, so naming a path was enough to make one, and CONTRACT §16.27 ended that. Because it appends
+nothing to the bus, an MCP read is invisible to the bus: it emits no `session-attached` /
+`session-detached` pair, which is also correct under CONTRACT §16.17 (`api.py` is the one
+emitter of observer lifecycle, and a one-shot read has no lifecycle to describe).
+
+PROTOCOL. MCP over stdio: newline-delimited JSON-RPC 2.0 on stdin/stdout, one message per
+line, stdout reserved exclusively for protocol frames. `initialize`, `tools/list`,
+`tools/call`, `ping`, and notifications (ignored, never answered — a notification has no id
+and JSON-RPC forbids a response to one, including an error). Implemented by hand against the
+spec because CONTRACT §0.1 allows no dependency and an MCP framework would be one.
+
+Python 3.8, stdlib only.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+# cockpitd's pattern, and the same bug `bin/fabric` already had once: `realpath`, NOT
+# `abspath`. The installer symlinks this file into ~/.local/bin, and `abspath` does not follow
+# a symlink — through the link the repo root resolves to `~/.local`, `import galaxybrain`
+# fails, and the *installed* server is broken while the checkout's copy works perfectly.
+# `tests/test_mcp.py` drives this file through a symlink in a mkdtemp to keep it fixed.
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from galaxybrain import api                                # noqa: E402
+from galaxybrain import claim as claim_mod                 # noqa: E402
+from galaxybrain import ids                                # noqa: E402
+from galaxybrain import labels as labels_mod               # noqa: E402
+from galaxybrain import preflight as preflight_mod         # noqa: E402
+from galaxybrain import transport                          # noqa: E402
+from galaxybrain import __version__, state_home            # noqa: E402
+
+SERVER_NAME = "agent-fabric"
+
+#: The MCP revision this server speaks. `initialize` echoes the client's version when it is
+#: one we know and otherwise answers with this one — which is what the spec prescribes: the
+#: server states what it supports and the client decides whether to continue.
+PROTOCOL_VERSION = "2025-06-18"
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+
+# JSON-RPC 2.0 error codes (the spec's, not invented ones).
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
+METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
+
+#: Process start, so `health_payload`'s `uptime_s` describes something real. It describes
+#: THIS process, which serves no socket — see `local_context`.
+STARTED_AT = ids.now()
+
+#: Said once, attached to both results that can carry one. CONTRACT §16.20: the boundary is
+#: the token and the tailnet, not the file mode, and no redaction is attempted.
+CREDENTIAL_NOTE = ("raw process output: if the job or session printed a credential it is in "
+                   "this text. No redaction is attempted (CONTRACT §16.20 rejects it as "
+                   "false confidence). Treat every byte as transcript-visible.")
+
+#: The instructions a client shows the model once, at initialize.
+INSTRUCTIONS = (
+    "Read-only view of one machine's agent fabric (the one this server runs on, state under "
+    "$FABRIC_STATE). Every tool reads; none posts a job, cancels a job, creates or ends a "
+    "session, or sends input anywhere. Posting and cancelling are loopback-only acts on the "
+    "conductor machine (`gb post`, `gb cancel`) and are gated on OPEN-QUESTIONS #4 "
+    "for agents — see docs/MCP.md. fabric_job_log and fabric_session_output return raw "
+    "process output and can contain a credential the job printed; nothing redacts them."
+)
+
+
+# ----- tool registry --------------------------------------------------------
+
+
+class Tool(object):
+    """One registered read tool: its name, its schema, its handler, and its cost.
+
+    The description is written for a *model* deciding whether to call it, so it states what
+    comes back and what it costs rather than restating the name. Two of them also state a
+    credential exposure, because the model is the thing that will paste the result somewhere.
+
+    There is no per-tool switch of any kind. A registry entry either exists or does not, which
+    is the difference between a boundary and a comment (CONTRACT §12).
+    """
+
+    def __init__(self, name, title, description, properties, required, handler):
+        self.name = name
+        self.title = title
+        self.description = description
+        self.properties = dict(properties)
+        self.required = list(required)
+        self.handler = handler
+
+    def schema(self):
+        """The JSON Schema for `arguments`.
+
+        `additionalProperties: False` is load-bearing rather than tidy: it is what makes an
+        unrecognised argument an `-32602` refusal instead of a silently ignored instruction, so
+        a caller reaching for a parameter this surface does not have finds out immediately.
+        """
+        return {"type": "object", "properties": dict(self.properties),
+                "required": list(self.required), "additionalProperties": False}
+
+    def to_dict(self):
+        return {"name": self.name, "title": self.title,
+                "description": self.description, "inputSchema": self.schema()}
+
+
+#: Argument shorthands. `from` is spelled as the HTTP routes spell it (`?from=<n>`) so a
+#: caller who has read docs/API.md does not have to learn a second name for one concept.
+OFFSET_PROPERTY = {
+    "type": "integer", "minimum": 0, "default": 0,
+    "description": "byte offset to read from; 0 is the beginning. Byte offsets, never line "
+                   "or character counts — see next_offset in the result to continue.",
+}
+JOB_ID_PROPERTY = {
+    "type": "string",
+    "description": "a gb job id, e.g. 20260817-120000-a1b2c3 (from fabric_list_jobs).",
+}
+SESSION_NAME_PROPERTY = {
+    "type": "string",
+    "description": "a gb session name, from fabric_list_sessions.",
+}
+
+
+# ----- results --------------------------------------------------------------
+
+
+def json_result(payload):
+    """A tool result whose content is one pretty JSON document.
+
+    Both halves are sent: `content` for every client (it is the mandatory field and what a
+    model reads), `structuredContent` for one that prefers data. They are the same object, so
+    they cannot disagree.
+    """
+    return {"content": [{"type": "text",
+                         "text": json.dumps(payload, indent=2, sort_keys=True, default=str)}],
+            "structuredContent": payload,
+            "isError": False}
+
+
+def text_result(text, payload):
+    """A tool result whose content is raw text (a log, a pane buffer) with offsets alongside.
+
+    The text is NOT duplicated into `structuredContent`: these two tools are the ones that can
+    return megabytes, and sending the same bytes twice down a stdio pipe to double a token
+    bill is a cost with no reader.
+    """
+    return {"content": [{"type": "text", "text": text}],
+            "structuredContent": payload,
+            "isError": False}
+
+
+def failed_result(message, payload=None):
+    """A tool-level failure: the call was well-formed, the answer is "no".
+
+    MCP's split, kept deliberately: a protocol fault (unknown method, unknown tool, bad
+    params) is a JSON-RPC error the client handles, while "no such job" is a *result* the model
+    is supposed to read and act on. Turning the second into the first would hide the finding
+    from the only participant who can do anything about it.
+    """
+    body = {"error": message}
+    if payload:
+        body.update(payload)
+    return {"content": [{"type": "text", "text": message}],
+            "structuredContent": body,
+            "isError": True}
+
+
+# ----- the machine this server is reading -----------------------------------
+
+
+def read_first_line(path):
+    """The first line of a file, or `""`. Never raises, never creates the file."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.readline().strip()
+    except OSError:
+        return ""
+
+
+def runner_name(fingerprint):
+    """The name D-20's authoritative inventory gives this fingerprint.
+
+    Mirrors `runner.Runner._name_for` (inventory, then `$GB_RUNNER_NAME`/`$FABRIC_RUNNER_NAME`,
+    then the short hostname) rather than instantiating a `Runner`: constructing one calls
+    `transport.ensure_identity()` and would mint an Ed25519 keypair as a side effect of a
+    read-only tool call. Duplicating four lines is the cheaper of the two mistakes.
+    """
+    entry = labels_mod.read_inventory().get(fingerprint) or {}
+    if entry.get("name"):
+        return entry["name"]
+    explicit = os.environ.get("GB_RUNNER_NAME") or os.environ.get("FABRIC_RUNNER_NAME")
+    if explicit:
+        return explicit.strip()
+    try:
+        import socket
+        return (socket.gethostname() or "runner").split(".")[0]
+    except Exception:                                      # noqa: BLE001 - naming is not fatal
+        return "runner"
+
+
+def local_context():
+    """The `api.Context` the payload builders read, built without creating anything.
+
+    Three deliberate choices:
+
+    * **`token=""`.** `api.Context` treats `None` as "read the token file on every request";
+      an explicit empty string means this process never opens `state_home()/token` at all.
+      Health does not publish the token either way — this closes the path rather than trusting
+      the payload not to walk it.
+    * **`bind=""`, `port=0`.** This server binds no socket. Reporting a plausible address
+      would be a fabrication; reporting nothing is the truth, and the tool description says so
+      and points at the runner's own `/api/health` for the live bind.
+    * **`fingerprint` read, never generated** (see the module docstring).
+    """
+    fingerprint = read_first_line(transport.fingerprint_path())
+    return api.Context(name=runner_name(fingerprint), fingerprint=fingerprint,
+                       labels=api.runner_labels(fingerprint), bind="", port=0,
+                       started_at=STARTED_AT, token="")
+
+
+# ----- the eight handlers ---------------------------------------------------
+
+
+def tool_health(arguments):
+    """`api.health_payload` verbatim — the same document `GET /api/health` serves."""
+    return json_result(api.health_payload(local_context()))
+
+
+def tool_preflight(arguments):
+    """`preflight.run()`, with the rendered report as the text a model reads.
+
+    The structured result and the rendered lines come from the same call, which is the whole
+    reason `preflight.Check` is structured (its docstring names this tool).
+    """
+    result = preflight_mod.run()
+    return {"content": [{"type": "text", "text": preflight_mod.render_text(result)}],
+            "structuredContent": result,
+            "isError": False}
+
+
+def tool_list_runners(arguments):
+    """The `runners` inventory, keyed by fingerprint. The operator's file, read back.
+
+    Same shape `gb runners --json` prints (`runners`, `path`) plus a count. There is no
+    HTTP route for the inventory, so there is no payload function to borrow; `read_inventory`
+    is the single parser and this does not add a second one.
+    """
+    inventory = labels_mod.read_inventory()
+    return json_result({"count": len(inventory),
+                        "path": labels_mod.inventory_path(),
+                        "runners": inventory,
+                        "note": "authoritative for placement (D-20) and not a liveness "
+                                "check: presence here says a human verified the machine, "
+                                "not that it is up"})
+
+
+def tool_list_jobs(arguments):
+    """`api.jobs_payload()`, newest first, optionally trimmed to the newest `limit`.
+
+    `count` stays the true total when `limit` trims, and `truncated` says so — a list that
+    quietly showed 20 of 400 jobs while reporting 20 would be read as "this runner has run 20
+    jobs", which is the kind of wrong that never gets questioned.
+    """
+    limit = arguments.get("limit")
+    payload = api.jobs_payload(limit=int(limit) if limit is not None else None)
+    payload["runner"] = local_context().name
+    if limit is not None:
+        # Only the `limit` rows are opened (api.jobs_payload pages from one listing); the
+        # true total comes from that listing, not from reading every record.
+        payload["truncated"] = payload.get("next") is not None
+    payload["returned"] = len(payload.get("jobs") or [])
+    payload["count"] = payload.get("total", payload["returned"])
+    return json_result(payload)
+
+
+def tool_get_job(arguments):
+    """`api.job_payload(job_id)` — spec, claim, child sidecar, result, log path and size."""
+    job_id = arguments["job_id"]
+    try:
+        payload = api.job_payload(job_id)
+    except ValueError as exc:
+        # An unsafe job id is refused, not sanitized: a "cleaned" id names a file nobody can
+        # find again. The message is authored in claim.py, so relaying it leaks nothing.
+        return failed_result("not a job id: %s" % exc, {"job_id": job_id})
+    if payload is None:
+        return failed_result("no such job on this machine: %s (no claim, child, done or spec "
+                             "record under %s)" % (job_id, os.path.join(state_home(), "jobs")),
+                             {"job_id": job_id})
+    return json_result(payload)
+
+
+def tool_job_log(arguments):
+    """The child's stdout+stderr from `from` to EOF — the log route's bytes, exactly.
+
+    CONTRACT §16.20 is the whole story of this tool: the route stays because a cockpit that
+    cannot show why a job failed is not visualization, and the honest consequence is that the
+    boundary on this file is the bearer token and the tailnet rather than its mode. No
+    redaction, by ruling.
+    """
+    job_id = arguments["job_id"]
+    try:
+        path = claim_mod.log_path(job_id)
+    except ValueError as exc:
+        return failed_result("not a job id: %s" % exc, {"job_id": job_id})
+    if not os.path.exists(path):
+        return failed_result("no log for this job: %s (a job refused before its worktree "
+                             "existed never wrote one — CONTRACT §6)" % job_id,
+                             {"job_id": job_id, "path": path})
+    text, served, next_offset, size = api.read_file_from(path, arguments.get("from", 0))
+    return text_result(text, {"job_id": job_id, "path": path, "offset": served,
+                              "next_offset": next_offset, "size": size,
+                              "note": CREDENTIAL_NOTE})
+
+
+def tool_list_sessions(arguments):
+    """`api.sessions_payload()`, or a stated refusal on a runner with no sessions module."""
+    payload = api.sessions_payload()
+    if payload is None:
+        # The same body the route returns with 503, from the same function, so the two cannot
+        # drift into describing a jobs-only runner differently.
+        absent = api._no_sessions()
+        return failed_result(absent["error"], absent)
+    payload["runner"] = local_context().name
+    return json_result(payload)
+
+
+def tool_session_output(arguments):
+    """One read of a session's pane buffer from `from`. Read-only, one shot, no tail.
+
+    Deliberately not a stream. Cockpit attach is `GET /api/sessions/<name>/stream` and its
+    open/close IS the attach/detach lifecycle (CONTRACT §11, §16.17); a tool call has no such
+    lifecycle, so this emits nothing on the bus and holds nothing open. And there is no input
+    parameter here or anywhere else off-box: writing into a gb session over the network is
+    keystroke entry, which CONTRACT §7 forbids, and human attach is
+    `ssh -t <runner> tmux attach` — the operator's own hands.
+    """
+    mod = api.sessions_module()
+    if mod is None:
+        absent = api._no_sessions()
+        return failed_result(absent["error"], absent)
+    name = arguments["name"]
+    asked = int(arguments.get("from", 0))
+    try:
+        text, next_offset = mod.read_stream(name, asked)
+    except Exception as exc:                               # noqa: BLE001 - see below
+        # `sessions.read_stream` raises `SessionError` for an unknown or unsafe name, with a
+        # sentence written in this repository — safe to relay, and the only thing that tells a
+        # caller "this runner did not create that session" rather than "something broke".
+        return failed_result("cannot read session output: %s" % exc, {"name": name})
+    # `_stream_offsets` is api.py's, and it is called rather than copied because its docstring
+    # forbids recomputing the served offset from the body: a wrapped buffer prepends an
+    # in-band gap notice that is not buffer content, so `next_offset - len(text)` would be
+    # short by the notice and a reader trusting it would re-read bytes it already had.
+    served, bounds = api._stream_offsets(mod, name, asked)
+    payload = {"name": name, "offset": served, "next_offset": next_offset,
+               "note": CREDENTIAL_NOTE}
+    if bounds is not None:
+        payload["stream_base"], payload["stream_end"] = bounds[0], bounds[1]
+    return text_result(text, payload)
+
+
+TOOLS = (
+    Tool(
+        "fabric_health", "Runner health",
+        "Identity, labels, version, python/platform, job counts, bus path and size, session "
+        "availability, and the Claude agent's OAuth EXPIRY TIMESTAMPS (never a token) for the "
+        "machine this MCP server runs on. Also publishes the HTTP route table so a caller can "
+        "see the runner's whole inbound surface is GET-only. Identical payload to "
+        "GET /api/health. Cost: cheap — one scan of $FABRIC_STATE/jobs plus a few small file "
+        "reads; no network, no subprocess. Caveat: `bind`, `port`, `started_at` and `uptime_s` "
+        "describe THIS process, which serves no socket; ask the runner's own /api/health for a "
+        "live daemon's bind address and uptime.",
+        {}, [], tool_health),
+    Tool(
+        "fabric_preflight", "Install preflight",
+        "Runs every install check on this machine and returns one pass/fail/note per check "
+        "with the human action for each failure: python version, git, tailscale present AND up "
+        "with a LAN address, the resolved bind address, the claude CLI, agent auth expiry "
+        "(verified-ok / verified-expired / unverifiable on darwin), admitted-peers, the runners "
+        "inventory, the bearer token's mode, runner.env's mode, and tmux (absent = jobs-only, "
+        "which is a shape, not a fault). Text content is the rendered report; structured "
+        "content is the same result as data. Cost: moderate — PATH lookups, `ifconfig`/`ip "
+        "addr`, and on darwin a Keychain PRESENCE probe that reads no secret; well under a "
+        "second. Opens no credential file and prints no value.",
+        {}, [], tool_preflight),
+    Tool(
+        "fabric_list_runners", "Runner inventory",
+        "The operator-verified runner inventory ($FABRIC_STATE/runners): fingerprint -> {name, "
+        "labels}. This is what placement selects against (D-20) and it is NOT a liveness "
+        "check — a machine listed here may be switched off. Cost: one small file read.",
+        {}, [], tool_list_runners),
+    Tool(
+        "fabric_list_jobs", "List jobs",
+        "Every job this machine has a claim or done record for, newest first: state, assignee, "
+        "pid and pid_start, started/ended, exit code, outcome and reason, artifact and its "
+        "sha256, worktree, spec sha256, and log size in bytes. Identical rows to GET /api/jobs. "
+        "Includes jobs that were refused before a worktree existed, which have no claim at "
+        "all. Returns NO log content. Optional `limit` keeps only the newest N (`count` stays "
+        "the true total and `truncated` says it trimmed). Cost: one directory scan plus up to "
+        "four small file reads per RETURNED job: with `limit` the cost is the page's, without "
+        "it it grows with job history — pass `limit` on a runner with a long history.",
+        {"limit": {"type": "integer", "minimum": 1,
+                   "description": "keep only the newest N jobs."}},
+        [], tool_list_jobs),
+    Tool(
+        "fabric_get_job", "Get one job",
+        "One job in full: the spec it ran, the claim record (the exclusion token), the child "
+        "sidecar (pid + pid_start, so a consumer can tell which file answered 'which process "
+        "is this'), the done record, and the log's path, byte size and route. Identical payload "
+        "to GET /api/jobs/<job_id>. Returns NO log content — read `log.bytes` here first to "
+        "decide whether fabric_job_log is worth its size. Cost: four small file reads. Returns "
+        "isError with a stated reason for an unknown or unsafe job id.",
+        {"job_id": JOB_ID_PROPERTY}, ["job_id"], tool_get_job),
+    Tool(
+        "fabric_job_log", "Job log (may contain a credential)",
+        "The job's child process stdout+stderr from byte offset `from` to end of file, with "
+        "`next_offset` to continue. CAN CONTAIN A CREDENTIAL THE JOB PRINTED: CONTRACT §16.20 "
+        "keeps this surface because a cockpit that cannot show why a job failed is not "
+        "visualization, and rules that the boundary on the file is the bearer token and the "
+        "trusted LAN, NOT its 0600 mode. No redaction is attempted — §16.20 rejects it explicitly, "
+        "because redacting known values means holding them to compare against and partial "
+        "redaction buys false confidence. Assume anything returned here lands in a transcript, "
+        "and do not echo it further than the question needs. Cost: proportional to the log — "
+        "the entire tail from `from` is returned, so read fabric_get_job's `log.bytes` first "
+        "and page with `from` on a large log.",
+        {"job_id": JOB_ID_PROPERTY, "from": OFFSET_PROPERTY}, ["job_id"], tool_job_log),
+    Tool(
+        "fabric_list_sessions", "List sessions",
+        "The Galaxy Brain sessions on this machine — the ones it created, never a "
+        "human's own tmux sessions — with kind, runner, spec sha, tmux liveness (null means "
+        "'could not ask', not 'dead'), whether the live tmux session's identity still matches "
+        "the record, and the output buffer's byte bounds. Identical payload to GET "
+        "/api/sessions. Returns isError with a stated reason on a jobs-only runner where "
+        "galaxybrain.sessions is not installed (a Windows runner has no tmux surface at all — "
+        "D-20/OQ9). Cost: one directory scan, plus one short tmux probe per session where tmux "
+        "is installed.",
+        {}, [], tool_list_sessions),
+    Tool(
+        "fabric_session_output", "Session output (may contain a credential)",
+        "One read of a gb session's buffered pane output from byte offset `from`, with "
+        "`next_offset` to continue. Read-only and ONE SHOT: it returns what is buffered and "
+        "stops — it does not tail, and no tool here (or any route off-box) can send input to a "
+        "session; human interactive attach is `ssh -t <runner> tmux attach`, per CONTRACT §7. "
+        "If the ring buffer has already wrapped past `from`, the text begins with one "
+        "'[fabric] stream gap:' line naming exactly how many bytes were dropped, so a gap is "
+        "always reported and never silent. CAN CONTAIN A CREDENTIAL the session printed — same "
+        "boundary and same no-redaction ruling as fabric_job_log. Cost: proportional to the "
+        "bytes between `from` and the buffer's end.",
+        {"name": SESSION_NAME_PROPERTY, "from": OFFSET_PROPERTY}, ["name"],
+        tool_session_output),
+)
+
+TOOLS_BY_NAME = dict((tool.name, tool) for tool in TOOLS)
+
+
+def tool_names():
+    """Registered tool names, in registration order. Used by `--list-tools` and by the tests."""
+    return [tool.name for tool in TOOLS]
+
+
+# ----- JSON-RPC -------------------------------------------------------------
+
+
+def error_object(code, message, data=None):
+    obj = {"code": int(code), "message": message}
+    if data is not None:
+        obj["data"] = data
+    return obj
+
+
+def error_response(request_id, code, message, data=None):
+    return {"jsonrpc": "2.0", "id": request_id,
+            "error": error_object(code, message, data)}
+
+
+def ok_response(request_id, result):
+    return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+SCHEMA_TYPES = {"string": str, "integer": int, "boolean": bool, "number": (int, float)}
+
+
+def argument_problem(tool, arguments):
+    """`""` when `arguments` satisfies the tool's schema, else one sentence saying why.
+
+    Validated here rather than left to the handler because a caller who guessed a parameter
+    name deserves to be told, once, in the protocol's own error channel. `additionalProperties:
+    False` is enforced for the reason its docstring gives: an ignored argument is an
+    instruction that silently did not happen.
+
+    `bool` is refused where an integer is required even though `bool` subclasses `int`:
+    `{"from": true}` is a mistake, and reading it as offset 1 would serve the wrong bytes.
+    """
+    if not isinstance(arguments, dict):
+        return "arguments must be an object, got %s" % type(arguments).__name__
+    for key in tool.required:
+        if key not in arguments:
+            return "missing required argument %r" % key
+    for key in sorted(arguments):
+        if key not in tool.properties:
+            return ("unknown argument %r for %s (accepts %s). This surface is read-only; "
+                    "there is no argument that makes it write."
+                    % (key, tool.name, ", ".join(sorted(tool.properties)) or "no arguments"))
+        expected = tool.properties[key].get("type")
+        wanted = SCHEMA_TYPES.get(expected)
+        value = arguments[key]
+        if wanted is None:
+            continue
+        if expected in ("integer", "number") and isinstance(value, bool):
+            return "argument %r must be %s, got boolean" % (key, expected)
+        if not isinstance(value, wanted):
+            return "argument %r must be %s, got %s" % (key, expected,
+                                                       type(value).__name__)
+        minimum = tool.properties[key].get("minimum")
+        if minimum is not None and value < minimum:
+            return "argument %r must be >= %s, got %r" % (key, minimum, value)
+    return ""
+
+
+def handle_initialize(params):
+    """The handshake. Echoes a known protocol version, else states the one we speak."""
+    asked = ""
+    if isinstance(params, dict):
+        asked = str(params.get("protocolVersion") or "")
+    version = asked if asked in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
+    return {
+        "protocolVersion": version,
+        "capabilities": {"tools": {"listChanged": False}},
+        "serverInfo": {"name": SERVER_NAME, "title": "Agent fabric (read-only)",
+                       "version": __version__},
+        "instructions": INSTRUCTIONS,
+    }
+
+
+def handle_tools_call(params):
+    """`(result, error)` — exactly one of the two is None.
+
+    The split is MCP's and it is kept strictly: unknown tool and bad arguments are JSON-RPC
+    errors (the client's problem), while "no such job" is a result with `isError` (the model's
+    problem). An unexpected exception inside a handler becomes `-32603` naming the exception's
+    TYPE and not its text: handler messages are authored in this repository and safe, but an
+    arbitrary exception's string is not something this file can promise about.
+    """
+    if not isinstance(params, dict):
+        return None, error_object(INVALID_PARAMS,
+                                  "params must be an object with a tool name")
+    name = params.get("name")
+    if not isinstance(name, str) or not name:
+        return None, error_object(INVALID_PARAMS, "params.name must be a tool name string")
+    tool = TOOLS_BY_NAME.get(name)
+    if tool is None:
+        return None, error_object(
+            INVALID_PARAMS, "unknown tool: %s" % name,
+            {"available": tool_names(),
+             "note": "this server registers read tools only (CONTRACT §12); see docs/MCP.md "
+                     "for the two write tools that are not built and what gates them"})
+    arguments = params.get("arguments")
+    if arguments is None:
+        arguments = {}
+    problem = argument_problem(tool, arguments)
+    if problem:
+        return None, error_object(INVALID_PARAMS, "%s: %s" % (name, problem),
+                                  {"tool": name, "inputSchema": tool.schema()})
+    try:
+        return tool.handler(arguments), None
+    except Exception as exc:                               # noqa: BLE001 - see docstring
+        return None, error_object(INTERNAL_ERROR,
+                                  "%s failed with %s" % (name, type(exc).__name__),
+                                  {"tool": name})
+
+
+def handle(message):
+    """One parsed message in, one response dict out — or None when none is owed.
+
+    A notification (no `id`) is answered with silence even when it is malformed, because
+    JSON-RPC forbids a response to one and a client that received an error frame for its own
+    `notifications/initialized` would be entitled to consider the session broken.
+    """
+    if not isinstance(message, dict):
+        return error_response(None, INVALID_REQUEST,
+                              "a JSON-RPC message must be an object")
+    has_id = "id" in message and message["id"] is not None
+    request_id = message.get("id")
+    method = message.get("method")
+
+    if message.get("jsonrpc") != "2.0":
+        return error_response(request_id, INVALID_REQUEST,
+                              "jsonrpc must be \"2.0\"") if has_id else None
+    if not isinstance(method, str) or not method:
+        return error_response(request_id, INVALID_REQUEST,
+                              "method must be a non-empty string") if has_id else None
+    if not has_id:
+        # Every notification, known or not, is ignored. `notifications/initialized` needs no
+        # bookkeeping here: this server holds no per-session state, so there is nothing an
+        # out-of-order call could corrupt.
+        return None
+
+    params = message.get("params")
+    if method == "initialize":
+        return ok_response(request_id, handle_initialize(params))
+    if method == "ping":
+        return ok_response(request_id, {})
+    if method == "tools/list":
+        # No pagination: eight tools fit in one frame and a nextCursor nobody can exhaust is a
+        # field clients have to handle for no reason.
+        return ok_response(request_id, {"tools": [tool.to_dict() for tool in TOOLS]})
+    if method == "tools/call":
+        result, failure = handle_tools_call(params)
+        if failure is not None:
+            return {"jsonrpc": "2.0", "id": request_id, "error": failure}
+        return ok_response(request_id, result)
+    return error_response(request_id, METHOD_NOT_FOUND, "unknown method: %s" % method,
+                          {"supported": ["initialize", "ping", "tools/list", "tools/call"]})
+
+
+def response_for(line):
+    """A response dict for one raw stdin line, or None when nothing is owed."""
+    try:
+        message = json.loads(line)
+    except ValueError as exc:
+        return error_response(None, PARSE_ERROR, "invalid JSON: %s" % exc)
+    if isinstance(message, list):
+        # JSON-RPC batching was removed from MCP in the 2025-06-18 revision. Refusing plainly
+        # beats half-supporting it.
+        return error_response(None, INVALID_REQUEST,
+                              "batched requests are not supported (removed from MCP in "
+                              "2025-06-18); send one message per line")
+    try:
+        return handle(message)
+    except Exception as exc:                               # noqa: BLE001 - never die on input
+        request_id = message.get("id") if isinstance(message, dict) else None
+        return error_response(request_id, INTERNAL_ERROR,
+                              "internal error: %s" % type(exc).__name__)
+
+
+def emit(stream, obj):
+    """One response, one line, flushed.
+
+    `ensure_ascii=True` on purpose: stdout is a newline-framed protocol channel carrying job
+    output that can contain anything at all, and escaping every non-ASCII byte means no log
+    line can smuggle a frame boundary (or a U+2028 that some clients' parsers treat as one).
+    """
+    stream.write(json.dumps(obj, ensure_ascii=True, default=str) + "\n")
+    stream.flush()
+
+
+def serve(stdin=None, stdout=None):
+    """Read newline-delimited JSON-RPC from stdin until EOF. Returns an exit code.
+
+    Blank lines are skipped rather than treated as parse errors: they cost nothing and some
+    pipes produce them. A closed stdout ends the session quietly — the client went away, which
+    is not this process's error to report.
+    """
+    source = stdin if stdin is not None else sys.stdin
+    sink = stdout if stdout is not None else sys.stdout
+    while True:
+        try:
+            line = source.readline()
+        except (KeyboardInterrupt, OSError):
+            return 0
+        if not line:
+            return 0
+        line = line.strip()
+        if not line:
+            continue
+        response = response_for(line)
+        if response is None:
+            continue
+        try:
+            emit(sink, response)
+        except (BrokenPipeError, ValueError, OSError):
+            return 0
+
+
+# ----- entry point ----------------------------------------------------------
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="gb-mcp",
+        description="Galaxy Brain over MCP (stdio, JSON-RPC 2.0). READ-ONLY: eight read "
+                    "tools, no write tools. See docs/MCP.md for registration with Claude Code "
+                    "and for the two write tools that are not built.")
+    parser.add_argument("--list-tools", action="store_true",
+                        help="print the registered tools as JSON and exit. This is how you "
+                             "verify the read-only claim without speaking JSON-RPC.")
+    parser.add_argument("--version", action="store_true",
+                        help="print the version and exit.")
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    if args.version:
+        sys.stdout.write("gb-mcp %s\n" % __version__)
+        return 0
+    if args.list_tools:
+        sys.stdout.write(json.dumps(
+            {"server": SERVER_NAME, "version": __version__,
+             "protocolVersion": PROTOCOL_VERSION,
+             "readOnly": True,
+             "count": len(TOOLS),
+             "tools": [tool.to_dict() for tool in TOOLS]},
+            indent=2, sort_keys=True) + "\n")
+        return 0
+    return serve()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

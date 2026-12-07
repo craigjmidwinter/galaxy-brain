@@ -1,0 +1,92 @@
+# The 38 suites, run by somebody other than the person who wrote the change.
+#
+# `./run-tests.sh` has been green on one laptop for its whole life, which is
+# the weakest form of green there is: it proves the suite passes where it was
+# written, on the Python that happens to be installed there, against the tmux
+# that happens to be on that PATH. This runs it somewhere nobody has ever run
+# it, which is the only way that claim becomes worth anything.
+#
+# DISCOVERY, NOT A LIST — the same rule run-tests.sh follows. This workflow
+# names no tool. It calls the script, the script globs bin/, and a tool added
+# tomorrow is covered tomorrow without anyone remembering to edit this file.
+#
+# WHAT IS NOT PROVEN HERE, said out loud so nobody reads a green tick as more
+# than it is:
+#   - The Python floor. 3.14 is what the suite is known green on, so 3.14 is
+#     what this pins. The real minimum has never been measured; widening the
+#     matrix downward is how to find it, and until someone does, "runs on
+#     3.14" is the whole claim.
+#   - Linux. macos-latest is the platform the fleet actually runs on; ubuntu
+#     is here to catch the darwin-only assumptions a single-machine project
+#     accumulates without noticing. If ubuntu goes red first, that is the
+#     workflow doing its job, not the workflow being broken.
+#   - This file itself has never executed. It was written against a repo with
+#     no CI at all and could not be tried before landing.
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * 1'        # weekly: the only time macOS runs now (below)
+
+# A second push to the same branch makes the first run's answer irrelevant.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suite:
+    strategy:
+      fail-fast: false          # one platform's failure must not hide the other's
+      # COST TRIM, ON THE RECORD (the operator's delegated cost ruling, relayed by the
+      # Conductor 2026-09-28, under [ask:20260926-d0bbeb]'s rewritten cell rule:
+      # cells may be trimmed for cost, deliberately and on the record; a cell is
+      # never dropped because it fails). macOS bills at 10x, and brainstem ran
+      # it on every push (68 runs this month) while the galaxy-brain monorepo's
+      # CI covers the same code, including a macOS 3.12 cell. So macOS here runs
+      # only on the weekly schedule and on workflow_dispatch; ubuntu still runs
+      # on every push. The cell was green when trimmed (b5554c2, run
+      # 36438104521). This is a cost ruling and not a precedent. New work goes
+      # to the monorepo; this repo is frozen until it is archived (bb4a52).
+      matrix:
+        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["macos-latest", "ubuntu-latest"]' || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      # The selftests build their own fake tmux and do not need a server, but
+      # tmux on PATH costs one line and removes a whole class of first-run
+      # failure that would otherwise read as a code defect.
+      - name: install tmux
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update && sudo apt-get install -y tmux
+          else
+            brew list tmux >/dev/null 2>&1 || brew install tmux
+          fi
+
+      - name: versions
+        run: |
+          python3 --version
+          tmux -V
+
+      # No network, no tty, no ~/.cockpit — `stem-events --selftest` replays a
+      # real bus when one exists and skips without complaint when it does not,
+      # which on a fresh runner is always.
+      - name: run-tests.sh
+        run: ./run-tests.sh
+
+      # THE WINDOWS CONTROL PATH, ON EVERY PUSH, WITH NO WINDOWS RUNNER (a maintainer,
+      # 2026-09-27). Normal runs take the unix socket, so the keyed-tcp branch
+      # stemd and the fakes use where there is no AF_UNIX was exercised by hand
+      # once. Forcing it here protects it whatever the operator decides about a Windows
+      # cell. Linux only: it costs 1x and one run is enough to guard the path.
+      - name: run-tests.sh over the tcp control transport
+        if: runner.os == 'Linux'
+        run: STEM_TRANSPORT=tcp ./run-tests.sh

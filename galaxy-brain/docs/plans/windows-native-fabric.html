@@ -1,0 +1,17 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+html,body{margin:0;background:#10151d;color:#e8eef7;font:16px system-ui,sans-serif}
+main{padding:30px}svg{width:100%;height:auto}.box{fill:#1d2a3a;stroke:#65c7f7;stroke-width:2}
+.guard{fill:#30263e;stroke:#d49cff;stroke-width:2}.host{fill:#253425;stroke:#8bd17c;stroke-width:2}
+text{fill:#e8eef7;text-anchor:middle}.small{font-size:13px;fill:#b9c7d8}.arrow{stroke:#f4c95d;stroke-width:3;fill:none;marker-end:url(#a)}
+</style></head><body><main><svg viewBox="0 0 960 440" role="img" aria-label="Windows native Galaxy Brain architecture">
+<defs><marker id="a" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#f4c95d"/></marker></defs>
+<rect class="host" x="30" y="35" width="900" height="370" rx="20"/><text x="480" y="68" font-size="22">host-b · native Windows · no WSL</text>
+<rect class="box" x="70" y="105" width="220" height="100" rx="12"/><text x="180" y="145" font-size="20">Mind's Eye</text><text class="small" x="180" y="172">same browser surface everywhere</text>
+<rect class="guard" x="370" y="105" width="220" height="100" rx="12"/><text x="480" y="145" font-size="20">Brainstem</text><text class="small" x="480" y="172">token + classifier + guarded sends</text>
+<rect class="box" x="670" y="105" width="220" height="100" rx="12"/><text x="780" y="145" font-size="20">Galaxy Brain</text><text class="small" x="780" y="172">identity + lifecycle + GET API</text>
+<rect class="box" x="220" y="270" width="220" height="90" rx="12"/><text x="330" y="308" font-size="20">WezTerm mux</text><text class="small" x="330" y="334">pane + window + workspace</text>
+<rect class="guard" x="520" y="270" width="220" height="90" rx="12"/><text x="630" y="308" font-size="20">Conductor</text><text class="small" x="630" y="334">persistent Codex / Claude session</text>
+<path class="arrow" d="M290 155 H365"/><path class="arrow" d="M595 155 H665"/><path class="arrow" d="M440 315 H515"/><path class="arrow" d="M480 210 L360 265"/><path class="arrow" d="M750 210 L660 265"/>
+<text class="small" x="480" y="392">Scheduled Task supervisor restarts daemons; the live conductor survives.</text>
+</svg></main></body></html>

@@ -1,0 +1,705 @@
+#!/usr/bin/env python3
+"""stem-skill — agents author skills; admission, not authorship, makes them load.
+
+    stem-skill stage PATH --scope project|agent|node    copy it where nothing loads it
+    stem-skill admit NAME --scope S [--hash H]           pin those bytes, on the bus
+    stem-skill retire NAME --scope S
+    stem-skill materialise [NAME] [--dry-run]            copy admitted bytes into harness dirs
+    stem-skill resolve NAME                              which one wins here, and what it overrides
+    stem-skill show NAME                                 the winning SKILL.md, for any harness
+    stem-skill list                                      admitted in view, and staged
+    stem-skill index [--check]                           the generated index, and its gate
+    stem-skill check [--dry-run]                         the detector, once per finding
+
+The specification is docs/SKILLS-AND-MEMORY.md; the library is _stem_skill.py.
+
+NARROWER WINS — IN BRAINSTEM, NOT IN THE HARNESSES: project > agent > node in
+resolve, show and the index. On a name collision Claude Code runs the personal
+(node) copy and Codex lists both; `skill-collision` says so. A skill is a
+capability selected by name,
+and an override is visible in its effect and readable in the index, which names
+both sides of every override. (Memory is the opposite rule — see stem-memory.)
+
+WHERE ADMITTED SKILLS GO:
+    node      ~/.claude/skills and ~/.agents/skills — byte-identical in both
+    project   <repo>/.claude/skills and <repo>/.agents/skills, only when run
+              from that repo
+              (the published locations: code.claude.com/docs/en/skills,
+              learn.chatgpt.com/docs/build-skills)
+    agent     never materialised: no per-agent directory is known to either
+              harness. `stem-skill show NAME` is how an agent reads its own
+    fabric    GATED on the roadmap (host-b rotation, Galaxy Brain receipt)
+
+ADMISSION NAMES WHO: it is refused without KATRA_AUTHOR. That is attestation —
+every agent on a host is the same user — and the docs say so.
+"""
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_scope as S  # noqa: E402
+import _stem_skill as K  # noqa: E402
+
+PROG = "stem-skill"
+
+
+def _one_scope(a):
+    if len(a.scope) != 1:
+        C.die(PROG, "%s needs exactly one --scope (project, agent or node)" % a.verb)
+    return a.scope[0]
+
+
+def _emit(a, data, text):
+    print(json.dumps(data, indent=2, sort_keys=True) if a.json else text)
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog=PROG, description="agent-authored skills: "
+                                 "stage, admit, materialise, detect",
+                                 epilog="Nothing enforces what an admitted skill may "
+                                        "do. policy/*.yml and schema/envelope.schema.json "
+                                        "are read by no code.")
+    ap.add_argument("verb", nargs="?", help="stage | admit | retire | materialise | "
+                    "resolve | show | list | index | check")
+    ap.add_argument("rest", nargs="*", help="a path (stage) or a skill name")
+    ap.add_argument("--scope", action="append", default=[], choices=list(S.SCOPES),
+                    help="stage/admit/retire: which scope")
+    ap.add_argument("--root", action="store_true",
+                    help="stage/admit/retire --scope project: the repository-wide "
+                         "key, not your declared layer's")
+    ap.add_argument("--from", dest="rekey_from", default=None, metavar="KEY",
+                    help="rekey: the old key")
+    ap.add_argument("--to", dest="rekey_to", default=None, metavar="KEY",
+                    help="rekey: the new key (must be in your view)")
+    ap.add_argument("--hash", default=None,
+                    help="admit: refuse unless the staged bytes still hash to this")
+    ap.add_argument("--check", action="store_true",
+                    help="index: exit 1 and print the drift instead of writing")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="materialise/check: say what would happen, change nothing")
+    ap.add_argument("--json", action="store_true", help="machine-readable")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_intermixed_args(argv)
+    if a.selftest:
+        return _selftest()
+    arg = a.rest[0] if a.rest else ""
+    try:
+        return _run(a, arg)
+    except K.Refused as e:
+        C.die(PROG, str(e))
+
+
+def _run(a, arg):
+    if a.verb == "stage":
+        if not arg:
+            C.die(PROG, "stage takes the path of a skill directory")
+        rec = K.stage(arg, _one_scope(a), root=a.root)
+        _emit(a, rec, "staged %s in %s %s (%s)\n  nothing loads it until "
+              "`stem-skill admit %s --scope %s`"
+              % (rec["name"], rec["scope"], rec["scope_key"], rec["hash"][:19],
+                 rec["name"], rec["scope"]))
+        return 0
+    if a.verb == "admit":
+        rec = K.admit(arg, _one_scope(a), expect=a.hash, root=a.root)
+        if rec.get("unchanged"):
+            _emit(a, rec, "%s is already admitted with these bytes" % arg)
+        else:
+            _emit(a, rec, "admitted %s in %s %s (%s)\n  `stem-skill materialise` "
+                  "copies it where harnesses load it"
+                  % (rec["name"], rec["scope"], rec["scope_key"], rec["hash"][:19]))
+        return 0
+    if a.verb == "retire":
+        rec = K.retire(arg, _one_scope(a), root=a.root)
+        _emit(a, rec, "retired %s from %s %s — `stem-skill materialise` removes "
+              "its copies" % (arg, rec["scope"], rec["scope_key"]))
+        return 0
+    if a.verb == "rekey":
+        if not a.rekey_from or not a.rekey_to:
+            C.die(PROG, "rekey needs --from OLD --to NEW")
+        moved = K.rekey(a.rekey_from, a.rekey_to)
+        _emit(a, {"rekeyed": moved}, "\n".join("re-admitted %s (%s) under %s" % (
+            m["name"], m["hash"][:19], a.rekey_to) for m in moved) or "nothing admitted under %s"
+              % a.rekey_from)
+        return 0
+    if a.verb in ("materialise", "materialize"):
+        r = K.materialise(name=arg or None, dry=a.dry_run)
+        lines = []
+        for d in r["materialised"]:
+            lines.append("%s %s -> %s" % ("would write" if a.dry_run else "wrote",
+                                          d["name"], d["target"]))
+        for d in r["removed"]:
+            lines.append("%s %s (%s)" % ("would remove" if a.dry_run else "removed",
+                                         d["target"], d["name"]))
+        for d in r["skipped"]:
+            lines.append("skipped %s%s — %s" % (d["name"], " -> " + d["target"]
+                                                if d.get("target") else "", d["reason"]))
+        for c in r["collisions"]:
+            lines.append("COLLISION %s %s in %s — the harness decides which loads"
+                         % (c["harness"], c["name"], ", ".join(c["paths"])))
+        _emit(a, r, "\n".join(lines) or "nothing to do")
+        return 0
+    if a.verb == "resolve":
+        win, over = K.resolve(arg)
+        if not win:
+            _emit(a, {"name": arg, "winner": None}, "%s: not admitted in any scope "
+                  "in view" % arg)
+            return 2
+        _emit(a, {"name": arg, "winner": win, "overridden": over},
+              "%s: %s %s (%s)%s" % (arg, win["scope"], win["scope_key"],
+                                    win["hash"][:19],
+                                    "".join("\n  overrides %s %s" % (o["scope"], o["scope_key"])
+                                            for o in over)))
+        return 0
+    if a.verb == "show":
+        text = K.show(arg)
+        if text is None:
+            C.die(PROG, "%s: not admitted in any scope in view" % arg, 2)
+        sys.stdout.write(text)
+        return 0
+    if a.verb == "list" or not a.verb:
+        adm = K.in_view()
+        data = {"admitted": sorted(adm.values(), key=lambda r: (r["name"], r["scope"])),
+                "view": [{"scope": s, "scope_key": k, "reason": r} for s, k, r in S.view()]}
+        lines = ["%-24s %-8s %s  %s" % (r["name"], r["scope"], r["hash"][7:19], r["scope_key"])
+                 for r in data["admitted"]] or ["no skills admitted in view"]
+        _emit(a, data, "\n".join(lines))
+        return 0
+    if a.verb == "index":
+        if a.check:
+            problems = K.check_index()
+            for p in problems:
+                print("%s: %s" % (PROG, p))
+            if not problems:
+                print("%s: index current, no drift, nothing unadmitted" % PROG)
+            return 1 if problems else 0
+        md, js = K.write_index()
+        print("wrote %s and %s" % (md, js))
+        return 0
+    if a.verb == "check":
+        fresh = K.sweep_check(dry=a.dry_run)
+        allf = K.detect()
+        _emit(a, {"findings": allf, "new": fresh},
+              "\n".join("%s %s%s" % (f["kind"], f["path"],
+                                     " (new)" if f in fresh else "")
+                        for f in allf) or "no unadmitted or drifted harness skills")
+        return 1 if allf else 0
+    C.die(PROG, "unknown verb %r" % a.verb)
+
+
+# ----- selftest ---------------------------------------------------------------------
+
+def _selftest():
+    import shutil
+    import subprocess
+    import tempfile
+    ok = True
+
+    def check(label, cond):
+        nonlocal ok
+        print("%s %s" % ("ok  " if cond else "FAIL", label))
+        ok = ok and bool(cond)
+
+    def refused(fn, *args, **kw):
+        try:
+            fn(*args, **kw)
+        except K.Refused as e:
+            return str(e)
+        return ""
+
+    # PATHS ARE COMPARED RESOLVED. macOS's temp dir is /var/folders/…, a
+    # symlink to /private/var/…, and `git rev-parse --show-toplevel` answers
+    # with the resolved path. So every repo-derived path the code reports is
+    # resolved while the test built its own through the link. Comparing the
+    # raw strings failed on macOS CI (run 36327393934), and one negated
+    # comparison PASSED VACUOUSLY there. Reproduced on Linux with TMPDIR
+    # behind a symlink.
+    def same(a, b):
+        return os.path.realpath(a) == os.path.realpath(b)
+
+    def mkskill(parent, name, desc="does a thing", body="Steps.\n", extra=None):
+        d = os.path.join(parent, name)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "SKILL.md"), "w", encoding="utf-8") as f:
+            f.write("---\nname: %s\ndescription: %s\n---\n\n%s" % (name, desc, body))
+        for rel, text in (extra or {}).items():
+            with open(os.path.join(d, rel), "w", encoding="utf-8") as f:
+                f.write(text)
+        return d
+
+    tmp = tempfile.mkdtemp(prefix="stem-skill-selftest-")
+    keys = ("CC_COCKPIT_STATE", "HOME", "USERPROFILE", "CODEX_HOME", C.AUTHOR_ENV, "TMUX_PANE")
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        os.environ["CC_COCKPIT_STATE"] = os.path.join(tmp, "state")
+        os.environ["HOME"] = os.path.join(tmp, "home")
+        # Windows: expanduser("~") reads USERPROFILE and ignores HOME, so with HOME alone every
+        # user dir below (and the ~/.codex/skills check) resolved into the REAL profile while the
+        # test planted its skills under the temp HOME (the real Windows run of rows 25/26).
+        os.environ["USERPROFILE"] = os.environ["HOME"]
+        os.environ.pop("CODEX_HOME", None)
+        os.environ.pop("TMUX_PANE", None)
+        os.environ[C.AUTHOR_ENV] = "brainstem"
+        claude_u, codex_u = K.user_dirs()["claude"], K.user_dirs()["codex"]
+        check("the skill dirs resolve inside the scratch home (never the real profile)",
+              all(os.path.realpath(d).startswith(os.path.realpath(os.environ["HOME"]) + os.sep)
+                  for d in (claude_u, codex_u, K._codex_home())))
+        # The harnesses' own trees, which must never be flagged or displaced.
+        mkskill(os.path.join(claude_u, "synced", "bucket"), "pdf")
+        mkskill(os.path.join(os.environ["HOME"], ".codex", "skills", ".system"), "skill-creator")
+        repo = os.path.join(tmp, "repo")
+        os.makedirs(repo)
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(["git", "-C", repo, "remote", "add", "origin",
+                        "git@github.com:you/alpha.git"], check=True)
+        authored = os.path.join(tmp, "authored")
+
+        # 1) THE HASH is the spec's: sorted relpaths, relpath\0size\0bytes.
+        d = mkskill(authored, "release-notes", extra={"b.txt": "B", "a.txt": "A"})
+        import hashlib
+        h = hashlib.sha256()
+        for rel in sorted(["SKILL.md", "a.txt", "b.txt"]):
+            data = open(os.path.join(d, rel), "rb").read()
+            h.update(rel.encode() + b"\0" + str(len(data)).encode() + b"\0" + data)
+        check("content hash is the specified construction",
+              K.content_hash(d) == "sha256:" + h.hexdigest())
+
+        # 2) STAGING REFUSALS.
+        bad = mkskill(authored, "wrong-dir")
+        with open(os.path.join(bad, "SKILL.md"), "w", encoding="utf-8") as f:
+            f.write("---\nname: other\ndescription: x\n---\n")
+        check("name must equal the directory", "not the directory name"
+              in refused(K.stage, bad, "node", cwd=repo))
+        nodesc = mkskill(authored, "nodesc")
+        with open(os.path.join(nodesc, "SKILL.md"), "w", encoding="utf-8") as f:
+            f.write("---\nname: nodesc\n---\n")
+        check("description is required", "description" in refused(K.stage, nodesc, "node", cwd=repo))
+        linked = mkskill(authored, "linked")
+        try:
+            os.symlink("/etc/passwd", os.path.join(linked, "p"))
+        except (OSError, NotImplementedError) as exc:
+            if os.name != "nt":
+                raise
+            # Windows without Developer Mode or elevation cannot make one: named, not silent
+            print("stem-skill selftest: SKIPPED on Windows: the symlink-inside-a-skill case "
+                  "(os.symlink: %s)" % type(exc).__name__)
+        else:
+            check("a symlink inside is refused", "symlink" in refused(K.stage, linked, "node", cwd=repo))
+        check("fabric is gated", "gated" in refused(K.stage, d, "fabric", cwd=repo))
+        os.environ.pop(C.AUTHOR_ENV)
+        check("agent scope without an identity is refused",
+              "KATRA_AUTHOR" in refused(K.stage, d, "agent", cwd=repo))
+        os.environ[C.AUTHOR_ENV] = "brainstem"
+
+        # 3) AUTHORING IS NOT ADMISSION: staged, nothing in any harness dir.
+        st = K.stage(d, "node", cwd=repo)
+        check("staging lives under the state home, not a harness dir",
+              st["path"].startswith(os.environ["CC_COCKPIT_STATE"]))
+        r = K.materialise(cwd=repo)
+        check("a staged skill is never materialised",
+              r["materialised"] == [] and not os.path.exists(os.path.join(claude_u, "release-notes")))
+        check("resolve sees admitted skills only", K.resolve("release-notes", cwd=repo)[0] is None)
+
+        # 4) ADMISSION: attributed, hash-pinned, on the bus.
+        os.environ.pop(C.AUTHOR_ENV)
+        check("admission without KATRA_AUTHOR is refused",
+              "must name" in refused(K.admit, "release-notes", "node", cwd=repo))
+        os.environ[C.AUTHOR_ENV] = "brainstem"
+        check("--hash that does not match the staged bytes is refused",
+              "changed since" in refused(K.admit, "release-notes", "node", cwd=repo,
+                                         expect="sha256:" + "0" * 64))
+        adm = K.admit("release-notes", "node", cwd=repo, expect=st["hash"])
+        check("admission names who", adm["actor"] == "brainstem")
+        check("the fold shows it admitted",
+              (("node", S.node_key(), "release-notes") in K.fold()))
+
+        # 5) MATERIALISE: byte-identical into both user dirs, ledgered.
+        r = K.materialise(cwd=repo)
+        cp, xp = os.path.join(claude_u, "release-notes"), os.path.join(codex_u, "release-notes")
+        check("node skill lands in both harness user dirs, same bytes",
+              K.content_hash(cp) == K.content_hash(xp) == adm["hash"])
+        check("the ledger records both copies",
+              set(K.ledger()) == {cp, xp})
+        check("materialise is idempotent", K.materialise(cwd=repo)["materialised"] == [])
+
+        # 6) EDITS AFTER ADMISSION: a changed staging copy does not leak in.
+        with open(os.path.join(st["path"], "SKILL.md"), "a", encoding="utf-8", newline="") as f:
+            f.write("\nsneaky edit\n")
+        K.materialise(cwd=repo)
+        check("an edit to staging after admission never reaches the harness",
+              K.content_hash(cp) == adm["hash"])
+
+        # 7) THE DETECTOR: nothing on day one, then the escape hatch, then drift.
+        check("harness-managed trees are not findings", K.detect(cwd=repo) == [])
+        rogue = mkskill(claude_u, "rogue")
+        f1 = K.sweep_check(cwd=repo)
+        check("a skill written straight into a harness dir is UNADMITTED",
+              [f["kind"] for f in f1] == ["skill-unadmitted"] and same(f1[0]["path"], rogue))
+        check("...and it fires once, not every sweep", K.sweep_check(cwd=repo) == [])
+        with open(os.path.join(xp, "SKILL.md"), "a", encoding="utf-8", newline="") as f:
+            f.write("\nedited in place\n")
+        f2 = K.sweep_check(cwd=repo)
+        check("an edited materialised copy is DRIFTED",
+              [f["kind"] for f in f2] == ["skill-drifted"] and f2[0]["path"] == xp)
+        r = K.materialise(cwd=repo)
+        check("materialise will not overwrite a drifted copy",
+              any("drifted" in s["reason"] for s in r["skipped"]))
+        shutil.rmtree(xp)
+        shutil.rmtree(rogue)
+        K.materialise(cwd=repo)
+        check("a removed copy is restored from the admitted store",
+              K.content_hash(xp) == adm["hash"])
+
+        # 8) NEVER CLOBBER WHAT IT DID NOT WRITE.
+        mine = mkskill(authored, "theirs")
+        K.stage(mine, "node", cwd=repo)
+        K.admit("theirs", "node", cwd=repo)
+        mkskill(claude_u, "theirs", desc="somebody else's")
+        r = K.materialise(cwd=repo)
+        check("an entry Brainstem did not write is left alone",
+              # basename, not endswith("/theirs"): a Windows target ends in \\theirs (rows 25/26)
+              any(os.path.basename(s.get("target", "")) == "theirs" and "did not write" in s["reason"]
+                  for s in r["skipped"]))
+
+        # 9) HARNESS-MANAGED NAMES cannot be taken.
+        pdf = mkskill(authored, "pdf")
+        K.stage(pdf, "node", cwd=repo)
+        check("a harness-managed name is refused at admission",
+              "harness-managed" in refused(K.admit, "pdf", "node", cwd=repo))
+
+        # 10) NARROWER WINS, and the index shows both sides.
+        proj = mkskill(os.path.join(tmp, "p2"), "release-notes", desc="the project's way")
+        K.stage(proj, "project", cwd=repo)
+        K.admit("release-notes", "project", cwd=repo)
+        win, over = K.resolve("release-notes", cwd=repo)
+        check("project beats node", win["scope"] == "project" and [o["scope"] for o in over] == ["node"])
+        check("show prints the winner's SKILL.md", "the project's way" in K.show("release-notes", cwd=repo))
+        r = K.materialise(cwd=repo)
+        pp = os.path.join(repo, ".claude", "skills", "release-notes")
+        check("project skill lands in the repo's .claude/skills", os.path.isfile(os.path.join(pp, "SKILL.md")))
+        check("project skill is NOT written to the user dirs (it would load in every repo)",
+              "the project's way" not in open(os.path.join(cp, "SKILL.md"), encoding="utf-8").read())
+        xpp = os.path.join(repo, ".agents", "skills", "release-notes")
+        check("project skill lands in the repo's .agents/skills for Codex (published docs)",
+              K.content_hash(xpp) == K.content_hash(pp))
+        check("the node/project clash is reported for BOTH harnesses",
+              sorted(c["harness"] for c in r["collisions"]) == ["claude", "codex"])
+        rules = {c["harness"]: c["harness_rule"] for c in r["collisions"]}
+        check("...each with the harness's own documented rule, not narrower-wins",
+              "PERSONAL" in rules["claude"] and "both appear" in rules["codex"])
+        other = os.path.join(tmp, "other")
+        os.makedirs(other)
+        subprocess.run(["git", "init", "-q", other], check=True)
+        check("from another repo the node skill wins", K.resolve("release-notes", cwd=other)[0]["scope"] == "node")
+        rn = K.materialise(cwd=other)
+        check("a run from another repo does not strip this repo's copy",
+              os.path.isdir(pp) and not any(same(x["target"], pp) for x in rn["removed"]))
+
+        # 11) AGENT SCOPE: resolvable, never materialised.
+        ag = mkskill(os.path.join(tmp, "p3"), "my-habit")
+        K.stage(ag, "agent", cwd=repo)
+        K.admit("my-habit", "agent", cwd=repo)
+        r = K.materialise(cwd=repo)
+        check("agent skill is never written to any harness dir",
+              not any(d["name"] == "my-habit" for d in r["materialised"])
+              and any(s["name"] == "my-habit" and "never materialised" in s["reason"]
+                      for s in r["skipped"]))
+        os.environ[C.AUTHOR_ENV] = "operator-b-commercial-steward"
+        check("another agent does not see it", K.resolve("my-habit", cwd=repo)[0] is None)
+        os.environ[C.AUTHOR_ENV] = "brainstem"
+
+        # 12) THE INDEX AND ITS GATE agree on a clean state, and catch drift.
+        K.write_index()
+        mine_path = os.path.join(claude_u, "theirs")
+        shutil.rmtree(mine_path)
+        K.materialise(cwd=repo)
+        K.write_index()
+        check("index --check passes on what it just generated", K.check_index(cwd=repo) == [])
+        md, _js = K.index_paths()
+        body = open(md, encoding="utf-8").read()
+        check("the index names both sides of an override",
+              "overrides: node/release-notes" in body and "overridden in: project github.com/you/alpha" in body)
+        with open(md, "a", encoding="utf-8", newline="") as f:
+            f.write("hand edit\n")
+        check("a hand-edited index fails --check", any("INDEX.md" in p for p in K.check_index(cwd=repo)))
+        K.write_index()
+        mkskill(codex_u, "sneaked-in")
+        check("an unadmitted harness skill fails --check",
+              any("skill-unadmitted" in p for p in K.check_index(cwd=repo)))
+        shutil.rmtree(os.path.join(codex_u, "sneaked-in"))
+        legacy = mkskill(os.path.join(os.environ["HOME"], ".codex", "skills"), "old-place")
+        check("~/.codex/skills is watched too — codex-cli loads it though the docs do not name it",
+              any(same(f["path"], legacy) for f in K.detect(cwd=repo)))
+        shutil.rmtree(legacy)
+        rogue_repo = mkskill(os.path.join(repo, ".codex", "skills"), "repo-rogue")
+        check("<repo>/.codex/skills is watched too",
+              any(same(f["path"], rogue_repo) for f in K.detect(cwd=repo)))
+        shutil.rmtree(rogue_repo)
+
+        # 13) RETIRE removes Brainstem's copies — and only unmodified ones.
+        K.retire("release-notes", "node", cwd=repo)
+        r = K.materialise(cwd=repo)
+        check("retired node skill's copies are removed",
+              not os.path.exists(cp) and not os.path.exists(xp))
+        check("the project skill of the same name is untouched", os.path.isdir(pp))
+        check("the fold no longer lists the retired skill",
+              ("node", S.node_key(), "release-notes") not in K.fold())
+
+        # 14) REPLACEMENT is a retirement plus an admission, both on the bus.
+        with open(os.path.join(proj, "SKILL.md"), "a", encoding="utf-8", newline="") as f:
+            f.write("v2\n")
+        K.stage(proj, "project", cwd=repo)
+        K.admit("release-notes", "project", cwd=repo)
+        states = [C.parse_event(l).get("state") for l in K.bus_lines()]
+        check("re-admission retires the old hash first",
+              states[-2:] == ["skill-retired", "skill-admitted"])
+        K.materialise(cwd=repo)
+        check("the new bytes replace the old copy", "v2" in open(os.path.join(pp, "SKILL.md"), encoding="utf-8").read())
+
+        # 15) CLASSIFICATION: bookkeeping is noise, findings wake the Director.
+        ev = {"source": "stem-skill", "state": "skill-materialised", "session": "x"}
+        check("skill-materialised is noise", C.event_noise(ev) is not None)
+        ev["state"] = "skill-unadmitted"
+        check("skill-unadmitted wakes the Director", C.event_noise(ev) is None)
+
+        # ---- the acceptance bar's named obligations (a maintainer, 2026-09-27,
+        #      routed/2026-09-27-skills-and-memory-acceptance-bar.md §4) --------
+
+        # §4.2 AUTHORING IS NOT ADMISSION, BOTH DIRECTIONS: staged is not
+        # loadable by either harness; admitted and materialised is. And a
+        # NEGATIVE CONTROL — the obvious broken implementation, materialising
+        # straight from staging — must fail the same check.
+        probe = mkskill(os.path.join(tmp, "p4"), "authoring-probe")
+        K.stage(probe, "node", cwd=repo)
+
+        def not_admission_holds():
+            before = K.loadable(cwd=repo)
+            if any("authoring-probe" in v for v in before.values()):
+                print("   staged was loadable:", before)
+                return False
+            K.admit("authoring-probe", "node", cwd=repo)
+            r = K.materialise(cwd=repo, name="authoring-probe")
+            after = K.loadable(cwd=repo)
+            if not all("authoring-probe" in v for v in after.values()):
+                print("   admitted not loadable:", after, r)
+                return False
+            return True
+
+        real_mat = K.materialise
+
+        def mutant_materialise(cwd=None, name=None, dry=False, now=None):
+            for scope in S.LOCAL_SCOPES:
+                key, _r = S.key_for(scope, cwd)
+                st_dir = os.path.join(K.home(), "staging", scope)
+                if not key or not os.path.isdir(st_dir):
+                    continue
+                for slug in os.listdir(st_dir):
+                    for nm in os.listdir(os.path.join(st_dir, slug)):
+                        for d in K.user_dirs().values():
+                            dst = os.path.join(d, nm)
+                            if not os.path.exists(dst):
+                                K._copy_tree(os.path.join(st_dir, slug, nm), dst)
+                                mutant_wrote.append(dst)
+            return {"materialised": [], "removed": [], "skipped": [], "collisions": []}
+        mutant_wrote = []
+        K.materialise = mutant_materialise
+        mutant_probe = mkskill(os.path.join(tmp, "p5"), "mutant-probe")
+        K.stage(mutant_probe, "node", cwd=repo)
+        K.materialise(cwd=repo)
+        leaked = any("mutant-probe" in v for v in K.loadable(cwd=repo).values())
+        K.materialise = real_mat
+        check("§4.2 negative control: materialising from staging makes an UNADMITTED "
+              "skill loadable — the check below would catch it", leaked)
+        for dst in mutant_wrote:            # undo everything the mutant wrote
+            shutil.rmtree(dst, ignore_errors=True)
+        check("§4.2 AUTHORING IS NOT ADMISSION: staged is loadable by neither harness; "
+              "admitted+materialised is loadable by both", not_admission_holds())
+
+        # ...and the same two directions in a REAL harness, when one is here:
+        # `codex debug prompt-input` renders what Codex would load and makes no
+        # model call. Hermetic: a temp HOME, a temp repo, a temp state home.
+        import shutil as _sh
+        _codex = _sh.which("codex")
+        if _codex:
+            # THE PATH which() FOUND, not the bare name: on Windows npm installs codex.cmd, and
+            # CreateProcess appends only .exe to a bare name (FileNotFoundError, the real Windows
+            # run of row 26). A .cmd/.bat runs through cmd.exe; these arguments are constants.
+            _argv = [_codex, "debug", "prompt-input", "hi"]
+            if os.name == "nt" and _codex.lower().endswith((".cmd", ".bat")):
+                # ONE string through _stem.cmd_line: cmd /d /s /c ""<path>" "<arg>"..."", cmd's
+                # documented outer-quote boundary. A list would have CPython re-escape the quotes
+                # (\"), which cmd cannot read: a codex.cmd under a path with spaces broke that way.
+                _argv = C.cmd_line(_argv)
+
+            def codex_sees(name, cwd):
+                p = subprocess.run(_argv, cwd=cwd,
+                                   capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=90,
+                                   env=dict(os.environ, CODEX_HOME=os.path.join(
+                                       os.environ["HOME"], ".codex")))
+                return p.returncode == 0 and ("- %s:" % name) in p.stdout.replace("\\n", "\n")
+            cx = mkskill(os.path.join(tmp, "p6"), "codex-probe")
+            K.stage(cx, "project", cwd=repo)
+            staged_seen = codex_sees("codex-probe", repo)
+            K.admit("codex-probe", "project", cwd=repo)
+            K.materialise(cwd=repo)
+            admitted_seen = codex_sees("codex-probe", repo)
+            check("§4.2 in Codex itself: a staged skill is NOT in its prompt input", not staged_seen)
+            check("§4.2 in Codex itself: the admitted skill IS", admitted_seen)
+        else:
+            print("skip §4.2 Codex half: codex is not on PATH here — the filesystem "
+                  "half above still ran")
+
+        # §4.3 NARROWER WINS with the loser observably not in effect — in
+        # Brainstem's surfaces, which is the only place the rule holds: both
+        # harnesses document a different collision rule (see the spec).
+        shown = K.show("release-notes", cwd=repo)
+        check("§4.3 show returns the project copy and nothing of the node copy",
+              "the project's way" in shown and "does a thing" not in shown)
+
+        # §4.6 THE GATE, PROVEN TO FIRE: inject a fault, non-zero; restore; green.
+        K.write_index()
+        _p = K.check_index(cwd=repo)
+        check("§4.6 gate green on a fresh index %s" % (_p or ""), _p == [])
+        md, js = K.index_paths()
+        good = open(js, encoding="utf-8").read()
+        with open(js, "w", encoding="utf-8") as f:
+            f.write(good.replace('"release-notes"', '"renamed-by-hand"', 1))
+        check("§4.6 injected fault in INDEX.json: gate fires", K.check_index(cwd=repo) != [])
+        with open(js, "w", encoding="utf-8") as f:
+            f.write(good)
+        check("§4.6 restored: gate green again", K.check_index(cwd=repo) == [])
+        # Version-robust by construction: the index is json.dumps(sort_keys)
+        # and format strings — no argparse, nothing whose rendering moved
+        # between 3.12 and 3.14 — and INDEX.json is compared as parsed data,
+        # not bytes. This asserts the construction; CI (3.14) runs it again.
+        src = open(K.__file__, encoding="utf-8").read()
+        body = src[src.index("def index_markdown"):src.index("def check_index")]
+        check("§4.6 the index generator uses no argparse rendering", "argparse" not in body)
+
+        # ---- M1, monorepo ruling A (a maintainer, f1937c) ----------------------------
+        mono = os.path.join(tmp, "mono")
+        os.makedirs(os.path.join(mono, ".stem"))
+        for d in ("brainstem", "minds-eye", "galaxy-brain"):
+            os.makedirs(os.path.join(mono, d))
+        subprocess.run(["git", "init", "-q", mono], check=True)
+        subprocess.run(["git", "-C", mono, "remote", "add", "origin",
+                        "git@github.com:craigjmidwinter/galaxy-brain.git"], check=True)
+        with open(os.path.join(mono, ".stem", "projects"), "w", encoding="utf-8") as f:
+            f.write("brainstem\nminds-eye\ngalaxy-brain\n")
+        R = "github.com/craigjmidwinter/galaxy-brain"
+        bs, me = os.path.join(mono, "brainstem"), os.path.join(mono, "minds-eye")
+
+        def admit_as(desc, scope, cwd, root=False, name="stack-check"):
+            d = mkskill(os.path.join(tmp, "m1-" + desc), name, desc=desc)
+            K.stage(d, scope, cwd=cwd, root=root)
+            return K.admit(name, scope, cwd=cwd, root=root)
+
+        # M1.3 PRECEDENCE, all four levels on one name: layer > root > agent > node
+        admit_as("the brainstem layer's", "project", bs)
+        admit_as("the stack root's", "project", bs, root=True)
+        admit_as("the agent's", "agent", bs)
+        admit_as("the node's", "node", bs)
+        win, over = K.resolve("stack-check", cwd=bs)
+        check("M1.3 BINDING: from inside a layer, layer project > root project > agent > node",
+              win["scope_key"] == R + "#brainstem"
+              and [(o["scope"], o["scope_key"]) for o in over]
+              == [("project", R), ("agent", "brainstem"), ("node", S.node_key())])
+        check("M1.3 from ANOTHER layer, the root wins (brainstem's layer skill is not in view)",
+              K.resolve("stack-check", cwd=me)[0]["scope_key"] == R)
+        check("M1.3 from the repo root, the root wins",
+              K.resolve("stack-check", cwd=mono)[0]["scope_key"] == R)
+        check("M1.3 show from the layer prints the layer's copy and nothing of the root's",
+              "the brainstem layer's" in K.show("stack-check", cwd=bs)
+              and "the stack root's" not in K.show("stack-check", cwd=bs))
+
+        # M1.3 MATERIALISATION + COLLISION DETECTION, both harnesses
+        r = K.materialise(cwd=bs, name="stack-check")
+        want = {os.path.join(bs, ".claude", "skills", "stack-check"),
+                os.path.join(bs, ".agents", "skills", "stack-check"),
+                os.path.join(mono, ".claude", "skills", "stack-check"),
+                os.path.join(mono, ".agents", "skills", "stack-check")}
+        got = {os.path.realpath(d["target"]) for d in r["materialised"]}
+        check("M1.3 layer copies land in <repo>/<layer>/{.claude,.agents}/skills, root "
+              "copies in <repo>/{.claude,.agents}/skills",
+              {os.path.realpath(w) for w in want} <= got)
+        col = {c["harness"]: c for c in r["collisions"] if c["name"] == "stack-check"}
+        check("M1.3 the root/layer name clash is DETECTED for both harnesses",
+              set(col) == {"claude", "codex"}
+              and all(any(same(p, os.path.join(mono, h, "skills", "stack-check")) for p in c["paths"])
+                      and any(same(p, os.path.join(bs, h, "skills", "stack-check")) for p in c["paths"])
+                      for h, c in ((".claude", col.get("claude", {"paths": []})),
+                                   (".agents", col.get("codex", {"paths": []})))))
+        check("M1.3 ...with each harness's rule: Claude's root-vs-nested order UNVERIFIED, "
+              "Codex lists both",
+              "UNVERIFIED" in col["claude"]["harness_rule"]
+              and "both appear" in col["codex"]["harness_rule"])
+        rogue_layer = mkskill(os.path.join(me, ".agents", "skills"), "layer-rogue")
+        check("M1.3 a rogue skill in a declared layer's dir is detected (skill-unadmitted)",
+              any(same(f["path"], rogue_layer) and f["kind"] == "skill-unadmitted"
+                  for f in K.detect(cwd=mono)))
+        shutil.rmtree(rogue_layer)
+
+        # M1.4 CODEX'S TEST GAP: project-key collisions keep BOTH admissions
+        admit_as("brainstem's own", "project", bs, name="shared-name")
+        admit_as("minds-eye's own", "project", me, name="shared-name")
+        f = K.fold()
+        check("M1.4 layer vs layer: the same name in two layers keeps BOTH, nothing retired",
+              ("project", R + "#brainstem", "shared-name") in f
+              and ("project", R + "#minds-eye", "shared-name") in f)
+        admit_as("the root's own", "project", bs, root=True, name="shared-name")
+        f = K.fold()
+        check("M1.4 layer vs root: the same name keeps BOTH, and resolve picks the layer",
+              ("project", R, "shared-name") in f
+              and ("project", R + "#brainstem", "shared-name") in f
+              and K.resolve("shared-name", cwd=bs)[0]["scope_key"] == R + "#brainstem")
+        # The case that refused option B: ONE key, a second admission REPLACES.
+        admit_as("brainstem's second", "project", bs, name="shared-name")
+        states = [C.parse_event(l).get("state") for l in K.bus_lines()]
+        check("M1.4 same key, same name: the second admission retires the first — why a "
+              "SHARED project key (option B) was refused",
+              states[-2:] == ["skill-retired", "skill-admitted"]
+              and "brainstem's second" in K.show("shared-name", cwd=bs))
+
+        # M1.5 THE ORPHANS: rekey re-admits the same bytes under the new key
+        OLD = "github.com/example/brainstem"
+        legacy = mkskill(os.path.join(tmp, "m1-legacy"), "old-suite")
+        dg = K.content_hash(legacy)
+        K._copy_tree(legacy, K.store_dir(dg, "old-suite"))
+        C.append_event(K.event(K.ADMITTED, {"scope": "project", "scope_key": OLD,
+                                            "name": "old-suite", "hash": dg,
+                                            "actor": "brainstem"}, "legacy admission"))
+        moved = K.rekey(OLD, R + "#brainstem", cwd=bs)
+        f = K.fold()
+        check("M1.5 rekey re-admits the same hash under the layer key and retires the old",
+              [m["name"] for m in moved] == ["old-suite"]
+              and f.get(("project", R + "#brainstem", "old-suite"), {}).get("hash") == dg
+              and ("project", OLD, "old-suite") not in f)
+        check("M1.5 skill rekey is idempotent", K.rekey(OLD, R + "#brainstem", cwd=bs) == [])
+        check("M1.5 rekey into a key outside your view is refused",
+              "not in your view" in refused(K.rekey, R + "#brainstem", R + "#minds-eye", cwd=bs))
+
+        # 16) THE CLI, end to end.
+        me = os.path.realpath(__file__)
+        env = dict(os.environ)
+        rc, out, err = C.run_tool(me, ["resolve", "nope"], env)
+        check("resolve of an unknown skill exits 2", rc == 2)
+        rc, out, err = C.run_tool(me, ["admit", "x"], env)
+        check("admit without --scope is refused", rc == 1 and "--scope" in err)
+        rc, out, err = C.run_tool(me, ["list", "--json"], env)
+        check("list --json parses", rc == 0 and "admitted" in json.loads(out))
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("%s: %s" % (PROG, "ok" if ok else "FAILED"))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

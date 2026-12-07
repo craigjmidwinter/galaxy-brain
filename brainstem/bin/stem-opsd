@@ -1,0 +1,1776 @@
+#!/usr/bin/env python3
+"""stem-opsd — the stem-ops broker: custody of panel-op tokens (OFF; spec M3).
+
+  stem-opsd               run the broker (as `stemops`, under stem-opsd.service)
+  stem-opsd --selftest    spec section 8 tests 1-11, on temp dirs and a fake panel
+
+An agent never holds a panel token. It hands an envelope to the door
+(`stem-ops submit <caller>`, a forced command run as `stemops-door`), which
+passes it over /run/stem-ops/submit.sock to this daemon. The envelope is an
+`ops-request/1`, an `ops-lookup/1` or a `panel-agent-message/1`. The broker:
+
+  1. caps stdin before buffering. The cap is the capability's manifest
+     `max_bytes`, else callers.json's `stdin_cap`, else 64 KiB, and never
+     more than 16 MiB, the contract's bound                       -> exit 2
+  2. validates with the vendored contract (opsCheck, overview b2482ee) -> exit 2
+  3. authorizes (caller, panel, capability) against callers.json -> exit 5
+  4. applies the door's per-caller rate limit                    -> exit 4
+  5. sets `from` and `priority.asserted_by` to the caller label (A3')
+  6. honours the kill switch /etc/stem-ops/disabled              -> exit 0 disabled
+  7. forwards to the panel's guard (POST /api/ops/call with `ops-capability`,
+     or POST /api/ops/agent/messages) over HTTPS, or HTTP to loopback only,
+     with the (panel, family) token, never following a redirect, 30 s timeout
+  8. writes the panel's ops-result/1 to stdout                   -> exit 0
+
+It writes one audit row per invocation, and derived-only events to the spool
+that `stem-ops ingest` copies to the bus. If the socket is refused or the
+broker is down, the client exits 3 and nothing is sent.
+
+IT REFUSES TO START (fail closed, spec 11B) when any of these holds:
+
+  - any piece of its code, vendored contract, config or registry is writable
+    by a non-root uid;
+  - the audit directory is not 0700 stemops;
+  - the spool directory is not 0755 stemops;
+  - it is running from anywhere but /usr/local/lib/stem-ops;
+  - the vendored contract's hashes are not the recorded ones.
+
+Paths and the peer uid are NOT read from the environment.
+
+Nothing it writes (the reply, the audit, the spool or the log) carries a token
+or a request body. See docs/STEM-OPS.md.
+"""
+import argparse
+import hashlib
+import io
+import json
+import os
+import shutil
+import signal
+import socket
+import socketserver
+import ssl
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+
+# UTF-8 on stdout and stderr on every OS, as _stem.utf8_stdio() does for the tools that import _stem at load time
+# (a Windows pipe defaults to cp1252; the real Windows run of rows 24/21). This tool does not import it at load.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem_ops as O  # noqa: E402
+import _stem_opscheck as K  # noqa: E402
+
+PROG = "stem-opsd"
+HERE = os.path.dirname(os.path.realpath(__file__))
+REPO_VENDOR = os.path.join(os.path.dirname(HERE), O.VENDOR_REL)
+REQUEST_KEYS = ("schema", "request_id", "panel", "capability", "params", "dry_run", "priority", "from")
+MESSAGE_KEYS = ("schema", "request_id", "panel", "topic", "text", "priority", "from")
+NOT_FOUND = {"error": "not_found"}   # the guard's gate answer (sdk/panel-ops index.js)
+
+
+class BrokerRefused(Exception):
+    pass
+
+
+class Broker(object):
+    """One broker. Everything it trusts is passed in: `paths` (an O.OpsPaths),
+    `expect` (an O.Expect), the peer uid allowed on the socket, and the
+    credentials directory. Tests build it over temp dirs with their own uid."""
+
+    def __init__(self, paths, expect, peer_uid, credentials_dir, code_files=None,
+                 forward_timeout=O.FORWARD_TIMEOUT, vendor_sums_sha256=None, now=time.time,
+                 spool_max=O.SPOOL_MAX, door_gid=None, log=None, manifest_ttl=O.MANIFEST_TTL,
+                 max_handles=O.MAX_HANDLES, per_caller=O.PER_CALLER, read_timeout=O.READ_TIMEOUT,
+                 trust_root=None, audit_max=None):
+        self.paths = paths
+        self.expect = expect
+        self.peer_uid = peer_uid
+        self.credentials_dir = credentials_dir
+        self.code_files = code_files or []
+        self.forward_timeout = forward_timeout
+        self.vendor_sums_sha256 = vendor_sums_sha256
+        self.now = now
+        self.door_gid = door_gid
+        self.manifest_ttl = manifest_ttl
+        self.log = log or (lambda line: sys.stderr.write("%s: %s\n" % (PROG, line)))
+        self.audit = O.Audit(paths.audit, max_bytes=audit_max, now=now)
+        self.handles = threading.BoundedSemaphore(max_handles)
+        self.per_caller = per_caller
+        self.caller_slots = {}
+        self.slot_lock = threading.Lock()
+        self.read_timeout = read_timeout
+        self.trust_root = trust_root   # SELFTEST ONLY; production walks every ancestor
+        self.spool = O.Spool(paths.spool, max_bytes=spool_max, now=now)
+        self.rate = O.RateLimiter(now=now)
+        self.manifests = {}
+        self.params_refused = {}    # (panel, caller, family) -> {capability: reason}
+        self.manifest_lock = threading.Lock()
+        self.registry = None
+        self.panels = None
+        self.vendor = None
+        self.server = None
+
+    # -- lifecycle -------------------------------------------------------------
+
+    def start(self):
+        problems = O.install_problems(self.paths, self.expect, self.code_files, self.trust_root)
+        if self.peer_uid is None:
+            problems.append("user %s does not exist" % O.DOOR_USER)
+        if not self.credentials_dir or not os.path.isdir(self.credentials_dir):
+            problems.append("no credentials directory (not running under the unit)")
+        if problems:
+            raise BrokerRefused(problems)
+        try:
+            self.vendor = K.Vendor(self.paths.vendor, self.vendor_sums_sha256)
+            self.vendor.load_all_schemas()
+            self.registry = O.load_registry(self.paths.registry)
+            self.panels = O.load_panels(self.paths.panels, self.paths.etc_dir)
+        except (K.VendorError, O.ConfigError) as e:
+            raise BrokerRefused([str(e)])
+        self.log("lookup index rebuilt: %d entries" % self.audit.rebuild_index())
+
+    def reload(self):
+        """SIGHUP. A parse error keeps the previous registry and logs one line."""
+        try:
+            reg = O.load_registry(self.paths.registry)
+            pan = O.load_panels(self.paths.panels, self.paths.etc_dir)
+        except O.ConfigError as e:
+            self.log("reload refused, previous registry kept: %s" % e)
+            return False
+        self.registry, self.panels = reg, pan
+        with self.manifest_lock:
+            self.manifests.clear()
+            self.params_refused.clear()
+        return True
+
+    def bind(self):
+        broker = self
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                broker.handle(self.request)
+
+        class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads = True
+
+        path = self.paths.socket_path
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            if stat.S_ISSOCK(os.lstat(path).st_mode):
+                os.unlink(path)
+        except FileNotFoundError:
+            pass
+        old = os.umask(0o117)
+        try:
+            self.server = Server(path, Handler)
+        finally:
+            os.umask(old)
+        os.chmod(path, 0o660)
+        if self.door_gid is not None:
+            os.chown(path, -1, self.door_gid)
+        return self.server
+
+    # -- helpers -----------------------------------------------------------------
+
+    def token(self, panel, caller, family):
+        """THIS caller's token for (panel, family): spec section 12, one token
+        per (panel, CALLER, family). Never another caller's, never shared."""
+        p = os.path.join(self.credentials_dir, O.credential_name(panel, caller, family))
+        try:
+            with open(p, "r", encoding="ascii") as f:
+                t = f.read().strip()
+        except (OSError, UnicodeDecodeError):
+            return None
+        return t or None
+
+    def manifest(self, panel, caller, family, fetch=True):
+        """{capability id: entry} as this caller's (panel, family) token sees it, or None.
+        The guard serves only the capabilities in the token's scope. Each entry
+        is checked as the panel's own registry loader checks it (usableOps): a
+        bad entry, such as a dangerous one (A5'), is dropped."""
+        key = (panel, caller, family)
+        t = self.now()
+        with self.manifest_lock:
+            hit = self.manifests.get(key)
+        if hit is not None and t - hit[0] <= self.manifest_ttl:
+            return hit[1]
+        if not fetch:
+            return None
+        cfg = self.panels.get(panel)
+        token = self.token(panel, caller, family) if cfg else None
+        if token is None:
+            return None
+        phase, status, data = O.http_call(cfg["url"], "GET", "/api/ops/manifest", token, None,
+                                          self.forward_timeout, cfg["ca_file"])
+        del token
+        if phase != O.REPLIED or status != 200:
+            return None
+        try:
+            doc = json.loads(data.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return None
+        if not isinstance(doc, dict) or doc.get("schema") != "ops-manifest/1" or doc.get("panel") != panel:
+            return None
+        kept, dropped, file_named = K.usable_capabilities(self.vendor, panel, doc.get("capabilities"))
+        if dropped:
+            self.log("manifest %s/%s: %d entries dropped by opsCheck" % (panel, family, dropped))
+        for cap in sorted(file_named):
+            self.log("manifest %s/%s: capability %s refused, %s" % (panel, family, cap, file_named[cap]))
+        with self.manifest_lock:
+            self.manifests[key] = (t, kept)
+            self.params_refused[key] = file_named
+        return kept
+
+    def cap_for(self, caller, crow, panel, capability, fetch=True):
+        """Spec section 3 step 1, D1. The manifest's max_bytes when the entry has
+        one, else callers.json's stdin_cap, else 64 KiB, and never over 16 MiB."""
+        if capability == O.AGENT_MESSAGE:
+            return O.MESSAGE_CAP
+        m = self.manifest(panel, caller, O.family_of(capability), fetch)
+        entry = (m or {}).get(capability)
+        if isinstance(entry, dict) and "max_bytes" in entry:
+            n = K.capability_max_bytes(entry)
+        else:
+            n = crow["stdin_cap"].get(capability, O.DEFAULT_CAP)
+        return min(n, O.HARD_CAP)
+
+    def door_cap(self, caller, crow, capability):
+        """The most a body for this header capability may be, decided BEFORE a
+        byte of it is read (S2, door K2): the largest cap of that capability on
+        any panel this caller may call it on. None if the caller may not."""
+        if capability == O.LOOKUP:
+            return O.LOOKUP_CAP if crow["panels"] else None
+        panels = [p for p, allowed in crow["panels"].items() if capability in allowed]
+        if not panels:
+            return None
+        return max(self.cap_for(caller, crow, p, capability) for p in panels)
+
+    def _slot(self, caller):
+        """S3: one of PER_CALLER slots for this caller, or False."""
+        with self.slot_lock:
+            n = self.caller_slots.get(caller, 0)
+            if n >= self.per_caller:
+                return False
+            self.caller_slots[caller] = n + 1
+            return True
+
+    def _unslot(self, caller):
+        with self.slot_lock:
+            self.caller_slots[caller] -= 1
+            if not self.caller_slots[caller]:
+                del self.caller_slots[caller]
+
+    # -- one invocation ------------------------------------------------------------
+
+    def handle(self, conn):
+        t0 = time.monotonic()
+        row = {k: None for k in O.AUDIT_KEYS}
+        row["ts"] = O.utc_iso(self.now())
+        row["bytes_in"] = 0
+
+        def finish(code, reason=None, result=None, note=None):
+            row["exit"] = code
+            if result is not None:
+                row["status"] = result.get("status")
+                row["ids"] = result.get("ids") if isinstance(result.get("ids"), list) else None
+                row["reason"] = result.get("reason") or note
+            else:
+                row["reason"] = reason
+            row["latency_ms"] = int((time.monotonic() - t0) * 1000)
+            try:
+                self.audit.write(row)
+            except OSError:
+                self.log("audit write failed")
+            try:
+                conn.sendall(O.encode_reply(code, reason if code else None, result))
+            except OSError:
+                pass
+
+        try:
+            try:
+                uid = O.peer_uid(conn)
+            except OSError:
+                uid = None
+            if uid is None or uid != self.peer_uid:
+                return finish(O.EXIT_NOT_ALLOWED, "peer_not_allowed")
+            # S3: a bounded number of connections at once, refused at once above it.
+            if not self.handles.acquire(blocking=False):
+                return finish(O.EXIT_DOOR_RATE, "broker_busy")
+            try:
+                return self._handle(conn, row, finish)
+            finally:
+                self.handles.release()
+        except Exception as e:      # never the message: it could quote input
+            self.log("internal error (%s)" % e.__class__.__name__)
+            return finish(O.EXIT_UNAVAILABLE, "internal")
+
+    def _read(self, conn, deadline, limit, until_newline=False):
+        """At most `limit` bytes (or up to and including a newline), within
+        the connection's deadline. Raises socket.timeout past it."""
+        buf = bytearray()
+        while len(buf) < limit:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise socket.timeout()
+            conn.settimeout(left)
+            if until_newline:
+                b = conn.recv(1)
+            else:
+                b = conn.recv(min(65536, limit - len(buf)))
+            if not b:
+                break
+            buf += b
+            if until_newline and b == b"\n":
+                break
+        return bytes(buf)
+
+    def _handle(self, conn, row, finish):
+        deadline = time.monotonic() + self.read_timeout
+        try:
+            hdr = self._read(conn, deadline, O.HEADER_CAP + 1, until_newline=True)
+        except socket.timeout:
+            return finish(O.EXIT_MALFORMED, "read_timeout")
+        try:
+            h = json.loads(hdr.decode("utf-8"))
+            caller, capability = h["caller"], h["capability"]
+            assert isinstance(caller, str) and O.LABEL_RE.match(caller)
+            assert isinstance(capability, str) and O.parse_door_command("submit " + capability) == capability
+        except (ValueError, KeyError, TypeError, AssertionError, UnicodeDecodeError):
+            return finish(O.EXIT_MALFORMED, "bad_header")
+        row["caller"] = caller
+        crow = self.registry.get(caller)
+        if crow is None:
+            return finish(O.EXIT_NOT_ALLOWED, "caller_not_allowed")
+        # Door-side checks, all BEFORE buffering the body (S2, S3).
+        if capability == O.OPS_AUDIT:
+            # Belt and braces: ops.audit returns ALL of a panel's rows, so it is
+            # reconcile's alone, even if a registry somehow listed it.
+            return finish(O.EXIT_NOT_ALLOWED, "not_allowed")
+        cap_bytes = self.door_cap(caller, crow, capability)
+        if cap_bytes is None:
+            return finish(O.EXIT_NOT_ALLOWED, "not_allowed")
+        if not self._slot(caller):
+            return finish(O.EXIT_DOOR_RATE, "caller_busy")
+        try:
+            if not self.rate.allow(caller, crow["per_min"], crow["per_hour"]):
+                return finish(O.EXIT_DOOR_RATE, "door_rate_limited")
+            # 1. read at most THIS capability's cap (+1 to see an overflow)
+            try:
+                raw = self._read(conn, deadline, cap_bytes + 1)
+            except socket.timeout:
+                return finish(O.EXIT_MALFORMED, "read_timeout")
+            row["bytes_in"] = len(raw)
+            if len(raw) > cap_bytes:
+                return finish(O.EXIT_MALFORMED, "too_large")
+            row["body_sha256"] = hashlib.sha256(raw).hexdigest()
+            # 2. validate (vendored opsCheck). K3/F2: a bounded base64 field the
+            # capability's params schema declares is checked by alphabet and
+            # length instead of the text scans, as in opsCheck and the guard.
+            try:
+                obj = O.parse_body(raw)
+                schema = O.validate(self.vendor, obj, self.params_schemas(caller, crow, obj))
+            except O.Malformed as e:
+                return finish(O.EXIT_MALFORMED, "malformed: %s" % e)
+            del raw
+            row["panel"], row["request_id"] = obj["panel"], obj["request_id"]
+            # The body must be what the ssh command said it is (K2).
+            if capability == O.LOOKUP:
+                named = O.LOOKUP if schema == O.SCHEMA_LOOKUP else None
+            elif capability == O.AGENT_MESSAGE:
+                named = O.AGENT_MESSAGE if schema == O.SCHEMA_MESSAGE else None
+            else:
+                named = obj.get("capability") if schema == O.SCHEMA_REQUEST else None
+            if named != capability:
+                return finish(O.EXIT_MALFORMED, "capability_mismatch")
+            if schema == O.SCHEMA_LOOKUP:
+                row["capability"] = "lookup"
+                return self.lookup(caller, crow, obj, finish)
+            row["capability"] = capability
+            row["dry_run"] = bool(obj.get("dry_run", False)) if schema == O.SCHEMA_REQUEST else False
+            # 3. authorize on the panel the body names
+            if capability not in crow["panels"].get(obj["panel"], ()):
+                return finish(O.EXIT_NOT_ALLOWED, "not_allowed")
+            if row["bytes_in"] > self.cap_for(caller, crow, obj["panel"], capability, fetch=False):
+                return finish(O.EXIT_MALFORMED, "too_large")
+            # 5. label (A3'): the body's values are discarded
+            obj = K.apply_actor_label(obj, caller)
+            return self.forward(caller, obj, schema, capability, finish)
+        finally:
+            self._unslot(caller)
+
+    def params_schemas(self, caller, crow, obj):
+        """opsCheck's `paramsSchemas` (F2): {capability: RESOLVED params
+        schema}, from the cached manifest only (no fetch here). From SDK 0.1.4
+        the served manifest always carries the schema inline. A capability
+        served with a params FILE NAME (a 0.1.3 guard) is not in the manifest
+        at all: it is refused by name in forward() (params_file_name)."""
+        if obj.get("schema") != O.SCHEMA_REQUEST:
+            return None
+        panel, cap = obj.get("panel"), obj.get("capability")
+        if not isinstance(panel, str) or not isinstance(cap, str) or cap not in crow["panels"].get(panel, ()):
+            return None
+        entry = (self.manifest(panel, caller, O.family_of(cap), fetch=False) or {}).get(cap)
+        if not isinstance(entry, dict) or not isinstance(entry.get("params"), dict):
+            return None
+        return {cap: entry["params"]}
+
+    def forward(self, caller, obj, schema, cap, finish):
+        panel = obj["panel"]
+        meta = {"panel": panel, "capability": cap, "request_id": obj["request_id"],
+                "dry_run": bool(obj.get("dry_run", False)) if schema == O.SCHEMA_REQUEST else False}
+        cfg = self.panels.get(panel)
+        if cfg is None:
+            return finish(O.EXIT_UNAVAILABLE, "no_panel_config")
+        # A missing (panel, caller, family) token is exit 3, nothing sent: the
+        # same path as before the per-caller rule (spec section 12).
+        token = self.token(panel, caller, O.family_of(cap))
+        if token is None:
+            return finish(O.EXIT_UNAVAILABLE, "no_credential")
+        # 6. kill switch, read on every request
+        if O.disabled_match(self.paths.disabled, panel, cap):
+            res = O.make_result(meta, "disabled", now=self.now())
+            self.spool.requested(caller, meta)
+            self.spool.result(caller, meta, res)
+            return finish(O.EXIT_OK, result=res, note="broker_kill_switch")
+        if schema == O.SCHEMA_REQUEST:
+            m = self.manifest(panel, caller, O.family_of(cap))
+            if m is None:
+                return finish(O.EXIT_UNAVAILABLE, "manifest_unavailable")
+            if cap not in m:
+                # Served, but with a params FILE NAME: a 0.1.3 guard. Say so by
+                # name, nothing sent, rather than reading as an unknown
+                # capability (a reviewer's condition on vendoring 0.1.4).
+                with self.manifest_lock:
+                    named = self.params_refused.get((panel, caller, O.family_of(cap)), {})
+                if cap in named:
+                    return finish(O.EXIT_UNAVAILABLE, K.PARAMS_FILE_NAME)
+                # not served for this token, or dropped by opsCheck (a dangerous
+                # entry is: A5'). The guard would answer the same, unsent.
+                res = O.make_result(meta, "refused", "no_such_capability", now=self.now())
+                self.spool.requested(caller, meta)
+                self.spool.result(caller, meta, res)
+                return finish(O.EXIT_OK, result=res)
+            keys, path, headers = REQUEST_KEYS, "/api/ops/call", {"ops-capability": cap}
+        else:
+            keys, path, headers = MESSAGE_KEYS, "/api/ops/agent/messages", {}
+        # 7. forward. Only the envelope's own keys go on (G3). ops-requested is
+        # written once the connection is up, before a byte of the request is
+        # sent, so an unreachable panel leaves no dangling `requested`.
+        body = json.dumps({k: obj[k] for k in keys if k in obj}, ensure_ascii=False,
+                          sort_keys=True).encode("utf-8")
+        phase, status, data = O.http_call(cfg["url"], "POST", path, token, body, self.forward_timeout,
+                                          cfg["ca_file"], on_connected=lambda: self.spool.requested(caller, meta),
+                                          extra_headers=headers)
+        del token, body
+        if phase == O.CONNECT_FAILED:
+            return finish(O.EXIT_UNAVAILABLE, "panel_unreachable")
+        note, res = None, None
+        if phase == O.REPLIED:
+            try:
+                doc = json.loads(data.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                doc = None
+            res = O.check_result(self.vendor, doc, obj["request_id"])
+            if res is None and status == 404 and doc == NOT_FOUND:
+                # The guard's gate refused the token before reading the body:
+                # nothing was done (sdk/panel-ops: gate-then-parse).
+                res = O.make_result(meta, "refused", "unauthorized_scope", now=self.now())
+            elif res is None:
+                note = "bad_reply"
+        else:
+            note = "timeout"
+        if res is None:
+            res = O.make_result(meta, "unknown", now=self.now())
+        self.spool.result(caller, meta, res)
+        return finish(O.EXIT_OK, result=res, note=note)
+
+    def lookup(self, caller, crow, obj, finish):
+        """ops-lookup/1 (vendored b2482ee schema), forwarded as
+        GET /api/ops/requests/<id>. The token family comes from THIS caller's own
+        audit row for that id, so a caller cannot look up another's request."""
+        panel, rid = obj["panel"], obj["request_id"]
+        if panel not in crow["panels"]:
+            return finish(O.EXIT_NOT_ALLOWED, "not_allowed")
+        # S3: the in-memory index, never a rescan of the audit file
+        cap = self.audit.find(caller, panel, rid)
+        if cap is None:
+            return finish(O.EXIT_OK, result=O.make_result({"request_id": rid, "panel": panel}, "not_seen",
+                                                          now=self.now()))
+        cfg = self.panels.get(panel)
+        token = self.token(panel, caller, O.family_of(cap)) if cfg else None
+        if token is None:
+            return finish(O.EXIT_UNAVAILABLE, "no_credential")
+        phase, status, data = O.http_call(cfg["url"], "GET", "/api/ops/requests/" + urllib.parse.quote(rid),
+                                          token, None, self.forward_timeout, cfg["ca_file"])
+        del token
+        meta = {"request_id": rid, "panel": panel, "capability": cap}
+        if phase == O.CONNECT_FAILED:
+            return finish(O.EXIT_UNAVAILABLE, "panel_unreachable")
+        if phase == O.REPLIED:
+            try:
+                doc = json.loads(data.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                doc = None
+            if O.check_result(self.vendor, doc, rid) is not None:
+                return finish(O.EXIT_OK, result=doc)
+            if isinstance(doc, dict) and doc.get("schema") == O.SCHEMA_REPLY and doc.get("request_id") == rid \
+                    and not K.ops_check(self.vendor, "panel-agent-reply", doc):
+                # The reply text reaches only this caller, on stdout. Its audit
+                # row carries no status and no text.
+                return finish(O.EXIT_OK, result=doc, note="agent_reply")
+            return finish(O.EXIT_OK, result=O.make_result(meta, "unknown", now=self.now()), note="bad_reply")
+        return finish(O.EXIT_OK, result=O.make_result(meta, "unknown", now=self.now()), note="timeout")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog=PROG, description="the stem-ops broker: holds panel-op tokens, forwards "
+        "ops-request/1 for registered callers (OFF until installed; see docs/STEM-OPS.md)")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    import grp
+    paths, expect = O.OpsPaths(), O.Expect.resolve()
+    try:
+        door_gid = grp.getgrnam(O.DOOR_USER).gr_gid
+    except KeyError:
+        door_gid = None
+    broker = Broker(paths, expect, expect.door_uid, os.environ.get("CREDENTIALS_DIRECTORY"),
+                    code_files=[os.path.realpath(__file__), O.__file__, K.__file__], door_gid=door_gid)
+    try:
+        broker.start()
+    except BrokerRefused as e:
+        for p in e.args[0]:
+            sys.stderr.write("%s: refusing to start: %s\n" % (PROG, p))
+        return 1
+    server = broker.bind()
+    signal.signal(signal.SIGHUP, lambda *_: broker.reload())
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
+    broker.log("listening on %s" % paths.socket_path)
+    server.serve_forever()
+    return 0
+
+
+# ----- selftest ------------------------------------------------------------------
+
+BODY_MARKER = "BODYMARKER-q7Zx"
+TOKEN_MARKER = "TOKENMARKER"
+
+
+class FakePanel(object):
+    """A panel guard on 127.0.0.1, shaped like the panel SDK's guard (sdk/panel-ops upstream, 0.1.4+; not vendored):
+    the routes /manifest, /call (with ops-capability), /requests/:id,
+    /agent/messages and /audit under /api/ops. Token ROWS carry (actor, family),
+    so the actor label and the idempotency scope come from the token row, as in
+    the real guard (A2', A3'). The gate's 404 {"error":"not_found"}. An audit
+    row per call, with seq. ops.audit is rate-limited per hour across all tokens
+    (SDK index.js: countSince(ops.audit) >= perHour). HTTPS with a cert minted
+    for this run into `cert_dir`, or HTTP if there is no openssl."""
+
+    HTTP = {"ok": 200, "dry_run": 200, "not_seen": 200, "unknown": 202, "rate_limited": 429, "disabled": 503}
+    REFUSED = {"id_reuse": 409, "bad_body": 400, "no_such_capability": 404}
+
+    def __init__(self, tmp, tokens, manifest, cert_dir):
+        import http.server
+        self.rows = {hashlib.sha256(t.encode()).hexdigest(): key for key, t in tokens.items()}
+        self.manifest = manifest
+        self.posts, self.gets, self.auth_seen = [], [], []
+        self.writes, self.store, self.audit = {}, {}, []
+        self.audit_calls = []
+        self.audit_per_hour = 1000
+        self.hang = 0.0
+        self.with_seq = True
+        self.next_seq = 1
+        self.lock = threading.Lock()
+        self.last_at = 0.0
+        fp = self
+
+        def scope_caps(fam):
+            caps = {c["id"] for c in fp.manifest if O.family_of(c["id"]) == fam}
+            if fam == "ops":
+                caps.add(O.OPS_AUDIT)
+            if fam == "agent":
+                caps.add(O.AGENT_MESSAGE)
+            return caps
+
+        def audit_row(**kw):
+            with fp.lock:
+                t = max(time.time(), fp.last_at + 0.001)
+                fp.last_at = t
+                row = {"at": O.utc_iso(t), "request_id": None, "capability": None, "actor": None,
+                       "status": "refused", "bytes": 0, "body_sha256": None}
+                row.update(kw)
+                row["_seq"] = fp.next_seq
+                fp.next_seq += 1
+                fp.audit.append(row)
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def token_row(self):
+                h = self.headers.get("Authorization", "")
+                if not h.startswith("Bearer "):
+                    return None
+                fp.auth_seen.append(h[7:])
+                return fp.rows.get(hashlib.sha256(h[7:].encode()).hexdigest())
+
+            def reply(self, code, obj=None, headers=()):
+                data = json.dumps(obj).encode() if obj is not None else b""
+                self.send_response(code)
+                for k, v in headers:
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def result(self, res):
+                code = fp.HTTP.get(res["status"]) or fp.REFUSED.get(res.get("reason"), 400)
+                return self.reply(code, res)
+
+            def gate(self):
+                row = self.token_row()
+                if row is None:
+                    audit_row(reason="unauthorized_scope")
+                    self.reply(404, NOT_FOUND)
+                return row
+
+            def do_GET(self):
+                with fp.lock:
+                    fp.gets.append(self.path)
+                row = self.gate()
+                if row is None:
+                    return
+                actor, fam = row
+                u = urllib.parse.urlsplit(self.path)
+                if u.path == "/api/ops/manifest":
+                    caps = scope_caps(fam)
+                    return self.reply(200, {"schema": "ops-manifest/1", "panel": "pac",
+                                            "capabilities": [c for c in fp.manifest if c["id"] in caps]})
+                if u.path.startswith("/api/ops/requests/"):
+                    rid = urllib.parse.unquote(u.path.rsplit("/", 1)[1])
+                    hit = fp.store.get((actor, rid))
+                    return self.reply(200, hit[1] if hit else {"schema": O.SCHEMA_RESULT, "request_id": rid,
+                                                               "panel": "pac", "status": "not_seen",
+                                                               "at": O.utc_iso()})
+                if u.path == "/api/ops/audit":
+                    if O.OPS_AUDIT not in scope_caps(fam):
+                        return self.reply(404, NOT_FOUND)
+                    t = time.time()
+                    with fp.lock:
+                        recent = [x for x in fp.audit_calls if x > t - 3600]
+                        if len(recent) >= fp.audit_per_hour:
+                            limited = True
+                        else:
+                            limited = False
+                            fp.audit_calls.append(t)
+                    if limited:
+                        return self.result({"schema": O.SCHEMA_RESULT, "request_id": "unparsed-0000000000000000",
+                                            "panel": "pac", "capability": O.OPS_AUDIT, "status": "rate_limited",
+                                            "at": O.utc_iso()})
+                    q = dict(urllib.parse.parse_qsl(u.query))
+                    after, lim = int(q["after_seq"]), int(q["limit"])
+                    since_ms = K.epoch_ms(q["since"])
+                    with fp.lock:
+                        later = [r for r in fp.audit if r["_seq"] > after and K.epoch_ms(r["at"]) >= since_ms]
+                    rows = []
+                    for r in later[:lim]:
+                        out = {k: v for k, v in r.items() if k != "_seq"}
+                        if fp.with_seq:
+                            out["seq"] = r["_seq"]
+                        rows.append(out)
+                    audit_row(capability=O.OPS_AUDIT, actor=actor, status="ok")
+                    return self.reply(200, {"schema": O.SCHEMA_AUDIT, "panel": "pac", "since": q["since"],
+                                            "until": O.utc_iso(t + 60), "truncated": len(later) > lim,
+                                            "rows": rows})
+                return self.reply(404, NOT_FOUND)
+
+            def do_POST(self):
+                row = self.gate()
+                n = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(n)
+                if row is None:
+                    return
+                actor, fam = row
+                body = json.loads(raw.decode())
+                with fp.lock:
+                    fp.posts.append((self.path, body, actor))
+                rid = body["request_id"]
+                if self.path == "/api/ops/agent/messages":
+                    cap = O.AGENT_MESSAGE
+                    canon = {"capability": cap, "topic": body["topic"], "text": body["text"]}
+                elif self.path == "/api/ops/call":
+                    cap = self.headers.get("ops-capability")
+                    canon = {"capability": cap, "params": body.get("params")}
+                    if cap != body.get("capability"):
+                        return self.result({"schema": O.SCHEMA_RESULT, "request_id": rid, "panel": "pac",
+                                            "capability": cap, "status": "refused", "reason": "bad_body",
+                                            "at": O.utc_iso()})
+                else:
+                    return self.reply(404, NOT_FOUND)
+                base = {"schema": O.SCHEMA_RESULT, "request_id": rid, "panel": "pac", "capability": cap,
+                        "at": O.utc_iso()}
+                if cap not in scope_caps(fam):
+                    audit_row(request_id=rid, capability=cap, actor=actor, reason="no_such_capability")
+                    return self.result(dict(base, status="refused", reason="no_such_capability"))
+                if cap == "redirect.me":
+                    return self.reply(302, None, [("Location", "/api/ops/call")])
+                bh = hashlib.sha256(json.dumps(canon, sort_keys=True).encode()).hexdigest()
+                arow = dict(request_id=rid, capability=cap, actor=actor, bytes=n,
+                            body_sha256=hashlib.sha256(raw).hexdigest())
+                with fp.lock:
+                    hit = fp.store.get((actor, rid))          # the scope is the token row's actor
+                    if hit and hit[0] != bh:
+                        res = dict(base, status="refused", reason="id_reuse")
+                    elif hit:
+                        res = dict(hit[1], replayed=True)
+                    elif cap == "limit.hit":
+                        res = dict(base, status="rate_limited")
+                    elif body.get("dry_run"):
+                        res = dict(base, status="dry_run")
+                    else:
+                        fp.writes[(actor, rid)] = fp.writes.get((actor, rid), 0) + 1
+                        res = dict(base, status="ok", ids=["row-%d" % sum(fp.writes.values())])
+                        fp.store[(actor, rid)] = (bh, res)
+                audit_row(status=res["status"], **(dict(reason=res["reason"]) if "reason" in res else {}),
+                          **(dict(ids=res["ids"]) if "ids" in res and not res.get("replayed") else {}), **arow)
+                if cap == "slow.thing":
+                    time.sleep(fp.hang)
+                return self.result(res)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.server.daemon_threads = True
+        self.ca_file, self.scheme = None, "http"
+        cert, key = os.path.join(cert_dir, "panel.crt"), os.path.join(tmp, "panel.key")
+        openssl = shutil.which("openssl") or ("/usr/bin/openssl" if os.path.exists("/usr/bin/openssl") else None)
+        if openssl:
+            r = subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key,
+                                "-out", cert, "-days", "2", "-subj", "/CN=127.0.0.1",
+                                "-addext", "subjectAltName=IP:127.0.0.1"], capture_output=True)
+            if r.returncode == 0:
+                os.chmod(cert, 0o644)
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.load_cert_chain(cert, key)
+                self.server.socket = ctx.wrap_socket(self.server.socket, server_side=True)
+                self.ca_file, self.scheme = cert, "https"
+        self.url = "%s://127.0.0.1:%d" % (self.scheme, self.server.server_address[1])
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def requests_seen(self):
+        return len(self.posts) + len(self.gets)
+
+
+def _tree(root, sockdir=None):
+    """A correctly-moded install tree under `root`, owned by us (the test cannot
+    chown; the expected uids are injected as ours instead), with the code, the
+    door client and the vendored contract copied in. The socket goes in
+    `sockdir` (short: AF_UNIX paths are limited to 107 bytes)."""
+    paths = O.OpsPaths.under(root)
+    if sockdir:
+        paths.socket_path = os.path.join(sockdir, "%s.sock" % os.path.basename(root.rstrip("/")))
+    os.makedirs(root, exist_ok=True)
+    os.chmod(root, 0o755)
+    for d, mode in ((paths.etc_dir, 0o755), (paths.code_dir, 0o755), (paths.audit_dir, 0o700),
+                    (paths.spool_dir, 0o755)):
+        os.makedirs(d, exist_ok=True)
+        os.chmod(d, mode)
+    for name in ("_stem_ops.py", "_stem_opscheck.py", "stem-opsd", "stem-ops"):
+        dst = os.path.join(paths.code_dir, name)
+        shutil.copyfile(os.path.join(HERE, name), dst)
+        os.chmod(dst, 0o644)
+    shutil.copytree(REPO_VENDOR, paths.vendor)
+    for r, dirs, files in os.walk(os.path.join(paths.code_dir, "vendor")):
+        os.chmod(r, 0o755)
+        for fn in files:
+            os.chmod(os.path.join(r, fn), 0o644)
+    return paths
+
+
+def _write(path, obj, mode=0o644):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(obj if isinstance(obj, str) else json.dumps(obj))
+    os.chmod(path, mode)
+
+
+def _copy_cfg(src, dst):
+    """registry and panels, with the panels' ca_file re-pointed under dst's etc (S6)."""
+    shutil.copyfile(src.registry, dst.registry)
+    os.chmod(dst.registry, 0o644)
+    doc = json.load(open(src.panels))
+    for row in doc["panels"].values():
+        if row.get("ca_file"):
+            os.makedirs(os.path.join(dst.etc_dir, "ca"), exist_ok=True)
+            os.chmod(os.path.join(dst.etc_dir, "ca"), 0o755)
+            ca = os.path.join(dst.etc_dir, "ca", os.path.basename(row["ca_file"]))
+            shutil.copyfile(row["ca_file"], ca)
+            os.chmod(ca, 0o644)
+            row["ca_file"] = ca
+    _write(dst.panels, doc)
+
+
+def _params(props):
+    return {"type": "object", "additionalProperties": False, "properties": props}
+
+
+NOTE = {"type": "string", "maxLength": 4000}
+MANIFEST = [
+    {"id": "shopping.add", "effect": "write", "dry_run": True, "summary": "Add an item",
+     "params": _params({"note": NOTE, "item": {"type": "string", "maxLength": 80},
+                        "qty": {"type": "integer", "minimum": 1, "maximum": 99}, "content": NOTE,
+                        "k": NOTE})},
+    {"id": "expense.record", "effect": "write", "dry_run": True, "summary": "Record an expense",
+     "params": _params({"note": NOTE})},
+    # A 0.1.3 guard serving its params FILE NAME: refused by name from 0.1.4.
+    {"id": "legacy.file", "effect": "write", "dry_run": True, "summary": "An old guard",
+     "params": "legacy-file.schema.json"},
+    {"id": "file.upload", "effect": "write", "dry_run": True, "summary": "Attach a receipt",
+     "max_bytes": 1024 * 1024,
+     "params": _params({"note": NOTE, "content": {"type": "string", "x-encoding": "base64",
+                                                  "maxLength": 1024 * 1024}})},
+    {"id": "big.upload", "effect": "write", "dry_run": True, "summary": "A large file",
+     "max_bytes": 14 * 1024 * 1024,
+     "params": _params({"note": NOTE, "content": {"type": "string", "x-encoding": "base64",
+                                                  "maxLength": 14 * 1024 * 1024}})},
+    {"id": "slow.thing", "effect": "write", "dry_run": True, "summary": "Slow", "params": _params({"note": NOTE})},
+    {"id": "limit.hit", "effect": "write", "dry_run": True, "summary": "Limited", "params": _params({"note": NOTE})},
+    {"id": "redirect.me", "effect": "write", "dry_run": True, "summary": "Moves", "params": _params({"note": NOTE})},
+    {"id": "danger.zap", "effect": "dangerous", "dry_run": True, "summary": "Zap", "params": _params({"note": NOTE})},
+    {"id": "records.wipe", "effect": "write", "dry_run": True, "summary": "Clear", "params": _params({"note": NOTE})},
+]
+CALLERS = ("pac-dashboard", "ratey", "peer2", "uploader")
+FAMILIES = ("shopping", "expense", "file", "big", "slow", "limit", "redirect", "agent", "danger", "records",
+            "unserved", "legacy")
+
+
+#: P1-P3 (a reviewer's review of SDK 0.1.3): a JS pattern read by Python's `re` as
+#: written would disagree with JS. Each row is (group, pattern, input, JS result),
+#: the JS result recorded from Node 20 running `new RegExp(pattern).test(input)`
+#: exactly as server/jsonschema.js validate() does (unanchored), so the suite
+#: needs no Node. The port must give the same answer through its translation.
+REGEX_PARITY = [
+    ('P1', '^a$', 'a\n', False),
+    ('P1', '^a$', 'a', True),
+    ('P1', 'a$', 'ba\n', False),
+    ('P1', '^[0-9]{3}$', '123\n', False),
+    ('P2', '\\d', '٣', False),
+    ('P2', '^\\d+$', '12٣', False),
+    ('P2', '\\w', 'é', False),
+    ('P2', '^\\w+$', 'café', False),
+    ('P2', '\\W', 'é', True),
+    ('P2', '\\D', '٣', True),
+    ('P2', '^\\s$', '\ufeff', True),
+    ('P2', '^\\s$', '\xa0', True),
+    ('P2', '^\\s$', '\u2028', True),
+    ('P2', '^\\s$', '\u3000', True),
+    ('P2', '^\\s$', '\x85', False),
+    ('P2', '^\\s$', '\u180e', False),
+    ('P2', '^\\S$', '\ufeff', False),
+    ('P2', '^\\S$', '\x85', True),
+    ('P2', '[\\s]', '\ufeff', True),
+    ('P2', '^[\\S]$', '\ufeff', False),
+    ('P2', '^[^\\s]$', '\u2029', False),
+    ('P2', '^[\\d]$', '٣', False),
+    ('P2', '^[^\\D]$', '5', True),
+    ('P2', '^[^\\D]$', '٣', False),
+    ('P2', '^[a\\W]$', 'é', True),
+    ('P2', '^[\\b]$', '\x08', True),
+    ('P2', '\\bx', 'éx', True),
+    ('P2', '\\Bx', 'éx', False),
+    ('P2', 'a\\b', 'aé', True),
+    ('P3', 'a.b', 'a\rb', False),
+    ('P3', 'a.b', 'a\nb', False),
+    ('P3', 'a.b', 'a\u2028b', False),
+    ('P3', 'a.b', 'a\u2029b', False),
+    ('P3', 'a.b', 'a\x85b', True),
+    ('P3', '^.+$', 'x\ry', False),
+    ('P3', '[.]', '\r', False),
+]
+
+
+#: patternProblem's verdict (None = portable) per pattern, recorded from Node 20
+#: running the vendored server/jsonschema.js. The JS SyntaxErrors here ("Nothing
+#: to repeat": a quantified assertion, a possessive or doubled quantifier) are
+#: ones Python's own parser would accept.
+PATTERN_VERDICTS = [
+    ('\\b{2}', False),
+    ('a*+', False),
+    ('^*', False),
+    ('$+', False),
+    ('a{2}{3}', False),
+    ('a??', True),
+    ('(?:a|b)*?', True),
+    ('[\\d-x]', False),
+    ('a{,5}', False),
+    ('(?<=a)b', False),
+    ('\\p{L}', False),
+    ('[]', False),
+    ('a{2,1}', False),
+    ('\\B?', False),
+    ('a+?b', True),
+    ('[\\S\\d]x$', True),
+]
+
+
+def _wait(cond, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _selftest():
+    # PORTABLE: `tmp` is a fresh 0700 dir and the TRUST ROOT for every install
+    # check, so the run does not depend on where the checkout sits; sockets go
+    # in a short /tmp dir. Production passes no trust root.
+    tmp = tempfile.mkdtemp(prefix="stem-opsd-selftest-")
+    os.chmod(tmp, 0o700)
+    sockdir = tempfile.mkdtemp(prefix="so-", dir="/tmp")
+    me = os.getuid()
+    expect = O.Expect(root_uid=me, stemops_uid=me, door_uid=me)
+    logs = []
+    outputs = []        # every stdout/stderr string a caller saw
+    note = ""
+    opened, watch = [], [False]
+
+    def hook(event, args):
+        # READS only: (path, mode, flags); the audit row a lookup itself appends is
+        # a write-only os.open and is not a read of the audit.
+        if watch[0] and event == "open" and args and isinstance(args[0], str):
+            flags = args[2] if len(args) > 2 and isinstance(args[2], int) else os.O_RDONLY
+            if flags & os.O_ACCMODE != os.O_WRONLY:
+                opened.append(os.path.realpath(args[0]))
+    sys.addaudithook(hook)
+    try:
+        paths = _tree(os.path.join(tmp, "inst"), sockdir)
+        creds = os.path.join(tmp, "creds")
+        os.makedirs(creds, mode=0o700)
+        tokens = {}
+        for c in CALLERS:
+            for f in FAMILIES:
+                tokens[(c, f)] = "%s-%s-%s-%s" % (TOKEN_MARKER, c, f, os.urandom(8).hex())
+        tokens[(O.RECONCILE_LABEL, "ops")] = "%s-reconcile-%s" % (TOKEN_MARKER, os.urandom(8).hex())
+        for (c, f), t in tokens.items():
+            _write(os.path.join(creds, O.credential_name("pac", c, f)), t + "\n", 0o600)
+        cadir = os.path.join(paths.etc_dir, "ca")
+        os.makedirs(cadir)
+        os.chmod(cadir, 0o755)
+        panel = FakePanel(tmp, tokens, MANIFEST, cadir)
+        if panel.scheme != "https":
+            note = " (openssl unavailable: fake panel on loopback HTTP, not HTTPS)"
+        all_caps = ["shopping.add", "expense.record", "file.upload", "slow.thing", "limit.hit",
+                    "redirect.me", "agent.message", "danger.zap", "records.wipe", "unserved.thing",
+                    "legacy.file"]
+        registry = {"schema": O.SCHEMA_CALLERS, "callers": {
+            "pac-dashboard": {"panels": {"pac": all_caps}, "rate": {"per_min": 1000, "per_hour": 10000},
+                              "stdin_cap": {"expense.record": 128 * 1024, "file.upload": 4096}},
+            "ratey": {"panels": {"pac": ["shopping.add", "limit.hit"]},
+                      "rate": {"per_min": 2, "per_hour": 100}},
+            "peer2": {"panels": {"pac": ["slow.thing", "shopping.add"]},
+                      "rate": {"per_min": 100, "per_hour": 1000}},
+            "uploader": {"panels": {"pac": ["big.upload"]},
+                         "rate": {"per_min": 100, "per_hour": 1000}},
+            "notoken": {"panels": {"pac": ["shopping.add"]},
+                        "rate": {"per_min": 100, "per_hour": 1000}}}}
+        _write(paths.registry, registry)
+        _write(paths.panels, {"schema": O.SCHEMA_PANELS,
+                              "panels": {"pac": {"url": panel.url, "ca_file": panel.ca_file}}})
+        code_files = [os.path.join(paths.code_dir, n) for n in ("stem-opsd", "_stem_ops.py", "_stem_opscheck.py")]
+        SHORT_FORWARD_TIMEOUT, BIG_FORWARD_TIMEOUT = 1.0, 10.0
+        broker = Broker(paths, expect, me, creds, code_files=code_files,
+                        forward_timeout=SHORT_FORWARD_TIMEOUT,
+                        log=logs.append, manifest_ttl=3600, trust_root=tmp)
+        broker.start()
+        vendor = broker.vendor
+        threading.Thread(target=broker.bind().serve_forever, daemon=True).start()
+
+        def header_cap(body):
+            doc = body
+            if isinstance(body, bytes):
+                try:
+                    doc = json.loads(body.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    doc = None
+            if isinstance(doc, dict):
+                if doc.get("schema") == O.SCHEMA_LOOKUP:
+                    return O.LOOKUP
+                if doc.get("schema") == O.SCHEMA_MESSAGE:
+                    return O.AGENT_MESSAGE
+                c = doc.get("capability")
+                if isinstance(c, str) and O.parse_door_command("submit " + c):
+                    return c
+            return "shopping.add"
+
+        def submit(caller, body, sock=None, cap=None):
+            raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+            out, err = io.StringIO(), io.StringIO()
+            code = O.client_submit(caller, "submit " + (cap or header_cap(body)), io.BytesIO(raw), out, err,
+                                   sock or paths.socket_path)
+            outputs.append(out.getvalue() + err.getvalue())
+            res = json.loads(out.getvalue()) if code == 0 else None
+            return code, res, err.getvalue()
+
+        seq = [0]
+
+        def req(cap, rid=None, **kw):
+            seq[0] += 1
+            r = {"schema": O.SCHEMA_REQUEST, "request_id": rid or "rq-%06d-selftest" % seq[0],
+                 "panel": "pac", "capability": cap, "params": {"note": BODY_MARKER},
+                 "from": "someone"}
+            r.update(kw)
+            return r
+
+        def posts():
+            return len(panel.posts)
+
+        def sized(cap, n, field="content", fill="A"):
+            # A base64 field must be whole 4-character groups (F2 checks the
+            # alphabet and padding), so any remainder goes into the note.
+            r = req(cap)
+            r["params"][field] = ""
+            base = len(json.dumps(r).encode())
+            extra = (n - base) % 4 if field == "content" else 0
+            r["params"]["note"] += "x" * extra
+            r["params"][field] = fill * (n - base - extra)
+            raw = json.dumps(r).encode()
+            assert len(raw) == n, (len(raw), n)
+            return raw
+
+        # sanity: a plain request round-trips with THIS caller's family token
+        code, res, err = submit("pac-dashboard", req("shopping.add"))
+        # logs[-3:] names the exception CLASS behind an "internal" (never its text)
+        assert code == 0 and res["status"] == "ok" and res["ids"], (code, res, err, logs[-3:])
+
+        # the peer uid on a macOS / FreeBSD kernel (struct xucred via LOCAL_PEERCRED), by a seam:
+        # an unknown layout or an OS with no peer credential is an OSError, i.e. not allowed
+        class _Cred(object):
+            def __init__(self, data):
+                self.data = data
+
+            def getsockopt(self, level, name, size):
+                assert (level, name, size) == (O._SOL_LOCAL, O._LOCAL_PEERCRED, O._XUCRED_SIZE)
+                return self.data
+        xu = struct.pack("IIh2x16I", 0, 501, 1, *([20] + [0] * 15))
+        assert O.peer_uid(_Cred(xu), platform="darwin", peercred=False) == 501
+        assert O.peer_uid(_Cred(xu), platform="freebsd14", peercred=False) == 501
+        for bad, plat in ((struct.pack("IIh2x16I", 1, 501, 1, *[0] * 16), "darwin"), (b"\0" * 4, "darwin"),
+                          (xu, "sunos5")):
+            try:
+                O.peer_uid(_Cred(bad), platform=plat, peercred=False)
+                raise AssertionError("peer_uid accepted %r on %s" % (bad[:8], plat))
+            except OSError:
+                pass
+        assert panel.auth_seen[-1] == tokens[("pac-dashboard", "shopping")]
+        assert panel.posts[-1][2] == "pac-dashboard"
+        assert not K.ops_check(vendor, "ops-result", res), "the broker passed on an invalid ops-result"
+
+        # --- test 1: stdin cap (manifest max_bytes, callers.json fallback, 16 MiB ceiling) --
+        n0 = posts()
+        code, _, err = submit("pac-dashboard", sized("shopping.add", O.DEFAULT_CAP + 1))
+        assert code == 2 and "too_large" in err, (code, err)
+        code, _, err = submit("pac-dashboard", sized("file.upload", 1024 * 1024 + 1))
+        assert code == 2 and "too_large" in err, (code, err)
+        code, _, err = submit("pac-dashboard", sized("expense.record", 128 * 1024 + 1, "note"))
+        assert code == 2 and "too_large" in err, (code, err)
+        code, _, err = submit("pac-dashboard", b"{" + b" " * (2 * 1024 * 1024))
+        assert code == 2 and "too_large" in err, (code, err)
+        assert posts() == n0, "an over-cap request was forwarded"
+        code, res, err = submit("pac-dashboard", sized("file.upload", 1024 * 1024))
+        assert code == 0 and res["status"] == "ok", (code, err)
+        assert posts() == n0 + 1 and len(json.dumps(panel.posts[-1][1])) > 1000000
+        code, res, err = submit("pac-dashboard", sized("expense.record", 128 * 1024, "note"))
+        assert code == 0, (code, err)
+        code, res, err = submit("pac-dashboard", sized("shopping.add", O.DEFAULT_CAP))
+        assert code == 0, (code, err)
+        crow = broker.registry["pac-dashboard"]
+        assert O.HARD_CAP == K.OPS_MAX_BYTES_LIMIT == 16 * 1024 * 1024, O.HARD_CAP
+        assert broker.cap_for("uploader", {"stdin_cap": {}}, "pac", "big.upload") == 14 * 1024 * 1024
+        n1 = posts()
+        # ITS OWN TIMEOUT, NOT THE 1 s ONE (a maintainer, 2026-11-05). Forwarding 14 MiB
+        # on a loaded VM takes over a second, so with the shared 1 s timeout
+        # this read 'unknown' and the suite was red for a known reason. 10 s
+        # passes here at load 6-12. slow.thing (test 6) needs the 1 s timeout
+        # to fire, and asserts it is back.
+        broker.forward_timeout = BIG_FORWARD_TIMEOUT
+        try:
+            code, res, err = submit("uploader", sized("big.upload", 14 * 1024 * 1024))
+        finally:
+            broker.forward_timeout = SHORT_FORWARD_TIMEOUT
+        assert code == 0 and res["status"] == "ok", (code, err)
+        assert posts() == n1 + 1, "a 14 MiB request at its declared cap was not forwarded"
+        code, _, err = submit("uploader", sized("big.upload", 14 * 1024 * 1024 + 1))
+        assert code == 2 and "too_large" in err, (code, err)
+        assert posts() == n1 + 1, "an over-cap 14 MiB+1 request was forwarded"
+        reg = os.path.join(tmp, "cap-callers.json")
+        for n, ok in ((16 * 1024 * 1024, True), (16 * 1024 * 1024 + 1, False)):
+            _write(reg, {"schema": O.SCHEMA_CALLERS, "callers": {"c": {
+                "panels": {"pac": ["file.upload"]}, "rate": {"per_min": 1, "per_hour": 1},
+                "stdin_cap": {"file.upload": n}}}})
+            try:
+                O.load_registry(reg)
+                loaded = True
+            except O.ConfigError:
+                loaded = False
+            assert loaded is ok, ("stdin_cap", n, loaded)
+        assert broker.cap_for("pac-dashboard", crow, "pac", "file.upload") == 1024 * 1024
+        assert broker.cap_for("pac-dashboard", crow, "pac", "agent.message") == O.MESSAGE_CAP
+        assert panel.posts[-1][0] == "/api/ops/call"
+        print("test 1 (stdin cap): over-cap is exit 2 and never forwarded; the manifest's max_bytes, else "
+              "callers.json, else 64 KiB, never over 16 MiB; a declared 14 MiB passes")
+
+        # --- S2: the capability comes from the ssh command, and caps the read --------------
+        n0 = posts()
+        code, _, err = submit("pac-dashboard", req("expense.record"), cap="shopping.add")
+        assert code == 2 and "capability_mismatch" in err, (code, err)
+        code, _, err = submit("pac-dashboard", req("shopping.add"), cap="lookup")
+        assert code == 2 and "capability_mismatch" in err, (code, err)
+        code, _, err = submit("pac-dashboard", req("shopping.add"), cap="agent.message")
+        assert code == 2 and "capability_mismatch" in err, (code, err)
+        # the read is held to the HEADER's capability (64 KiB), not the caller's largest (1 MiB)
+        code, _, err = submit("pac-dashboard", sized("file.upload", 512 * 1024), cap="shopping.add")
+        assert code == 2 and "too_large" in err, (code, err)
+        # a header capability this caller may not use is refused before the body is read
+        code, _, err = submit("pac-dashboard", req("big.upload"), cap="big.upload")
+        assert code == 5 and "not_allowed" in err, (code, err)
+        # ops.audit is reconcile's alone, even if a registry somehow allowed it (belt and braces)
+        crow["panels"]["pac"].add(O.OPS_AUDIT)
+        try:
+            code, _, err = submit("pac-dashboard", req(O.OPS_AUDIT), cap=O.OPS_AUDIT)
+            assert code == 5 and "not_allowed" in err, (code, err)
+        finally:
+            crow["panels"]["pac"].discard(O.OPS_AUDIT)
+        out, err = io.StringIO(), io.StringIO()
+        assert O.client_submit(O.RECONCILE_LABEL, "submit shopping.add", io.BytesIO(b"{}"), out, err,
+                               paths.socket_path) == 5, "the broker's own label passed the door"
+        assert posts() == n0, "an S2 refusal was forwarded"
+        print("S2 (door K2): the ssh command's capability is in the header and caps the read; a body naming "
+              "another capability is exit 2 capability_mismatch; an unlisted one is exit 5 before the read; "
+              "ops.audit and the stem-ops label never pass the door")
+
+        # --- test 2: the vendored vectors, both ways ----------------------------------------
+        index = json.loads(vendor.read("test/fixtures/ops/index.json").decode("utf-8"))
+        through = ("ops-request", "ops-lookup", "panel-agent-message")
+        bad = [v for v in index["vectors"] if v["kind"] in through and v["valid"] is False]
+        good = [v for v in index["vectors"] if v["kind"] in through and v["valid"] is True]
+        assert len([v for v in bad if v["kind"] == "ops-request"]) >= 5 and good
+        hcap = {"ops-lookup": O.LOOKUP, "panel-agent-message": O.AGENT_MESSAGE}
+        r0 = panel.requests_seen()
+        for v in bad:
+            raw = vendor.read("test/fixtures/ops/" + v["file"])
+            code, _, err = submit("pac-dashboard", raw, cap=hcap.get(v["kind"]))
+            assert code == 2, "invalid vector %s was not exit 2 (%d %s)" % (v["file"], code, err)
+        assert panel.requests_seen() == r0, "the fake panel saw an invalid vector"
+        for v in good:
+            doc = json.loads(vendor.read("test/fixtures/ops/" + v["file"]).decode("utf-8"))
+            assert O.validate(vendor, doc) == doc["schema"], v["file"]
+            code, res, err = submit("pac-dashboard", doc)
+            assert code == 0, "valid vector %s refused: %s" % (v["file"], err)
+        kinds = {}
+        for v in index["vectors"]:
+            doc = json.loads(vendor.read("test/fixtures/ops/" + v["file"]).decode("utf-8"))
+            found = K.ops_check(vendor, v["kind"], doc)
+            assert (not found) == v["valid"], "%s: port says %r" % (v["file"], found[:2])
+            if not v["valid"]:
+                assert v["path"] in [p for p, _ in found], "%s: %s not reported" % (v["file"], v["path"])
+            kinds[v["kind"]] = kinds.get(v["kind"], 0) + 1
+        assert set(kinds) >= {"ops-request", "ops-lookup", "ops-audit", "ops-result", "ops-manifest",
+                              "panel-agent-message", "panel-agent-reply"}, kinds
+        rs = vendor.load_schema("ops-result.schema.json")["properties"]
+        assert tuple(rs["status"]["enum"]) == O.STATUSES and tuple(rs["reason"]["enum"]) == O.REASONS
+        print("test 2 (bad requests): %d invalid ops-request/lookup/message vectors are exit 2, panel saw 0; "
+              "%d valid pass; all %d vendored vectors agree with the port both ways"
+              % (len(bad), len(good), len(index["vectors"])))
+
+        # --- P1-P3: regex engine parity, through the translation, against Node's answers ---
+        groups = {}
+        for tag, pat, text, js in REGEX_PARITY:
+            assert K.pattern_problem(pat) is None, (pat, K.pattern_problem(pat))
+            got = bool(K.js_regex(pat).search(text))
+            assert got == js, "%s: /%s/.test(%r) is %s in JS, %s in the port" % (tag, pat, text, js, got)
+            raw = bool(K.js_regex(pat, translate=False).search(text))
+            groups.setdefault(tag, []).append(raw != js)
+        for pat, portable in PATTERN_VERDICTS:
+            assert (K.pattern_problem(pat) is None) == portable, (pat, portable, K.pattern_problem(pat))
+        # ...and each group has vectors Python's own reading gets wrong: the test can fail
+        assert all(any(v) for v in groups.values()) and sorted(groups) == ["P1", "P2", "P3"], groups
+        print("P1-P3 (regex parity): %d vectors agree with Node's recorded answers through the translation; "
+              "read untranslated, Python disagrees on %s of them; %d patternProblem verdicts agree" % (
+                  len(REGEX_PARITY), "/".join("%s %d" % (k, sum(v)) for k, v in sorted(groups.items())),
+                  len(PATTERN_VERDICTS)))
+
+        # --- test 3: label (A3') ----------------------------------------------------------
+        code, res, err = submit("pac-dashboard", req("shopping.add", **{
+            "from": "conductor", "priority": {"level": "high", "basis": "advisory", "asserted_by": "conductor"}}))
+        assert code == 0, err
+        sent = panel.posts[-1][1]
+        assert sent["from"] == "pac-dashboard", sent["from"]
+        assert sent["priority"]["asserted_by"] == "pac-dashboard", sent["priority"]
+        assert "conductor" not in json.dumps(sent)
+        msg = json.loads(vendor.read("test/fixtures/ops/panel-agent-message--valid--text-exactly-4000-bytes-"
+                                     "multibyte.json").decode("utf-8"))
+        msg["request_id"] = "msg-label-0001"
+        assert submit("pac-dashboard", msg)[0] == 0
+        assert panel.posts[-1][0] == "/api/ops/agent/messages" and panel.posts[-1][1]["from"] == "pac-dashboard"
+        print("test 3 (label): from and priority.asserted_by reach the panel as the argv label (requests "
+              "and agent messages)")
+
+        # --- one token per (panel, CALLER, family) (spec section 12 amendment) -----------------
+        rid = "same-id-00000001"
+        code_a, res_a, err_a = submit("pac-dashboard", req("shopping.add", rid=rid))
+        code_b, res_b, err_b = submit("peer2", req("shopping.add", rid=rid))
+        assert code_a == 0 and code_b == 0, (err_a, err_b)
+        for r in (res_a, res_b):
+            assert r["status"] == "ok" and not r.get("replayed") and r.get("reason") != "id_reuse", r
+        assert res_a["ids"] != res_b["ids"], (res_a, res_b)
+        assert [a for p, b, a in panel.posts[-2:]] == ["pac-dashboard", "peer2"], panel.posts[-2:]
+        assert panel.writes[("pac-dashboard", rid)] == 1 and panel.writes[("peer2", rid)] == 1, panel.writes
+        assert panel.auth_seen[-1] == tokens[("peer2", "shopping")]
+        look = {"schema": O.SCHEMA_LOOKUP, "panel": "pac", "request_id": rid}
+        assert submit("pac-dashboard", look)[1]["ids"] == res_a["ids"]
+        assert submit("peer2", look)[1]["ids"] == res_b["ids"]
+        n0 = posts()
+        code, _, err = submit("notoken", req("shopping.add"))
+        assert code == 3 and "no_credential" in err and posts() == n0, (code, err)
+        print("per-caller tokens: two callers with the SAME request_id are two writes by two actors, neither "
+              "id_reuse, each lookup its own; a caller with no (panel, caller, family) token is exit 3 "
+              "no_credential, nothing sent")
+
+        # --- test 4: caller not allowed -----------------------------------------------------
+        n0 = posts()
+        code, _, err = submit("nobody", req("shopping.add"))
+        assert code == 5, (code, err)
+        code, _, err = submit("pac-dashboard", req("shopping.tick"))
+        assert code == 5, (code, err)
+        code, _, err = submit("pac-dashboard", req("shopping.add", panel="other"))
+        assert code == 5, (code, err)
+        code, _, err = submit("ratey", req("expense.record"))
+        assert code == 5, (code, err)
+        code, _, err = submit("ratey", dict(msg, request_id="msg-ratey-0001"))
+        assert code == 5, (code, err)
+        p2 = O.OpsPaths.under(os.path.join(tmp, "inst"))
+        p2.socket_path = os.path.join(sockdir, "other.sock")
+        b2 = Broker(p2, expect, me + 1, creds, code_files=code_files, log=logs.append, trust_root=tmp)
+        b2.start()
+        threading.Thread(target=b2.bind().serve_forever, daemon=True).start()
+        code, _, err = submit("pac-dashboard", req("shopping.add"), sock=p2.socket_path)
+        assert code == 5 and "peer_not_allowed" in err, (code, err)
+        assert posts() == n0, "a refused caller was forwarded"
+        print("test 4 (caller not allowed): unlisted caller, capability, panel or peer uid is exit 5, no forward")
+
+        # --- test 5: rate limits -------------------------------------------------------------
+        n0 = posts()
+        assert submit("ratey", req("shopping.add"))[0] == 0
+        assert submit("ratey", req("shopping.add"))[0] == 0
+        code, _, err = submit("ratey", req("shopping.add"))
+        assert code == 4 and "door_rate_limited" in err, (code, err)
+        assert posts() == n0 + 2
+        code, res, err = submit("pac-dashboard", req("limit.hit"))
+        assert code == 0 and res["status"] == "rate_limited", (code, res, err)
+        print("test 5 (rate limits): the door limit is exit 4, no forward; a panel's rate_limited is exit 0")
+
+        # --- S3: bounded handles, one connection per caller, a short read deadline ------------
+        p3 = O.OpsPaths.under(os.path.join(tmp, "inst"))
+        p3.socket_path = os.path.join(sockdir, "s3.sock")
+        b3 = Broker(p3, expect, me, creds, code_files=code_files, log=logs.append, manifest_ttl=3600,
+                    max_handles=2, per_caller=1, read_timeout=2.0, trust_root=tmp)
+        b3.start()
+        threading.Thread(target=b3.bind().serve_forever, daemon=True).start()
+
+        def stall(caller, cap="shopping.add"):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(p3.socket_path)
+            s.sendall((json.dumps({"v": 1, "caller": caller, "capability": cap}) + "\n").encode())
+            return s
+        c1, c2 = stall("pac-dashboard"), stall("peer2")
+        assert _wait(lambda: set(b3.caller_slots) == {"pac-dashboard", "peer2"}), b3.caller_slots
+        code, _, err = submit("uploader", req("big.upload"), sock=p3.socket_path)
+        assert code == 4 and "broker_busy" in err, (code, err)
+        c2.close()
+        assert _wait(lambda: "peer2" not in b3.caller_slots)
+        code, _, err = submit("pac-dashboard", req("shopping.add"), sock=p3.socket_path)
+        assert code == 4 and "caller_busy" in err, (code, err)
+        t0 = time.monotonic()
+        c1.settimeout(10)
+        data = b""
+        while not data.endswith(b"\n"):
+            b = c1.recv(4096)
+            if not b:
+                break
+            data += b
+        c1.close()
+        assert json.loads(data) == {"exit": 2, "reason": "read_timeout", "result": None}, data
+        assert time.monotonic() - t0 < 5, "the read deadline did not hold"
+        assert O.MAX_HANDLES == 4 and O.PER_CALLER == 1 and O.READ_TIMEOUT < 60
+        # lookups use the in-memory index and never read the audit file
+        watch[0], opened[:] = True, []
+        code, res, err = submit("pac-dashboard", {"schema": O.SCHEMA_LOOKUP, "panel": "pac", "request_id": rid})
+        watch[0] = False
+        assert code == 0 and res["ids"] == res_a["ids"], (code, res, err)
+        audit_dir = os.path.realpath(paths.audit_dir)
+        assert not [p for p in opened if p.startswith(audit_dir + os.sep)], ("lookup read the audit", opened)
+        # ...and the index is rebuilt at startup from the kept audit files
+        b4 = Broker(p3, expect, me, creds, code_files=code_files, log=logs.append, trust_root=tmp)
+        b4.start()
+        assert b4.audit.find("pac-dashboard", "pac", rid) == "shopping.add"
+        assert b4.audit.find("peer2", "pac", "never-sent-0001") is None
+        print("S3: the N+1th concurrent connection is exit 4 broker_busy; a second from one caller is exit 4 "
+              "caller_busy; a stalled read ends at its deadline (2 s here, %g s in production); lookups never "
+              "read the audit file; the index is rebuilt at start" % O.READ_TIMEOUT)
+
+        # --- test 6: timeout -> unknown; the lookup returns the stored result -----------------
+        assert broker.forward_timeout == SHORT_FORWARD_TIMEOUT < 3.0, \
+            "slow.thing needs the 1 s timeout, not the 14 MiB case's"
+        panel.hang = 3.0                     # longer than SHORT_FORWARD_TIMEOUT: it must time out
+        r6 = req("slow.thing")
+        code, res, err = submit("pac-dashboard", r6)
+        assert code == 0 and res["status"] == "unknown", (code, res, err)
+        panel.hang = 0.0
+        look = {"schema": O.SCHEMA_LOOKUP, "panel": "pac", "request_id": r6["request_id"]}
+        code, res, err = submit("pac-dashboard", look)
+        assert code == 0 and res["status"] == "ok" and res["request_id"] == r6["request_id"], (code, res, err)
+        code, res, err = submit("pac-dashboard", dict(look, request_id="never-sent-0001"))
+        assert code == 0 and res["status"] == "not_seen", (code, res)
+        assert not K.ops_check(vendor, "ops-result", res)
+        code, res, err = submit("peer2", look)
+        assert code == 0 and res["status"] == "not_seen", "a caller saw another caller's request"
+        code, _, err = submit("pac-dashboard", dict(look, extra="x"))
+        assert code == 2, "an ops-lookup/1 with an extra field passed (the schema is closed)"
+        print("test 6 (timeout): a hung panel is exit 0 unknown; the ops-lookup/1 returns the stored result")
+
+        # --- test 7: same-id resend -----------------------------------------------------------
+        r7 = req("shopping.add")
+        code, first, err = submit("pac-dashboard", r7)
+        assert code == 0 and first["status"] == "ok" and not first.get("replayed"), (first, err)
+        code, again, err = submit("pac-dashboard", r7)
+        assert code == 0 and again.get("replayed") is True and again["ids"] == first["ids"], (again, err)
+        assert panel.writes[("pac-dashboard", r7["request_id"])] == 1, panel.writes
+        r7b = dict(r7, params={"note": BODY_MARKER, "qty": 2})
+        code, res, err = submit("pac-dashboard", r7b)
+        assert code == 0 and res["status"] == "refused" and res["reason"] == "id_reuse", res
+        print("test 7 (same-id resend): replayed true, the panel wrote once; a changed body is id_reuse")
+
+        # --- test 8: kill switch ----------------------------------------------------------------
+        n0 = posts()
+        _write(paths.disabled, "# test\npac/shopping.add\n")
+        code, res, err = submit("pac-dashboard", req("shopping.add"))
+        assert code == 0 and res["status"] == "disabled", (code, res)
+        assert not K.ops_check(vendor, "ops-result", res)
+        assert submit("pac-dashboard", req("slow.thing"))[1]["status"] == "ok"
+        _write(paths.disabled, "pac\n")
+        assert submit("pac-dashboard", req("slow.thing"))[1]["status"] == "disabled"
+        assert submit("pac-dashboard", dict(msg, request_id="msg-killed-0001"))[1]["status"] == "disabled"
+        os.chmod(paths.disabled, 0o000)
+        if os.geteuid() != 0:
+            assert submit("pac-dashboard", req("shopping.add"))[1]["status"] == "disabled", \
+                "an unreadable kill switch failed open"
+        os.unlink(paths.disabled)
+        assert posts() == n0 + 1, "a disabled op was forwarded"
+        print("test 8 (kill switch): disabled entries give status disabled, no forward; unreadable fails closed")
+
+        # extra: manifest refusals, K3, redirects, plain http, gate 404, secrets in error text
+        n0 = posts()
+        for cap in ("unserved.thing", "danger.zap", "records.wipe"):
+            code, res, _ = submit("pac-dashboard", req(cap))
+            assert code == 0 and res["status"] == "refused" and res["reason"] == "no_such_capability", (cap, res)
+        assert posts() == n0, "an unserved or opsCheck-dropped capability was forwarded"
+        assert any("dropped by opsCheck" in line for line in logs)
+        # 0.1.4: a served params FILE NAME is refused BY NAME, not as an unknown
+        # capability or a bare schema error, and nothing is sent.
+        code, res, err = submit("pac-dashboard", req("legacy.file"))
+        assert code == 3 and res is None and K.PARAMS_FILE_NAME in err, (code, res, err)
+        assert posts() == n0, "a capability served with a params file name was forwarded"
+        line = [l for l in logs if "legacy.file" in l]
+        assert line and K.PARAMS_FILE_NAME in line[0] and "'legacy-file.schema.json'" in line[0] \
+            and "0.1.4" in line[0], line
+        assert not any("legacy.file" in l for l in logs if "dropped by opsCheck" in l)
+        # ...and the security reviewer's own 0.1.4 fixture for it reads the same way through the port.
+        fx = json.loads(vendor.read("test/fixtures/ops/ops-manifest--invalid--params-is-a-file-name.json"))
+        assert K.ops_check(vendor, "ops-manifest", fx), "the vendored schema must refuse it"
+        kept, dropped, named = K.usable_capabilities(vendor, fx["panel"], fx["capabilities"])
+        assert not kept and dropped == 0 and list(named) == ["shopping.add"], (kept, dropped, named)
+        assert named["shopping.add"].startswith(K.PARAMS_FILE_NAME + ": params is a file name "
+                                                "('shopping-add.params.schema.json')"), named
+        odd = {"id": "x.y", "effect": "write", "dry_run": True, "summary": "s", "params": "../a b" * 40}
+        why = K.served_params_problem(odd)
+        assert why and "240-character string" in why and "../a b" not in why, why
+        b64 = "AIza" + "B" * 35 + "C" * 5       # a secret shape that random base64 hits by chance
+        code, res, err = submit("pac-dashboard", req("file.upload", params={"content": b64}))
+        assert code == 0 and res["status"] == "ok", ("a declared base64 field was scanned", err)
+        # F2: an exempt base64 field is still held to its node: the alphabet and padding
+        code, _, err = submit("pac-dashboard", req("file.upload", params={"content": "QUJD" + "!"}))
+        assert code == 2 and "not base64" in err and "$.params.content" in err, (code, err)
+        code, _, err = submit("pac-dashboard", req("file.upload", params={"note": b64}))
+        assert code == 2 and "secret" in err and "$.params.note" in err and "AIza" not in err, err
+        code, res, _ = submit("pac-dashboard", req("redirect.me"))
+        assert code == 0 and res["status"] == "unknown", res
+        assert len(panel.posts) == n0 + 2, "a redirect was followed"
+        try:
+            O.check_panel_url("http://10.1.2.3/")
+            raise AssertionError("plain http to a non-loopback host was accepted")
+        except O.ConfigError:
+            pass
+        _write(os.path.join(creds, O.credential_name("pac", "pac-dashboard", "limit")), "not-a-valid-token\n",
+               0o600)
+        code, res, _ = submit("pac-dashboard", req("limit.hit"))
+        assert code == 0 and res["status"] == "refused" and res["reason"] == "unauthorized_scope", res
+        assert not K.ops_check(vendor, "ops-result", res)
+        sec = req("shopping.add")
+        sec["params"]["k"] = "sk-" + "a" * 30 + BODY_MARKER
+        code, _, err = submit("pac-dashboard", sec)
+        assert code == 2 and "$.params.k" in err and BODY_MARKER not in err, err
+        sec2 = req("shopping.add")
+        sec2["params"]["x y " + BODY_MARKER] = "\u200b"
+        code, _, err = submit("pac-dashboard", sec2)
+        assert code == 2 and BODY_MARKER not in err and "$.params…" in err, err
+        tampered = _tree(os.path.join(tmp, "tampered"), sockdir)
+        _copy_cfg(paths, tampered)
+        with open(os.path.join(tampered.vendor, "contract/schemas/ops-request.schema.json"), "a", encoding="utf-8", newline="") as f:
+            f.write(" ")
+        try:
+            Broker(tampered, expect, me, creds, log=logs.append, trust_root=tmp).start()
+            raise AssertionError("a broker started with a vendored schema that is not the pinned one")
+        except BrokerRefused as e:
+            assert "differs from its vendored hash" in str(e), e
+        with open(os.path.join(tampered.vendor, "SHA256SUMS"), "a", encoding="utf-8", newline="") as f:
+            f.write("\n")
+        try:
+            Broker(tampered, expect, me, creds, log=logs.append, trust_root=tmp).start()
+            raise AssertionError("a broker started with a SHA256SUMS that is not the recorded one")
+        except BrokerRefused as e:
+            assert "SHA256SUMS hash" in str(e), e
+        assert vendor.verify_all() == 90   # 8 schemas + 4 server JS + index.json + 77 vectors (b2482ee; PANEL-OPS.md and sdk/ not vendored)
+        print("extra: unserved/dangerous/excluded capabilities refused unsent; K3 base64 exemption; no "
+              "redirect followed; http only to loopback; gate 404 is unauthorized_scope; findings name a "
+              "path never the text; vendored hashes checked at start")
+
+        # --- N3: audit rotation keeps the last 48 h whole; the index covers the kept files ----
+        arot = os.path.join(tmp, "arot")
+        os.makedirs(arot, mode=0o700)
+        au = O.Audit(os.path.join(arot, "audit.jsonl"), max_bytes=1500)
+        proto = {k: None for k in O.AUDIT_KEYS}
+        for i in range(40):
+            au.write(dict(proto, ts=O.utc_iso(), caller="pac-dashboard", panel="pac", capability="shopping.add",
+                          request_id="rq-rot-%04d" % i, exit=0, status="ok"))
+        files = O.Audit.files_of(au.path)
+        assert len(files) >= 4, files
+        assert len(au.rows()) == 40 and au.rebuild_index() == 40
+        old = files[0]
+        t_old = time.time() - 49 * 3600
+        os.utime(old, (t_old, t_old))
+        for i in range(40, 80):
+            au.write(dict(proto, ts=O.utc_iso(), caller="pac-dashboard", panel="pac", capability="shopping.add",
+                          request_id="rq-rot-%04d" % i, exit=0, status="ok"))
+        assert not os.path.exists(old) and all(os.path.exists(p) for p in files[1:-1]), "a kept file went"
+        assert au.rebuild_index() == len(au.rows()) > 70
+        print("N3: the audit rotates by size; a rotated file goes only once it is older than 48 h; the "
+              "lookup index rebuild covers every kept file")
+
+        # --- S6: a panel's ca_file must be under /etc/stem-ops ----------------------------------
+        pj = os.path.join(tmp, "s6-panels.json")
+        for ca, ok in ((os.path.join(paths.etc_dir, "ca", "x.pem"), True), (os.path.join(tmp, "x.pem"), False),
+                       ("ca/x.pem", False), (os.path.join(paths.etc_dir, "..", "x.pem"), False),
+                       (paths.etc_dir + "-evil/x.pem", False)):
+            _write(pj, {"schema": O.SCHEMA_PANELS, "panels": {"pac": {"url": "https://p.example", "ca_file": ca}}})
+            try:
+                O.load_panels(pj, paths.etc_dir)
+                loaded = True
+            except O.ConfigError:
+                loaded = False
+            assert loaded is ok, (ca, loaded)
+        s6 = _tree(os.path.join(tmp, "s6"), sockdir)
+        _copy_cfg(paths, s6)
+        assert O.install_problems(s6, expect, trust_root=tmp) == [], O.install_problems(s6, expect, trust_root=tmp)
+        doc = json.load(open(s6.panels))
+        outside = os.path.join(tmp, "outside-ca.pem")
+        shutil.copyfile(doc["panels"]["pac"]["ca_file"], outside)
+        _write(s6.panels, {"schema": O.SCHEMA_PANELS, "panels": {"pac": {"url": panel.url, "ca_file": outside}}})
+        assert any("ca_file must be under" in x for x in O.install_problems(s6, expect, trust_root=tmp))
+        try:
+            Broker(s6, expect, me, creds, log=logs.append, trust_root=tmp).start()
+            raise AssertionError("a broker started with a ca_file outside /etc/stem-ops")
+        except BrokerRefused as e:
+            assert any("ca_file" in x for x in e.args[0]), e
+        _write(s6.panels, doc)
+        os.chmod(doc["panels"]["pac"]["ca_file"], 0o666)
+        assert any("config file" in x and "ca" in x for x in O.install_problems(s6, expect, trust_root=tmp))
+        os.unlink(doc["panels"]["pac"]["ca_file"])
+        assert any("ca_file" in x and "missing" in x for x in O.install_problems(s6, expect, trust_root=tmp))
+        print("S6: a panels.json ca_file outside /etc/stem-ops is refused at load and by install_problems; a "
+              "writable or missing one under it is flagged")
+
+        # --- test 11: reconcile, over the real ops.audit route paged by after_seq ---------------
+        now = time.time()
+        with panel.lock:
+            okrows = [r for r in panel.audit if r["status"] == "ok" and r["request_id"]
+                      and r["capability"] != O.OPS_AUDIT]
+            missing = okrows[0]["request_id"]
+            panel.audit = [r for r in panel.audit if r["request_id"] != missing]
+            disagree = okrows[1]["request_id"]
+            for r in panel.audit:
+                if r["request_id"] == disagree:
+                    r["status"] = "refused"
+                    r["reason"] = "internal"
+                    r.pop("ids", None)
+            panel.last_at = max(time.time(), panel.last_at + 0.001)
+            panel.audit.append({"at": O.utc_iso(panel.last_at), "request_id": "panel-only-0001",
+                                "capability": "shopping.add", "actor": "pac-dashboard", "status": "ok",
+                                "bytes": 10, "body_sha256": None, "_seq": panel.next_seq})
+            panel.next_seq += 1
+            panel.last_at += 0.001
+            panel.audit.append({"at": O.utc_iso(panel.last_at), "request_id": None, "capability": None,
+                                "actor": None, "status": "refused", "reason": "unauthorized_scope", "bytes": 0,
+                                "body_sha256": None, "suppressed": 41, "_seq": panel.next_seq})
+            panel.next_seq += 1
+        state = os.path.join(tmp, "state")
+        os.makedirs(state)
+        bus = os.path.join(state, "events.jsonl")
+        _write(bus, json.dumps({"state": "ops-result", "source": "stem-ops", "op": {
+            "panel": "pac", "request_id": "panel-only-0001", "status": "ok"}}) + "\n", 0o000)
+        real = O.audit_fetcher(vendor, broker.panels, creds, budget=50, timeout=2.0, limit=7)
+
+        def fetch(p, since_ms, until_ms):
+            if p != "pac":
+                raise O.Unreconcilable("no such panel in this test")
+            return real(p, since_ms, until_ms)
+        spool_before = os.path.getsize(paths.spool)
+        calls0 = len(panel.audit_calls)
+        watch[0], opened[:] = True, []
+        found, bad, stats = O.run_reconcile(paths, ["aaa", "pac"], fetch, broker.spool, now=now + 1)
+        watch[0] = False
+        assert not [p for p in opened if p.startswith(os.path.realpath(state))], "reconcile opened the bus"
+        st = stats["pac"]
+        assert list(bad) == ["aaa"] and st["complete"] and st["pages"] > 3, (bad, st)
+        assert len(panel.audit_calls) - calls0 == st["pages"]
+        assert st["gate_rows"] >= 2 and st["suppressed"] >= 41, st
+        assert panel.auth_seen[-1] == tokens[(O.RECONCILE_LABEL, "ops")], "reconcile used another token"
+        byk = {k: ids for _, k, ids in found}
+        assert sorted(byk) == sorted(O.MISMATCH_KINDS), found
+        assert byk["broker-ok-panel-missing"] == [missing], byk
+        assert byk["panel-row-broker-missing"] == ["panel-only-0001"], byk
+        assert byk["status-disagree"] == [disagree], byk
+        with open(paths.spool, "rb") as f:
+            f.seek(spool_before)
+            new = [json.loads(x) for x in f.read().splitlines()]
+        assert [e["state"] for e in new] == ["ops-mismatch"] * 3, new
+        # a page budget: at most `budget` calls, INCOMPLETE, no claim about the unread remainder
+        calls0 = len(panel.audit_calls)
+        budgeted = O.audit_fetcher(vendor, broker.panels, creds, budget=2, timeout=2.0, limit=7)
+        found_b, bad_b, stats_b = O.run_reconcile(paths, ["pac"], budgeted,
+                                                  O.Spool(os.path.join(tmp, "spool-b.jsonl")), now=now + 1)
+        assert len(panel.audit_calls) - calls0 == 2 and not stats_b["pac"]["complete"], stats_b
+        assert "broker-ok-panel-missing" not in [k for _, k, _ in found_b], found_b
+        # the panel's per-hour ops.audit limit: a rate_limited panel is reported, never retried,
+        # and the other panels still reconcile
+        panel.audit_per_hour = len([x for x in panel.audit_calls if x > time.time() - 3600])
+        calls0 = len(panel.audit_calls)
+        gets0 = len(panel.gets)
+
+        def two(p, s_ms, u_ms):
+            if p == "zzz":
+                return [{"seq": 1, "at": O.utc_iso(now), "request_id": "zzz-only-00001", "capability": "a.b",
+                         "actor": "x", "status": "ok", "bytes": 1, "body_sha256": None}], \
+                    {"pages": 1, "rows_seen": 1, "in_window": 1, "gate_rows": 0, "suppressed": 0, "complete": True}
+            return real(p, s_ms, u_ms)
+        found_r, bad_r, _ = O.run_reconcile(paths, ["pac", "zzz"], two,
+                                            O.Spool(os.path.join(tmp, "spool-r.jsonl")), now=now + 1)
+        assert list(bad_r) == ["pac"] and "rate_limited" in bad_r["pac"], bad_r
+        assert len(panel.gets) - gets0 == 1 and len(panel.audit_calls) == calls0, "a rate_limited panel was retried"
+        assert [(p, k) for p, k, _ in found_r] == [("zzz", "panel-row-broker-missing")], found_r
+        panel.audit_per_hour = 1000
+        # a panel whose rows carry no seq fails opsCheck: UNRECONCILABLE, never guessed
+        panel.with_seq = False
+        found2, bad2, _ = O.run_reconcile(paths, ["pac"], fetch, O.Spool(os.path.join(tmp, "spool2.jsonl")),
+                                          now=now + 1)
+        panel.with_seq = True
+        assert found2 == [] and list(bad2) == ["pac"] and "opsCheck" in bad2["pac"], (found2, bad2)
+        many = O.reconcile([], {"pac": [{"request_id": "panel-only-%04d" % i, "status": "ok"}
+                                        for i in range(30)]}, now)
+        assert len(many) == 1 and len(many[0][2]) == 20, "request_ids not capped at 20"
+        print("test 11 (reconcile): each of the three mismatch kinds raised once over ops.audit paged by "
+              "after_seq with the stem-ops token; a page budget stops a panel INCOMPLETE without claiming the "
+              "unread remainder; a rate_limited or seq-less panel is reported and the others reconcile; ids "
+              "capped at 20; the bus never opened")
+
+        # --- test 9: bus pin --------------------------------------------------------------------
+        broker.spool.agent_reply("pac-dashboard", "pac", r7["request_id"], O.utc_iso())
+        os.chmod(bus, 0o600)
+        os.unlink(bus)
+        os.environ["CC_COCKPIT_STATE"] = state
+        sys.path.insert(0, HERE)
+        import _stem as C
+        stats = O.ingest(paths.spool, os.path.join(state, "stem-ops-ingest.cursor"),
+                         append=C.append_event, read_cap=8 * 1024 * 1024)
+        assert stats["skipped"] == 0 and stats["copied"] > 10, stats
+        spool_lines = [json.loads(x) for x in open(paths.spool, encoding="utf-8").read().splitlines()]
+        bus_lines = [json.loads(x) for x in open(bus, encoding="utf-8").read().splitlines()]
+        assert len(bus_lines) == len(spool_lines)
+        # "schema": C.append_event stamps the C4 marker (STABILITY.md, Event schema)
+        env_keys = {"ts", "session", "window", "state", "msg", "cwd", "ntype", "source", "last_msg",
+                    "schema"}
+        seen_states = set()
+        for ev in bus_lines:
+            st = ev["state"]
+            seen_states.add(st)
+            assert ev["source"] == "stem-ops"
+            if st == "ops-requested":
+                assert set(ev) == env_keys | {"op"}, sorted(ev)
+                assert set(ev["op"]) == {"panel", "capability", "request_id", "dry_run"}, ev["op"]
+                assert ev["session"] in CALLERS
+            elif st == "ops-result":
+                assert set(ev) == env_keys | {"op"}, sorted(ev)
+                base = {"panel", "capability", "request_id", "dry_run", "status"}
+                assert base <= set(ev["op"]) <= base | {"reason", "ids"}, ev["op"]
+            elif st == "panel-agent-reply":
+                assert set(ev) == env_keys | {"reply"}, sorted(ev)
+                assert set(ev["reply"]) == {"panel", "request_id", "at"}, ev["reply"]
+            elif st == "ops-mismatch":
+                assert set(ev) == env_keys | {"mismatch"}, sorted(ev)
+                assert set(ev["mismatch"]) == {"panel", "request_ids", "kind"}, ev["mismatch"]
+            else:
+                raise AssertionError("unexpected bus state %s" % st)
+        assert {"ops-requested", "ops-result", "panel-agent-reply", "ops-mismatch"} <= seen_states
+        results = [e["op"] for e in bus_lines if e["state"] == "ops-result"]
+        assert any("reason" in o for o in results) and any("ids" in o for o in results)
+        assert any("reason" not in o and "ids" not in o for o in results)
+        assert any(o["capability"] == "agent.message" for o in results)
+        # the Conductor's drain: request/result traffic is muted, a mismatch (and a reply) wakes
+        for e in bus_lines:
+            want = "ops-traffic" if e["state"] in ("ops-requested", "ops-result") else None
+            assert C.event_noise(e) == want, (e["state"], C.event_noise(e))
+        for path in (bus, paths.spool, paths.audit):
+            text = open(path, encoding="utf-8").read()
+            assert BODY_MARKER not in text, "the body marker reached %s" % path
+            assert TOKEN_MARKER not in text, "the token marker reached %s" % path
+        for t in tokens.values():
+            assert hashlib.sha256(t.encode()).hexdigest() not in open(paths.audit).read()
+        for s in outputs + logs:
+            assert TOKEN_MARKER not in s, "a token reached a caller or the log"
+        audit_rows = broker.audit.rows()
+        for r in audit_rows:
+            assert set(r) == set(O.AUDIT_KEYS), sorted(r)
+        assert any(r["capability"] == "lookup" for r in audit_rows)
+        assert any(r["status"] is None and r["exit"] == 2 for r in audit_rows)
+        assert stat.S_IMODE(os.stat(paths.audit).st_mode) == 0o600
+        assert stat.S_IMODE(os.stat(paths.spool).st_mode) == 0o644
+        print("test 9 (bus pin): exact key sets of ops-requested, ops-result, panel-agent-reply "
+              "(and ops-mismatch); body and token markers absent from bus, spool and audit; the drain mutes "
+              "ops-requested/ops-result and wakes on ops-mismatch")
+
+        # --- test 10: D6 guard, both ways, and the broker fails closed ---------------------------
+        good = _tree(os.path.join(tmp, "guard-ok"), sockdir)
+        _write(good.registry, "{}")
+        assert O.install_problems(good, expect, trust_root=tmp) == [], \
+            O.install_problems(good, expect, trust_root=tmp)
+
+        def flagged(mutate, needle, exp=expect):
+            root = tempfile.mkdtemp(dir=tmp)
+            p = _tree(os.path.join(root, "t"), sockdir)
+            _write(p.registry, "{}")
+            mutate(p)
+            probs = O.install_problems(p, exp, trust_root=tmp)
+            assert any(needle in x for x in probs), (needle, probs)
+            return probs
+        flagged(lambda p: os.chmod(p.registry, 0o666), "config file")
+        flagged(lambda p: os.chmod(p.etc_dir, 0o775), "config dir")
+        flagged(lambda p: os.chmod(os.path.join(p.code_dir, "_stem_ops.py"), 0o664), "code file")
+        flagged(lambda p: os.chmod(os.path.join(p.code_dir, "stem-ops"), 0o666), "code file")
+        flagged(lambda p: os.chmod(os.path.join(p.vendor, "contract/schemas/ops-request.schema.json"), 0o666),
+                "code file")
+        flagged(lambda p: os.chmod(os.path.join(p.vendor, "contract/schemas"), 0o777), "code file")
+        flagged(lambda p: shutil.rmtree(p.vendor), "vendored contract")
+        flagged(lambda p: os.chmod(p.code_dir, 0o777), "code dir")
+        flagged(lambda p: os.chmod(p.audit_dir, 0o750), "not 0700")
+        flagged(lambda p: _write(p.audit + ".1700000000", "", 0o666), "audit file")
+        flagged(lambda p: os.chmod(p.spool_dir, 0o775), "not 0755")
+        flagged(lambda p: _write(p.spool, "", 0o666), "spool file")
+        flagged(lambda p: _write(O.Spool.lock_path_of(p.spool), "", 0o666), "spool file")
+        flagged(lambda p: (os.unlink(p.registry), os.symlink(os.path.join(tmp, "x"), p.registry)),
+                "symlink")
+        flagged(lambda p: os.chmod(os.path.dirname(p.etc_dir), 0o777), "ancestor")
+        flagged(lambda p: _write(p.door_keys, 'restrict,from="1.2.3.4",command="/usr/local/bin/stem-ops submit x" '
+                                 'ssh-ed25519 AAAAC3Nza x\n'), "door key line 1")
+        flagged(lambda p: None, "owned by uid", O.Expect(root_uid=me + 1, stemops_uid=me, door_uid=me))
+        flagged(lambda p: None, "not owned by stemops", O.Expect(root_uid=me, stemops_uid=me + 1))
+        flagged(lambda p: None, "not owned by stemops", O.Expect(root_uid=me, stemops_uid=None))
+        probs = O.install_problems(good, expect, code_files=[os.path.join(HERE, "stem-opsd")], trust_root=tmp)
+        assert any("not under" in x for x in probs), "running from outside the code dir passed"
+        # the trust root is for selftests only: without it the walk reaches / (and so sees
+        # whatever is above tmp); with it, nothing above tmp is consulted
+        assert all(tmp in x or "ancestor" not in x for x in O.install_problems(good, expect, trust_root=tmp))
+        bad = _tree(os.path.join(tmp, "guard-bad"), sockdir)
+        _copy_cfg(paths, bad)
+        os.chmod(bad.registry, 0o666)
+        try:
+            Broker(bad, expect, me, creds, log=logs.append, trust_root=tmp).start()
+            raise AssertionError("a broker started over a group/other-writable registry")
+        except BrokerRefused as e:
+            assert any("config file" in x for x in e.args[0]), e
+        okt = _tree(os.path.join(tmp, "guard-start"), sockdir)
+        _copy_cfg(paths, okt)
+        Broker(okt, expect, me, creds, log=logs.append, trust_root=tmp).start()
+        try:
+            Broker(okt, expect, me, None, log=logs.append, trust_root=tmp).start()
+            raise AssertionError("a broker started with no credentials directory")
+        except BrokerRefused:
+            pass
+        print("test 10 (D6 guard): install_problems flags writable code/client/vendored contract/registry/config, "
+              "a non-0700 audit dir, a loose spool or lock, wrong owners, symlinks, a bad door key line; the "
+              "broker fails closed")
+
+        # the registry: no door caller may list ops.audit or be named stem-ops; a SIGHUP with
+        # such a registry (or a broken one) keeps the previous one
+        for bad_reg, why in (({"x": {"panels": {"pac": ["ops.audit"]}, "rate": {"per_min": 1, "per_hour": 1}}},
+                              "may not list ops.audit"),
+                             ({"stem-ops": {"panels": {"pac": ["shopping.add"]},
+                                            "rate": {"per_min": 1, "per_hour": 1}}}, "broker's own label")):
+            _write(reg, {"schema": O.SCHEMA_CALLERS, "callers": bad_reg})
+            try:
+                O.load_registry(reg)
+                raise AssertionError("a registry was loaded: %s" % why)
+            except O.ConfigError as e:
+                assert why in str(e), e
+            _write(paths.registry, {"schema": O.SCHEMA_CALLERS, "callers": bad_reg})
+            n_logs = len(logs)
+            assert broker.reload() is False and broker.registry.get("pac-dashboard")
+            assert len(logs) == n_logs + 1 and why in logs[-1], logs[-1]
+        _write(reg, {"schema": O.SCHEMA_CALLERS, "callers": {"x": {"panels": {"pac": ["shopping.add"]},
+                                                                   "rate": {"per_min": 1, "per_hour": 1}}}})
+        assert list(O.load_registry(reg)) == ["x"]
+        _write(paths.registry, "{not json")
+        assert broker.reload() is False and broker.registry.get("pac-dashboard")
+        print("registry: a door caller listing ops.audit, or named stem-ops, is refused at load and a SIGHUP "
+              "keeps the previous registry")
+        print("selftest ok — 11 spec tests + S2-S6%s" % note)
+        return 0
+    finally:
+        watch[0] = False
+        for root, dirs, files in os.walk(tmp):
+            for d in dirs:
+                try:
+                    os.chmod(os.path.join(root, d), 0o700)
+                except OSError:
+                    pass
+            for fn in files:
+                try:
+                    os.chmod(os.path.join(root, fn), 0o600)
+                except OSError:
+                    pass
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(sockdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

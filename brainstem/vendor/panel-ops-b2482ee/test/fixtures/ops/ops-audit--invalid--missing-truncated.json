@@ -1,0 +1,43 @@
+{
+  "schema": "ops-audit/1",
+  "panel": "pac",
+  "since": "2026-10-20T12:30:00Z",
+  "until": "2026-10-21T12:30:00Z",
+  "rows": [
+    {
+      "seq": 1,
+      "at": "2026-10-21T11:00:00Z",
+      "request_id": null,
+      "capability": null,
+      "actor": null,
+      "status": "refused",
+      "bytes": 0,
+      "body_sha256": null,
+      "reason": "unauthorized_scope"
+    },
+    {
+      "seq": 2,
+      "at": "2026-10-21T12:00:00Z",
+      "request_id": "pac-dash:20261021-0001",
+      "capability": "shopping.add",
+      "actor": "pac-dashboard",
+      "status": "ok",
+      "ids": [
+        "item-41"
+      ],
+      "bytes": 112,
+      "body_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "seq": 3,
+      "at": "2026-10-21T12:01:00Z",
+      "request_id": "pac-dash:20261021-0002",
+      "capability": "shopping.add",
+      "actor": "pac-dashboard",
+      "status": "refused",
+      "bytes": 112,
+      "body_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "id_reuse"
+    }
+  ]
+}

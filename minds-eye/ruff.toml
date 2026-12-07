@@ -1,0 +1,43 @@
+# Ruff configuration for Mind's Eye.
+#
+# Tuned to the codebase's existing style rather than the reverse. This repo is
+# python-stdlib-only, deliberately dense, and carries long prose docstrings that
+# explain WHY a line exists — several of them are the only record of a bug that
+# was measured once and must not come back. The rule selection is the pyflakes +
+# pycodestyle core (real bugs, real dead code) with the handful of pycodestyle
+# checks that would fight established idiom here turned off.
+#
+# Deliberately the same shape as Galaxy Brain's config: three sibling repos with
+# three different lint personalities is a fleet-level defect of its own. The
+# tree passes this configuration with zero findings as of 2026-08-25.
+
+target-version = "py311"
+line-length = 100
+
+extend-exclude = [
+    "__pycache__",
+]
+
+[lint]
+# E/W: pycodestyle. F: pyflakes (unused imports/names, undefined names).
+# Deliberately NOT enabling pyupgrade (UP), bugbear (B), bandit (S), print (T),
+# use-pathlib (PTH) or docstring (D) rules — those either flag the %-formatting
+# and print-based CLI style this repo uses on purpose, or want docstring shapes
+# it does not follow. Revisit if the house style changes.
+select = ["E", "F", "W"]
+
+ignore = [
+    # E402 (import not at top of file): tests/ and bin/eye bootstrap `sys.path`
+    # before importing the package, which is the house pattern, not a defect.
+    "E402",
+    # E741 (ambiguous variable name): short single-letter names in dense
+    # comprehensions (`l` for a line) are a deliberate density trait here.
+    "E741",
+    # E731 (lambda assigned to a variable): used for terse inline test stubs.
+    "E731",
+    # E501 (line too long): the docstrings in this tree read as paragraphs and
+    # carry the reasoning behind contract rules. Reflowing them to a column
+    # limit would shred the explanations they exist to give. The linter's job
+    # here is real bugs (pyflakes F), not prose reflow.
+    "E501",
+]

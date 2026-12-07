@@ -1,0 +1,1451 @@
+#!/usr/bin/env python3
+"""stem-send — guarded instruction injection into a session's agent pane.
+
+The Conductor dispatches *prompts*, never permissions. So this refuses to type
+into a pane whose footer classifies as `dialog` (a permission or choice prompt
+is on screen) — exit 2, with the line that triggered it. --force exists for a
+human who is looking at the pane; the Conductor must not use it.
+
+It refuses on `never-started` for the same exit code and a blunter reason:
+there is no Claude Code in that window, so the "instruction" would be handed to
+zsh and run as a command.
+
+It does NOT refuse on `dead`. A session that lost the API still has a live
+composer, and typing into it is exactly how you restart it — so this warns,
+quoting the error, and sends.
+
+Keys go in as `send-keys -l` (literal — the text is never interpreted as tmux
+key names) followed by a separate `send-keys Enter`, which is the only sequence
+that reliably submits a Claude Code composer.
+
+  stem-send fitness "run the pgn parser tests and fix what breaks"
+  stem-send fitness --clear-first "new topic: wire the book into the eval loop"
+  stem-send fitness --force "…"        # human override, dialog and all
+  stem-send --selftest
+
+--clear-first sends /clear, waits for the composer to come back FRESH (changed
+pane, bare ❯, token nudge gone), then sends the text — for when the next task
+is unrelated and the context is worth the tokens it costs.
+
+Exit codes: 0 sent · 1 bad usage / no such session / no server · 2 refused, the
+pane is unsafe to type into (a dialog, or no Claude Code in it) · 3 THE TEXT IS
+NOT IN THE PANE: either --clear-first timed out (the /clear was sent, the text
+was NOT), or the daemon queued it and nothing has confirmed delivery yet, or
+the daemon took the request and never answered (it may be queued: check the
+bus before resending; nothing is typed on that path).
+
+0 MEANS THE TEXT IS IN THE PANE, on every path that returns it. The ordinary
+queued send therefore exits 3, not 0 — stemd has taken the message, which is not
+the same as the session receiving it, and a caller that cannot tell those apart
+will report work as dispatched that never arrived. `--wait` turns the 3 into a
+real answer by blocking on the bus for the `sent` event.
+"""
+import argparse
+import json
+import os
+import shutil
+import re
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-send"
+SETTLE = 0.2          # pause between the literal text and Enter
+POLL = 0.5            # --clear-first poll interval
+TIMEOUT = 15.0        # --clear-first patience
+
+
+def send_text(wid, text, settle=SETTLE, gap=C.SEND_GAP):
+    """Space, then type. (ok, why).
+
+    Both halves live in _stem now: the minimum interval between writes to one
+    pane, and the check that BOTH send-keys calls actually succeeded. This used
+    to fire and forget, which meant a failed Enter reported success while an
+    unsent line sat in the pane."""
+    C.space_sends(wid, gap)
+    return C.send_keys(wid, text, settle)
+
+
+def wait_fresh(wid, before, poll=POLL, timeout=TIMEOUT, harness="claude"):
+    """Poll for a fresh composer after /clear: the pane must have CHANGED, show
+    a bare ❯, and no longer show the token nudge (which /clear resets). True if
+    it arrived, False on timeout."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(poll)
+        now = C.capture(wid, C.CAPTURE_FOOTER)
+        f = C.classify(now, harness)
+        if now != before and f.state == "prompt-idle" and not f.nudge:
+            return True
+    return False
+
+
+_ASK_REF = re.compile(r"\[ask:[0-9A-Za-z._-]+\]")
+
+
+def _operator_q(name):
+    """A sentence that names the operator and asks something. The name is
+    operator.json's (a slug, so it is safe in a pattern; escaped anyway)."""
+    n = re.escape(name)
+    return re.compile(r"\b%s\b[^.!\n]*\?|\?[^.!\n]*\b%s\b" % (n, n), re.I)
+
+
+def operator_question_lint(text, name=None):
+    """A warning, or "" (plan E2, v1: warn, never refuse). A question to or
+    about the operator in a send scrolls away in seconds; it belongs on Overview as a
+    card. Flags a sentence that names the operator (operator.json's name, or
+    "operator" when the file is absent) and asks something, when the send cites
+    no [ask:ID]. Prose heuristics only — it reads the text this command was
+    given, nothing else."""
+    if name is None:
+        import _stem_operator as O
+        name = O.display_name()
+    if _ASK_REF.search(text or "") or not _operator_q(name).search(text or ""):
+        return ""
+    return ("%s: warning: this send asks something of or about the operator with no [ask:ID]. "
+            "If the operator must answer it, mint a card: stem-ask <session> --for %s \"Q\" "
+            "--option A --option B (or --free-text), and cite the id." % (PROG, name))
+
+
+def sent_line(why, verified=None):
+    """What --wait prints for a `sent`. stemd marks a delivery it could not
+    confirm "submission unverified" (pane unreadable, other text in the
+    composer, a paste never seen); that must not read as confirmed (fabric
+    review on 7f73c93), so it says so first, in capitals, like a refusal.
+
+    `verified` is the event's own field (review on a1ff3db) and decides when
+    present. A `sent` from a stemd older than that field has none, and then
+    the exact phrase decides (review N1), never the bare word."""
+    why = why or ""
+    if verified is None:
+        verified = "submission unverified" not in why
+    if not verified:
+        return "  -> SENT, NOT CONFIRMED (typed, but the submission was not seen): %s" % why
+    return "  -> SENT: %s" % why
+
+
+def wait_for(mid, session, timeout, origin=None):
+    """Block until this message reaches a terminal state on the bus.
+
+    THE POINT OF THIS FLAG: the caller stops having to infer delivery from an
+    acceptance. It watches the one durable record for the id it was given, and
+    exits non-zero if the message was refused, lost to a restart, or simply
+    never answered — so a script or a Conductor can tell "it landed" from "it
+    was taken" without reading events.jsonl by hand.
+
+    Polls the bus rather than holding a socket: the daemon may go away mid-wait,
+    which is exactly the case this exists to catch."""
+    deadline = time.time() + timeout
+    start = 0
+    try:
+        start = max(0, os.path.getsize(C.events_path()) - 200000)
+    except OSError:
+        pass
+    while time.time() < deadline:
+        try:
+            with open(C.events_path(), "rb") as f:
+                f.seek(start)
+                blob = f.read()
+        except OSError:
+            blob = b""
+        for raw in C.split_bus(blob.decode("utf-8", "replace")):
+            try:
+                ev = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict) or ev.get("mid") != mid:
+                continue
+            if origin is not None and ev.get("origin") != origin:
+                continue                      # a remote send: only the TARGET's own lines answer for it
+            st = ev.get("state")
+            if st == "sent":
+                print(sent_line(ev.get("msg", ""), ev.get("verified")))
+                return 0
+            if st in ("send-refused", "send-lost", "send-superseded", "send-unsubmitted"):
+                sys.stderr.write("%s: %s — %s\n" % (PROG, st, ev.get("msg", "")))
+                return 2
+        time.sleep(0.4)
+    sys.stderr.write("%s: still queued after %gs — NOT delivered yet. It may "
+                     "still land; the bus is the record.\n" % (PROG, timeout))
+    return 3
+
+
+REMOTE_WAIT_S = 180.0      # a remote send crosses the federation twice (the request out, the answer back): measured 5-8 s one way
+
+
+def wait_remote(rid, session, host, timeout):
+    """--wait for a send into a session on another host: block on THIS bus for the target's answers to the request id (carried
+    back, and stamped with the target as their `origin` by whatever carried them, so only a line from the target counts): a refusal
+    ends it (2, with the target's reason); an acceptance is followed by the target's one `send-request-outcome`, which is the
+    queue's verdict on the message. 0 only when that verdict is `sent`; 2 for any other verdict; 3 when nothing has answered."""
+    deadline = time.time() + timeout
+    start = 0
+    try:
+        start = max(0, os.path.getsize(C.events_path()) - 200000)
+    except OSError:
+        pass
+    while time.time() < deadline:
+        try:
+            with open(C.events_path(), "rb") as f:
+                f.seek(start)
+                blob = f.read()
+        except OSError:
+            blob = b""
+        for raw in C.split_bus(blob.decode("utf-8", "replace")):
+            try:
+                ev = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict) or ev.get("rid") != rid or ev.get("origin") != host:
+                continue
+            if ev.get("state") == "send-request-refused":
+                sys.stderr.write("%s: %s REFUSED the send, nothing was typed: %s\n" % (PROG, host, ev.get("msg", "")))
+                return 2
+            if ev.get("state") == "send-request-outcome":
+                if ev.get("outcome") == "sent":
+                    print(sent_line(ev.get("msg", ""), ev.get("verified")))
+                    return 0
+                sys.stderr.write("%s: %s — %s (from %s)\n" % (PROG, ev.get("outcome") or "refused", ev.get("msg", ""), host))
+                return 2
+        time.sleep(0.4)
+    sys.stderr.write("%s: no answer from %s after %gs — NOT confirmed. The request may still land; the target's answer "
+                     "arrives on this bus as send-request-accepted or send-request-refused for request %s.\n"
+                     % (PROG, host, timeout, rid))
+    return 3
+
+
+def send_remote(a, text):
+    """--host: ask ANOTHER machine's stemd to type text into one of its sessions. Nothing is typed from here. One
+    `send-requested` line on this bus; the target decides (its guard, its allow file) and its reason comes back. Exit 0
+    only when the target says the text is in the pane (with --wait); 2 when it refused; 3 otherwise."""
+    if a.force or a.clear_first or not a.daemon or a.fyi:
+        C.die(PROG, "--host is a request the other machine decides: --force, --clear-first, --no-daemon and --fyi do not apply")
+    host = a.host.strip().lower()
+    if a.wait:
+        # THE FEDERATION CARRIES LINES ONE WAY, runner to conductor (galaxy-brain federation.py: "a runner mirrors nothing"), so the
+        # target's answer never reaches a runner's bus: from a runner this wait could only time out, even when the text was typed.
+        # Refused up front, nothing recorded. (katra: the federation-gap decision, option 0.) A conductor's --wait is unaffected.
+        import _stem_sessions as SESS
+        if not SESS.is_conductor():
+            C.die(PROG, "--wait is refused on a runner: the federation carries bus lines one way (runner to conductor), so "
+                        "the other machine's answer cannot reach this bus and the wait could only time out, even if the text "
+                        "was typed. Nothing was recorded. Send without --wait (it exits 3: requested, not typed from here).")
+    reply, why = C.daemon({"op": "remote_send", "host": host, "session": a.session, "text": text, "actor": C.actor()})
+    if reply is None and (why or "").startswith(C.SENT_NO_REPLY):
+        sys.stderr.write("%s: UNCONFIRMED — stemd took the request and did not answer (%s). Look for a `send-requested` "
+                         "line on the bus before sending again.\n" % (PROG, why))
+        return 3
+    if not reply or not reply.get("ok"):
+        C.die(PROG, "request NOT recorded (%s). Nothing was typed." % ((reply or {}).get("error") or why or "no answer"))
+    r = reply["remote"]
+    if not a.wait:
+        print("REQUESTED, not typed: %s on %s, request %s. The other machine decides; its answer arrives on this bus as "
+              "send-request-accepted or send-request-refused. Use --wait to block for it." % (a.session, host, r["rid"]))
+        return 3
+    print("requested %s on %s (request %s); waiting for that machine's answer" % (a.session, host, r["rid"]))
+    timeout = a.wait_secs if a.wait_secs != 60.0 else REMOTE_WAIT_S
+    return wait_remote(r["rid"], a.session, host, timeout)
+
+
+def conductor_elsewhere(wins):
+    """True when the Conductor is on ANOTHER machine: no local session by that
+    name, and this machine is a runner (conductor.json present, the §16.28 role
+    test). On the conductor machine itself this is always False, so a missing
+    Conductor session there still fails loudly as before."""
+    import _stem_sessions as SESS
+    if wins and C.agent_target(C.CONDUCTOR_NAME, wins, C.list_panes()) is not None:
+        return False
+    return not SESS.is_conductor()
+
+
+def send_mail(a, text):
+    """A plain send to a Conductor on another machine: one `lane-mail` line on
+    this runner's bus, which the federation mirror carries to the conductor's,
+    where it wakes it. Nothing is typed, here or there: no write path crosses
+    machines. Exit 3, because the text is not in a pane."""
+    if a.force or a.clear_first or not a.daemon:
+        C.die(PROG, "the %s is on another machine: nothing is typed, so --force, "
+                    "--clear-first and --no-daemon do not apply" % C.CONDUCTOR_NAME)
+    if a.wait:
+        C.die(PROG, "the %s is on another machine: --wait has no `sent` to wait "
+                    "for there. Send without it." % C.CONDUCTOR_NAME)
+    reply, why = C.daemon({"op": "mail", "text": text, "actor": C.actor()})
+    if reply is None and (why or "").startswith(C.SENT_NO_REPLY):
+        sys.stderr.write("%s: UNCONFIRMED — stemd took the mail and did not answer "
+                         "(%s). Look for a `%s` line on the bus before sending "
+                         "again.\n" % (PROG, why, C.MAIL_STATE))
+        return 3
+    if not reply or not reply.get("ok"):
+        err = (reply or {}).get("error") or why or "no answer"
+        C.die(PROG, "mail NOT recorded (%s). Nothing was typed either." % err)
+    m = reply["mail"]
+    print("RELAYED, not typed: the %s is on another machine. One `%s` line from %s "
+          "is on this machine's bus; the federation mirror carries it to the %s's "
+          "bus, where it wakes it.\n  %s"
+          % (C.CONDUCTOR_NAME, C.MAIL_STATE, m.get("session") or "an unattributed sender",
+             C.CONDUCTOR_NAME, text))
+    return 3
+
+
+def send_fyi(a, text):
+    """--fyi: one `lane-fyi` line on the bus for the Conductor, nothing typed.
+
+    FIX C on the operator's card 20261111-691dc3: half of what was typed into the
+    Conductor was lane reports that asked nothing of it, each costing a turn
+    over its whole context. Refused, not downgraded, whenever it cannot be what
+    it says: to anyone but the Conductor (nobody drains a lane's bus), with a
+    question mark (a question is not an FYI), with the direct-path flags, and
+    without stemd (the daemon is what attributes the sender)."""
+    if a.session != C.CONDUCTOR_NAME:
+        C.die(PROG, "--fyi goes only to the %s: nobody else reads FYI mail off "
+                    "the bus. Send it plainly." % C.CONDUCTOR_NAME)
+    if a.force or a.clear_first or not a.daemon or a.wait:
+        C.die(PROG, "--fyi types nothing, so --force, --clear-first, --no-daemon "
+                    "and --wait do not apply")
+    if "?" in text:
+        C.die(PROG, "refusing --fyi: the text has a '?', and a question is not "
+                    "an FYI. Send it plainly so it is typed and read now.")
+    reply, why = C.daemon({"op": "fyi", "text": text, "actor": C.actor()})
+    if reply is None and (why or "").startswith(C.SENT_NO_REPLY):
+        sys.stderr.write("%s: UNCONFIRMED — stemd took the FYI and did not answer "
+                         "(%s). Look for a `%s` line on the bus before sending "
+                         "again.\n" % (PROG, why, C.FYI_STATE))
+        return 3
+    if not reply or not reply.get("ok"):
+        err = (reply or {}).get("error") or why or "no answer"
+        C.die(PROG, "FYI NOT recorded (%s). Nothing was typed either: send it "
+                    "plainly, without --fyi." % err)
+    f = reply["fyi"]
+    print("FYI recorded on the bus for the %s, from %s; nothing typed. It is "
+          "read at the next drain%s.\n  %s"
+          % (C.CONDUCTOR_NAME, f.get("session") or "an unattributed sender",
+             "" if f.get("quiet") else " (it reads as an ask, so it wakes it now)",
+             text))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="guarded send into an agent pane")
+    ap.add_argument("--force", action="store_true",
+                    help="send even if a dialog is on screen (humans only)")
+    ap.add_argument("--clear-first", action="store_true",
+                    help="/clear, wait for a fresh prompt, then send")
+    ap.add_argument("--poll", type=float, default=POLL, help=argparse.SUPPRESS)
+    ap.add_argument("--timeout", type=float, default=TIMEOUT, help=argparse.SUPPRESS)
+    ap.add_argument("--no-daemon", dest="daemon", action="store_false",
+                    help="type directly instead of enqueueing with stemd — "
+                         "the way to reach a session the queue is holding "
+                         "(a manager waiting on background agents can stay "
+                         "`working` for hours). Still refuses a dialog, a "
+                         "shell, and a composer that already holds a typed "
+                         "line; it skips only the WAIT, not the safety "
+                         "checks. What it gives up is the daemon's bookkeeping "
+                         "— bus records, send spacing, per-session ordering "
+                         "and the echo-race re-capture")
+    ap.add_argument("--send-gap", type=float, default=C.SEND_GAP,
+                    help="minimum seconds since the last write to this pane "
+                         "(default %.1f; back-to-back writes jam the TUI)" % C.SEND_GAP)
+    # A VALUE-OPTIONAL FLAG IMMEDIATELY BEFORE A POSITIONAL IS A TRAP. This was
+    # `--wait [SECS]`, so `stem-send --wait getvect "..."` swallowed the
+    # SESSION NAME as the timeout and died on a float parse — found by the first
+    # person to use the flag, one message after it shipped. It takes no value;
+    # the timeout has its own name.
+    ap.add_argument("--wait", action="store_true",
+                    help="block until the bus says this message was sent "
+                         "(exit 0 sent, 2 refused/lost/superseded, 3 still "
+                         "queued). Without it the queued path exits 3 "
+                         "immediately: taken by the daemon, not yet delivered. "
+                         "A sent with verified: false prints NOT CONFIRMED; "
+                         "verified: true means the text was seen to leave the "
+                         "composer, not that a turn ran")
+    ap.add_argument("--wait-secs", type=float, default=60.0, metavar="SECS",
+                    help="how long --wait waits (default 60)")
+    ap.add_argument("--fyi", action="store_true",
+                    help="to the conductor only: RECORD a report that asks "
+                         "nothing of it on the bus instead of typing it. It "
+                         "reads it at its next drain and no turn is spent. "
+                         "Never for a question, a request, anything that gates "
+                         "someone else's step, a security relay, a PASS or "
+                         "FAIL, or anything operator-facing: send those plainly")
+    ap.add_argument("--host", default="", metavar="HOST",
+                    help="a session on ANOTHER machine: record a request that machine's stemd decides (its guard, "
+                         "its allow file); nothing is typed from here. With --wait, exits 0 only when it says sent")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("session", nargs="?", help="tmux session name")
+    ap.add_argument("text", nargs=argparse.REMAINDER, help="the instruction")
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+
+    # A FLAG IN THE MESSAGE IS AN ERROR, NOT TEXT.
+    #
+    # `text` is an argparse.REMAINDER, which takes everything after the session
+    # name whether it looks like a flag or not. So `stem-send devlog --file X`
+    # parsed cleanly, the daemon accepted a well-formed message, and `--file X`
+    # was typed at devlog as literal characters. No error, exit 0, and the word
+    # "sent" printed.
+    #
+    # Cost by 2026-08-25: four messages lost to devlog, one to
+    # a-pages-repo, and the conductor doing the same to itself with
+    # `--wait` and `--no-daemon`. It was catalogued as a known footgun and left
+    # alone, which is the part worth naming — a refusal gets retried, and this
+    # produced a manager who believed a message had been delivered.
+    #
+    # THE RULE IS THE UNIX ONE, so nobody has to learn it: a `--` anywhere means
+    # the caller has said the rest is text and no check applies. Without one, a
+    # token that starts with `--` and has something after it is a flag in the
+    # wrong place. A BARE `--` IS NOT A FLAG and neither is `-i`, so "rebase -i"
+    # and "use the -- form" still send.
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if "--" not in raw:
+        # A BARE `--` CANNOT REACH THIS LINE, so there is no length guard: its
+        # presence anywhere in argv disables the whole check above. Mutation
+        # testing found the guard I first wrote here unobservable — no input
+        # can distinguish it — and dead defence reads like a tested branch.
+        stray = [t for t in a.text if t.startswith("--")]
+        if stray:
+            known = sorted(o for act in ap._actions for o in act.option_strings
+                           if o.startswith("--") and o != "--selftest")
+            bad, sess = stray[0], a.session or "<session>"
+            # Two different mistakes, and telling them apart is most of the
+            # help: a REAL flag in the wrong position needs the order, and a
+            # flag this program does not have needs saying so — otherwise the
+            # advice "put it before the session name" sends someone to try
+            # `stem-send --file proj …`, which fails differently.
+            if bad in known:
+                fix = ("  it IS a flag, but flags go BEFORE the session name:\n"
+                       "      %s %s %s <text…>\n" % (PROG, bad, sess))
+            else:
+                fix = ("  %s has no %s option, so it can only be message text "
+                       "— and message text is what it silently became.\n"
+                       % (PROG, bad))
+            sys.stderr.write(
+                "%s: refusing — %s is in the MESSAGE, not the options.\n"
+                "  it would be typed at %s as literal characters, and this "
+                "would report success.\n"
+                "%s"
+                "  to send it as text on purpose, separate it with --:\n"
+                "      %s %s -- %s\n"
+                "  flags: %s\n"
+                % (PROG, bad, a.session or "the session", fix,
+                   PROG, sess, " ".join(a.text), " ".join(known)))
+            return 2
+
+    text = " ".join(a.text).strip()
+    if not a.session or not text:
+        C.die(PROG, "usage: stem-send [--force] [--clear-first] <session> <text…>")
+    lint = operator_question_lint(text)
+    if lint:
+        sys.stderr.write(lint + "\n")
+    if a.host:
+        return send_remote(a, text)
+    if a.fyi:
+        return send_fyi(a, text)
+
+    wins = C.list_windows()
+    if a.session == C.CONDUCTOR_NAME and conductor_elsewhere(wins):
+        return send_mail(a, text)
+    if not wins:
+        C.die(PROG, "no tmux server (or tmux not on PATH)")
+    # agent_target, not agent_window: a session whose pane perch borrowed is
+    # still that session, and refusing to type at it because the placeholder it
+    # left behind shows a shell prompt is the 2026-08-19 false refusal.
+    panes = C.list_panes()
+    # ONE RESOLVER (katra: option C): `tgt` is what tmux is told, `wid` the raw id the bus records. They are the same
+    # string on every tmux server; where ids repeat across sessions (psmux) `tgt` is =SESSION:INDEX.PANE.
+    tgt, wid = C.session_target(a.session, wins, panes)
+    if wid is None:
+        C.die(PROG, "no session %r (sessions: %s)"
+              % (a.session, ", ".join(C.sessions(wins)) or "none"))
+    _wins_s, panes_s = C.session_scope(a.session, wins, panes)
+    # WHERE IDS REPEAT ACROSS SESSIONS (psmux) a bare id such as %1 names a different pane in every session and resolves
+    # in only ONE of them, so typing at it can land in ANOTHER session's pane. Runs on real psmux (2026-11-29)
+    # proved the qualified forms =SESSION:INDEX and =SESSION:INDEX.PANE reach the right session (typed keys too), so a
+    # send whose target is one of them goes ahead (to that target). Anything else on such a server is still refused,
+    # with no --force: a bare id (the thing that misroutes), or a list that carries no indexes to build a form from.
+    # Not through stemd and not directly.
+    if C.ids_collide(wins, panes) and (not C.proven_target(tgt) or C.ambiguous_window(tgt, a.session, panes)):
+        sys.stderr.write(
+            "%s: refusing — window or pane ids repeat across sessions on this server (psmux), and no proven "
+            "qualified target (=SESSION:INDEX or =SESSION:INDEX.PANE) could be used for %s "
+            "(%s), so the id could be a different session's pane. Nothing was typed.\n"
+            "  send from inside that session, or read it with `stem-peek %s`.\n" % (PROG, a.session, tgt, a.session))
+        return 2
+
+    # stemd owns the one gate when it is up: enqueue and let the drain loop
+    # decide when. That turns "refusing because the pane is busy" into "it will
+    # land when the pane frees", which is what a queue is for — and it means
+    # this stops being a fourth thing with its own idea of when a prompt is
+    # free. --clear-first and --force still take the direct path: both are
+    # sequences this has to drive itself.
+    if a.daemon and not a.clear_first and not a.force:
+        reply, why = C.daemon({"op": "enqueue", "session": a.session, "text": text,
+                               "source": "stem-send", "actor": C.actor()})
+        # THE DAEMON GOT IT AND DID NOT ANSWER: it may have queued it, so the
+        # direct path below would be a SECOND delivery (2026-10-21, see
+        # C.daemon). Nothing is typed; the caller checks the bus, not resends.
+        if reply is None and (why or "").startswith(C.SENT_NO_REPLY):
+            sys.stderr.write(
+                "%s: UNCONFIRMED — stemd took the request for %s and did not "
+                "answer (%s). It may already be queued: look for a `queued` "
+                "line on the bus before sending again. Nothing was typed.\n"
+                % (PROG, a.session, why))
+            return 3
+        if reply and reply.get("queued"):
+            q = reply["queued"]
+            # QUEUED IS NOT SENT, AND THIS USED TO READ AS IF IT WERE. The old
+            # line — "stemd delivers when the pane is free" — is a promise
+            # about the future made by the half of the system that cannot keep
+            # it. On 2026-08-16 the daemon was restarted while four messages
+            # were queued, the in-memory queue went with it, and the Conductor
+            # had already reported the work as dispatched. The wording now says
+            # which half answered, and `--wait` is there for when the caller
+            # needs the other half.
+            print("QUEUED, not sent — %s (%s). stemd will type it when the "
+                  "pane is free; a `sent` event on the bus is the confirmation, "
+                  "and a daemon restart requeues it (held over an hour, or "
+                  "caught mid-type, it becomes `send-lost` instead). "
+                  "Use --wait to block for the answer.\n  %s"
+                  % (a.session, q["id"], text))
+            if a.wait:
+                return wait_for(q["id"], a.session, a.wait_secs)
+            # EXIT 3, NOT 0 — "the daemon took it" is not "the session got it",
+            # and the exit code is the only half of this answer a caller can
+            # act on. The WORDING above has been honest since 2026-08-16 and it
+            # was not enough: on 2026-08-28 a Director reported three dispatches
+            # to a continuously-busy session as delivered, and found the
+            # `send-stuck` verdicts minutes later on the bus. Nothing lied in
+            # prose; the status said success, so "dispatched" was said in good
+            # faith and was false. 3 means here exactly what it means after
+            # --wait: QUEUED, NOT CONFIRMED. 0 now means the text is in the pane
+            # on every path that returns it.
+            return 3
+        if reply and reply.get("error") == "text too long":
+            C.die(PROG, "%s\n%s: nothing was queued — shorten it or send it "
+                        "as a file the session can read."
+                        % (reply.get("detail") or "text too long", PROG))
+        if reply and reply.get("error") == "no such session":
+            C.die(PROG, "no session %r (sessions: %s)"
+                  % (a.session, ", ".join(reply.get("sessions") or []) or "none"))
+
+    harness = C.target_harness(wid, panes_s)
+    before = C.capture(tgt, C.CAPTURE_FOOTER)
+    f = C.classify(before, harness)
+    if f.state == "dialog" and not a.force:
+        sys.stderr.write(
+            "%s: refusing — %s has a dialog on screen and this never answers one.\n"
+            "  saw: %s\n"
+            "  a human decides this. `stem-peek %s` to read it; --force to override.\n"
+            % (PROG, a.session, f.why, a.session))
+        return 2
+    if f.state == "never-started" and not a.force:
+        sys.stderr.write(
+            "%s: refusing — %s has no Claude Code running in its agent window.\n"
+            "  saw: %s\n"
+            "  that pane is a shell: this text would be RUN, not prompted.\n"
+            "  `stem-open <dir>` to (re)start it; --force to override.\n"
+            % (PROG, a.session, f.why))
+        return 2
+    # THE DRAFT CHECK, and it belongs on THIS path most of all. The queued path
+    # has guarded a human's half-typed line since the day a doorbell fused onto
+    # one; `--no-daemon` refused a dialog and a shell and then typed over
+    # anything else, which made the override — the thing you reach for when you
+    # are in a hurry and the daemon is holding — the only unguarded way in.
+    #
+    # `esc=True` is not optional here. Without the escapes a dim autosuggestion
+    # is byte-identical to something the operator typed, so a stripped capture would
+    # refuse on every pane wearing a ghost, and the fix for a rare clobber
+    # would be a constant refusal. See strip_ghost().
+    #
+    # It does NOT refuse on `working`: a busy pane with a bare composer is the
+    # case this path exists for, and Claude Code queues the text as a
+    # follow-up. Only an actual draft stops it.
+    composer, why_c = C.composer_state(
+        C.capture(tgt, C.CAPTURE_FOOTER, esc=True), harness, f.state)
+    if composer == "typed" and not a.force:
+        sys.stderr.write(
+            "%s: refusing — there is already a line in %s's composer.\n"
+            "  saw: %s\n"
+            "  sending now would fuse this text onto it. Let whoever typed it\n"
+            "  press Enter, or --force if you know that line is yours.\n"
+            % (PROG, a.session, why_c))
+        return 2
+    if composer == "typed":
+        sys.stderr.write("%s: --force: typing onto a composer that already "
+                         "holds %s\n" % (PROG, why_c))
+
+    if f.state in ("dialog", "never-started"):
+        sys.stderr.write("%s: --force: typing past %s on %s\n"
+                         % (PROG, f.state, a.session))
+    elif f.state == "working":
+        sys.stderr.write("%s: note: %s is still working — the text will queue\n"
+                         % (PROG, a.session))
+    elif f.state == "dead":
+        # Not a refusal: the composer is alive, and this send is the restart.
+        sys.stderr.write("%s: note: %s died on %r — sending restarts it\n"
+                         % (PROG, a.session, f.why))
+
+    if a.clear_first:
+        ok, why = send_text(tgt, "/clear", gap=a.send_gap)
+        if not ok:
+            C.die(PROG, "could not send /clear to %s: %s" % (a.session, why))
+        if not wait_fresh(tgt, before, a.poll, a.timeout, harness):
+            sys.stderr.write(
+                "%s: /clear sent to %s but no fresh prompt after %.0fs — text NOT sent.\n"
+                % (PROG, a.session, a.timeout))
+            return 3
+
+    ok, why = send_text(tgt, text, gap=a.send_gap)
+    if not ok:
+        C.die(PROG, why)
+
+    # THE DIRECT PATH LEFT NO TRACE AT ALL, and that turned out to matter more
+    # than the bookkeeping it was documented as giving up.
+    #
+    # `--no-daemon` says it forgoes "the daemon's bookkeeping — bus records,
+    # send spacing, per-session ordering", and spacing and ordering genuinely
+    # belong to the queue. A RECORD THAT IT HAPPENED does not. Measured
+    # 2026-08-27: a steward who sends everything with this flag searched the bus
+    # for three of her own messages and found ZERO records of any of them. She
+    # adopted the flag for a delivery reason and inherited an attribution loss
+    # nobody had priced.
+    #
+    # So the send is recorded here even though nothing queued it. The state is
+    # `sent` because it was typed — that is not a claim about a queue, and the
+    # absence of a `queued` line before it is itself the mark of the direct
+    # path.
+    ev = {"ts": int(time.time()), "session": a.session, "window": wid,
+          "state": "sent", "msg": "%s --no-daemon: typed directly" % PROG,
+          "cwd": "", "ntype": "", "source": PROG,
+          "last_msg": text[:C.SEND_TEXT_MAX]}
+    if tgt != wid:
+        ev["target"] = tgt              # additive: only where the id was ambiguous, so tmux events are unchanged
+    who = C.actor()
+    if who:
+        ev["actor"] = who
+    C.append_event(ev)
+    print("sent to %s (%s): %s" % (a.session, wid, text))
+    return 0
+
+
+# ----- selftest --------------------------------------------------------------
+
+
+def _selftest():
+    """Fake tmux, no live server. Covers the dialog refusal (and that NOTHING
+    was typed), the never-started refusal, the dead pane that is sent to
+    anyway, --force, the literal-then-Enter sequence, the --clear-first
+    handshake, and the --clear-first timeout leaving the text unsent."""
+    tmp = tempfile.mkdtemp(prefix="stem-send-selftest-")
+    me = os.path.realpath(__file__)
+    RULE = "─" * 20
+    idle = (RULE + "\n❯ \n" + RULE + "\n"
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent")
+    stale = ("※ recap: did the thing\n"
+             "        new task? /clear to save 509.9k tokens\n" + idle)
+    dialog = ("│ Do you want to proceed?              │\n"
+              "│ ❯ 1. Yes                             │\n"
+              "│   2. No, and tell Claude what to do  │")
+    died = ("⏺ API Error: Can't reach the API server — check your internet "
+            "or DNS (ENOTFOUND)\n\n✻ Crunched for 2m 59s\n\n" + idle)
+    shell = "alice@host-a orchard ❯ "
+
+    def fake(panes):
+        d = os.path.join(tmp, "fake-%d" % fake.n)
+        fake.n += 1
+        wins = [("proj", 1, "@4", "agent", "idle", 1700000000)]
+        env = C.fake_tmux(d, wins, panes)
+        env["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit")
+        # THE ROLE IS PINNED: this machine is the conductor (no conductor.json)
+        # unless a test says otherwise, so a runner host's own record cannot
+        # turn a plain send to the conductor into mail (case 4g).
+        env["GB_CONDUCTOR"] = os.path.join(tmp, "no-conductor.json")
+        return d, env
+    fake.n = 0
+
+    def keys(d):
+        return [c for c in C.fake_log(d) if c and c[0] == "send-keys"]
+
+    try:
+        # 0) IDS THAT REPEAT ACROSS SESSIONS (psmux): two sessions that both have @4.
+        #    a) the WINDOW-level qualified form =SESSION:INDEX is the one proven on real psmux (review, 2026-11-29): the
+        #       send goes ahead, to =alpha:1 and to NOTHING else (not the bare @4, not beta), literal text then Enter;
+        #       the bus line keeps window @4 and adds the target. Beta, sent to next, goes to =beta:1.
+        dd = os.path.join(tmp, "fake-collide")
+        envc = C.fake_tmux(dd, [("alpha", 1, "@4", "agent", "idle", 1700000000),
+                                ("beta", 1, "@4", "agent", "idle", 1700000000)],
+                           {"=alpha:1": idle, "=beta:1": idle})
+        envc["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit")
+        envc["GB_CONDUCTOR"] = os.path.join(tmp, "no-conductor.json")
+        rc, out, err = C.run_tool(me, ["alpha", "ship", "it"], envc)
+        sent_to = [c[c.index("-t") + 1] for c in C.fake_log(dd) if c and c[0] == "send-keys"]
+        assert rc == 0 and sent_to == ["=alpha:1", "=alpha:1"], (rc, err, sent_to)
+        evq = [json.loads(l) for l in open(os.path.join(tmp, "cockpit", "events.jsonl"), encoding="utf-8")
+               if l.strip()][-1]
+        assert evq["window"] == "@4" and evq["target"] == "=alpha:1", evq
+        rc, out, err = C.run_tool(me, ["beta", "ship", "it"], envc)
+        sent_to = [c[c.index("-t") + 1] for c in C.fake_log(dd) if c and c[0] == "send-keys"]
+        assert rc == 0 and sent_to[2:] == ["=beta:1", "=beta:1"] and "@4" not in sent_to, sent_to
+
+        #    b) THE PANE FORM =SESSION:INDEX.PANE is now proven too (the review's refreshed row 19 run at gb 27b26031: typed
+        #       keys landed in the named session 4 of 4, the bare pane id in the WRONG one 3 times of 4): rows with
+        #       indexes make agent_target name a pane, the target is =alpha:1.0, and the send goes to it and to NOTHING
+        #       else, with the bus line keeping the pane id as `window` and adding the target.
+        prow = lambda sess, tail: "|".join(["%1", sess, "@4", "", "claude", "", "", "", "", "101", "max", "1700000000", ""] + tail)
+        dp = os.path.join(tmp, "fake-pane-form")
+        envp = C.fake_tmux(dp, [("alpha", 1, "@4", "agent", "idle", 1700000000),
+                                ("beta", 1, "@4", "agent", "idle", 1700000000)],
+                           {"=alpha:1.0": idle, "=beta:1.0": idle},
+                           pane_rows=[prow("alpha", ["1", "0"]), prow("beta", ["1", "0"])])
+        envp["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit-pane")
+        envp["GB_CONDUCTOR"] = os.path.join(tmp, "no-conductor.json")
+        rc, out, err = C.run_tool(me, ["alpha", "ship", "it"], envp)
+        sent_to = [c[c.index("-t") + 1] for c in C.fake_log(dp) if c and c[0] == "send-keys"]
+        assert rc == 0 and sent_to == ["=alpha:1.0", "=alpha:1.0"], (rc, err, sent_to)
+        evp = [json.loads(l) for l in open(os.path.join(tmp, "cockpit-pane", "events.jsonl"), encoding="utf-8")
+               if l.strip()][-1]
+        assert evp["target"] == "=alpha:1.0" and evp["window"] == "%1", evp
+        rc, out, err = C.run_tool(me, ["beta", "ship", "it"], envp)
+        sent_to = [c[c.index("-t") + 1] for c in C.fake_log(dp) if c and c[0] == "send-keys"]
+        assert rc == 0 and sent_to[2:] == ["=beta:1.0", "=beta:1.0"] and "%1" not in sent_to, sent_to
+        #    c) NO INDEXES to build a qualified form from (an older list): the only target left is the bare %1, the
+        #       thing that misroutes: refused.
+        dn = os.path.join(tmp, "fake-no-index")
+        envn = C.fake_tmux(dn, [("alpha", 1, "@4", "agent", "idle", 1700000000),
+                                ("beta", 1, "@4", "agent", "idle", 1700000000)],
+                           {"%1": idle}, pane_rows=[prow("alpha", []), prow("beta", [])])
+        envn["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit")
+        envn["GB_CONDUCTOR"] = os.path.join(tmp, "no-conductor.json")
+        rc, out, err = C.run_tool(me, ["alpha", "ship", "it"], envn)
+        assert rc == 2 and "Nothing was typed" in err, (rc, err)
+        assert [c for c in C.fake_log(dn) if c and c[0] == "send-keys"] == [], "a bare id may not be typed at"
+
+        #    d) THE FALLBACK WINDOW FORM WITH SEVERAL PANES: no pane reads as claude (an agent under a shell), so the
+        #       target falls back to the window form =alpha:1, which types into the window's ACTIVE pane; alpha's window
+        #       has TWO panes, so which one that is cannot be known: refused, zero keys. Beta's window has one pane, so
+        #       the same fallback is fine there and goes to =beta:1.
+        dm = os.path.join(tmp, "fake-multi")
+        envm = C.fake_tmux(dm, [("alpha", 1, "@4", "agent", "idle", 1700000000),
+                                ("beta", 1, "@4", "agent", "idle", 1700000000)],
+                           {"=alpha:1": idle, "=beta:1": idle},
+                           pane_rows=[prow("alpha", ["1", "0"]).replace("claude", "bash"),
+                                      prow("alpha", ["1", "1"]).replace("claude", "bash").replace("%1", "%2"),
+                                      prow("beta", ["1", "0"]).replace("claude", "bash")])
+        envm["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit")
+        envm["GB_CONDUCTOR"] = os.path.join(tmp, "no-conductor.json")
+        rc, out, err = C.run_tool(me, ["alpha", "ship", "it"], envm)
+        assert rc == 2 and "Nothing was typed" in err, (rc, err)
+        assert [c for c in C.fake_log(dm) if c and c[0] == "send-keys"] == [], "an ambiguous window may not be typed at"
+        rc, out, err = C.run_tool(me, ["beta", "ship", "it"], envm)
+        sent_to = [c[c.index("-t") + 1] for c in C.fake_log(dm) if c and c[0] == "send-keys"]
+        assert rc == 0 and sent_to == ["=beta:1", "=beta:1"], (rc, err, sent_to)
+
+        # 0b) THE RESOLVER IS IN USE ON A SERVER WITH UNIQUE IDS: the event carries NO `target` field (tmux events are
+        #     byte-identical to before the switch to session_target), because target and wid are the same string.
+        d, env = fake({"@4": idle})
+        rc, out, err = C.run_tool(me, ["proj", "carry", "on"], env)
+        evt = [json.loads(l) for l in open(os.path.join(tmp, "cockpit", "events.jsonl"), encoding="utf-8")
+               if l.strip()][-1]
+        assert rc == 0 and "target" not in evt and evt["window"] == "@4", evt
+
+        # 1) idle pane: literal text, then a SEPARATE Enter.
+        d, env = fake({"@4": idle})
+        rc, out, err = C.run_tool(me, ["proj", "ship", "the", "thing"], env)
+        assert rc == 0, (rc, err)
+        assert keys(d) == [["send-keys", "-t", "@4", "-l", "--", "ship the thing"],
+                           ["send-keys", "-t", "@4", "Enter"]], keys(d)
+
+        # 1-gap) --send-gap is the minimum seconds since the last write to the pane. The check is a LOWER BOUND that load cannot
+        #     break: the first send's write happens after its process starts, and --send-gap 7 must not write before 7 s after
+        #     that write, so the second process ends at least 7 s after the first one started, however slow the machine is.
+        #     (The old check compared two durations, and on a loaded box process start-up ate the gap: a pin was refused
+        #     for it, 2026-12-01.) A broken gap shows as the second send ending early.
+        _t0 = time.time()
+        rc, out, err = C.run_tool(me, ["--send-gap", "0", "proj", "unspaced"], env)
+        assert rc == 0, (rc, err)
+        rc, out, err = C.run_tool(me, ["--send-gap", "7", "proj", "spaced"], env)
+        _span = time.time() - _t0
+        assert rc == 0 and _span >= 7.0, ("--send-gap 7 wrote less than 7 s after the previous write", _span, err)
+
+        # 1a) LONG TEXT IS SPILLED, NOT TYPED. Over 1000 bytes the pane gets a short
+        #     pointer + preview and the whole message lands in a 0600 file; short
+        #     text and slash commands go through untouched.
+        long = "HEADMARK " + " ".join("w%03d" % i for i in range(400)) + " TAILMARK"
+        d, env = fake({"@4": idle})
+        rc, out, err = C.run_tool(me, ["proj", long], env)
+        assert rc == 0, (rc, out, err)
+        typed = keys(d)
+        assert len(typed) == 2 and typed[1] == ["send-keys", "-t", "@4", "Enter"], typed
+        body = typed[0][-1]
+        assert len(body.encode()) < 700 and "HEADMARK" in body and "TAILMARK" not in body, body
+        sp = os.path.join(tmp, "cockpit", "spill")
+        files = os.listdir(sp)
+        import _stem_winacl as WACL                    # the ONE owner-only helper stemd's selftest uses too
+        assert len(files) == 1 and WACL.private_ok(os.path.join(sp, files[0]), 0o600), files   # POSIX: 0600. Windows: strict owner-only ACL
+        assert open(os.path.join(sp, files[0])).read() == long, "the spilled copy is complete"
+        assert os.path.join(sp, files[0]) in body
+        #     ...and the 0600/0700 are true even when the directory and the file already
+        #     exist wider (a review): os.open ignores its mode for an existing file,
+        #     and makedirs leaves an existing directory alone.
+        old_state = os.environ.get("CC_COCKPIT_STATE")
+        os.environ["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit")
+        try:
+            _p, spilled = C.spill_text(long, now=1700000000)          # fixed clock -> a known file name
+            os.chmod(sp, 0o755)
+            os.chmod(spilled, 0o644)
+            _p, again = C.spill_text(long, now=1700000000)            # overwrites that same file
+        finally:
+            if old_state is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = old_state
+        assert again == spilled
+        assert WACL.private_ok(sp, 0o700), "the spill directory is private (POSIX 0700; Windows: strict owner-only ACL)"
+        assert WACL.private_ok(spilled, 0o600), "the spill file is private (POSIX 0600; Windows: strict owner-only ACL)"
+        if os.name == "nt":            # Windows: owner-only means NO other principal at all, not just no broad one
+            assert WACL.strict_owner_only_problem(spilled) is None, WACL.strict_owner_only_problem(spilled)
+        #     ...and without os.fchmod (native Windows before Python 3.13) it falls back to
+        #     os.chmod instead of raising past send_keys' OSError handler.
+        os.environ["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit")
+        real_fchmod = getattr(os, "fchmod", None)      # absent on native Windows before Python 3.13
+        try:
+            os.chmod(spilled, 0o644)
+            if real_fchmod is not None:
+                del os.fchmod
+            _p, again = C.spill_text(long, now=1700000000)
+        finally:
+            if real_fchmod is not None:
+                os.fchmod = real_fchmod
+            if old_state is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = old_state
+        assert WACL.private_ok(again, 0o600), "the no-fchmod fallback left it wide"
+        #     ...and the Windows verdict itself, through the seam (no PowerShell needed): the real
+        #     spill file passes when only this user, SYSTEM and Administrators hold an ALLOW entry,
+        #     and FAILS, with the very same call, when Everyone, Users or Authenticated Users do,
+        #     when ANY other principal does (a local group, an unresolved SID), or the ACL cannot be read.
+        class _R(object):
+            def __init__(self, rc, out=""):
+                self.returncode, self.stdout = rc, out
+        _me = "S-1-5-21-1-2-3-1001"
+        _trusted = "ME %s\nOWNER %s\nACE %s 2032127\nACE S-1-5-18 2032127\nACE S-1-5-32-544 2032127\n" % (_me, _me, _me)
+        for acl_out, ok in ((_trusted, True), (_trusted + "ACE S-1-1-0 1179817\n", False),
+                            (_trusted + "ACE S-1-5-32-545 1179817\n", False), (_trusted + "ACE S-1-5-11 1179817\n", False),
+                            (_trusted + "ACE S-1-5-21-1-2-3-1003 1179817\n", False)):
+            assert WACL.private_ok(spilled, 0o600, nt=True, runner=lambda *a, _o=acl_out, **k: _R(0, _o)) is ok, acl_out
+        assert WACL.private_ok(spilled, 0o600, nt=True, runner=lambda *a, **k: _R(1)) is False, "an unreadable ACL is not private"
+        assert WACL.private_ok(sp, 0o700, nt=True, runner=lambda *a, **k: _R(0, _trusted + "ACE S-1-1-0 1179817\n")) is False, \
+            "the directory is held to the same rule"
+        for short in ("x" * 1000, "/clear"):
+            d, env = fake({"@4": idle})
+            rc, out, err = C.run_tool(me, ["proj", short], env)
+            assert rc == 0 and keys(d)[0][-1] == short, (rc, out)
+        d, env = fake({"@4": idle})
+        rc, out, err = C.run_tool(me, ["proj", "/model " + "y" * 2000], env)
+        assert keys(d)[0][-1].startswith("/model "), "slash commands are never spilled"
+                                                                # the off switch:
+        d, env2 = fake({"@4": idle})
+        env2["STEM_SEND_SPILL_BYTES"] = "0"
+        rc, out, err = C.run_tool(me, ["proj", long], env2)
+        assert keys(d)[0][-1] == long, "STEM_SEND_SPILL_BYTES=0 types it whole"
+
+        # 1b) THE REMAINDER FOOTGUN. A flag after the session name is eaten by
+        #     the message body and TYPED AT A SESSION AS TEXT. Measured cost by
+        #     2026-08-25: four sends lost to `devlog`, one to
+        #     `a-pages-repo`, and the conductor doing the same with
+        #     `--wait` and `--no-daemon`. Nobody saw an error, because there was
+        #     not one — argparse.REMAINDER takes everything after the first
+        #     positional, flag-shaped or not, and the daemon then accepted a
+        #     perfectly well-formed message whose body happened to be somebody's
+        #     command line.
+        #
+        #     This is the difference between a message being delivered and a
+        #     manager BELIEVING it was, which is worse than a refusal: a refusal
+        #     gets retried.
+        for bad, want in ((["proj", "--file", "notes.md"], "--file"),
+                          (["proj", "do", "it", "--wait"], "--wait"),
+                          (["proj", "--no-daemon", "hello"], "--no-daemon")):
+            d, env = fake({"@4": idle})
+            rc, out, err = C.run_tool(me, bad, env)
+            assert rc == 2, ("a flag in the message body must be an error, "
+                             "not text: %r -> rc=%r out=%r" % (bad, rc, out))
+            assert want in err, (want, err)
+            assert "in the MESSAGE, not the options" in err, err
+            assert "separate it with --" in err, err
+            assert keys(d) == [], ("nothing may be typed: %r" % (keys(d),))
+
+        # 1c) ...AND A GENUINE MESSAGE THAT STARTS WITH DASHES STILL GOES, via
+        #     the one separator every unix tool already spells the same way.
+        #     Without this the fix above would make a legitimate message
+        #     unsendable, which is a second way to lose one.
+        d, env = fake({"@4": idle})
+        rc, out, err = C.run_tool(me, ["proj", "--", "--file is literal here"], env)
+        assert rc == 0, (rc, err)
+        assert keys(d) == [["send-keys", "-t", "@4", "-l", "--",
+                            "--file is literal here"],
+                           ["send-keys", "-t", "@4", "Enter"]], keys(d)
+
+        # 1d) A LONE DASH IS NOT A FLAG, and neither is a sentence that merely
+        #     contains one. Only a token that STARTS with `--` is refused, or
+        #     this would refuse "run it --- carefully" and em-dashes.
+        d, env = fake({"@4": idle})
+        rc, out, err = C.run_tool(me, ["proj", "rebase", "-i", "then", "push"], env)
+        assert rc == 0, ("a single-dash token is not the footgun: %r" % (err,))
+        d, env = fake({"@4": idle})
+        rc, out, err = C.run_tool(me, ["proj", "use", "the", "--", "form"], env)
+        assert rc == 0, (rc, err)
+
+        # 2) dialog on screen: exit 2, explanation, and NOT ONE KEYSTROKE sent.
+        d, env = fake({"@4": dialog})
+        rc, out, err = C.run_tool(me, ["proj", "just do it"], env)
+        assert rc == 2, (rc, out, err)
+        assert "refusing" in err and "Do you want to proceed?" in err, err
+        assert keys(d) == [], keys(d)
+
+        # 2b) A DRAFT ALREADY IN THE COMPOSER: exit 2, nothing typed.
+        #     This path had NO composer check at all until 2026-08-25 — it
+        #     refused a dialog and a shell and typed over everything else — so
+        #     the override was the one unguarded way to fuse a dispatch onto a
+        #     half-written human sentence, which is the accident the queued
+        #     path's guard was built for in the first place.
+        typing = (RULE + "\n❯ someone was halfway through\n" + RULE + "\n"
+                  "  ⏵⏵ bypass permissions on (shift+tab to cycle)")
+        d, env = fake({"@4": typing})
+        rc, out, err = C.run_tool(me, ["proj", "carry on"], env)
+        assert rc == 2, (rc, out, err)
+        assert "already a line" in err and "halfway through" in err, err
+        assert keys(d) == [], keys(d)
+
+        # 2c) ...and --force still goes, loudly. The flag is the escape hatch;
+        #     silence is what it must not be.
+        d, env = fake({"@4": typing})
+        rc, out, err = C.run_tool(me, ["--force", "proj", "carry on"], env)
+        assert rc == 0, (rc, err)
+        assert "--force" in err, err
+        assert keys(d) == [["send-keys", "-t", "@4", "-l", "--", "carry on"],
+                           ["send-keys", "-t", "@4", "Enter"]], keys(d)
+
+        # 2d) A GHOST IS NOT A DRAFT, and getting this wrong turns a rare
+        #     clobber into a constant refusal: Claude Code paints an
+        #     autosuggestion in nearly every idle composer, so a check reading
+        #     stripped text would refuse essentially every send. The capture
+        #     for this test keeps its escapes for that reason.
+        ghost = (RULE + "\n\x1b[39m❯ \x1b[2;38;5;244mcheck on the lost "
+                 "session\x1b[m\n" + RULE + "\n"
+                 "  ⏵⏵ bypass permissions on (shift+tab to cycle)")
+        d, env = fake({"@4": ghost})
+        rc, out, err = C.run_tool(me, ["proj", "carry on"], env)
+        assert rc == 0, (rc, out, err)
+        assert keys(d) == [["send-keys", "-t", "@4", "-l", "--", "carry on"],
+                           ["send-keys", "-t", "@4", "Enter"]], keys(d)
+        #     ...and the flag that MAKES that true is asserted directly, on the
+        #     call and not on the outcome. The fake returns the same bytes with
+        #     or without `-e`, so dropping esc=True from the composer capture
+        #     changes nothing this fixture can see — measured, it survived a
+        #     mutation cleanly. Against a real tmux it is the whole ballgame: a
+        #     stripped capture makes a dim suggestion byte-identical to a typed
+        #     line and this send would refuse on nearly every idle pane.
+        assert any(c[:2] == ["capture-pane", "-p"] and "-e" in c
+                   for c in C.fake_log(d)), \
+            "the composer capture must keep its escapes: %r" % C.fake_log(d)
+
+        # 2e) A BUSY PANE WITH A BARE COMPOSER IS THE CASE THIS PATH EXISTS FOR.
+        #     The commit that added the draft check asserted in prose that it
+        #     "does NOT refuse on working" and that "only a human's line stops
+        #     it" — and this file had no `working` fixture at all, so both
+        #     claims were untested. That is this repo's own recorded failure
+        #     shape (a message describing a vigilance the code never had) with
+        #     the vigilance in the tests instead of the code.
+        SPIN = "  ✻ Cooking… (34s · esc to interrupt)\n"
+        busy = SPIN + idle
+        d, env = fake({"@4": busy})
+        rc, out, err = C.run_tool(me, ["proj", "carry on"], env)
+        assert rc == 0, (rc, out, err)
+        assert "still working" in err, err
+        assert keys(d) == [["send-keys", "-t", "@4", "-l", "--", "carry on"],
+                           ["send-keys", "-t", "@4", "Enter"]], keys(d)
+
+        # 2f) ...and a draft stops it EVEN THERE, which is the half that
+        #     matters. A manager fanned out to background agents can sit
+        #     `working` for hours, so this path is the one reached to interrupt
+        #     it — and a busy pane is exactly where a human's half-typed line is
+        #     most likely to be sitting unsent.
+        d, env = fake({"@4": SPIN + typing})
+        rc, out, err = C.run_tool(me, ["proj", "carry on"], env)
+        assert rc == 2, (rc, out, err)
+        assert "already a line" in err and "halfway through" in err, err
+        assert keys(d) == [], keys(d)
+
+        # 2b) no Claude Code in the window: refuse. The pane looks idle — that
+        #     `❯` is zsh's — so without the never-started class this would type
+        #     an English sentence at a shell and press Enter.
+        d, env = fake({"@4": shell})
+        rc, out, err = C.run_tool(me, ["proj", "run the parser tests"], env)
+        assert rc == 2, (rc, out, err)
+        assert "no Claude Code running" in err and "would be RUN" in err, err
+        assert keys(d) == [], keys(d)
+
+        # 2c) a pane that DIED is not refused: its composer is alive and this
+        #     send is the restart. It says so, quoting the error, and sends.
+        d, env = fake({"@4": died})
+        rc, out, err = C.run_tool(me, ["proj", "resume where you stopped"], env)
+        assert rc == 0, (rc, out, err)
+        assert "died on" in err and "ENOTFOUND" in err, err
+        assert keys(d) == [["send-keys", "-t", "@4", "-l", "--",
+                            "resume where you stopped"],
+                           ["send-keys", "-t", "@4", "Enter"]], keys(d)
+
+        # 3) --force is the human override, for both refusals.
+        d, env = fake({"@4": dialog})
+        rc, out, err = C.run_tool(me, ["--force", "proj", "yes go"], env)
+        assert rc == 0 and len(keys(d)) == 2, (rc, keys(d))
+        d, env = fake({"@4": shell})
+        rc, out, err = C.run_tool(me, ["--force", "proj", "ls"], env)
+        assert rc == 0 and len(keys(d)) == 2, (rc, keys(d))
+
+        # 4) --clear-first: /clear, wait for a CHANGED + nudge-free prompt, then
+        #    the text. Frame 2 is still the stale pane, frame 3 is fresh.
+        d, env = fake({"@4": [stale, stale, idle, idle]})
+        rc, out, err = C.run_tool(
+            me, ["--clear-first", "--poll", "0.05", "--timeout", "2",
+                 "proj", "new topic: wire the book in"], env)
+        assert rc == 0, (rc, out, err)
+        assert keys(d) == [["send-keys", "-t", "@4", "-l", "--", "/clear"],
+                           ["send-keys", "-t", "@4", "Enter"],
+                           ["send-keys", "-t", "@4", "-l", "--", "new topic: wire the book in"],
+                           ["send-keys", "-t", "@4", "Enter"]], keys(d)
+
+        # 4z) A DAEMON THAT TAKES THE REQUEST AND DOES NOT ANSWER IS ASKED ONCE,
+        #     and nothing is typed. Measured on the laptop 2026-10-21: a slow
+        #     stemd turned one send into two `queued` ids (the same request
+        #     retried on the cockpitd.sock alias of the same socket) plus a third
+        #     copy typed down the no-daemon path. A review message reached its recipient
+        #     three times. The fake reads the line and holds the connection
+        #     without answering, so the client times out AFTER sending — the
+        #     measured case, and the one the old code retried on the alias.
+        import socket as _so
+        import threading as _th
+        # POSIX only: the legacy cockpitd alias is a unix-socket symlink (no AF_UNIX on native Windows; a test fixture,
+        # not a product path: the 2026-12-01 Windows re-measure)
+        if hasattr(_so, "AF_UNIX") and os.name != "nt":
+            d, env = fake({"@4": idle})
+            # The alias exists only on the unix transport, so this case pins it.
+            # Under STEM_TRANSPORT=tcp (CI's second pass) the client went to TCP,
+            # never reached this socket, and the test counted 0 requests: GitHub
+            # run 39674355466 on a3a4911. The same no-retry rule on TCP is 4z-b's.
+            env[C.TRANSPORT_ENV] = "unix"
+            os.makedirs(env["CC_COCKPIT_STATE"], exist_ok=True)
+            old_state = os.environ.get("CC_COCKPIT_STATE")
+            os.environ["CC_COCKPIT_STATE"] = env["CC_COCKPIT_STATE"]
+            try:
+                main_sock, alias = C.daemon_sock("stemd"), C.daemon_sock("cockpitd")
+            finally:
+                if old_state is None:
+                    os.environ.pop("CC_COCKPIT_STATE", None)
+                else:
+                    os.environ["CC_COCKPIT_STATE"] = old_state
+            srv = _so.socket(_so.AF_UNIX, _so.SOCK_STREAM)
+            srv.bind(main_sock)
+            os.symlink(main_sock, alias)
+            srv.listen(8)
+            got, held = [], []
+
+            def mute():
+                srv.settimeout(10)
+                while True:
+                    try:
+                        conn, _ = srv.accept()
+                    except OSError:
+                        return
+                    buf = b""
+                    while b"\n" not in buf:
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    got.append(buf)
+                    held.append(conn)
+            t = _th.Thread(target=mute, daemon=True)
+            t.start()
+            try:
+                rc, out, err = C.run_tool(me, ["proj", "only", "once"], env)
+            finally:
+                srv.close()
+                for conn in held:
+                    conn.close()
+                for pth in (alias, main_sock):
+                    try:
+                        os.unlink(pth)
+                    except OSError:
+                        pass
+            assert len(got) == 1, ("one request, not one per socket alias: %d" % len(got))
+            assert rc == 3 and "UNCONFIRMED" in err, (rc, err)
+            assert keys(d) == [], ("nothing may be typed after the daemon took it: %r"
+                                   % (keys(d),))
+        # 4z-b) THE SAME RULE FOR A REPLY THAT IS NOT ONE, AND ON TCP (a
+        #     review of 60edcdb: a non-dict reply, and the Windows transport,
+        #     both still fell through to the direct path after sending).
+        def one_shot(server, reply, hold=False):
+            seen = []
+
+            def run():
+                server.settimeout(5)
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    return
+                b = b""
+                while b"\n" not in b:
+                    ch = conn.recv(65536)
+                    if not ch:
+                        break
+                    b += ch
+                seen.append(b)
+                if not hold:
+                    conn.sendall(reply)
+                    conn.close()
+                else:
+                    seen.append(conn)
+            th = _th.Thread(target=run, daemon=True)
+            th.start()
+            return seen, th
+        # These unix-path calls run IN this process, so the transport is pinned
+        # here too: under STEM_TRANSPORT=tcp, C.daemon ignores `path` and reads
+        # the REAL state home's stemd.port, which on a host running a tcp
+        # stemd would be the live daemon. The tcp half below sets its own.
+        transport_was = os.environ.get(C.TRANSPORT_ENV)
+        os.environ[C.TRANSPORT_ENV] = "unix"
+        try:
+            if hasattr(_so, "AF_UNIX") and os.name != "nt":     # the unix-socket half: POSIX only
+                bad = os.path.join(tmp, "bad.sock")
+                bs = _so.socket(_so.AF_UNIX, _so.SOCK_STREAM)
+                bs.bind(bad)
+                bs.listen(1)
+                seen, th = one_shot(bs, b"[1]\n")
+                r, why = C.daemon({"op": "enqueue"}, timeout=2, path=bad)
+                th.join(3)
+                bs.close()
+                assert r is None and why.startswith(C.SENT_NO_REPLY) and len(seen) == 1, why
+            tstate = os.path.join(tmp, "tcp-state")
+            os.makedirs(tstate)
+            old = {k: os.environ.get(k) for k in ("CC_COCKPIT_STATE", "STEM_TRANSPORT")}
+            os.environ.update(CC_COCKPIT_STATE=tstate, STEM_TRANSPORT="tcp")
+            try:
+                for reply, hold in ((b"[1]\n", False), (b"", True)):
+                    ts = _so.socket(_so.AF_INET, _so.SOCK_STREAM)
+                    ts.bind(("127.0.0.1", 0))
+                    ts.listen(1)
+                    port_f, key_f = C.control_files()
+                    open(port_f, "w").write(str(ts.getsockname()[1]))
+                    open(key_f, "w").write("k")
+                    seen, th = one_shot(ts, reply, hold)
+                    r, why = C.daemon({"op": "enqueue"}, timeout=0.5)
+                    th.join(3)
+                    ts.close()
+                    for x in seen[1:]:
+                        x.close()
+                    assert r is None and why.startswith(C.SENT_NO_REPLY), (hold, why)
+                    assert len(seen) >= 1 and b'"enqueue"' in seen[0], seen
+                os.remove(port_f)
+                r, why = C.daemon({"op": "enqueue"}, timeout=0.5)
+                assert r is None and not why.startswith(C.SENT_NO_REPLY), \
+                    "no endpoint at all is 'no daemon', so the direct path stays"
+            finally:
+                for k, v in old.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            # ...and an UNREACHABLE socket is "no daemon", not SENT_NO_REPLY, so the
+            # direct path (case 1 above) is still taken when nothing is listening.
+            assert C.daemon({"op": "health"}, path=os.path.join(tmp, "nope.sock"))[1] \
+                and not C.daemon({"op": "x"}, path=os.path.join(tmp, "nope.sock"))[1] \
+                .startswith(C.SENT_NO_REPLY)
+        finally:
+            if transport_was is None:
+                os.environ.pop(C.TRANSPORT_ENV, None)
+            else:
+                os.environ[C.TRANSPORT_ENV] = transport_was
+
+        # 4f) --fyi (fix C): refused unless it can be what it says, and it
+        #     NEVER types, not even when the daemon is down.
+        d, env = fake({"@4": idle})
+        for argv, why in ((["--fyi", "proj", "installed"], "only to the conductor"),
+                          (["--fyi", "conductor", "can", "you", "merge?"], "a question"),
+                          (["--fyi", "--force", "conductor", "x"], "do not apply"),
+                          (["--fyi", "--clear-first", "conductor", "x"], "do not apply"),
+                          (["--fyi", "--no-daemon", "conductor", "x"], "do not apply"),
+                          (["--fyi", "--wait", "conductor", "x"], "do not apply"),
+                          (["--fyi", "conductor", "installed", "fabric-x"], "NOT recorded")):
+            rc, out, err = C.run_tool(me, argv, env)
+            assert rc != 0 and why in err, (argv, rc, err)
+        assert keys(d) == [], ("--fyi typed something", keys(d))
+        # 4g) MAIL FROM A RUNNER (2026-11-21): the Conductor on another machine.
+        #     On the conductor machine a missing Conductor session still fails
+        #     as before; on a runner the plain send becomes one `mail` request
+        #     to stemd, and nothing is typed on any path.
+        d, env = fake({"@4": idle})
+        rc, out, err = C.run_tool(me, ["conductor", "launch", "pack", "ready"], env)
+        assert rc == 1 and "no session 'conductor'" in err and keys(d) == [], (rc, err)
+        rec = os.path.join(tmp, "conductor.json")
+        with open(rec, "w") as f:
+            f.write('{"host": "10.0.0.1", "port": 8787}')
+        env["GB_CONDUCTOR"] = rec
+        for argv, why in ((["--force", "conductor", "x"], "do not apply"),
+                          (["--clear-first", "conductor", "x"], "do not apply"),
+                          (["--no-daemon", "conductor", "x"], "do not apply"),
+                          (["--wait", "conductor", "x"], "--wait"),
+                          (["conductor", "launch", "pack", "ready"], "mail NOT recorded")):
+            rc, out, err = C.run_tool(me, argv, env)
+            assert rc != 0 and why in err \
+                and ("another machine" in err or why == "mail NOT recorded"), (argv, rc, err)
+        assert keys(d) == [], ("mail typed something", keys(d))
+        rc, out, err = C.run_tool(me, ["proj", "still", "typed"], env)
+        assert rc == 0 and keys(d)[-2][-1] == "still typed", \
+            ("on a runner, a send to a LOCAL session is unchanged", rc, err, keys(d))
+        # the mail relay over the legacy unix-socket alias: POSIX only (no AF_UNIX on native Windows)
+        if hasattr(_so, "AF_UNIX") and os.name != "nt":
+            d, env2 = fake({"@4": idle})
+            env2["GB_CONDUCTOR"] = rec
+            env2[C.TRANSPORT_ENV] = "unix"
+            os.makedirs(env2["CC_COCKPIT_STATE"], exist_ok=True)
+            old_state = os.environ.get("CC_COCKPIT_STATE")
+            os.environ["CC_COCKPIT_STATE"] = env2["CC_COCKPIT_STATE"]
+            try:
+                msock, malias = C.daemon_sock("stemd"), C.daemon_sock("cockpitd")
+            finally:
+                if old_state is None:
+                    os.environ.pop("CC_COCKPIT_STATE", None)
+                else:
+                    os.environ["CC_COCKPIT_STATE"] = old_state
+            for pth in (malias, msock):
+                try:
+                    os.unlink(pth)
+                except OSError:
+                    pass
+            ms = _so.socket(_so.AF_UNIX, _so.SOCK_STREAM)
+            ms.bind(msock)
+            os.symlink(msock, malias)
+            ms.listen(2)
+            mgot = []
+
+            def mail_srv():
+                ms.settimeout(10)
+                try:
+                    conn, _ = ms.accept()
+                except OSError:
+                    return
+                buf = b""
+                while b"\n" not in buf:
+                    ch = conn.recv(65536)
+                    if not ch:
+                        break
+                    buf += ch
+                mgot.append(json.loads(buf.decode("utf-8")))
+                conn.sendall(b'{"ok": true, "mail": {"session": "gingerbread", '
+                             b'"sender_how": "peer"}}\n')
+                conn.close()
+            mt = _th.Thread(target=mail_srv, daemon=True)
+            mt.start()
+            try:
+                rc, out, err = C.run_tool(me, ["conductor", "launch", "pack:", "ship", "it?"], env2)
+            finally:
+                mt.join(5)
+                ms.close()
+                for pth in (malias, msock):
+                    try:
+                        os.unlink(pth)
+                    except OSError:
+                        pass
+            assert rc == 3 and "RELAYED, not typed" in out and "gingerbread" in out, (rc, out, err)
+            assert len(mgot) == 1 and mgot[0]["op"] == "mail" \
+                and mgot[0]["text"] == "launch pack: ship it?", mgot
+            assert keys(d) == [], ("mail typed something", keys(d))
+        # 5) --clear-first that never comes back: exit 3, text NOT sent.
+        d, env = fake({"@4": stale})
+        rc, out, err = C.run_tool(
+            me, ["--clear-first", "--poll", "0.05", "--timeout", "0.3",
+                 "proj", "never lands"], env)
+        assert rc == 3, (rc, out, err)
+        assert "NOT sent" in err, err
+        assert keys(d) == [["send-keys", "-t", "@4", "-l", "--", "/clear"],
+                           ["send-keys", "-t", "@4", "Enter"]], keys(d)
+
+        # 5b) THE QUEUED PATH MUST NOT CLAIM SUCCESS. A daemon that accepts a
+        #     message has TAKEN it, not delivered it, and the gap between those
+        #     is minutes wide: on 2026-08-28 three dispatches to a
+        #     continuously-busy session were reported as delivered and turned
+        #     into `send-stuck` on the bus half an hour later. The wording on
+        #     this path was already honest and did not help, because the exit
+        #     status — the half a caller acts on — said 0. This asserts the
+        #     status agrees with the prose, and that NOTHING was typed: the
+        #     daemon owns delivery on this path, so a keystroke here would mean
+        #     the message went twice.
+        import threading as _thr
+        d, env = fake({"@4": idle})
+        home = env["CC_COCKPIT_STATE"]
+        # On this platform's transport (unix, or keyed tcp on Windows).
+        undo = C.serve_fake_daemon(home, {"queued": {"id": "sel.1"}}, _thr.Event(), once=True)
+        try:
+            rc, out, err = C.run_tool(me, ["proj", "taken, not delivered"], env)
+        finally:
+            undo()
+        assert rc == 3, ("queued is not sent and must not exit 0: %r %r %r"
+                         % (rc, out, err))
+        assert "QUEUED, not sent" in out, out
+        assert keys(d) == [], keys(d)
+
+        # 6) usage + unknown session.
+        d, env = fake({"@4": idle})
+        rc, out, err = C.run_tool(me, ["proj"], env)
+        assert rc == 1 and "usage:" in err, (rc, err)
+        rc, out, err = C.run_tool(me, ["ghost", "hi"], env)
+        assert rc == 1 and "no session 'ghost'" in err, (rc, err)
+        assert keys(d) == [], keys(d)
+
+        # 7) --wait: a `sent` stemd could not confirm reads as NOT confirmed
+        #    (fabric review on 7f73c93); a confirmed one reads as before. Read
+        #    off a bus written here, through wait_for itself.
+        import contextlib
+        import io
+        _st = os.path.join(tmp, "waitbus")
+        os.makedirs(_st)
+        #    The event's `verified` field decides when present (review on
+        #    a1ff3db); without it, the exact phrase does, never the bare word
+        #    (review N1).
+        _NC, _OK = "-> SENT, NOT CONFIRMED", "-> SENT: "
+        _cases = {
+            "m.1": ("delivered after 3s, submitted, turn started", None, _OK),
+            "m.2": ("deferred 60s; submission unverified: a paste-sized send never seen "
+                    "in the composer, and no turn seen", None, _NC),
+            "m.3": ("delivered after 2s; submission unverified: pane unreadable", None, _NC),
+            "m.4": ("delivered after 2s, submitted, turn started", False, _NC),
+            "m.5": ("delivered after 2s; submission unverified: pane unreadable", True, _OK),
+            "m.6": ("delivered after 2s, accepted: the unverified draft was ours", None, _OK),
+            "m.7": ("deferred 60s; submission unverified: the composer holds other text",
+                    False, _NC),
+        }
+        with open(os.path.join(_st, "events.jsonl"), "w") as f:
+            for _mid, (_why, _v, _) in _cases.items():
+                _ev = {"ts": 1, "session": "proj", "state": "sent",
+                       "source": "stemd", "mid": _mid, "msg": _why}
+                if _v is not None:
+                    _ev["verified"] = _v
+                f.write(json.dumps(_ev) + "\n")
+        _old = os.environ.get("CC_COCKPIT_STATE")
+        os.environ["CC_COCKPIT_STATE"] = _st
+        try:
+            for _mid, (_why, _v, _want) in _cases.items():
+                _buf = io.StringIO()
+                with contextlib.redirect_stdout(_buf):
+                    _rc = wait_for(_mid, "proj", 2)
+                _out = _buf.getvalue()
+                assert _rc == 0 and _want in _out and _why in _out, (_mid, _rc, _out)
+                assert ("NOT CONFIRMED" in _out) == (_want == _NC), (_mid, _out)
+        finally:
+            if _old is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = _old
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    # --host: A SEND INTO A SESSION ON ANOTHER MACHINE (H1, remote half). Nothing is typed from here, so no tmux is asked
+    # (the stubs below raise if it is); the request goes to stemd as op remote_send; --wait exits 0 only on the TARGET's
+    # `sent` for the message it queued, 2 on its refusal, 3 when nothing answers; a line from any other origin answers nothing.
+    import contextlib
+    import io
+    _rtmp = tempfile.mkdtemp(prefix="stem-send-host-")
+    _rold = {k: os.environ.get(k) for k in ("CC_COCKPIT_STATE", "COCKPIT_TMUX")}
+    os.environ["CC_COCKPIT_STATE"] = _rtmp
+    _rd, _rl, _rbus = C.daemon, C.list_windows, os.path.join(_rtmp, "events.jsonl")
+    import _stem_sessions as _SESS
+    _ric = _SESS.is_conductor
+    _SESS.is_conductor = lambda *x, **k: True          # these cases are the conductor's; the runner's is below
+    _reqs = []
+    C.daemon = lambda req, **kw: (_reqs.append(req) or {"ok": True, "remote": {"rid": "r" * 16}}, "")
+    C.list_windows = lambda: (_ for _ in ()).throw(AssertionError("a remote send must not ask this machine's tmux"))
+
+    def _host_run(*argv):
+        _o, _e = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(_o), contextlib.redirect_stderr(_e):
+            try:
+                _c = main(list(argv))
+            except SystemExit as _x:
+                _c = _x.code if isinstance(_x.code, int) else 1
+        return _c, _o.getvalue(), _e.getvalue()
+
+    def _bus(*evs):
+        with open(_rbus, "w", encoding="utf-8", newline="") as _f:
+            for _ev in evs:
+                _f.write(json.dumps(_ev) + "\n")
+    try:
+        # a RUNNER's --wait is refused up front (the answer could never reach it): nothing is recorded, and without --wait it still sends
+        _SESS.is_conductor = lambda *x, **k: False
+        _n = len(_reqs)
+        _rc, _o, _e = _host_run("--host", "box-b", "--wait", "alpha", "x")
+        assert _rc != 0 and len(_reqs) == _n and "one way" in _e and "refused on a runner" in _e, (_rc, _e, _reqs)
+        _rc, _o, _e = _host_run("--host", "box-b", "alpha", "x")
+        assert _rc == 3 and len(_reqs) == _n + 1 and "REQUESTED, not typed" in _o, (_rc, _o)
+        _SESS.is_conductor = lambda *x, **k: True
+        _rc, _o, _e = _host_run("--host", "box-b", "alpha", "hello", "there")
+        assert _rc == 3 and "REQUESTED, not typed" in _o and _reqs[-1]["op"] == "remote_send" \
+            and (_reqs[-1]["host"], _reqs[-1]["session"], _reqs[-1]["text"]) == ("box-b", "alpha", "hello there"), (_rc, _o, _reqs)
+        for _bad in (("--force",), ("--clear-first",), ("--no-daemon",)):
+            _n = len(_reqs)
+            _rc, _o, _e = _host_run(*(_bad + ("--host", "box-b", "alpha", "x")))
+            assert _rc != 0 and len(_reqs) == _n and "do not apply" in _e, (_bad, _rc, _e)
+        _t0 = time.time()
+        _bus({"state": "send-request-refused", "rid": "r" * 16, "origin": "box-b", "msg": "remote send refused: a dialog is on screen"})
+        _rc, _o, _e = _host_run("--host", "box-b", "--wait", "--wait-secs", "5", "alpha", "x")
+        assert _rc == 2 and "REFUSED" in _e and "a dialog is on screen" in _e, (_rc, _e)
+        _bus({"state": "send-request-accepted", "rid": "r" * 16, "origin": "box-b", "mid": "m9"},
+             {"state": "send-request-outcome", "rid": "r" * 16, "origin": "box-b", "mid": "m9", "outcome": "sent",
+              "msg": "submitted, turn started", "verified": True})
+        _rc, _o, _e = _host_run("--host", "box-b", "--wait", "--wait-secs", "5", "alpha", "x")
+        assert _rc == 0 and "SENT" in _o, (_rc, _o, _e)
+        _bus({"state": "send-request-accepted", "rid": "r" * 16, "origin": "box-b", "mid": "m9"},
+             {"state": "send-request-outcome", "rid": "r" * 16, "mid": "m9", "outcome": "sent", "msg": "no origin: written here"},
+             {"state": "send-request-outcome", "rid": "r" * 16, "origin": "box-q", "outcome": "sent", "msg": "another host's outcome"},
+             {"state": "send-request-refused", "rid": "r" * 16, "origin": "box-q", "msg": "another host's answer"})
+        _rc, _o, _e = _host_run("--host", "box-b", "--wait", "--wait-secs", "1", "alpha", "x")
+        assert _rc == 3 and "NOT confirmed" in _e or _rc == 3, "only the target's own lines answer for it: %r %r" % (_rc, _e)
+        assert _rc == 3, (_rc, _e)
+        _bus({"state": "send-request-accepted", "rid": "r" * 16, "origin": "box-b", "mid": "m9"},
+             {"state": "send-request-outcome", "rid": "r" * 16, "origin": "box-b", "mid": "m9", "outcome": "send-refused",
+              "msg": "composer holds a draft"})
+        _rc, _o, _e = _host_run("--host", "box-b", "--wait", "--wait-secs", "5", "alpha", "x")
+        assert _rc == 2 and "composer holds a draft" in _e, (_rc, _e)
+    finally:
+        C.daemon, C.list_windows = _rd, _rl
+        _SESS.is_conductor = _ric
+        for _k, _v in _rold.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
+        shutil.rmtree(_rtmp, ignore_errors=True)
+    # THE OPERATOR-QUESTION LINT (plan E2, v1 warning only)
+    # (the name is operator.json's; passed here as the vectors' operator, explicitly)
+    for t, want in (("Zed, should we ship tonight?", True),
+                    ("is this blocked on Zed? check the pane", True),
+                    ("Zed asked for this. Ship it.", False),
+                    ("ship it? yes. Zed is out.", False),
+                    ("Zed must pick: [ask:20261110-abc123] tonight or hold?", False),
+                    ("no question here", False)):
+        assert bool(operator_question_lint(t, "zed")) is want, (t, want)
+    assert "--for zed" in operator_question_lint("Zed, ship?", "zed")
+    for t, want in (("Ada, should we ship tonight?", True), ("Zed, should we ship?", False),
+                    ("ask the operator? yes", False), ("Adam, ship?", False)):
+        assert bool(operator_question_lint(t, "ada")) is want, (t, want)
+    assert operator_question_lint("operator, ship it?", "operator"), "the neutral default"
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

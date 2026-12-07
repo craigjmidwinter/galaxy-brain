@@ -1,0 +1,737 @@
+#!/usr/bin/env python3
+"""stem-open — create-or-resume a project session, never attaching.
+
+ccp for a non-client: same session name derivation (basename, non-alnum → '-',
+trailing '-' stripped), same two-window layout — an `agent` window launching
+claude inside an interactive shell, an empty `server` window, agent selected —
+minus ccp's trailing attach/switch-client. The Conductor is not a tmux client
+and must never move the operator's view; this builds the session and only prints.
+
+  stem-open ~/workspace/fitness        # create (or find) session `fitness`
+  stem-open --model sonnet ~/x        # something other than the default
+  stem-open --agent codex ~/x         # a Codex session, first-class
+  CC_CMD='claude --dangerously-skip-permissions' stem-open ~/x
+  stem-open --selftest
+
+`--agent` is the supported way to choose a harness; CC_CMD still wins when set,
+because a caller who wrote a whole command was more specific than this flag.
+The kind is stamped on the pane AT CREATION, which is the point of the flag
+rather than a detail of it: the only other writer of `@stem_harness` is
+stem-codex-hook at runtime, and an UNSTAMPED pane running `codex` fails
+agent_command() under the default claude harness — so before the first hook it
+is not a misclassified agent, it is not an agent at all, with no status row,
+nothing to deliver to and nothing to stop.
+
+`--model` is CLAUDE ONLY and is not appended for codex. This tool defaults it
+to `opus`, so appending would have launched `codex --model opus` on every Codex
+session — a flag spelling nobody here has verified, and a wrong one kills the
+pane at startup. Codex takes its model from its own configuration until someone
+measures the spelling.
+
+WHAT THIS DOES NOT DO: it does not switch a RUNNING session between kinds.
+Nothing here rewrites a live pane's harness, and the reverse direction needs no
+command — `stamp_is_stale()` retracts a codex stamp the moment the pane is seen
+running Claude, so reopening on Claude self-corrects.
+
+A session opened without `--model` lands on `opus`, which is the operator's policy and
+NOT the account default — devlog and job-search both came up on Fable on
+2026-08-20 because nothing here said otherwise. `--model ''` is the escape
+hatch: it appends nothing and leaves the account to decide. A CC_CMD that
+already names a model is left alone, because that caller was more specific
+than this default is.
+
+Idempotent: an existing session is reported and left exactly as it is — no
+window is touched, exit 0. Creation appends ONE `open` event (source
+`stem-open`) to $CC_COCKPIT_STATE/events.jsonl (default ~/.cockpit) in the
+same schema the hooks write, as a single O_APPEND write — so a new session
+lands on the bus like every other state change.
+
+Exit codes: 0 created or already exists · 1 bad usage / no such dir / tmux
+could not build the session.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_accounts as A  # noqa: E402
+
+PROG = "stem-open"
+# How long to wait for the agent to paint something before reporting that the
+# session has none. Generous: a cold Claude or Codex takes a few seconds to draw
+# its first frame, and calling a slow start a failure would be the same
+# overclaiming in the other direction. It does NOT cover the multi-minute
+# first-run codex self-update -- nothing should block that long, and the message
+# on timeout names that case rather than waiting it out.
+START_TIMEOUT = 20.0
+START_POLL = 0.5
+SERVER_WINDOW = "server"
+# The account a launch with no account token runs on. The name is restore.sh's
+# (a security reviewer's A1: "default" means no variable); which tier it is, ultra or max, is
+# the operator's to state and lives in the allocation config, not here.
+DEFAULT_ACCOUNT = "default"
+
+
+def default_account():
+    """The NAME of the no-token login: accounts.json's "default" key once
+    the operator has said which tier it is, else "default", the name the
+    restore script's account map uses for it. One name per login, so the
+    2:1 count never splits one account across two buckets."""
+    try:
+        with open(os.path.join(C.state_home(), "accounts.json"),
+                  encoding="utf-8") as f:
+            name = (json.load(f) or {}).get("default")
+    except (OSError, ValueError, AttributeError):
+        name = None
+    if name is None:
+        # no key: the one folderless account, when the config says so
+        cfg, _ = A.load_config(C.state_home())
+        name = (cfg or {}).get("default")
+    return name if isinstance(name, str) and C.ACCOUNT_NAME_RE.match(name) \
+        else DEFAULT_ACCOUNT
+
+
+def launch_account_for(cc_cmd):
+    """The account NAME cc_cmd launches on, or None (RC3). Folders come from
+    accounts.json; with no usable config there are none, so any folder reads
+    unknown rather than default."""
+    cfg, _ = A.load_config(C.state_home())
+    return A.launch_account(cc_cmd, (cfg or {}).get("dirs") or {},
+                            default_account())
+
+
+# claude is already up when this runs (the footer said so), so its pid is
+# there at once; the wait only covers a node process still forking.
+STAMP_WAIT = 2.0
+
+
+def derive_name(dirpath):
+    """ccp's derivation, byte for byte:
+    basename "$dir" | tr -c 'a-zA-Z0-9_' '-' | sed 's/-*$//'
+    so stem-open and ccp always agree on which session a dir maps to."""
+    base = os.path.basename(os.path.normpath(dirpath))
+    return re.sub(r"[^a-zA-Z0-9_]", "-", base).rstrip("-")
+
+
+def names_a_model(cmd):
+    """True if `cmd` already carries a `--model`, in either spelling.
+
+    Split the way the shell will split it, so a `--model` sitting inside a
+    quoted argument is not a false positive; a command shlex cannot parse falls
+    back to a substring test, which errs toward leaving the caller's command
+    exactly as they wrote it. There is no short spelling to look for — `claude
+    --help` lists `--model <model>` and no `-m`."""
+    try:
+        toks = shlex.split(cmd)
+    except ValueError:
+        return "--model" in cmd
+    return any(t == "--model" or t.startswith("--model=") for t in toks)
+
+
+def append_event(ev):
+    """One O_APPEND write, same as cc-flag.sh — concurrent hooks interleave
+    whole lines, never halves."""
+    os.makedirs(C.state_home(), exist_ok=True)
+    line = (json.dumps(C.stamp_event(ev), ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(C.events_path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        os.write(fd, line)
+    finally:
+        os.close(fd)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG,
+                                 description="create-or-resume a project session without attaching")
+    ap.add_argument("--role", metavar="NAME", default="",
+                    help="the tier this session is opened AS, recorded verbatim "
+                         "at creation. Absent rather than guessed when omitted")
+    ap.add_argument("--agent", default="claude", choices=("claude", "codex"),
+                    metavar="KIND",
+                    help="which agent this session runs: claude (default) or "
+                         "codex. Recorded on the pane at creation, the way "
+                         "--role is, so the fleet can see the session before "
+                         "the first hook fires")
+    ap.add_argument("--model", default="opus", metavar="NAME",
+                    help="model the new session's agent starts on "
+                         "(default: opus); pass '' for the account default. "
+                         "CLAUDE ONLY -- see --agent")
+    ap.add_argument("--account", metavar="NAME", default=None,
+                    help="launch on this accounts.json account: its config "
+                         "folder, or the default login; the token variable is "
+                         "always unset. Refuses an unknown name or an unfit "
+                         "folder, never falls back. CLAUDE ONLY")
+    ap.add_argument("--start-timeout", type=float, default=START_TIMEOUT,
+                    help=argparse.SUPPRESS)
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("dir", nargs="?", help="project directory")
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+
+    if not a.dir:
+        C.die(PROG, "usage: stem-open <dir>")
+    path = os.path.realpath(os.path.expanduser(a.dir))
+    if not os.path.isdir(path):
+        C.die(PROG, "no such dir: %s" % a.dir)
+    name = derive_name(path)
+    if not name:
+        C.die(PROG, "cannot derive a session name from %r" % path)
+
+    if name in C.sessions(C.list_windows()):
+        print("session %s already exists — leaving it alone" % name)
+        return 0
+
+    # ccp's layout, without its attach: claude runs INSIDE an interactive shell
+    # (full env, no send-keys race) and drops to that shell on exit.
+    shell = os.environ.get("SHELL") or "/bin/zsh"
+    cc_cmd = os.environ.get("CC_CMD") or a.agent
+    # THE MODEL RIDES IN CC_CMD, not in a tmux variable of its own, so that the
+    # shell this window drops to on exit can `eval $CC_CMD` and get the SAME
+    # session back rather than a differently-modelled one. Appended, never
+    # inserted: claude takes its flags in any order, so appending cannot
+    # disturb whatever the caller composed.
+    # --model IS NOT APPENDED FOR CODEX, and the reason is that appending it
+    # would be a guess. `--model opus` is this tool's default, so a codex
+    # session would silently launch `codex --model opus` -- a flag spelling
+    # nobody here has verified codex accepts, and a wrong one turns a supported
+    # agent kind into a pane that dies at startup. Nothing is guessed: the
+    # model is left to codex's own configuration until somebody measures the
+    # spelling, and --help says CLAUDE ONLY so the omission is legible rather
+    # than mysterious.
+    if a.agent == "claude" and a.model and not names_a_model(cc_cmd):
+        cc_cmd = "%s --model %s" % (cc_cmd, shlex.quote(a.model))
+    # THE ACCOUNT RIDES IN CC_CMD TOO (RC1/C3), for the same reason the model
+    # does: the shell this window drops to re-runs CC_CMD and must land on the
+    # same account. The prefix always unsets the token variable, which would
+    # otherwise outrank the folder's login and lose Remote Control. Refused,
+    # never defaulted: a silent fallback to the default login is the bug the
+    # multi-account work exists to end (security review A3/C4, S-d).
+    if a.account is not None:
+        if not C.ACCOUNT_NAME_RE.match(a.account):
+            C.die(PROG, "--account %r is not an account name" % a.account)
+        if a.agent != "claude":
+            C.die(PROG, "--account is for claude launches only")
+        cfg, problem = A.load_config(C.state_home())
+        if problem:
+            C.die(PROG, "--account %s: %s" % (a.account, problem))
+        if a.account not in cfg["weights"]:
+            C.die(PROG, "--account %s is not in accounts.json" % a.account)
+        if A.TOKEN_VAR in cc_cmd or A.DIR_VAR in cc_cmd:
+            C.die(PROG, "--account with a CC_CMD that names %s or %s: one or the "
+                  "other" % (A.TOKEN_VAR, A.DIR_VAR))
+        if not A.is_simple(cc_cmd):
+            C.die(PROG, "--account needs a CC_CMD that is one simple command; "
+                  "a prefix cannot reach claude inside %r" % cc_cmd)
+        d = cfg["dirs"].get(a.account)
+        if d:
+            why = A.check_dir(d)
+            if why:
+                C.die(PROG, "--account %s refused: %s" % (a.account, why))
+        elif a.account != cfg["default"]:
+            # no folder means ~/.claude, which is the default login's: a second
+            # account without its own folder would silently run as the first
+            C.die(PROG, "--account %s has no config_dir and is not the default "
+                  "login (accounts.json \"default\": %s)"
+                  % (a.account, cfg["default"] or "unset"))
+        cc_cmd = "%s %s" % (A.launch_prefix(cfg["dirs"], a.account), cc_cmd)
+    elif a.agent == "claude" and A.TOKEN_VAR not in cc_cmd \
+            and A.is_simple(cc_cmd):
+        # A PLAIN LAUNCH IS PREFIXED TOO (review L4 R1). The window runs an
+        # interactive shell with the tmux server's environment and the rc
+        # files, and the stamp reads only the command words; an inherited
+        # token or CLAUDE_CONFIG_DIR would run the lane on another account
+        # stamped as the default. Unsetting both makes the default stamp
+        # true by construction (security review C3's rule for restore.sh). A CC_CMD's
+        # own VAR=value words come after the prefix, so env still applies
+        # them. One that names the token chose its own account, and a compound
+        # one ("cd x && claude") would break under a prefix (review L4 N4):
+        # both are left alone, and stamped unknown.
+        cc_cmd = "%s %s" % (A.launch_prefix({}, ""), cc_cmd)
+    # THE CLAIM TOKEN IS MINTED HERE, ONCE, AND NEVER STORED BY US.
+    #
+    # katra records that a task is claimed and keeps this string verbatim
+    # without knowing what it means; stem answers what it means right now, by
+    # finding the pane that carries it. Both halves of that need the token to
+    # exist before anything in the session runs, which is why it is minted at
+    # creation and passed in `-e` rather than exported later — a process that
+    # started before the variable existed would claim work as ABSENT forever.
+    #
+    # It is stamped on the pane as well as exported, and the stamp is the
+    # authority: the environment copy is how katra LEARNS it, the pane option is
+    # how stem RESOLVES it. The stamp travels with the pane through perch's
+    # join-pane and dies when the pane does — which is the whole reason a claim
+    # that outlives its session reads as ABANDONED with no expiry logic
+    # anywhere.
+    claim = C.new_claim_token()
+    # AUTHORSHIP IS CAPTURED, NOT DERIVED. `author` is the session name — durable,
+    # human-legible, known here for certain. `author_role` is only what the
+    # caller states with --role, and ABSENT otherwise.
+    #
+    # IT IS NOT READ FROM `@cc_role`, and that is a measurement rather than a
+    # preference: on this fleet 2026-08-27 `@cc_role` was set on ONE pane out of
+    # thirty. perch stamps it when it borrows and nothing in brainstem writes it
+    # at all, so exporting what was there would have recorded ABSENT for
+    # essentially every session stem-open creates — honest, useless, and looking
+    # like a populated field.
+    #
+    # ABSENT is never defaulted to a tier. A session opened without --role was
+    # opened by someone who did not say, and a guess would flatter whoever
+    # forgot the flag.
+    role = a.role or ""
+    rc, _ = C.tmux(["new-session", "-d", "-s", name, "-c", path,
+                    "-n", C.AGENT_WINDOW, "-e", "CC_CMD=" + cc_cmd,
+                    "-e", "%s=%s" % (C.CLAIM_ENV, claim),
+                    "-e", "%s=%s" % (C.AUTHOR_ENV, name),
+                    "-e", "%s=%s" % (C.AUTHOR_ROLE_ENV, role),
+                    "%s -ic 'eval $CC_CMD; exec %s'" % (shell, shell)])
+    if rc != 0:
+        C.die(PROG, "tmux could not create session %r (rc %d)" % (name, rc))
+    # Stamped on the PANE, not the session: perch borrows panes between
+    # sessions, so a session-scoped option would answer for whoever is hosting
+    # the pane rather than whose work it is — the 2026-08-19 defect, one field
+    # over.
+    C.tmux(["set-option", "-p", "-t", "%s:%s" % (name, C.AGENT_WINDOW),
+            C.CLAIM_OPT, claim])
+    if role:
+        C.tmux(["set-option", "-p", "-t", "%s:%s" % (name, C.AGENT_WINDOW),
+                C.AUTHOR_ROLE_OPT, role])
+    # STAMPED AT CREATION, AND ONLY FOR CODEX. Missing means claude everywhere
+    # in _stem, so stamping "claude" would write a value the whole codebase
+    # already defaults to -- and it is the value stamp_is_stale() RETRACTS a
+    # stale codex stamp to, so writing it buys nothing and costs a migration.
+    # Stamping codex buys the thing that was actually missing: until this, the
+    # only writer was stem-codex-hook at runtime, so a Codex session was
+    # invisible to the fleet between creation and its first hook.
+    if a.agent == "codex":
+        C.tmux(["set-option", "-p", "-t", "%s:%s" % (name, C.AGENT_WINDOW),
+                C.HARNESS_OPT, "codex"])
+    C.tmux(["new-window", "-t", name, "-c", path, "-n", SERVER_WINDOW])
+    C.tmux(["select-window", "-t", "%s:%s" % (name, C.AGENT_WINDOW)])
+
+    # DOES THE SESSION ACTUALLY HAVE AN AGENT IN IT? "created" USED TO BE A
+    # CLAIM NOBODY CHECKED.
+    #
+    # This is the send-status defect one tool over (see 46ae11b): a status that
+    # reports the thing you asked for when only the thing it could do happened.
+    # tmux creating a window always succeeds; whether the agent inside it came
+    # up is a different question and was never asked. Measured 2026-08-28 on the
+    # first two real --agent codex sessions: codex-cli opens on an update picker
+    # with `1. Update now (runs brew upgrade --cask codex)` PRE-SELECTED and
+    # "Press enter to continue", so any Enter arriving at a fresh pane starts a
+    # ~113MB upgrade that takes minutes, after which codex prints "Update ran
+    # successfully! Please restart Codex." AND EXITS. The pane falls back to the
+    # shell, and stem-open said "created session".
+    #
+    # It cost more than a wrong line. A director read those empty panes as
+    # UNCLASSIFIABLE, concluded the Codex detector was broken, and told the operator not
+    # to move the fleet. Nothing was wrong with the detector: nothing was running
+    # in the panes. A false "created" is what made that misreading available.
+    #
+    # WHAT IS NOT DONE HERE, deliberately: the agent is NOT restarted. A pane
+    # that exits on purpose and one that exits on a crash look identical from
+    # here, and a tool that relaunches on its own is one bad frame away from a
+    # loop. Reporting the truth is this program's job; deciding what to do about
+    # it is the caller's.
+    wid = C.agent_window(name) or ""
+    agent_up, last = False, ""
+    deadline = time.time() + a.start_timeout
+    while time.time() < deadline:
+        time.sleep(START_POLL)
+        last = C.capture(wid, C.CAPTURE_FOOTER) if wid else ""
+        if last and C.classify(last, a.agent).state != "never-started":
+            agent_up = True
+            break
+
+    # THE ACCOUNT IS RECORDED AT LAUNCH (multi-account G1). stem-open composed
+    # the launch command, so it is the one program that knows for certain
+    # which login the claude it started is on. Recorded
+    # against the claude pid it found, so a later relaunch in the same pane
+    # cannot inherit the name (G2). No agent, no pid: nothing is recorded and
+    # the pane reads unknown, which is the truth.
+    # THE FOLDER DECIDES (RC3): a command that sets CLAUDE_CONFIG_DIR is on
+    # the account accounts.json gives that folder; one that sets the token
+    # variable chose an account this cannot know; neither is the default
+    # login. Unknown is no stamp, and the pane honestly reads unknown.
+    acct = launch_account_for(cc_cmd) if agent_up and a.agent == "claude" \
+        else None
+    if acct:
+        ok, got = C.stamp_account("%s:%s" % (name, C.AGENT_WINDOW),
+                                  acct, wait=STAMP_WAIT)
+        if not ok:
+            sys.stderr.write("%s: account not recorded (%s); %s reads unknown\n"
+                             % (PROG, got, name))
+    ev = {"ts": int(time.time()), "session": name,
+          "window": C.agent_window(name) or "", "state": "open",
+          "msg": "session created for %s%s" % (path, "" if agent_up
+                 else " — BUT NO AGENT IS RUNNING IN IT"), "cwd": path,
+          "ntype": "", "source": PROG, "last_msg": ""}
+    try:
+        append_event(ev)
+    except OSError as e:
+        sys.stderr.write("%s: session created but event not written to %s: %s\n"
+                         % (PROG, C.events_path(), e))
+    if not agent_up:
+        sys.stderr.write(
+            "%s: session %s exists but NO AGENT IS RUNNING IN IT after %gs.\n"
+            "  the window is a shell: %r would be RUN there, not prompted.\n"
+            "  a first `--agent codex` on a machine takes MINUTES and looks like "
+            "a hang: codex opens on an update picker with `1. Update now "
+            "(runs brew upgrade --cask codex)` selected, and any Enter takes it; "
+            "codex then says 'Please restart Codex.' and exits.\n"
+            "  `stem-peek %s` to see the pane. Re-run this to start it again.\n"
+            % (PROG, name, a.start_timeout, cc_cmd, name))
+        return 3
+    print("created session %s (%s) — %s running, not attached"
+          % (name, path, a.agent))
+    return 0
+
+
+# ----- selftest --------------------------------------------------------------
+
+
+def _selftest():
+    """Fake tmux, no live server. Covers the name derivation, the exact ccp
+    layout commands, that attach/switch-client are NEVER sent, the single
+    event append, idempotence (existing session untouched, no event), and the
+    error paths (no such dir, dead tmux)."""
+    # realpath: the tool canonicalizes <dir>, so the expectations must too
+    # (macOS tempdirs live behind the /var -> /private/var symlink).
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="stem-open-selftest-"))
+    me = os.path.realpath(__file__)
+
+    # 1) name derivation is exactly ccp's.
+    assert derive_name("/x/fitness") == "fitness", derive_name("/x/fitness")
+    assert derive_name("/tmp/") == "tmp", derive_name("/tmp/")
+    assert derive_name("/x/my.project (2)") == "my-project--2", \
+        derive_name("/x/my.project (2)")
+    assert derive_name("/x/trailing--") == "trailing", derive_name("/x/trailing--")
+
+    IDLE_AGENT = ("\u2500" * 20 + "\n\u276f \n" + "\u2500" * 20 + "\n"
+                  "  \u23f5\u23f5 bypass permissions on (shift+tab to cycle)")
+
+    def fake(windows=(), fail=False, new_pane=IDLE_AGENT):
+        d = os.path.join(tmp, "fake-%d" % fake.n)
+        fake.n += 1
+        env = C.fake_tmux(d, windows, fail=fail, new_pane=new_pane)
+        env["CC_COCKPIT_STATE"] = os.path.join(d, "cockpit")
+        env["SHELL"] = "/bin/zsh"
+        env.pop("CC_CMD", None)
+        return d, env
+    fake.n = 0
+
+    def bus(env):
+        try:
+            with open(os.path.join(env["CC_COCKPIT_STATE"], "events.jsonl")) as f:
+                return [json.loads(l) for l in f if l.strip()]
+        except OSError:
+            return []
+
+    proj = os.path.join(tmp, "myproj")
+    os.makedirs(proj)
+    # every plain claude launch starts with this (review L4 R1)
+    P = "env -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_CONFIG_DIR "
+    try:
+        # 2) fresh create: ccp's exact layout, detached, one event on the bus.
+        d, env = fake([("other", 1, "@4", "agent", "idle", 1700000000)])
+        rc, out, err = C.run_tool(me, [proj], env)
+        assert rc == 0 and "created session myproj" in out, (rc, out, err)
+        assert "claude running" in out, \
+            "created must name the agent it VERIFIED, not just the session: %r" % (out,)
+        log = C.fake_log(d)
+        cmds = [c[0] for c in log]
+        assert "attach-session" not in cmds and "attach" not in cmds \
+            and "switch-client" not in cmds, cmds
+        ns = next(c for c in log if c[0] == "new-session")
+        assert ns[:8] == ["new-session", "-d", "-s", "myproj", "-c", proj,
+                          "-n", "agent"], ns
+        assert "CC_CMD=env -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_CONFIG_DIR claude --model opus" in ns, ns
+        assert ns[-1] == "/bin/zsh -ic 'eval $CC_CMD; exec /bin/zsh'", ns
+        # THE CLAIM AND THE AUTHOR ARE PASSED AT CREATION, not exported later:
+        # a process that started before the variable existed would record its
+        # work as ABSENT forever.
+        tok = next(v.split("=", 1)[1] for v in ns
+                   if v.startswith(C.CLAIM_ENV + "="))
+        assert len(tok) == 32 and all(c in "0123456789abcdef" for c in tok), tok
+        assert "%s=myproj" % C.AUTHOR_ENV in ns, ns
+        # ...and with no --role the role is EMPTY rather than guessed, and no
+        # stamp is written for it. ABSENT must never be defaulted to a tier.
+        assert "%s=" % C.AUTHOR_ROLE_ENV in ns, ns
+        assert ["set-option", "-p", "-t", "myproj:agent", C.CLAIM_OPT,
+                tok] in log, log
+        assert not any(C.AUTHOR_ROLE_OPT in c for c in log), \
+            "an unstated role was stamped anyway: %r" % (log,)
+        assert ["new-window", "-t", "myproj", "-c", proj, "-n", "server"] in log, log
+        assert ["select-window", "-t", "myproj:agent"] in log, log
+        evs = bus(env)
+        assert len(evs) == 1, evs
+        e = evs[0]
+        assert set(e) == {"ts", "session", "window", "state", "msg", "cwd",
+                          "ntype", "source", "last_msg", "schema"}, e
+        assert e["schema"] == 1, e      # the C4 marker (STABILITY.md, Event schema)
+        assert e["session"] == "myproj" and e["state"] == "open" \
+            and e["cwd"] == proj and e["source"] == PROG, e
+
+        # 2b) A CLAUDE SESSION IS NOT STAMPED. Missing means claude to every
+        #     reader in _stem, and it is the value stamp_is_stale() retracts a
+        #     stale codex stamp TO, so writing it buys nothing and costs a
+        #     migration. Asserted rather than assumed: this is the control for
+        #     2c, and without it "stamp everything" would pass as a fix.
+        assert not any(C.HARNESS_OPT in c for c in log), \
+            "a claude session stamped a harness it does not need: %r" % (log,)
+        # 2b') THE ACCOUNT IS RECORDED for a claude launch (multi-account G1):
+        #      the stamp asks the agent pane for its pid. The fake has no pid,
+        #      so nothing is written, which is the honest outcome.
+        assert ["display-message", "-p", "-t", "myproj:agent", "#{pane_pid}"] \
+            in log, log
+        assert not any(C.ACCOUNT_OPT in c for c in log), log
+        os.makedirs(os.path.join(tmp, "cockpit"), exist_ok=True)
+        with open(os.path.join(tmp, "cockpit", "accounts.json"), "w") as f:
+            json.dump({"default": "ultra"}, f)
+        old_home = os.environ.get("CC_COCKPIT_STATE")
+        os.environ["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit")
+        try:
+            assert default_account() == "ultra"
+            with open(os.path.join(tmp, "cockpit", "accounts.json"), "w") as f:
+                json.dump({"default": "a@b.c"}, f)
+            assert default_account() == "default"
+            # RC3: the stamp's name comes from the folder the command sets
+            bdir = os.path.join(tmp, "home", ".claude-b")
+            with open(os.path.join(tmp, "cockpit", "accounts.json"), "w") as f:
+                json.dump({"default": "ultra", "accounts": {
+                    "ultra": {"weight": 2},
+                    "max": {"weight": 1, "config_dir": bdir}}}, f)
+            assert launch_account_for("claude --model opus") == "ultra"
+            assert launch_account_for("env -u CLAUDE_CODE_OAUTH_TOKEN "
+                                      "CLAUDE_CONFIG_DIR=%s claude" % bdir) == "max"
+            assert launch_account_for("CLAUDE_CONFIG_DIR=/other claude") is None
+            assert launch_account_for("CLAUDE_CODE_OAUTH_TOKEN=x claude") is None
+            with open(os.path.join(tmp, "cockpit", "accounts.json"), "w") as f:
+                json.dump({"accounts": {"ultra": {"weight": 2},
+                                        "max": {"weight": 1, "config_dir": bdir}}}, f)
+            assert default_account() == "ultra"      # no key: the folderless one
+        finally:
+            if old_home is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = old_home
+
+        # 2b'') --account: refused unless known and its folder is fit; the
+        #       launch always unsets the token variable (RC1/C3)
+        home = os.path.join(tmp, "home")
+        os.makedirs(os.path.join(home, ".claude", "projects"), exist_ok=True)
+        open(os.path.join(home, ".claude", "settings.json"), "w").close()
+        bdir = os.path.join(home, ".claude-b")
+
+        def acct_run(args, cc=None, cfg=None):
+            d, env = fake([("other", 1, "@4", "agent", "idle", 1700000000)])
+            env.update(C.scratch_home(home))
+            if cc:
+                env["CC_CMD"] = cc
+            os.makedirs(env["CC_COCKPIT_STATE"], exist_ok=True)
+            with open(os.path.join(env["CC_COCKPIT_STATE"], "accounts.json"), "w") as f:
+                json.dump(cfg or {"default": "ultra", "accounts": {
+                    "ultra": {"weight": 2},
+                    "max": {"weight": 1, "config_dir": bdir}}}, f)
+            rc, out, err = C.run_tool(me, args + [proj], env)
+            ns = [c for c in C.fake_log(d) if c[0] == "new-session"]
+            return rc, err, (ns[0] if ns else None)
+
+        assert A.prepare_dir(bdir, os.path.join(home, ".claude"))[1] is None
+        rc, err, ns = acct_run(["--account", "max"])
+        assert rc != 0 and "no login yet" in err and ns is None, (rc, err, ns)
+        fd = os.open(os.path.join(bdir, A.CREDS), os.O_CREAT | os.O_WRONLY, 0o600)
+        os.close(fd)
+        rc, err, ns = acct_run(["--account", "max"])
+        assert rc == 0, (rc, err)
+        assert ("CC_CMD=env -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR=%s "
+                "claude --model opus" % bdir) in ns, ns
+        rc, err, ns = acct_run(["--account", "ultra"])
+        assert rc == 0 and ("CC_CMD=env -u CLAUDE_CODE_OAUTH_TOKEN -u "
+                            "CLAUDE_CONFIG_DIR claude --model opus") in ns, (rc, err, ns)
+        rc, err, ns = acct_run(["--account", ""])
+        assert rc != 0 and ns is None, (rc, err)
+        rc, err, ns = acct_run(["--account", "max"], cc="CLAUDE_CONFIG_DIR=/x claude")
+        assert rc != 0 and ns is None, (rc, err)
+        rc, err, ns = acct_run(["--account", "max"], cc="cd /tmp && claude")
+        assert rc != 0 and "one simple command" in err and ns is None, (rc, err)
+        rc, err, ns = acct_run(["--account", "nope"])
+        assert rc != 0 and "not in accounts.json" in err and ns is None, (rc, err)
+        rc, err, ns = acct_run(["--agent", "codex", "--account", "max"])
+        assert rc != 0 and ns is None, (rc, err)
+        rc, err, ns = acct_run(["--account", "max"], cc="CLAUDE_CODE_OAUTH_TOKEN=x claude")
+        assert rc != 0 and ns is None, (rc, err)
+        os.chmod(bdir, 0o755)
+        rc, err, ns = acct_run(["--account", "max"])
+        assert rc != 0 and "not 700" in err and ns is None, (rc, err)
+        # a second folderless account is not the default login: refused
+        rc, err, ns = acct_run(["--account", "ultra"], cfg={"accounts": {
+            "ultra": {"weight": 2}, "max": {"weight": 1}}})
+        assert rc != 0 and "not the default login" in err and ns is None, (rc, err)
+
+        # 2c) --agent codex: A FIRST-CLASS KIND, NOT AN ENV VAR. The launch
+        #     command is codex, the pane is stamped AT CREATION, and --model is
+        #     NOT appended -- `codex --model opus` is a flag spelling nobody has
+        #     verified, and this tool's own default would have supplied it
+        #     silently on every codex session. The stamp is what closes the real
+        #     gap: unstamped, a pane running `codex` fails agent_command() under
+        #     the default claude harness and is not an agent at all -- no status
+        #     row, nothing to deliver to, nothing to stop -- until the first
+        #     stem-codex-hook fires.
+        d, env = fake([("other", 1, "@4", "agent", "idle", 1700000000)])
+        rc, out, err = C.run_tool(me, ["--agent", "codex", proj], env)
+        assert rc == 0, (rc, out, err)
+        log = C.fake_log(d)
+        ns = next(c for c in log if c[0] == "new-session")
+        assert "CC_CMD=codex" in ns, ns
+        assert not any(v.startswith("CC_CMD=") and "--model" in v for v in ns), \
+            "--model was appended to a codex launch: %r" % (ns,)
+        assert ["set-option", "-p", "-t", "myproj:agent",
+                C.HARNESS_OPT, "codex"] in log, log
+        # no account is recorded for a codex launch
+        assert not any("#{pane_pid}" in c for c in log), log
+
+        # 2d) CC_CMD STILL WINS, for either kind. The env var was the only way
+        #     in before the flag and callers still use it; the flag must not
+        #     quietly override a command someone was more specific about.
+        d, env = fake([("other", 1, "@4", "agent", "idle", 1700000000)])
+        env["CC_CMD"] = "codex --search"
+        rc, out, err = C.run_tool(me, ["--agent", "codex", proj], env)
+        assert rc == 0, (rc, out, err)
+        log = C.fake_log(d)
+        ns = next(c for c in log if c[0] == "new-session")
+        assert "CC_CMD=codex --search" in ns, ns
+        assert ["set-option", "-p", "-t", "myproj:agent",
+                C.HARNESS_OPT, "codex"] in log, log
+
+        # 2e) THE AGENT NEVER CAME UP: report it, do not claim "created".
+        #     This is the case measured 2026-08-28 on the first real --agent
+        #     codex sessions -- codex self-updated, printed "Please restart
+        #     Codex." and exited, leaving the shell. tmux had done everything it
+        #     was asked, so the old code said "created session" and exited 0.
+        #     A director then read those empty panes as UNCLASSIFIABLE, decided
+        #     the Codex detector was broken, and told the operator not to move the
+        #     fleet. The detector was fine. The false "created" is what made
+        #     that misreading available, which is why the exit code and the bus
+        #     line both have to say it as well as the message.
+        shell_pane = "alice@host-a myproj \u276f "
+        d, env = fake([("other", 1, "@4", "agent", "idle", 1700000000)],
+                      new_pane=shell_pane)
+        rc, out, err = C.run_tool(me, ["--start-timeout", "0.4", proj], env)
+        assert rc == 3, ("a session with no agent must not exit 0: %r %r"
+                         % (rc, out))
+        assert "NO AGENT IS RUNNING IN IT" in err, err
+        assert "created session" not in out, \
+            "claimed creation for a session with no agent: %r" % (out,)
+        evs = bus(env)
+        assert len(evs) == 1 and "NO AGENT IS RUNNING IN IT" in evs[0]["msg"], \
+            "the bus must carry the same truth as the exit code: %r" % (evs,)
+
+        # 3) idempotent: existing session reported, windows untouched, no event.
+        d, env = fake([("myproj", 1, "@7", "agent", "idle", 1700000000)])
+        rc, out, err = C.run_tool(me, [proj], env)
+        assert rc == 0 and "already exists" in out, (rc, out, err)
+        assert [c[0] for c in C.fake_log(d)] == ["list-windows"], C.fake_log(d)
+        assert bus(env) == [], bus(env)
+
+        # 4) CC_CMD from the environment lands in -e, like ccpy — with the
+        #    default model appended to it, not instead of it.
+        d, env = fake()
+        env["CC_CMD"] = "claude --dangerously-skip-permissions"
+        rc, out, err = C.run_tool(me, [proj], env)
+        assert rc == 0, (rc, err)
+        ns = next(c for c in C.fake_log(d) if c[0] == "new-session")
+        assert "CC_CMD=env -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_CONFIG_DIR claude --dangerously-skip-permissions --model opus" \
+            in ns, ns
+
+        # 4a) --model NAME overrides the default, and rides in CC_CMD so the
+        #     shell can re-`eval` it into the same session after an exit.
+        d, env = fake()
+        rc, out, err = C.run_tool(me, ["--model", "sonnet", proj], env)
+        assert rc == 0, (rc, err)
+        ns = next(c for c in C.fake_log(d) if c[0] == "new-session")
+        assert "CC_CMD=env -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_CONFIG_DIR claude --model sonnet" in ns, ns
+
+        # 4b) --model '' IS THE ESCAPE HATCH: nothing is appended and the
+        #     account default decides, which is what this flag exists to stop
+        #     happening BY ACCIDENT — never to make it unreachable.
+        d, env = fake()
+        rc, out, err = C.run_tool(me, ["--model", "", proj], env)
+        assert rc == 0, (rc, err)
+        ns = next(c for c in C.fake_log(d) if c[0] == "new-session")
+        assert "CC_CMD=env -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_CONFIG_DIR claude" in ns and not any("--model" in c for c in ns), ns
+
+        # 4c) A CC_CMD THAT ALREADY NAMES A MODEL IS LEFT ALONE, in either
+        #     spelling. That caller was more specific than this default is, and
+        #     two `--model` flags on one command line is a coin toss.
+        for cmd, want in (("claude --model haiku", "claude --model haiku"),
+                          ("claude --model=haiku", "claude --model=haiku")):
+            d, env = fake()
+            env["CC_CMD"] = cmd
+            rc, out, err = C.run_tool(me, [proj], env)
+            assert rc == 0, (rc, err)
+            ns = next(c for c in C.fake_log(d) if c[0] == "new-session")
+            assert ("CC_CMD=env -u CLAUDE_CODE_OAUTH_TOKEN -u CLAUDE_CONFIG_DIR " + want) in ns, (ns, want)
+
+        # 4d) A CC_CMD THAT NAMES THE TOKEN chose its own account: no prefix
+        #     (it would be undone anyway), and the stamp reads unknown.
+        d, env = fake()
+        env["CC_CMD"] = 'CLAUDE_CODE_OAUTH_TOKEN="$(cat f)" claude'
+        rc, out, err = C.run_tool(me, [proj], env)
+        assert rc == 0, (rc, err)
+        ns = next(c for c in C.fake_log(d) if c[0] == "new-session")
+        assert """CC_CMD=CLAUDE_CODE_OAUTH_TOKEN="$(cat f)" claude --model opus""" in ns, ns
+        assert launch_account_for(ns[ns.index("-e") + 1][len("CC_CMD="):]) is None
+        # 4e) A COMPOUND CC_CMD is left exactly as it was (a prefix would run
+        #     `env cd`), and stamps unknown; --account refuses it.
+        d, env = fake()
+        env["CC_CMD"] = "cd /tmp && claude"
+        rc, out, err = C.run_tool(me, [proj], env)
+        assert rc == 0, (rc, err)
+        ns = next(c for c in C.fake_log(d) if c[0] == "new-session")
+        assert "CC_CMD=cd /tmp && claude --model opus" in ns, ns
+        assert launch_account_for("cd /tmp && claude --model opus") is None
+        # ...and a plain launch's prefix stamps the default by construction
+        assert launch_account_for(P + "CLAUDE_CONFIG_DIR=/x claude") is None
+        assert launch_account_for(P + "claude --model opus") == default_account()
+
+        # ...and the check reads TOKENS, so the word inside a quoted argument
+        # is not a model flag and the default still lands.
+        assert names_a_model("claude --model opus") is True
+        assert names_a_model("claude --model=opus") is True
+        assert names_a_model("claude --append-system-prompt 'use --model'") \
+            is False
+        assert names_a_model("claude") is False
+        assert names_a_model("claude 'unclosed --model") is True  # unparseable
+
+        # 5) no such dir: exit 1, clear message, tmux never called, no event.
+        d, env = fake()
+        rc, out, err = C.run_tool(me, [os.path.join(tmp, "ghost")], env)
+        assert rc == 1 and "no such dir" in err, (rc, err)
+        assert C.fake_log(d) == [] and bus(env) == [], (C.fake_log(d), bus(env))
+
+        # 6) tmux that cannot build the session: exit 1, no event.
+        d, env = fake(fail=True)
+        rc, out, err = C.run_tool(me, [proj], env)
+        assert rc == 1 and "could not create session" in err, (rc, out, err)
+        assert bus(env) == [], bus(env)
+
+        # 7) usage.
+        d, env = fake()
+        rc, out, err = C.run_tool(me, [], env)
+        assert rc == 1 and "usage:" in err, (rc, err)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

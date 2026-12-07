@@ -1,0 +1,875 @@
+#!/usr/bin/env python3
+"""stem-import — move in-flight work from the old stores into the work ledger (fleet RFC S8).
+
+  stem-import [--json] [--owner-map F] [--triage F] [--roots DIR ...] [--routed F]   # dry run
+  stem-import --apply [same options]                    # append the plan, then one receipt
+  stem-import cutover --date YYYY-MM-DD [--routed F]    # record the read-only date
+  stem-import withdraw --date YYYY-MM-DD                # roll the cutover back
+
+THE DRY RUN IS THE DEFAULT AND WRITES NOTHING, anywhere. It prints every source with its sha256,
+what would be emitted, the counts, the conflicts, the unparseable items, the quarantined items
+(by locator only: their text is never printed) and the per-owner open-task table (R-d).
+
+Sources: katra tasks with `status: doing`, read from each repo's DEFAULT-BRANCH BLOB (never a
+working tree), one per (normalised remote, slug), so 106 worktrees of one repo are one task;
+brainstem's frozen katra is denylisted. And routed.md's open table rows (--routed, else
+$STEM_ROUTED, else ~/.fabric/routed.md), owned through
+an owner map (`raw name = session`, or `= !person` for a human). Board todo pins and plans'
+on_deck are counted and listed, never imported (a person sorts the first; the second is roadmap).
+
+`--apply` writes ONLY through the S6 constructors, each line checked with stem-task's own accept
+check, and refuses (exit 3, nothing appended) on any conflict: above all an owner who would hold
+more than 5 open tasks. Owners triage their rows into `import` or `archive` with a `--triage`
+file (`<task id> = import|archive`); nothing picks a first five for them. One `import-applied`
+receipt is written last. Ids are pure functions of the source, so a re-run appends nothing.
+
+`cutover` writes `cutover-recorded` (the read-only date; each non-mirroring host writes its own,
+with the same fleet date) and PRINTS the `chmod 444` that makes routed.md read-only. It never
+edits or chmods a store itself.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_flock as FL  # noqa: E402
+import _stem_import as I  # noqa: E402
+import _stem_task as K  # noqa: E402
+
+PROG = "stem-import"
+DEFAULT_ROOTS = ("~/workspace", "~/projects")
+# The operator's personal-session list: the same file at the same path stem-place and
+# stem-sweep read, so it stays fixed here rather than configurable in one tool alone.
+# CONFIG, no default (the variable stem-sweep reads too; examples/our-fleet/sweep.env is one fleet's)
+PERSONAL_SESSIONS = os.environ.get("STEM_PERSONAL_SESSIONS", "")
+# routed.md, the operator's ledger of routed directives: --routed, else $STEM_ROUTED, else the
+# galaxy-brain state dir's copy (the existing installation's path).
+DEFAULT_ROUTED = "~/.fabric/routed.md"
+
+
+def default_routed():
+    return os.environ.get("STEM_ROUTED") or DEFAULT_ROUTED
+WALK_DEPTH = 6
+PRUNE = ("node_modules", ".git", ".venv", "venv", "__pycache__", "target", "dist", "build")
+
+
+def self_host():
+    import _stem_sessions as S
+    return S.self_name()
+
+
+def build_id():
+    try:
+        with open(os.path.realpath(__file__), "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()[:12]
+    except OSError:
+        return "unknown"
+
+
+def sha256_file(path):
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def git(repo, *args, data=None):
+    env = dict(os.environ, GIT_PAGER="cat", GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+    r = subprocess.run(["git", "-C", repo] + list(args), input=data, capture_output=True,
+                       timeout=60, env=env)
+    return r.returncode, r.stdout
+
+
+# --- katra: discover remotes by walking, read tasks from the default-branch blob ----------------
+
+def _common_dir(repo):
+    """The git dir shared by a clone and all its worktrees, without running git."""
+    dotgit = os.path.join(repo, ".git")
+    if os.path.isdir(dotgit):
+        return os.path.realpath(dotgit)
+    try:
+        with open(dotgit, encoding="utf-8") as fh:
+            line = fh.read(4096).strip()
+    except OSError:
+        return None
+    if not line.startswith("gitdir:"):
+        return None
+    gd = os.path.join(repo, line[7:].strip())
+    try:
+        with open(os.path.join(gd, "commondir"), encoding="utf-8") as fh:
+            return os.path.realpath(os.path.join(gd, fh.read().strip()))
+    except OSError:
+        return os.path.realpath(gd)
+
+
+def discover(roots):
+    """{common git dir: [checkout paths]} under `roots`, depth-capped, no symlinks followed."""
+    found = {}
+    for root in roots:
+        root = os.path.expanduser(root)
+        base = root.rstrip(os.sep).count(os.sep)
+        for d, dirs, files in os.walk(root):
+            if ".git" in dirs or ".git" in files:
+                cd = _common_dir(d)
+                if cd:
+                    found.setdefault(cd, []).append(d)
+            if d.count(os.sep) - base >= WALK_DEPTH:
+                dirs[:] = []
+            else:
+                dirs[:] = [x for x in dirs if x not in PRUNE and not os.path.islink(os.path.join(d, x))]
+    return found
+
+
+def default_ref(gitdir):
+    rc, out = git(gitdir, "symbolic-ref", "-q", "refs/remotes/origin/HEAD")
+    refs = ([out.decode().strip()] if rc == 0 and out.strip() else []) + \
+        ["refs/remotes/origin/main", "refs/remotes/origin/master"]
+    for ref in refs:
+        rc, out = git(gitdir, "log", "-1", "--format=%H %ct", ref, "--")
+        if rc == 0 and out.strip():
+            commit, ct = out.decode().split()
+            return ref, commit, int(ct)
+    return None
+
+
+def read_katra(roots, deny, owner_map):
+    """(items, unparseable, counts, sources, stale, frozen)."""
+    clones = discover(roots)
+    by_remote = {}
+    for gitdir, checkouts in sorted(clones.items()):
+        rc, out = git(gitdir, "config", "--get", "remote.origin.url")
+        if rc != 0 or not out.strip():
+            continue
+        remote = I.normalise_remote(out.decode().strip())
+        ref = default_ref(gitdir)
+        if not ref:
+            continue
+        by_remote.setdefault(remote, []).append((ref[2], ref[1], ref[0], gitdir, len(checkouts),
+                                                 sorted(checkouts)[0]))
+    items, bad, sources, stale = [], [], [], []
+    counts = {"not-doing": 0, "worktree-copies-folded": 0, "frozen-duplicate": 0}
+    for remote in sorted(by_remote):
+        cands = sorted(by_remote[remote], reverse=True)
+        ct, commit, ref, gitdir = cands[0][:4]
+        counts["worktree-copies-folded"] += sum(c[4] for c in cands) - 1
+        for o in cands[1:]:
+            if o[1] != commit:
+                stale.append({"remote": remote, "clone": o[5], "commit": o[1][:12],
+                              "behind_secs": ct - o[0]})
+        rc, out = git(gitdir, "ls-tree", "-r", "-z", "--format=%(objecttype) %(objectname)\t%(path)",
+                      commit, "--", "katra/tasks")
+        if rc != 0:
+            rc, out = git(gitdir, "ls-tree", "-r", "-z", commit, "--", "katra/tasks")
+        ents = []
+        for rec in out.decode("utf-8", "replace").split("\0"):
+            if "\t" not in rec:
+                continue
+            meta, path = rec.split("\t", 1)
+            parts = meta.split()
+            if len(parts) >= 2 and parts[-2] == "blob" and path.endswith(".md"):
+                ents.append((path, parts[-1]))
+        if not ents:
+            continue
+        rc, blob = git(gitdir, "cat-file", "--batch", data="".join(o + "\n" for _, o in ents).encode())
+        files, pos, hsh = [], 0, hashlib.sha256()
+        for path, _ in ents:
+            nl = blob.index(b"\n", pos)
+            size = int(blob[pos:nl].split()[2])
+            body = blob[nl + 1:nl + 1 + size]
+            pos = nl + 1 + size + 1
+            hsh.update(path.encode() + b"\0" + body)
+            files.append((path, body.decode("utf-8", "replace")))
+        got, b, c = I.katra_items(remote, commit, files, owner_map)
+        counts["not-doing"] += c["not-doing"]
+        sources.append({"store": "katra", "remote": remote, "ref": ref, "commit": commit,
+                        "sha256": hsh.hexdigest(), "seen": len(files), "parsed": len(got),
+                        "clones": len(cands)})
+        if remote in deny:
+            counts["frozen-duplicate"] += len(got)
+            continue
+        items.extend(got)
+        bad.extend(b)
+    return items, bad, counts, sources, stale
+
+
+# --- the bus ------------------------------------------------------------------------------------
+
+def bus_lines():
+    """Every complete bus line, as bytes. A missing bus raises OSError: missing is not empty."""
+    with open(C.events_path(), "rb") as fh:
+        return [ln for ln in fh if ln.endswith(b"\n")]
+
+
+def personal_ok():
+    try:
+        p = os.path.expanduser(PERSONAL_SESSIONS)
+        if os.path.getsize(p) > 65536:
+            return set()
+        with open(p, encoding="utf-8") as fh:
+            return {(x["host"], x["session"]) for x in json.load(fh).get("sessions") or []
+                    if isinstance(x, dict) and isinstance(x.get("host"), str)
+                    and isinstance(x.get("session"), str)}
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return set()
+
+
+def uncovered():
+    """{session: on_deck item count} from plans/*.yml: roadmap, counted, never imported (Q2)."""
+    out = {}
+    d = os.path.join(C.state_home(), "plans")
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".yml"):
+            continue
+        try:
+            with open(os.path.join(d, name), encoding="utf-8") as fh:
+                text = fh.read(65536)
+        except OSError:
+            continue
+        n, inside = 0, False
+        for line in text.split("\n"):
+            if re.match(r"^on_deck\s*:", line):
+                inside = True
+                continue
+            if inside and re.match(r"^\s+-\s", line):
+                n += 1
+            elif inside and line.strip() and not line.startswith((" ", "\t")):
+                inside = False
+        if n:
+            out[name[:-4]] = n
+    return out
+
+
+def board_todos():
+    try:
+        with open(C.board_path(), encoding="utf-8") as fh:
+            recs = C.fold_board(fh.readlines())
+    except OSError:
+        return [], None
+    return sorted(r["id"] for r in recs.values() if r.get("open") and r.get("kind") == C.BOARD_TODO), \
+        sha256_file(C.board_path())
+
+
+def read_text_map(path, parse):
+    if not path:
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        return parse(fh.read())
+
+
+def parse_triage(text):
+    out = {}
+    for n, line in enumerate(text.split("\n"), 1):
+        s = line.split("#", 1)[0].strip()
+        if not s:
+            continue
+        k, sep, v = s.partition("=")
+        k, v = k.strip(), v.strip()
+        if not sep or not K.ID_RE.match(k) or v not in ("import", "archive"):
+            raise ValueError("triage line %d: want `<task id> = import|archive`" % n)
+        out[k] = v
+    return out
+
+
+# --- the run ------------------------------------------------------------------------------------
+
+def make_plan(a, host, now, lines):
+    owner_map = read_text_map(a.owner_map, I.parse_owner_map)
+    triage = read_text_map(a.triage, parse_triage)
+    deny = set(I.DENYLIST) | set(a.deny or ())
+    counts, unparseable, quarantined = {}, [], []
+    items, bad, kc, sources, stale = read_katra(a.roots or list(DEFAULT_ROOTS), deny, owner_map)
+    unparseable.extend(bad)
+    routed = os.path.expanduser(a.routed)
+    rsha = sha256_file(routed)
+    if rsha is not None:
+        with open(routed, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        ritems, rbad, rc = I.routed_items(text, owner_map, path=routed)
+        items.extend(ritems)
+        unparseable.extend(rbad)
+        sources.append({"store": "routed", "path": routed, "sha256": rsha, "seen": rc["rows"],
+                        "parsed": len(ritems)})
+    else:
+        rc = {"closed": 0}
+    todos, bsha = board_todos()
+    if bsha:
+        sources.append({"store": "board", "path": C.board_path(), "sha256": bsha, "seen": len(todos),
+                        "parsed": 0})
+    kept = I.screen_items(items, counts, quarantined, unparseable)
+    local = {host, socket.gethostname().split(".")[0]}
+    from _stem_liveness import fold_placements
+    placements = fold_placements(lines, personal_ok=personal_ok(), local_hosts=local)
+    ledger = K.fold(lines, None, host)
+    res = I.plan(kept, ledger, host, [host], placements, now, triage=triage,
+                 frozen=kc["frozen-duplicate"])
+    rep = res["report"]
+    for k, v in list(kc.items()) + [("closed", rc.get("closed", 0))] + list(counts.items()):
+        if k != "frozen-duplicate":
+            rep["counts"][k] = rep["counts"].get(k, 0) + v
+    rep["counts"]["unparseable"] = len(unparseable)
+    rep.update(build=build_id(), sources=sources, unparseable=unparseable, quarantined=quarantined,
+               stale_clones=stale, board_todo_pins=todos, uncovered={"plans_on_deck": uncovered()})
+    return res, sources
+
+
+def print_report(rep):
+    w = sys.stdout.write
+    w("stem-import dry run on %s (build %s)%s\n" % (rep["host"], rep["build"],
+                                                     "" if not rep.get("applied") else " [applied]"))
+    w("\nsources:\n")
+    for s in rep["sources"]:
+        where = s.get("remote") or s.get("path")
+        extra = " %s@%s clones=%d" % (s["ref"], s["commit"][:12], s["clones"]) if s["store"] == "katra" else ""
+        w("  %-6s %s%s sha256=%s seen=%d parsed=%d\n" % (s["store"], where, extra, s["sha256"],
+                                                         s["seen"], s["parsed"]))
+    for s in rep["stale_clones"]:
+        w("  stale clone of %s: %s at %s (%ds behind)\n" % (s["remote"], s["clone"], s["commit"],
+                                                            s["behind_secs"]))
+    w("\nwould emit (%d):\n" % len(rep["would_emit"]))
+    for e in rep["would_emit"]:
+        if e.get("handoff_only"):
+            w("  %s  handoff only -> %s/%s  (%s)\n" % (e["id"], e["to_host"], e["owner"], e["at"]))
+            continue
+        w("  %s  %-22s %-14s %s%s\n    %s  links=%s  (%s)\n" % (
+            e["id"], e["owner"], e["project"] or "-", "handoff -> %s  " % e["to_host"] if e["to_host"] else "",
+            "[truncated]" if e.get("truncated") else "", e["title"], ",".join(e["links"]), e["at"]))
+    w("\ncounts:\n")
+    for k in sorted(rep["counts"]):
+        w("  %-24s %d\n" % (k, rep["counts"][k]))
+    w("\nper-owner open tasks (R-d, limit %d):\n" % K.MAX_OPEN_PER_OWNER)
+    w("  %-26s %8s %10s %6s %5s\n" % ("owner", "existing", "candidates", "total", "over"))
+    for r in rep["rd"]:
+        w("  %-26s %8d %10d %6d %5d\n" % (r["owner"], r["existing_open"], r["candidates"], r["total"], r["over"]))
+    w("\nconflicts (%d; any one blocks --apply):\n" % len(rep["conflicts"]))
+    for c in rep["conflicts"]:
+        w("  %s\n" % json.dumps(c, sort_keys=True))
+    for name in ("homed_elsewhere", "drift", "unparseable", "quarantined"):
+        w("\n%s (%d):\n" % (name, len(rep[name])))
+        for x in rep[name]:
+            w("  %s\n" % json.dumps(x, sort_keys=True))
+    w("\nboard todo pins, for a person to sort (%d): %s\n" % (len(rep["board_todo_pins"]),
+                                                             " ".join(rep["board_todo_pins"]) or "-"))
+    w("plans on_deck, roadmap, not imported: %s\n" % (json.dumps(rep["uncovered"]["plans_on_deck"],
+                                                                sort_keys=True)))
+    w("\nfold digest before %s\nfold digest after  %s\nids sha256 %s\n" % (
+        rep["fold_digest_before"], rep["fold_digest_after"], rep["ids_sha256"]))
+
+
+def do_import(a):
+    host = self_host()
+    if not K.HOST_RE.match(host or ""):
+        sys.stderr.write("%s: this host's runner name %r is not a valid id host\n" % (PROG, host))
+        return 2
+    lock = None
+    if a.apply:
+        os.makedirs(C.state_home(), exist_ok=True)
+        lock = open(os.path.join(C.state_home(), "stem-import.lock"), "a", encoding="utf-8", newline="")
+        try:
+            FL.lock_ex(lock, block=False)
+        except OSError:
+            sys.stderr.write("%s: another stem-import --apply holds the lock\n" % PROG)
+            return 1
+    try:
+        lines = bus_lines()
+    except OSError as e:
+        sys.stderr.write("%s: the bus could not be read (%s); a missing bus is not an empty "
+                         "ledger\n" % (PROG, type(e).__name__))
+        return 1
+    now = int(time.time())
+    try:
+        res, sources = make_plan(a, host, now, lines)
+    except (ValueError, OSError) as e:
+        sys.stderr.write("%s: %s\n" % (PROG, e))
+        return 2
+    rep = res["report"]
+    if not a.apply:
+        print(json.dumps(rep, sort_keys=True, indent=1) if a.json else "", end="\n" if a.json else "")
+        if not a.json:
+            print_report(rep)
+        return 0
+    if rep["conflicts"]:
+        if a.json:
+            print(json.dumps(rep, sort_keys=True, indent=1))
+        else:
+            print_report(rep)
+        sys.stderr.write("%s: refused: %d conflict(s); nothing was written\n" % (PROG, len(rep["conflicts"])))
+        return 3
+    crash = int(os.environ.get("STEM_IMPORT_TEST_CRASH_AFTER") or -1)   # selftest only
+    f = K.fold(lines, None, host)
+    n = 0
+    for ev in res["lines"]:
+        why = K.would_reject(f, ev, host)
+        if why:
+            sys.stderr.write("%s: refused at %s (%s); %d line(s) written, no receipt\n"
+                             % (PROG, ev["task"]["id"], why, n))
+            return 2
+        if n == crash:
+            sys.stderr.write("%s: test crash after %d line(s)\n" % (PROG, n))
+            return 9
+        if not C.append_event(ev):
+            sys.stderr.write("%s: the bus could not be written after %d line(s); no receipt\n" % (PROG, n))
+            return 1
+        K.fold([json.dumps(ev)], f, host)
+        n += 1
+    if any(sha256_file(s["path"]) != s["sha256"] for s in sources if s.get("path")):
+        sys.stderr.write("%s: a source store changed during the run; no receipt\n" % PROG)
+        return 1
+    have = {r.get("ids_sha256") for r in I.receipts(bus_lines())}
+    if n or rep["ids_sha256"] not in have:
+        c = dict(rep["counts"], emitted=sum(1 for e in res["lines"] if e["state"] == K.OPENED),
+                 handoffs=sum(1 for e in res["lines"] if e["state"] == K.HANDOFF))
+        ev = I.applied_event(time.time(), host, rep["build"], c, sources, rep["ids_sha256"],
+                             rep["fold_digest_before"], K.digest(f))
+        if not C.append_event(ev):
+            sys.stderr.write("%s: %d line(s) written but the receipt could not be\n" % (PROG, n))
+            return 1
+        print("%s: applied on %s: %d line(s) and one import-applied receipt" % (PROG, host, n))
+    else:
+        print("%s: nothing to apply on %s (already imported; no second receipt)" % (PROG, host))
+    return 0
+
+
+_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+
+
+def do_cutover(a, withdraw=False):
+    host = self_host()
+    if not _DATE.match(a.date or ""):
+        sys.stderr.write("%s: --date wants YYYY-MM-DD (the one fleet date)\n" % PROG)
+        return 2
+    try:
+        lines = bus_lines()
+    except OSError as e:
+        sys.stderr.write("%s: the bus could not be read (%s)\n" % (PROG, type(e).__name__))
+        return 1
+    cur = I.cutover_state(lines)
+    routed = os.path.expanduser(a.routed) if getattr(a, "routed", None) else None
+    if withdraw:
+        if not cur:
+            sys.stderr.write("%s: no cutover is in force on %s\n" % (PROG, host))
+            return 3
+        if not C.append_event(I.withdrawn_event(time.time(), host, a.date)):
+            return 1
+        print("%s: cutover withdrawn on %s. To make routed.md writable again, run:" % (PROG, host))
+        print("  chmod 644 %s" % (cur.get("routed", {}).get("path") or default_routed()))
+        return 0
+    if cur:
+        if cur.get("date") == a.date:
+            print("%s: cutover for %s already recorded on %s; nothing written" % (PROG, a.date, host))
+            return 0
+        sys.stderr.write("%s: a cutover for %s is in force; withdraw it first\n" % (PROG, cur.get("date")))
+        return 3
+    recs = I.receipts(lines)
+    if not recs:
+        sys.stderr.write("%s: no import-applied receipt on this host's bus; run --apply first\n" % PROG)
+        return 3
+    rinfo = None
+    if routed and os.path.exists(routed):
+        rinfo = {"path": routed, "sha256": sha256_file(routed)}
+    ev = I.cutover_event(time.time(), host, a.date, [r.get("ids_sha256") for r in recs], rinfo)
+    if not C.append_event(ev):
+        sys.stderr.write("%s: the bus could not be written\n" % PROG)
+        return 1
+    print("%s: cutover-recorded on %s for %s" % (PROG, host, a.date))
+    if rinfo:
+        print("routed.md is never edited. Make it read-only by hand (its sha256 %s stays):" % rinfo["sha256"][:16])
+        print("  chmod 444 %s" % routed)
+    return 0
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if "--selftest" in argv:
+        return _selftest()
+    if argv[:1] in (["cutover"], ["withdraw"]):
+        ap = argparse.ArgumentParser(prog="%s %s" % (PROG, argv[0]))
+        ap.add_argument("--date", required=True, help="the one fleet read-only date, YYYY-MM-DD")
+        if argv[0] == "cutover":
+            ap.add_argument("--routed", default=default_routed(),
+                            help="routed.md, hashed into the event and named in the printed chmod "
+                                 "(default $STEM_ROUTED, else %s)" % DEFAULT_ROUTED)
+        a = ap.parse_args(argv[1:])
+        return do_cutover(a, withdraw=argv[0] == "withdraw")
+    ap = argparse.ArgumentParser(
+        prog=PROG, description="import in-flight work (katra doing tasks, routed.md open rows) into the "
+        "work ledger; a dry run unless --apply. Also: `stem-import cutover --date D` and "
+        "`stem-import withdraw --date D`.")
+    ap.add_argument("--apply", action="store_true", help="append the plan through the stem-task "
+                    "constructors and one receipt; refused (exit 3) on any conflict")
+    ap.add_argument("--json", action="store_true", help="the report as JSON")
+    ap.add_argument("--owner-map", help="`raw name = session` (or `= !person`) lines for routed "
+                    "owners and katra layers")
+    ap.add_argument("--triage", help="`<task id> = import|archive` lines, written by the owners")
+    ap.add_argument("--roots", nargs="+", help="where to discover repos (default ~/workspace ~/projects)")
+    ap.add_argument("--routed", default=default_routed(),
+                    help="the routed.md to read (default $STEM_ROUTED, else %s)" % DEFAULT_ROUTED)
+    ap.add_argument("--deny", action="append", help="a frozen remote to denylist (repeatable)")
+    a = ap.parse_args(argv)
+    return do_import(a)
+
+
+# ----- selftest --------------------------------------------------------------
+#
+# Probe map (SPEC-RFC-S8 section 3 and Amendment 1; design section 8.2):
+#   5 personal owner skipped, counted ..... "probe 5"
+#   8 import idempotent ................... "probe 8" (second apply: 0 lines, no receipt, same digest)
+#   9 106 worktrees become 1 task ......... "probe 9"
+#  10 first fold after import: 0 nudge/late "probe 10"
+#  11 single writer ....................... "probe 11" (host-b sees host-a's task: homed-elsewhere)
+#  12 katra drift counted (import part) ... "probe 12"
+#  13 stores unchanged .................... "probe 13"
+#  14 rollback (import part) .............. "probe 14" (withdraw clears the cutover fold)
+#  16 key prefix quarantined, never emitted "probe 16"
+def _selftest():
+    import shutil
+    import tempfile
+    me = os.path.realpath(__file__)
+    n = [0]
+
+    def check(cond, what):
+        n[0] += 1
+        assert cond, what
+
+    # 0. the routed.md default: $STEM_ROUTED overrides it, and unset it is the existing path
+    saved = os.environ.pop("STEM_ROUTED", None)
+    try:
+        check(default_routed() == DEFAULT_ROUTED == "~/.fabric/routed.md", "routed default")
+        os.environ["STEM_ROUTED"] = "/elsewhere/routed.md"
+        check(default_routed() == "/elsewhere/routed.md", "STEM_ROUTED overrides")
+    finally:
+        os.environ.pop("STEM_ROUTED", None)
+        if saved is not None:
+            os.environ["STEM_ROUTED"] = saved
+
+    # 1. PURE RULES
+    for pre in I.KEY_PREFIXES:
+        check(I.screen("fix the %sabc123 thing" % pre) == "key-prefix", ("probe 16", pre))
+    check(I.screen("token: abc") == "key-value" and I.screen("aB3" * 14) == "long-token"
+          and I.screen("x" * 40) is None and I.screen("rfc-s3-placement-grants-evidence-2026-11-27") is None
+          and I.screen("rotate the Bitwarden item 'Fleet Secrets'") is None
+          and I.screen("ask-gate risk") is None, "screen")
+    t, tr = I.cap_title("a|b\x07c " + "z" * 200)
+    check(tr and len(t) == 120 and "|" not in t and "\x07" not in t and t.endswith("…"), t)
+    check(I.normalise_remote("git@GitHub.com:Org/Repo.git") == "github.com/Org/Repo"
+          and I.normalise_remote("https://u@github.com/org/repo/") == "github.com/org/repo"
+          and I.normalise_remote("ssh://git@host:22/a/b.git") == "host/a/b"
+          and I.normalise_remote("/tmp/x/origin.git") == "/tmp/x/origin", "normalise_remote")
+    fm = I.front_matter("---\ntitle: \"T\"\nstatus: doing\ntags:\n  - layer:brainstem\n---\nbody: x\n")
+    check(fm == {"title": "T", "status": "doing", "tags": ["layer:brainstem"]}, fm)
+    check(I.front_matter("no\n") is None and I.front_matter("---\ntitle: x\n") is None, "no fm")
+    check(I.is_closed("Done: shipped") and I.is_closed("moot") and not I.is_closed("IN PROGRESS")
+          and not I.is_closed("partly done"), "closed words")
+    om = I.parse_owner_map("Alice = alice\nalice (host-b) = alice\nBob = bob\nDana = !person\n"
+                           "proj-a = proj-a\nproj-b (host-b) = proj-b\nPat = pat\n")
+    hdr = "pre\n\n| routed | to | item | status |\n|---|---|---|---|\n"
+    rows = ["| 2026-10-01 | Alice | b%d | open |" % i for i in range(7)]
+    rows += ["| 2026-10-02 | Bob | k-%s | %s |" % (w, w) for w in I.CLOSED_WORDS]
+    rows += ["| 2026-10-?? | Alice | undated | open |",
+             "| 2026-10-20/21 | Bob | slash date | hold |",
+             "| 2026-10-03 | Bob + proj-a | shared | open |",
+             "| 2026-10-03 | this cell is item prose: it drifted into the to column | x | open |",
+             "| 2026-10-04 | Dana | their own | open |",
+             "| 2026-10-04 | Nobody Known | orphan | open |",
+             "| 2026-10-05 | Bob | rotate ghp_SYNTHETICCANARY now | open |",
+             "| 2026-10-05 | Bob | " + "long " * 60 + "| open |",
+             "| 2026-10-06 | proj-b (host-b) | host-b work | open |",
+             "| 2026-10-06 | Pat | personal thing | open |"]
+    routed_text = hdr + "\n".join(rows) + "\n\n- 2026-10-07 a bullet | not | a | row\n"
+    items, bad, rc = I.routed_items(routed_text, om)
+    check(rc["closed"] == len(I.CLOSED_WORDS) and rc["rows"] == len(rows), rc)
+    check(sorted(b["reason"] for b in bad) == ["bad-date", "owner-cell-drift"], bad)
+    sd = [i for i in items if i["raw_title"] == "slash date"][0]
+    check(sd["date"] == "20261020", "a /21 date gives the first")
+    mo = [i for i in items if i["raw_title"] == "shared"][0]
+    check(mo["multi"] and mo["owners"] == ["bob"], "multi-owner: the first named wins, listed")
+    cnt, q, ub = {}, [], []
+    kept = I.screen_items(items, cnt, q, ub)
+    check(cnt == {"quarantined": 1, "person": 1, "unknown-owner": 1} and len(q) == 1
+          and "CANARY" not in json.dumps(q), (cnt, q))
+    lad = [i for i in kept if i["raw_title"] == "host-b work"][0]
+    check(lad["owners"] == ["proj-b"], lad)
+    # katra drift (probe 12, import part): an imported doing is not drift, a new one is
+    led = K.empty()
+    imp = "import:%s" % I.h("katra\x1fr\x1fs1")[:16]
+    led["tasks"]["x"] = {"links": [imp]}
+    check(I.katra_drift([("r", "s1", {}), ("r", "s2", {}), ("r", "s3", {"ledger": "T-x"})], led)
+          == [("r", "s2")], "probe 12: katra drift")
+    # the cutover fold: recorded, withdrawn; a mirrored line is not ours
+    rec = json.dumps(I.cutover_event(1, "host-a", "2026-12-05", []))
+    wd = json.dumps(I.withdrawn_event(2, "host-a", "2026-12-05"))
+    mir = json.dumps(dict(json.loads(rec), origin="host-b"))
+    check(I.cutover_state([rec])["date"] == "2026-12-05" and I.cutover_state([rec, wd]) is None
+          and I.cutover_state([mir]) is None, "probe 14: cutover fold")
+
+    # 2. THE CLI over synthetic stores: a git origin with 106 worktrees, a stale clone, a frozen
+    #    remote, routed.md, placements, a board with a dismissed todo, plans with on_deck
+    tmp = tempfile.mkdtemp(prefix="stem-import-selftest-")
+    try:
+        home = os.path.join(tmp, "home")
+        state = os.path.join(home, ".cockpit")
+        ws = os.path.join(home, "workspace")
+        os.makedirs(os.path.join(state, "plans"))
+        os.makedirs(ws)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("GB_BUS", "FABRIC_BUS", "GB_STATE", "FABRIC_STATE", "TMUX", "TMUX_PANE")}
+        env.update(C.scratch_home(home))
+        env.update(CC_COCKPIT_STATE=state, TMUX_TMPDIR=tmp, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                   GIT_COMMITTER_EMAIL="t@t")
+        env.pop("STEM_IMPORT_TEST_CRASH_AFTER", None)
+
+        def sh(*cmd, cwd=None):
+            r = subprocess.run(list(cmd), cwd=cwd, env=env, capture_output=True, text=True)
+            assert r.returncode == 0, (cmd, r.stderr)
+            return r.stdout
+
+        def task_md(title, status, layer, date="2026-07-13"):
+            return "---\ntitle: %s\ndate: %s\nstatus: %s\ntags:\n  - layer:%s\n---\nbody text\n" % (
+                title, date, status, layer)
+
+        def mkorigin(name, files):
+            src = os.path.join(tmp, "src-" + name)
+            os.makedirs(os.path.join(src, "katra", "tasks"))
+            sh("git", "init", "-q", "-b", "main", src)
+            for fn, body in files.items():
+                with open(os.path.join(src, "katra", "tasks", fn), "w") as fh:
+                    fh.write(body)
+            sh("git", "add", "-A", cwd=src)
+            sh("git", "commit", "-q", "-m", "c1", cwd=src)
+            bare = os.path.join(tmp, name + ".git")
+            sh("git", "clone", "-q", "--bare", src, bare)
+            return src, bare
+        src, bare = mkorigin("proj-a", {
+            "2026-07-13-route-cleanup.md": task_md("route cleanup", "doing", "proj-a"),
+            "2026-07-14-other.md": task_md("other", "todo", "proj-a"),
+            "2026-07-15-broken.md": "no front matter\n",
+            "2026-07-16-secret.md": task_md("use sk-SYNTHETICCANARY2 here", "doing", "proj-a")})
+        clone = os.path.join(ws, "proj-a")
+        sh("git", "clone", "-q", bare, clone)
+        for i in range(106):
+            sh("git", "-C", clone, "worktree", "add", "-q", "--detach",
+               os.path.join(ws, "proj-a-wt", "w%03d" % i))
+        stale = os.path.join(ws, "pins", "proj-a-old")
+        sh("git", "clone", "-q", bare, stale)
+        # a newer commit on origin: the main clone fetches it, the stale one does not
+        with open(os.path.join(src, "katra", "tasks", "2026-07-17-new.md"), "w") as fh:
+            fh.write(task_md("newer task", "doing", "proj-a", "2026-07-17"))
+        sh("git", "add", "-A", cwd=src)
+        env["GIT_COMMITTER_DATE"] = "2099-01-01T00:00:00Z"   # strictly newer than c1
+        sh("git", "commit", "-q", "-m", "c2", cwd=src)
+        del env["GIT_COMMITTER_DATE"]
+        sh("git", "push", "-q", bare, "main", cwd=src)
+        sh("git", "-C", clone, "fetch", "-q")
+        _, fbare = mkorigin("frozen", {"2026-08-01-dup.md": task_md("dup", "doing", "brainstem")})
+        sh("git", "clone", "-q", fbare, os.path.join(ws, "frozen"))
+        frozen_remote = I.normalise_remote(fbare)
+        routed = os.path.join(state, "routed.md")
+        with open(routed, "w") as fh:
+            fh.write(routed_text)
+        os.chmod(routed, 0o644)
+        omap = os.path.join(tmp, "owner-map.txt")
+        with open(omap, "w") as fh:
+            fh.write("Alice = alice\nBob = bob\nDana = !person\nproj-a = proj-a\n"
+                     "proj-b (host-b) = proj-b\nPat = pat\n")
+        with open(os.path.join(state, "runner-name"), "w") as fh:
+            fh.write("host-a\n")
+        _pers = os.path.join(home, "personal-sessions.json")
+        with open(_pers, "w") as fh:
+            json.dump({"sessions": [{"host": "host-b", "session": "pat"}]}, fh)
+        env["STEM_PERSONAL_SESSIONS"] = _pers          # the runs below are subprocesses with this env
+        os.environ["STEM_PERSONAL_SESSIONS"] = _pers
+        globals()["PERSONAL_SESSIONS"] = _pers
+        import _stem_liveness as L
+        T0 = 1764000000
+        bus = os.path.join(state, "events.jsonl")
+        with open(bus, "w") as fh:
+            for h_, s_, p_, k_ in (("host-a", "alice", "overview", "interactive"),
+                                   ("host-a", "bob", "proj-a", "interactive"),
+                                   ("host-a", "proj-a", "proj-a", "loop"),
+                                   ("host-b", "proj-b", "proj-b", "interactive"),
+                                   ("host-b", "pat", "personal", "personal")):
+                ev = L.placed_event(T0, h_, s_, p_, k_, "stem-place")
+                if h_ == "host-b":
+                    ev["origin"] = "host-b"
+                fh.write(json.dumps(ev) + "\n")
+        with open(os.path.join(state, "board.jsonl"), "w") as fh:
+            for line in ({"op": "pin", "id": "p1", "kind": "todo", "text": "a", "ts": T0},
+                         {"op": "pin", "id": "p2", "kind": "todo", "text": "b", "ts": T0},
+                         {"op": "dismiss", "id": "p2", "ts": T0 + 1},
+                         {"op": "pin", "id": "p3", "kind": "alert", "text": "c", "ts": T0}):
+                fh.write(json.dumps(line) + "\n")
+        with open(os.path.join(state, "plans", "proj-c.yml"), "w") as fh:
+            fh.write("goal: g\non_deck:\n  - one\n  - two\nautonomy: watch\n")
+
+        base = ["--roots", ws, "--routed", routed, "--owner-map", omap, "--deny", frozen_remote]
+
+        def cli(*args, extra=None):
+            e = dict(env, **(extra or {}))
+            return C.run_tool(me, list(args), e)
+
+        def snap():
+            out = {}
+            for d, _, files in os.walk(state):
+                for fn in files:
+                    p = os.path.join(d, fn)
+                    st = os.stat(p)
+                    out[p] = (sha256_file(p), st.st_mtime_ns, st.st_mode)
+            return out
+
+        def nlines():
+            with open(bus) as fh:
+                return len(fh.read().splitlines())
+
+        # dry run: writes nothing, and every class shows
+        s0, r0 = snap(), sha256_file(routed)
+        rc, out, err = cli("--json", *base)
+        check(rc == 0, (rc, err))
+        rep = json.loads(out)
+        check(snap() == s0, "the dry run wrote nothing under the state home")
+        cs = rep["counts"]
+        katra = [e for e in rep["would_emit"] if e["store"] == "katra"]
+        check(len(katra) == 2 and cs["worktree-copies-folded"] >= 106, ("probe 9", katra, cs))
+        check(sorted(e["id"] for e in katra) == sorted(
+            I.task_id("host-a", d, "katra\x1f%s\x1f%s" % (I.normalise_remote(bare), s))
+            for d, s in (("20260713", "2026-07-13-route-cleanup"), ("20260717", "2026-07-17-new"))),
+            "katra ids are pure functions of the source")
+        check(rep["stale_clones"] and rep["stale_clones"][0]["clone"] == stale, rep["stale_clones"])
+        check(cs["frozen-duplicate"] == 1 and cs["personal"] == 1 and cs["person"] == 1
+              and cs["unknown-owner"] == 1 and cs["quarantined"] == 2 and cs["closed"] == len(I.CLOSED_WORDS)
+              and cs["truncated"] == 1, ("probe 5 + counts", cs))
+        check("CANARY" not in out and "CANARY" not in err, "probe 16: quarantined text is never printed")
+        kinds = sorted({c["kind"] for c in rep["conflicts"]})
+        check(kinds == ["multi-owner", "over-limit", "simulated-reject"]
+              and {c["reason"] for c in rep["conflicts"] if c["kind"] == "simulated-reject"} == {"limit"},
+              ("the accept check sees the same R-d excess", rep["conflicts"]))
+        rd = {r["owner"]: r for r in rep["rd"]}
+        check(rd["alice"]["total"] == 7 and rd["alice"]["over"] == 2 and rd["bob"]["over"] == 0, rd)
+        lap = [e for e in rep["would_emit"] if e["owner"] == "proj-b"][0]
+        check(lap["to_host"] == "host-b" and lap["project"] == "proj-b", "a host-b owner: handoff")
+        check(rep["board_todo_pins"] == ["p1"] and rep["uncovered"]["plans_on_deck"] == {"proj-c": 2},
+              (rep["board_todo_pins"], rep["uncovered"]))
+        check(sorted(u["reason"] for u in rep["unparseable"]) == ["bad-date", "no-front-matter",
+                                                                  "owner-cell-drift"], rep["unparseable"])
+        rc, txt, _ = cli(*base)
+        check(rc == 0 and "per-owner open tasks" in txt and "sha256=" in txt and "CANARY" not in txt, txt)
+
+        # apply refuses on the R-d excess and the multi-owner row: exit 3, nothing appended
+        n0 = nlines()
+        rc, out, err = cli("--apply", *base)
+        check(rc == 3 and nlines() == n0
+              and {k: v for k, v in snap().items() if not k.endswith("stem-import.lock")} == s0,
+              ("Q1: over-limit refuses", rc, err))
+        # the owners triage: alice archives two; the multi-owner row is mapped exactly
+        ali = rd["alice"]["ids"]
+        tri = os.path.join(tmp, "triage.txt")
+        with open(tri, "w") as fh:
+            fh.write("%s = archive\n%s = archive\n%s = import\n" % (ali[5], ali[6], ali[0]))
+        with open(omap, "a", encoding="utf-8", newline="") as fh:
+            fh.write("Bob + proj-a = bob\n")
+        base += ["--triage", tri]
+        rc, out, err = cli("--json", *base)
+        rep = json.loads(out)
+        check(rc == 0 and rep["conflicts"] == [] and rep["counts"]["archived"] == 2, rep["conflicts"])
+        want = rep["counts"]["emitted"] + rep["counts"]["handoffs"]
+
+        # crash after 3 lines: a prefix and no receipt; the re-run completes with one receipt
+        rc, out, err = cli("--apply", *base, extra={"STEM_IMPORT_TEST_CRASH_AFTER": "3"})
+        check(rc == 9 and nlines() == n0 + 3 and not I.receipts(open(bus).readlines()), (rc, err))
+        rc, out, err = cli("--apply", *base)
+        check(rc == 0 and nlines() == n0 + want + 1, (rc, out, err, nlines(), n0, want))
+        rcpt = I.receipts(open(bus).readlines())
+        check(len(rcpt) == 1 and rcpt[0]["ids_sha256"] == rep["ids_sha256"], rcpt)
+        check("CANARY" not in open(bus).read(), "probe 16: quarantined text never reaches the bus")
+        check(sha256_file(routed) == r0, "probe 13: routed.md unchanged")
+        # probe 8: a second apply appends nothing, no second receipt, the same digest
+        rc, d1, _ = C.run_tool(os.path.join(os.path.dirname(me), "stem-task"), ["fold", "--check"], env)
+        n1 = nlines()
+        rc, out, err = cli("--apply", *base)
+        rc2, d2, _ = C.run_tool(os.path.join(os.path.dirname(me), "stem-task"), ["fold", "--check"], env)
+        check(rc == 0 and nlines() == n1 and "no second receipt" in out and d1 == d2 and rc2 == 0,
+              ("probe 8", rc, out, err))
+        rc, out, _ = cli("--json", *base)
+        check(json.loads(out)["counts"]["already-imported"] == rep["counts"]["emitted"],
+              "the dry run sees it imported")
+        # probe 10: the first fold after import nudges nobody and makes nothing late
+        f = K.fold(open(bus, "rb").readlines(), None, "host-a")
+        evs, _, _ = K.enforce(f, int(time.time()) + 30 * 86400, "host-a",
+                              ladder={"grace": 1, "nudge_wait": 1, "rung2_after": 2, "rung3_after": 3})
+        check(not [e for e in evs if e["state"] in (K.NUDGED, K.LATE)], ("probe 10", evs))
+        check(all(r["state"] == "todo" and r["kind"] == I.KIND for r in f["tasks"].values()), "todo only")
+        jt = [r for r in f["tasks"].values() if r["owner"] == "proj-b"][0]
+        check((jt["handoff"] or {}).get("to_host") == "host-b" and jt["home"] == "host-a", jt["handoff"])
+
+        # probe 11: host-b, seeing host-a's lines mirrored, emits nothing for them
+        with open(bus) as fh:
+            evs = [json.loads(l) for l in fh if l.strip()]
+        lbus = os.path.join(tmp, "host-b-state")
+        os.makedirs(lbus)
+        with open(os.path.join(lbus, "events.jsonl"), "w") as fh:
+            for e in evs:
+                if not e.get("origin"):
+                    e["origin"] = "host-a"
+                elif e["origin"] == "host-b":
+                    del e["origin"]
+                fh.write(json.dumps(e) + "\n")
+        with open(os.path.join(lbus, "runner-name"), "w") as fh:
+            fh.write("host-b\n")
+        rc, out, err = cli("--json", *[x for x in base if x != "--apply"],
+                           extra={"CC_COCKPIT_STATE": lbus})
+        lrep = json.loads(out)
+        fab_links = {ln for r in f["tasks"].values() for ln in r["links"] if ln.startswith("import:")}
+        check(rc == 0 and len(lrep["homed_elsewhere"]) == len(f["tasks"])
+              and not [e for e in lrep["would_emit"] if set(e.get("links") or ()) & fab_links],
+              ("probe 11", lrep["would_emit"], lrep["homed_elsewhere"]))
+        some = sorted(f["tasks"])[0]
+        foreign = K.task_event(K.BEAT, time.time(), "overview", {"id": some, "next": "x"})
+        lf = K.fold(open(os.path.join(lbus, "events.jsonl"), "rb").readlines(), None, "host-b")
+        check(K.would_reject(lf, foreign, "host-b") == "origin-mismatch", "probe 11: constructor refused")
+
+        # cutover: needs a receipt; records the date; prints the chmod and never runs it
+        empty = os.path.join(tmp, "empty")
+        os.makedirs(empty)
+        open(os.path.join(empty, "events.jsonl"), "w").close()
+        rc, out, err = cli("cutover", "--date", "2026-12-05", "--routed", routed,
+                           extra={"CC_COCKPIT_STATE": empty})
+        check(rc == 3 and "run --apply first" in err, ("no receipt: refused", rc, err))
+        rc, out, err = cli("cutover", "--date", "12/05", "--routed", routed)
+        check(rc == 2, "a bad date")
+        rc, out, err = cli("cutover", "--date", "2026-12-05", "--routed", routed)
+        check(rc == 0 and "chmod 444 %s" % routed in out and os.stat(routed).st_mode & 0o777 == 0o644
+              and sha256_file(routed) == r0, ("Q7: printed, never run", out, err))
+        cur = I.cutover_state(open(bus).readlines())
+        check(cur["date"] == "2026-12-05" and cur["routed"]["sha256"] == r0
+              and cur["import_receipts"] == [rep["ids_sha256"]], cur)
+        n2 = nlines()
+        check(cli("cutover", "--date", "2026-12-05", "--routed", routed)[0] == 0 and nlines() == n2,
+              "a repeat writes nothing")
+        check(cli("cutover", "--date", "2026-12-06")[0] == 3, "a second date is refused")
+        rc, out, _ = cli("withdraw", "--date", "2026-12-05")
+        check(rc == 0 and "chmod 644" in out and I.cutover_state(open(bus).readlines()) is None,
+              "probe 14: withdraw")
+        check(cli("withdraw", "--date", "2026-12-05")[0] == 3, "nothing to withdraw")
+        # a missing bus is an error, never an empty ledger
+        os.remove(bus)
+        rc, out, err = cli(*base)
+        check(rc == 1 and "missing bus is not an empty" in err, (rc, err))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("stem-import: selftest ok (%d checks)" % n[0])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

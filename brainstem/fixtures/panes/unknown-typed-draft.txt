@@ -1,0 +1,33 @@
+
+⏺ The queue reader retries a second worker at the end of the batch. The status view counts a
+  slow disk.
+
+  ┌──────────────┬──────────┬──────────┬─────────┐
+  │ case         │ rows     │ ms       │ ratio   │
+  ├──────────────┼──────────┼──────────┼─────────┤
+  │ alpha small  │ 9796     │ 6.89     │ 0.128   │
+  ├──────────────┼──────────┼──────────┼─────────┤
+  │ alpha large  │ 7164     │ 1.75     │ 0.875   │
+  ├──────────────┼──────────┼──────────┼─────────┤
+  │ beta small   │ 4407     │ 8.45     │ 0.912   │
+  ├──────────────┼──────────┼──────────┼─────────┤
+  │ beta large   │ 1256     │ 3.56     │ 0.173   │
+  └──────────────┴──────────┴──────────┴─────────┘
+
+  The parser logs late updates without a lock. The fix is behind a flag for now. The lint pass
+  counts the last record with the new flag. The settings page batches duplicate rows on host-b.
+  I left the old path in place.
+
+  Next steps
+
+  The retry queue logs late updates on the second pass. The bench script reports zero-length
+  files for alice.
+
+  71 passed / 0 failed / 0 skipped
+
+✻ Cooked for 7m 22s
+                                                                 Context left until auto-compact: 9%
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ also rerun the bench on host-b and compare
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent

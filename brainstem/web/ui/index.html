@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0B0E1A">
+<title>cockpit</title>
+<link rel="stylesheet" href="/ui/app.css">
+</head>
+<body>
+<!--
+  THE COCKPIT — the operator's main view of the fleet, at cockpit.example.com and on
+  :7431. Served by stemd on the fleet host; the proxy in front holds nothing.
+
+  CONDUCTOR-FIRST: chat is the interface. The panels are not a dashboard bolted
+  beside it — they are the stores the Conductor already writes, shown as it
+  writes them. `asks` IS the stem-ask inbox. `board` IS the board log. `queue`
+  IS on_deck across every plans/<session>.yml. The rail IS the fleet — every
+  runner, not just this one.
+
+  READ-ONLY BY DEFAULT. Panes are text to read and copy. The only ways to
+  change anything are: a message queued to a session on THIS machine (through
+  the daemon's one gate — refused on a dialog, held while a turn runs), a click
+  on a board decision, and a file dropped into the uploads directory. A remote
+  session takes no input from here at all, because gbd has no route that
+  accepts any.
+-->
+<header id="bar">
+  <!-- a phone (under 760px): the sessions are a full-screen drawer this opens (v2 LAP 5c) -->
+  <button type="button" id="drawer-btn" aria-label="sessions" aria-controls="rail" aria-expanded="false"><span aria-hidden="true">&#x2630;</span></button>
+  <!-- the wordmark (v2): the Galaxy Brain mark, the name in the display face, and which console this is -->
+  <span id="brand"><svg class="mark" viewBox="0 0 64 64" width="24" height="24" aria-hidden="true" focusable="false"><g fill="none" stroke="currentColor" stroke-width="1.6" opacity="0.38"><circle cx="32" cy="32" r="12"/><circle cx="32" cy="32" r="21"/><circle cx="32" cy="32" r="28"/></g><g fill="currentColor"><circle cx="32" cy="32" r="2.6"/><g opacity="0.55"><circle cx="21.12" cy="37.07" r="2.4"/><circle cx="44.93" cy="15.45" r="2.4"/><circle cx="13.81" cy="21.5" r="2.4"/><circle cx="38.49" cy="51.97" r="2.4"/></g></g><circle class="lit" cx="57.96" cy="21.51" r="4"/></svg><span class="wm">Galaxy Brain</span><span class="chip">cockpit</span></span>
+  <!-- the jump box (v2): "/" focuses it; it lists the sessions and open asks this page already loaded -->
+  <div id="jump" class="wide-only" role="search">
+    <span class="kbd" aria-hidden="true">/</span>
+    <input id="jump-q" type="text" placeholder="Jump to a session or ask…" aria-label="jump to a session or ask"
+           autocomplete="off" spellcheck="false" role="combobox" aria-controls="jump-list" aria-expanded="false">
+    <div id="jump-list" role="listbox" aria-label="matches" hidden></div>
+  </div>
+  <span id="tally">…</span>
+  <!-- the pane layout (v2): 1 is the focused pane alone, 2 the conductor beside one more, 3 adds the panel to a session -->
+  <div id="panes" class="wide-only" role="group" aria-label="panes">
+    <span class="lbl" aria-hidden="true">panes</span>
+    <button type="button" data-panes="1" aria-pressed="false" aria-label="one pane">1</button><button type="button" data-panes="2" aria-pressed="true" aria-label="two panes">2</button><button type="button" data-panes="3" aria-pressed="false" aria-label="three panes">3</button>
+  </div>
+  <!-- every mode: how many asks are open; opens the asks list (the existing back()/setTab, no new route) -->
+  <button type="button" id="asks-chip" aria-controls="panel" aria-expanded="false"><span class="dia" aria-hidden="true"></span>Asks <span id="asks-chip-n">…</span></button>
+  <span id="jumped" hidden></span>
+  <span id="keys">
+    <span id="hint-esc" hidden>esc back to chat</span>
+    <span class="wide-only">⌘J jump to what needs you</span>
+    <span id="clock"></span>
+    <button type="button" id="theme" aria-label="colour theme: dark; switch to light"><span aria-hidden="true">&#x25D0;</span><span class="tl">dark</span></button>
+    <button type="button" id="lock" title="end this browser's session (you will need the token again)">lock</button>
+  </span>
+</header>
+
+<!-- One column under 1080px: these choose which. Above it they are hidden and
+     every column is on screen at once. -->
+<nav id="tabs" aria-label="views">
+  <button type="button" data-tab="fleet">fleet</button>
+  <button type="button" data-tab="chat">conductor</button>
+  <button type="button" data-tab="board">inbox<span id="tab-board-n"></span></button>
+</nav>
+
+<main id="stage" data-mode="chat" data-tab="chat">
+
+  <!-- ---------- the rail: every runner's sessions + the bus ---------- -->
+  <nav id="rail" aria-label="sessions">
+    <button type="button" id="drawer-close" aria-label="close the sessions drawer">&#xD7;</button>
+    <div id="sessions"></div>
+    <div id="rail-keys" class="wide-only">j / k move · ⏎ open · ⌘⏎ queue</div>
+    <!-- The foot of the sidebar, the Runners block: the cloud machines (read only; GET /api/cloud), then the bus.
+         The machines themselves are the groups of #sessions above. Cloud text is set with textContent only. -->
+    <div id="runners" role="group" aria-label="runners: cloud machines and the bus">
+      <div id="sec-cloud" role="region" aria-labelledby="cloud-hd">
+        <div class="sechd"><span class="eyebrow" id="cloud-hd">cloud</span>
+          <span class="sub" id="cloud-updated"></span><span class="count" id="cloud-count"></span></div>
+        <div id="cloud"></div>
+      </div>
+      <div id="bus">
+        <div class="eyebrow">bus</div>
+        <div id="bus-body"></div>
+      </div>
+    </div>
+  </nav>
+
+  <!-- ---------- the chat: the Conductor's own pane ---------- -->
+  <section id="chat" aria-label="conductor">
+    <!-- a pane head (v2): where this pane sits, what kind it is, its name, and one line of state -->
+    <div class="pane-head">
+      <div class="crumbs"><span>fleet</span><span class="sep" aria-hidden="true">/</span><span class="kind">conductor</span></div>
+      <div class="ttl"><h2>conductor</h2><span class="meta" id="chat-meta"></span></div>
+    </div>
+    <div id="chat-job" class="srcnote" hidden></div>
+    <div id="transcript"><pre id="conv" class="tview"></pre></div>
+    <div id="composer">
+      <form id="chat-form">
+        <span class="caret">›</span>
+        <textarea id="chat-text" rows="1" placeholder="Message conductor — queues, never typed over you" aria-label="message the conductor"></textarea>
+        <button type="submit" class="sendbtn" aria-label="send">Send</button>
+        <!-- the gate, said where it applies: a dot and a line inside the form -->
+        <div class="gate is-ok" id="chat-gate"><span class="gdot" aria-hidden="true"></span><span id="chat-note" title="queued, then typed when its composer is free; never over a dialog, never mid-turn">gate: send · composer free</span></div>
+      </form>
+      <div class="qline" id="chat-queue"></div>
+    </div>
+  </section>
+
+  <!-- ---------- one session, when jumped into ---------- -->
+  <section id="session" aria-label="session" hidden>
+    <div id="sess-head">
+      <div class="crumbs"><span>fleet</span><span class="sep" aria-hidden="true">/</span><span id="sess-crumb"></span><span class="kind">session</span></div>
+      <button type="button" class="kbtn back" id="sess-back">‹ back</button>
+      <h2 id="sess-name"></h2>
+      <span id="sess-sub"></span>
+      <!-- a typed view (LAP 2): the transcript by default, the raw screen one tab away; a remote session has only its screen -->
+      <span id="sess-tabs" role="tablist" aria-label="session view">
+        <button type="button" role="tab" id="sess-tab-transcript" aria-selected="true" aria-controls="sess-conv">Thread</button>
+        <button type="button" role="tab" id="sess-tab-pane" aria-selected="false" aria-controls="sess-screen">Pane</button>
+        <button type="button" role="tab" id="sess-tab-context" aria-selected="false" aria-controls="sess-ctx">Context</button>
+      </span>
+      <span id="sess-acts"></span>
+      <button type="button" class="pane-close" id="sess-close" aria-label="close this session pane">&#xD7;</button>
+    </div>
+    <div id="sess-work"></div>
+    <!-- this session's open asks (stem-ask, by project), each opening its card; hidden when there are none -->
+    <div id="sess-asks" role="region" aria-label="open asks" hidden></div>
+    <!-- A local session's rendered pane, or a remote session's last words.
+         Plain selectable text either way: nothing here takes the keyboard. -->
+    <div id="sess-conv" class="tview convo" role="tabpanel" aria-label="transcript"></div>
+    <pre id="sess-screen" hidden></pre>
+    <!-- context (v2): its plan from /api/plans and where it runs, from /api/fleet and /api/federation -->
+    <div id="sess-ctx" role="tabpanel" aria-label="context" hidden></div>
+    <div id="sess-remote" hidden></div>
+    <div id="sess-foot">
+      <form id="sess-form">
+        <span class="caret">›</span>
+        <textarea id="sess-text" rows="1" aria-label="message this session"></textarea>
+        <button type="submit" class="sendbtn">Queue</button>
+        <div class="gate" id="sess-gate"><span class="gdot" aria-hidden="true"></span><span id="sess-rule"></span></div>
+      </form>
+    </div>
+  </section>
+
+  <!-- ---------- the INBOX pane (v2 LAP 5): asks, board, out of work, queue; opened by the Asks button ---------- -->
+  <aside id="panel" aria-label="inbox: asks, board and queue">
+    <div class="pane-head">
+      <div class="crumbs"><span>fleet</span><span class="sep" aria-hidden="true">/</span><span class="kind">inbox</span></div>
+      <div class="ttl"><h2>Inbox</h2><span class="meta">asks · board · out of work · queue</span>
+        <button type="button" class="pane-close" id="inbox-close" aria-label="close the inbox pane">&#xD7;</button></div>
+    </div>
+    <div class="sec" id="sec-asks">
+      <div class="sechd"><span class="dot amber"></span><span class="eyebrow amber">waiting on you</span>
+        <span class="sub">stem-ask</span><span class="count" id="asks-count"></span></div>
+      <!-- find an ask (app.js renderAsks): a labelled search and four toggle chips; the state is in the URL hash -->
+      <div id="asks-find" role="search" aria-label="find an ask">
+        <label for="asks-q" class="find-lbl">Find an ask</label>
+        <input id="asks-q" type="search" placeholder="id, question, session or option" autocomplete="off" spellcheck="false">
+        <div id="asks-chips" role="group" aria-label="show asks that are">
+          <button type="button" data-f="open" aria-pressed="true">open</button>
+          <button type="button" data-f="snoozed" aria-pressed="true">snoozed</button>
+          <button type="button" data-f="today" aria-pressed="false">answered today</button>
+          <button type="button" data-f="session" aria-pressed="false">this session</button>
+        </div>
+        <div id="asks-note" role="status" aria-live="polite"></div>
+      </div>
+      <div id="asks"></div>
+    </div>
+    <div class="sec" id="sec-board">
+      <div class="sechd"><span class="eyebrow">board</span><span class="sub">decisions · pins</span>
+        <span class="count" id="board-count"></span></div>
+      <div id="board"></div>
+    </div>
+    <div class="sec" id="sec-idle">
+      <div class="sechd"><span class="eyebrow">out of work</span>
+        <span class="sub">idle · on_deck empty</span>
+        <span class="count" id="idle-count"></span></div>
+      <div id="idle"></div>
+    </div>
+    <div class="sec" id="sec-queue">
+      <div class="sechd"><span class="eyebrow">queue</span><span class="sub">on_deck</span>
+        <span class="count" id="queue-count"></span></div>
+      <div id="queue"></div>
+    </div>
+  </aside>
+</main>
+
+<!-- console-model.js: the pure model the console uses; here only jobFeed, for the conductor's empty state -->
+<script src="/ui/console-model.js"></script>
+<script src="/ui/rail-model.js"></script>
+<script type="module" src="/ui/app.js"></script>
+</body>
+</html>

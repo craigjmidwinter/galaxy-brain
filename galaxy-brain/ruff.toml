@@ -1,0 +1,47 @@
+# Ruff configuration for Galaxy Brain.
+#
+# Tuned to the codebase's existing style rather than the reverse: this repo is
+# python-stdlib-only, deliberately dense, targets Python 3.8, and favors long
+# prose docstrings and %-style string formatting over f-strings/`.format()`.
+# The rule selection below is the pyflakes + pycodestyle core (real bugs and
+# real dead code), with the handful of pycodestyle checks that would fight
+# established idiom in this tree turned off — see comments below each one.
+
+target-version = "py38"
+line-length = 100
+
+extend-exclude = [
+    "__pycache__",
+    "install",
+]
+
+[lint]
+# E/W: pycodestyle. F: pyflakes (unused imports/names, undefined names, etc).
+# Deliberately NOT enabling pyupgrade (UP), bugbear (B), flake8-bandit (S),
+# flake8-print (T), flake8-use-pathlib (PTH), or docstring rules (D) — those
+# either fight py3.8-compatible syntax, flag the %-formatting/print-based CLI
+# style this repo uses on purpose, or want docstring shapes this repo doesn't
+# follow. Revisit if the house style changes.
+select = ["E", "F", "W"]
+
+ignore = [
+    # E402 (module level import not at top of file): tests/ and tools/ files
+    # are written to run standalone, so they bootstrap `sys.path` with a
+    # REPO_ROOT insert before importing the package under test. That import-
+    # after-sys.path.insert shape is the house pattern, not a defect.
+    "E402",
+    # E741 (ambiguous variable name): this codebase uses short, single-letter
+    # names in dense comprehensions (`l` for a line, etc.) as a deliberate
+    # density trait. Not a readability defect worth a lint gate.
+    "E741",
+    # E731 (lambda assigned to a variable): used deliberately for terse
+    # inline test stubs/fakes (`reader = lambda pid: ...`). Rewriting every
+    # instance as `def` would fight the test suite's own style, not fix it.
+    "E731",
+    # E501 (line too long): this repo is deliberately dense and carries long
+    # prose docstrings that read as paragraphs, not code — reflowing them to a
+    # column limit would shred the very explanations they exist to give. Same
+    # "deliberate idiom, not a defect" bucket as E402/E741/E731 above. The
+    # linter's job here is real bugs (pyflakes F), not prose reflow.
+    "E501",
+]

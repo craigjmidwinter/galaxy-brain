@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+"""stem-request — raise and list typed interaction requests (panel platform, Phase 2).
+
+ONE kind set over the stores that already exist; no fourth inbox. See
+`_stem_request` for the mapping and docs/INTERACTION-REQUESTS.md for the design.
+
+  stem-request raise answer       SESSION "the actual question"      # = an ask
+  stem-request raise approve      SESSION "approve what, exactly?"
+  stem-request raise live-control SESSION "may I drive X?" --target S --action "..."
+  stem-request raise enter-secret SESSION "why it is needed" --name N --sink WHERE
+  stem-request raise choose "the question" --option A --option B     # = board decide
+  stem-request list [--kind K] [--json]                              # all of them, one list
+  stem-request --selftest
+
+`raise` prints the token of the store that owns the request — `[ask:ID]` or
+`[pin:ID]` — because those are the ids every other tool already speaks.
+
+enter-secret NAMES a secret and its destination. It has no way to carry the
+value, on this command line or anywhere on the bus.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_request as R  # noqa: E402
+
+PROG = "stem-request"
+
+
+def render(items):
+    if not items:
+        return "nothing waiting on you"
+    out = []
+    for r in items:
+        out.append("%-16s %-13s %-14s\n    %s" % (r["id"], r["kind"], r["project"] or "-",
+                                                   r["text"] or "(no text)"))
+        for i, o in enumerate(r.get("options") or ()):
+            out.append("      [%d] %s" % (i, o))
+    return "\n".join(out)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="typed interaction requests")
+    # metavar lists the public verbs only: a hidden parser still joins the {…} choice list.
+    sub = ap.add_subparsers(dest="cmd", metavar="{raise,list}")
+    p = sub.add_parser("raise", help="raise a request")
+    p.add_argument("kind", choices=R.KINDS)
+    p.add_argument("rest", nargs="*", help="SESSION TEXT… (choose: just the question)")
+    p.add_argument("--option", action="append", default=[], help="one answer, with choose")
+    p.add_argument("--priority", type=int, default=0, help="with choose")
+    p.add_argument("--name", help="enter-secret: what the secret is")
+    p.add_argument("--sink", help="enter-secret: where it is delivered")
+    p.add_argument("--target", help="live-control: the session")
+    p.add_argument("--action", help="live-control: what is being granted")
+    p.add_argument("--level", help="priority level: %s" % "|".join(R.PRIORITY_LEVELS))
+    p.add_argument("--basis", help="priority basis: %s" % "|".join(R.PRIORITY_BASES))
+    p.add_argument("--due", help="ISO 8601; only with --basis external-deadline")
+    p.add_argument("--waiting-on", dest="waiting_on", help="the operator's name, or a session name")
+    p = sub.add_parser("list", help="every open request, one list")
+    p.add_argument("--kind", choices=R.KINDS)
+    p.add_argument("--json", action="store_true")
+    # HOST-ONLY: the operator's response, carried by the overview. Not in --help on
+    # purpose — an agent has no business answering for them. No help= at all: a parser
+    # given help=SUPPRESS is still listed, as "==SUPPRESS==", before Python 3.13.
+    p = sub.add_parser("respond")
+    p.add_argument("id")
+    p.add_argument("--choice", type=int)
+    p.add_argument("--text")
+    p.add_argument("--decision")
+    p.add_argument("--delivered", action="store_true")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    if not a.cmd:
+        ap.print_help()
+        return 2
+    try:
+        if a.cmd == "raise":
+            who = "(board)" if a.kind == "choose" else (a.rest[0] if a.rest else "")
+            prio = R.make_priority(a.level, a.basis, a.due, a.waiting_on, who)
+            if a.kind == "choose":
+                pid = R.raise_choose(" ".join(a.rest), a.option, a.priority, prio)
+                print("[pin:%s]" % pid)
+            else:
+                if len(a.rest) < 2:
+                    C.die(PROG, "raise %s needs SESSION and the actual question" % a.kind)
+                spec = {"name": a.name, "sink": a.sink, "target": a.target, "action": a.action}
+                aid = R.raise_ask_request(a.kind, a.rest[0], " ".join(a.rest[1:]), spec, prio)
+                print("[ask:%s]" % aid)
+            return 0
+        if a.cmd == "list":
+            items = [i for i in R.collect() if not a.kind or i["kind"] == a.kind]
+            print(json.dumps([R.public_item(i) for i in items], ensure_ascii=False, indent=1)
+                  if a.json else render(items))
+            return 0
+        print(R.respond(a.id, choice=a.choice, text=a.text, decision=a.decision,
+                        delivered=a.delivered))
+        return 0
+    except (ValueError, OSError) as e:
+        C.die(PROG, str(e))
+
+
+def _selftest_snooze():
+    """CONTRACT-ask-snooze.md: the fold, the HTTP writer, the feed, the sweep."""
+    import time
+    import _stem_request as R
+    N = 1_800_000_000
+    D = 86400
+
+    def ev(state, aid="20991111-aaaaaa", ts=N, **ask):
+        a = {"id": aid}
+        a.update(ask)
+        return json.dumps({"ts": ts, "session": "proj", "state": state,
+                           "source": "stem-ask", "ask": a})
+    opened = ev(C.ASK_OPEN, text="ship it?", project="proj")
+    # THE FOLD
+    f = C.fold_asks([opened, ev(C.ASK_SNOOZED, until=N + D, ts=N + 1)])
+    r = f["20991111-aaaaaa"]
+    assert r["snoozed_until"] == N + D and r["state"] == C.ASK_OPEN, r
+    assert C.ask_snoozed(r, now=N + 10) == N + D and C.ask_snoozed(r, now=N + D) == 0
+    r = C.fold_asks([opened, ev(C.ASK_SNOOZED, until=N + D, ts=N + 1),
+                     ev(C.ASK_SNOOZED, until=0, ts=N + 50)])["20991111-aaaaaa"]
+    assert r["snoozed_until"] == N + 50 and not C.ask_snoozed(r, now=N + 60), \
+        "an un-snooze wakes it at that line's ts"
+    r = C.fold_asks([opened, ev(C.ASK_SNOOZED, until=N + D, ts=N + 1),
+                     ev(C.ASK_RESOLVED, ts=N + 2)])["20991111-aaaaaa"]
+    assert "snoozed_until" not in r, "a resolve clears a snooze"
+    r = C.fold_asks([opened, ev(C.ASK_RESOLVED, ts=N + 2),
+                     ev(C.ASK_SNOOZED, until=N + D, ts=N + 3)])["20991111-aaaaaa"]
+    assert "snoozed_until" not in r and r["state"] == C.ASK_RESOLVED, "too late to snooze"
+    assert C.fold_asks([ev(C.ASK_SNOOZED, until=N + D)]) == {}, "never creates a record"
+    for bad in (True, -5, "9", None, 1.5):
+        r = C.fold_asks([opened, ev(C.ASK_SNOOZED, until=bad, ts=N + 1)])["20991111-aaaaaa"]
+        assert "snoozed_until" not in r, bad
+    r = C.fold_asks([opened, ev(C.ASK_SNOOZED, until=N + D)])["20991111-aaaaaa"]
+    assert r["text"] == "ship it?" and r["changed"] == N, "a snooze touches no state or text"
+    # THE HTTP WRITER
+    got = []
+    app = lambda e: got.append(e) or True
+    lines = [opened]
+    assert R.snooze_http("20991111-aaaaaa", {"until": True}, lines, N, app)[0] == 422
+    assert R.snooze_http("20991111-aaaaaa", {"until": "5"}, lines, N, app)[0] == 422
+    assert R.snooze_http("20991111-aaaaaa", [], lines, N, app)[0] == 422
+    assert R.snooze_http("20991111-bbbbbb", {"until": N + D}, lines, N, app)[0] == 404
+    assert R.snooze_http("20991111-aaaaaa", {"until": N + D},
+                         lines + [ev(C.ASK_RESOLVED, ts=N)], N, app)[:2] == \
+        (409, {"error": "already resolved elsewhere", "code": "answered"})
+    for u in (N, N - 1, N + C.SNOOZE_MAX + 1):
+        assert R.snooze_http("20991111-aaaaaa", {"until": u}, lines, N, app)[0] == 422, u
+    assert R.snooze_http("20991111-aaaaaa", {"until": 0}, lines, N, app)[0] == 422, \
+        "un-snoozing an ask that is not snoozed"
+    assert got == [], "no refusal writes anything"
+    import _stem_operator as O
+    import _stem_answersig_testkit as TK
+    O.OVERRIDE_OPERATOR = TK.OPERATOR          # the operator's name labels the record
+    try:
+        code, out, e = R.snooze_http("20991111-aaaaaa", {"until": N + C.SNOOZE_MAX,
+                                                         "extra": "ignored"}, lines, N, app)
+    finally:
+        O.OVERRIDE_OPERATOR = None
+    assert code == 200 and out == {"ok": True, "id": "20991111-aaaaaa",
+                                   "snoozed_until": N + C.SNOOZE_MAX} and got == [e], out
+    assert e["state"] == C.ASK_SNOOZED and e["source"] == "stemd" \
+        and e["session"] == "proj" and e["ask"] == {
+            "id": "20991111-aaaaaa", "until": N + C.SNOOZE_MAX, "by": TK.OPERATOR["name"],
+            "via": "overview"}, e
+    assert "ship it" not in json.dumps(e) and "ignored" not in json.dumps(e), \
+        "template and identifiers only"
+    lines2 = lines + [json.dumps(e)]
+    code, out, e2 = R.snooze_http("20991111-aaaaaa", {"until": N + C.SNOOZE_MAX},
+                                  lines2, N + 5, app)
+    assert code == 200 and out.get("replay") is True and e2 is None and len(got) == 1
+    code, out, e3 = R.snooze_http("20991111-aaaaaa", {"until": 0}, lines2, N + 5, app)
+    assert code == 200 and e3["ask"]["until"] == 0 and "un-snoozed" in e3["msg"], e3
+    assert e3["ask"]["by"] == O.display_name(), "not configured: the label is neutral"
+    assert R.snooze_http("20991111-aaaaaa", {"until": N + D}, lines, N,
+                         lambda e: False)[0] == 503
+    # THE FEED: shown while snoozed, never in the version
+    snz = ev(C.ASK_SNOOZED, until=N + D, ts=N + 1)
+    for now, want in ((N + 10, N + D), (N + D + 1, None)):
+        real = time.time
+        time.time = lambda: now
+        try:
+            it = R.collect(lines=[opened, snz], board=[])
+            plain = R.collect(lines=[opened], board=[])
+        finally:
+            time.time = real
+        it = [i for i in it if i["id"] == "20991111-aaaaaa"][0]
+        plain = [i for i in plain if i["id"] == "20991111-aaaaaa"][0]
+        assert it.get("snoozed_until") == want, (now, it)
+        pub = R.public_item(it)
+        assert pub.get("snoozed_until") == want and \
+            pub["version"] == R.public_item(plain)["version"], pub
+    # The fold caps any line's until at its ts + SNOOZE_MAX, whoever wrote it.
+    far = C.fold_asks([opened, ev(C.ASK_SNOOZED, until=N + 400 * D, ts=N + 7)])["20991111-aaaaaa"]
+    assert far["snoozed_until"] == N + 7 + C.SNOOZE_MAX, far
+    # THE SWEEP: skips a snoozed ask; aging counts from the wake
+    rec = C.fold_asks([opened, snz])["20991111-aaaaaa"]
+    st = {}
+    out = C.groom_findings([rec], [], set(), [], st, N + D - 1, dry=True)
+    assert out == [], out
+    # ...and that is the snooze's doing, not an unmeasurable fleet: the same
+    # ask, its session gone from a surveyed fleet, is stale once awake.
+    # (Seen in the local fleet before, or session-gone cannot fire at all:
+    # katra task 2026-11-12.)
+    seen = lambda: {C.groom_session_seen_key("20991111-aaaaaa"): {"ts": N, "rule": "session-seen"}}
+    gone = C.groom_findings([rec], [], {"other"}, [], seen(), N + D - 1, dry=True, grace=0)
+    assert gone == [], ("snoozed: no ask-stale", gone)
+    gone = C.groom_findings([rec], [], {"other"}, [], seen(), N + D + 10, dry=True, grace=0)
+    assert [o for o in gone if o["state"] == C.GROOM_ASK_STALE], ("awake: stale", gone)
+    out = C.groom_findings([rec], [], set(), [], {}, N + D + 10, dry=True)
+    assert not [o for o in out if o["state"] == C.GROOM_ASK_AGING], \
+        "just woke: not a day ignored"
+    out = C.groom_findings([rec], [], set(), [], {}, N + 2 * D + 20, dry=True)
+    assert [o for o in out if o["state"] == C.GROOM_ASK_AGING], "a day after the wake"
+    # S1 (a reviewer): findings said BEFORE the snooze do not silence the same day
+    # count after the wake. An ask open 3 days fires 1d..3d, is snoozed, wakes,
+    # and a day after the wake fires its 1d again.
+    st = {}
+    plain = C.fold_asks([opened])["20991111-aaaaaa"]
+    # IN MEMORY: groom_findings appends to the bus when not dry, and this
+    # process's bus is the LIVE one (the temp home above is for subprocesses
+    # only). Caught here, never written: 2026-11-12 three lines leaked.
+    _append, caught = C.append_event, []
+    C.append_event = lambda e, *a, **k: (caught.append(e), True)[1]
+    try:
+        for k in (1, 2, 3):
+            C.groom_findings([plain], [], set(), [], st, N + k * D + 5)
+    finally:
+        C.append_event = _append
+    assert len(caught) == 3, caught
+    zs = C.fold_asks([opened, ev(C.ASK_SNOOZED, until=N + 4 * D, ts=N + 3 * D + 10)])["20991111-aaaaaa"]
+    out = C.groom_findings([zs], [], set(), [], st, N + 5 * D + 20, dry=True)
+    assert [o for o in out if o["state"] == C.GROOM_ASK_AGING], ("aging after a wake", st)
+
+
+def _selftest():
+    tmp = tempfile.mkdtemp(prefix="stem-request-selftest-")
+    me = os.path.realpath(__file__)
+    try:
+        home = os.path.join(tmp, "cockpit")
+        os.makedirs(home)
+        env = dict(os.environ, CC_COCKPIT_STATE=home)
+        env.pop("COCKPIT_TMUX", None)
+        bus, board = os.path.join(home, "events.jsonl"), os.path.join(home, "board.jsonl")
+
+        def run(args):
+            r = subprocess.run([sys.executable, me] + args, env=env, capture_output=True, text=True)
+            return r.returncode, r.stdout, r.stderr
+
+        def bus_events():
+            return [json.loads(x) for x in open(bus).read().splitlines()] if os.path.exists(bus) else []
+
+        # 1) EVERY KIND RAISES, and prints the token of the store that owns it.
+        rc, out, err = run(["raise", "answer", "fitness", "force-push over main?"])
+        assert rc == 0 and out.startswith("[ask:"), (rc, out, err)
+        a_ans = out.strip()[5:-1]
+        rc, out, err = run(["raise", "approve", "fitness", "run the deploy?"])
+        a_app = out.strip()[5:-1]
+        rc, out, err = run(["raise", "live-control", "fitness", "may I drive the build pane?",
+                            "--target", "fitness", "--action", "type into the pane"])
+        a_live = out.strip()[5:-1]
+        rc, out, err = run(["raise", "enter-secret", "fitness", "deploy needs the token",
+                            "--name", "FLY_TOKEN", "--sink", "fabric:/etc/fly.env"])
+        assert rc == 0, err
+        a_sec = out.strip()[5:-1]
+        rc, out, err = run(["raise", "choose", "burn ep 41 tonight?", "--option", "tonight",
+                            "--option", "hold"])
+        assert rc == 0 and out.startswith("[pin:"), (rc, out, err)
+        pin = out.strip()[5:-1]
+
+        # 2) THEY ARE ASKS: the pre-existing inbox sees all four, unchanged.
+        rc, out, err = C.run_tool(os.path.join(os.path.dirname(me), "stem-ask"), ["--json"], env)
+        ids = {r["id"] for r in json.loads(out)}
+        assert ids == {a_ans, a_app, a_live, a_sec}, ids
+
+        # 3) ONE LIST, typed, with the decision's options.
+        rc, out, err = run(["list", "--json"])
+        items = {i["id"]: i for i in json.loads(out)}
+        assert {i["kind"] for i in items.values()} == set(R.KINDS), items
+        assert items[pin]["options"] == ["tonight", "hold"] and items[pin]["store"] == "board"
+        assert items[a_sec]["spec"] == {"name": "FLY_TOKEN", "sink": "fabric:/etc/fly.env"}
+        rc, out, err = run(["list", "--kind", "approve"])
+        assert a_app in out and a_ans not in out, out
+
+        # 4) BAD RAISES REFUSE AND WRITE NOTHING.
+        n = len(bus_events())
+        for args in (["raise", "answer", "fitness"],
+                     ["raise", "enter-secret", "fitness", "why"],           # no name/sink
+                     ["raise", "live-control", "fitness", "why", "--target", "x"],
+                     ["raise", "choose", "q", "--option", "only one"]):
+            rc, out, err = run(args)
+            assert rc != 0 and not out, (args, out)
+        assert len(bus_events()) == n
+
+        # 5) RESPONSES go back through the owning store and onto the bus.
+        rc, out, err = run(["respond", pin, "--choice", "1"])
+        assert rc == 0 and "hold" in out, (out, err)
+        assert any(e["state"] == "board-answer" for e in bus_events())
+        rc, out, err = run(["respond", a_app, "--decision", "deny"])
+        assert rc == 0, err
+        rc, out, err = run(["respond", a_app, "--decision", "grant"])      # already answered
+        assert rc != 0 and "not an open request" in err, err
+        rc, out, err = run(["respond", a_live, "--decision", "approve"])   # wrong vocabulary
+        assert rc != 0 and "grant or deny" in err, err
+        rc, out, err = run(["respond", a_ans, "--text", "no, use a PR"])
+        assert rc == 0, err
+        ev = [e for e in bus_events() if e["state"] == "request-responded" and e["request"]["id"] == a_ans][0]
+        assert ev["request"]["response"]["text"] == "no, use a PR" and ev["session"] == "fitness"
+        left = {i["id"] for i in json.loads(run(["list", "--json"])[1])}
+        assert left == {a_live, a_sec}, left
+
+        # 6) A SECRET REQUEST NEVER TAKES A VALUE. Text and decisions are
+        #    refused; only the delivery receipt resolves it, and the receipt
+        #    names the secret and the sink, not what it was.
+        for args in (["respond", a_sec, "--text", "hunter2-SECRETVALUE"],
+                     ["respond", a_sec, "--decision", "approve"],
+                     ["respond", a_sec]):
+            rc, out, err = run(args)
+            assert rc != 0, args
+        assert "SECRETVALUE" not in open(bus).read()
+        rc, out, err = run(["respond", a_sec, "--delivered"])
+        assert rc == 0, err
+        rec = [e for e in bus_events() if e["state"] == "request-responded"
+               and e["request"]["id"] == a_sec][0]["request"]["response"]
+        assert rec == {"delivered": True, "name": "FLY_TOKEN", "sink": "fabric:/etc/fly.env",
+                       "summary": "delivered"}, rec
+        # nothing in the module offers a place to put a value
+        import inspect
+        assert "value" not in inspect.signature(R.respond).parameters
+        assert "value" not in inspect.signature(R.raise_ask_request).parameters
+
+        # 7) THE FILTER SHOWS A RESPONSE: the agent's side must hear it.
+        assert C.event_noise({"state": "request-responded", "source": "stem-request",
+                              "session": "fitness"}) is None
+
+        # 8) PRIORITY, the contract's optional object (PRIORITY-PASSTHROUGH-SPEC).
+        #    No flags -> no key anywhere; flags -> exactly the object, with
+        #    asserted_by set by the TOOL; the board's integer is untouched.
+        for it in json.loads(run(["list", "--json"])[1]):
+            assert "priority" not in it, it
+        base = bus_events()
+        rc, out, err = run(["raise", "approve", "fitness", "ship it?", "--level", "high",
+                            "--basis", "external-deadline", "--due", "2026-10-21T09:00:00Z",
+                            "--waiting-on", "alice"])
+        assert rc == 0, err
+        a_pri = out.strip()[5:-1]
+        want = {"level": "high", "basis": "external-deadline", "due": "2026-10-21T09:00:00Z",
+                "waiting_on": "alice", "asserted_by": "fitness"}
+        assert bus_events()[len(base)]["ask"]["priority"] == want, bus_events()[-1]
+        items = {i["id"]: i for i in json.loads(run(["list", "--json"])[1])}
+        assert items[a_pri]["priority"] == want, items[a_pri]
+        # every ask-backed kind, with and without flags
+        for kind, extra in (("answer", []), ("live-control", ["--target", "x", "--action", "y"]),
+                            ("enter-secret", ["--name", "N_X", "--sink", "somewhere"])):
+            rc, out, err = run(["raise", kind, "fitness", "q?"] + extra + ["--level", "low", "--basis", "advisory"])
+            assert rc == 0, (kind, err)
+            ev = bus_events()[-1]["ask"]
+            assert ev["priority"] == {"level": "low", "basis": "advisory", "asserted_by": "fitness"}, ev
+            assert "value" not in json.dumps(ev)
+            rc, out, err = run(["raise", kind, "fitness", "q2?"] + extra)
+            assert "priority" not in bus_events()[-1]["ask"], kind
+        # the old inbox is unchanged by the extra key
+        rc, out, err = C.run_tool(os.path.join(os.path.dirname(me), "stem-ask"), ["--json"], env)
+        assert all("priority" not in r for r in json.loads(out)), out
+        # a board decision: the integer stays, the object rides beside it
+        rc, out, err = run(["raise", "choose", "burn now?", "--option", "y", "--option", "n",
+                            "--priority", "3", "--level", "critical", "--basis", "blocked-on-human",
+                            "--waiting-on", "alice"])
+        assert rc == 0, err
+        pid = out.strip()[5:-1]
+        op = [json.loads(l) for l in open(board)][-1]
+        assert op["priority"] == 3 and op["priority_obj"]["level"] == "critical", op
+        assert op["priority_obj"]["asserted_by"] == "(board)"
+        items = {i["id"]: i for i in json.loads(run(["list", "--json"])[1])}
+        assert items[pid]["priority"]["basis"] == "blocked-on-human" and "board_int" not in items[pid]
+        # integer only: emitted as the integer under `priority`, never converted to an object
+        rc, out, err = run(["raise", "choose", "int only?", "--option", "y", "--option", "n", "--priority", "2"])
+        pid2 = out.strip()[5:-1]
+        items = {i["id"]: i for i in json.loads(run(["list", "--json"])[1])}
+        assert items[pid2]["priority"] == 2 and isinstance(items[pid2]["priority"], int), items[pid2]
+        rc, out, err = run(["raise", "choose", "zero?", "--option", "y", "--option", "n"])
+        zero = {i["id"]: i for i in json.loads(run(["list", "--json"])[1])}[out.strip()[5:-1]]
+        assert "priority" not in zero, zero
+        # bad input exits non-zero and writes nothing
+        n = len(bus_events())
+        nb = len(open(board).read().splitlines())
+        for args in (["--level", "high"], ["--basis", "failure"], ["--level", "urgent", "--basis", "failure"],
+                     ["--level", "high", "--basis", "nonsense"],
+                     ["--level", "high", "--basis", "failure", "--due", "2026-10-21T09:00:00Z"],
+                     ["--level", "high", "--basis", "external-deadline", "--due", "tomorrow"],
+                     ["--due", "2026-10-21T09:00:00Z"], ["--waiting-on", "alice"]):
+            for cmd in (["raise", "answer", "fitness", "bad?"], ["raise", "choose", "bad?", "--option", "a", "--option", "b"]):
+                rc, out, err = run(cmd + args)
+                assert rc != 0 and not out, (cmd, args, out)
+        assert len(bus_events()) == n and len(open(board).read().splitlines()) == nb
+        # asserted_by cannot be set from the command line
+        rc, out, err = run(["raise", "answer", "fitness", "x?", "--level", "low", "--basis", "advisory",
+                            "--asserted-by", "someone-else"])
+        assert rc == 2, "there is no --asserted-by"
+        # secrets rules unchanged: still no value parameter
+        rc, out, err = run(["raise", "enter-secret", "fitness", "why", "--name", "N_X", "--sink", "s", "--value", "hunter2"])
+        assert rc == 2
+        # a malformed priority on the bus is dropped on read, not passed on
+        sid = run(["raise", "answer", "fitness", "tampered?"])[1].strip()[5:-1]
+        evs = [json.loads(l) for l in open(bus)]
+        ev = [e for e in evs if e.get("ask", {}).get("id") == sid][0]
+        ev["ask"]["priority"] = {"level": "bogus", "basis": "failure"}
+        with open(bus, "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(dict(ev, ask=dict(ev["ask"], id="tamper-2"))) + "\n")
+        assert "priority" not in {i["id"]: i for i in json.loads(run(["list", "--json"])[1])}["tamper-2"]
+        _selftest_snooze()
+        # N5 (a reviewer's R-3): the dict the verifier hashes is the served one.
+        # `list --json` is public_item(), the same function GET /api/requests
+        # serves; each item's ask_sha256 over the parsed wire copy equals the
+        # one over public_item() of the collected record.
+        import _stem_answersig as A
+        import _stem_answersig_testkit as TK
+        served = {i["id"]: i for i in json.loads(run(["list", "--json"])[1])}
+        with open(bus, encoding="utf-8") as f:
+            bus_now = f.readlines()
+        mine = {i["id"]: R.public_item(i) for i in R.collect(bus_now, C.board_lines(board))}
+        assert served and set(served) == set(mine), (sorted(served), sorted(mine))
+        for rid in served:
+            assert served[rid] == mine[rid], rid
+            try:
+                h = A.ask_sha256(mine[rid])
+            except A.JCSError:
+                h = None
+            assert h is not None and h == A.ask_sha256(served[rid]), rid
+        here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        vpath = os.path.join(here, "fixtures", "n5", "answer-signing-vectors.json")
+        A.selftest(vpath)
+        import _stem_operator as O
+        O.selftest()                           # the reader rules, on scratch files of its own
+        # F4 (a reviewer's T-1 on dab0657): a signed free-text answer is stored byte
+        # for byte, on both lines; only the summary is cleaned. In process, so
+        # every append is caught in memory: this process's bus is the live one.
+        import time
+        seed = bytes.fromhex(json.load(open(vpath, encoding="utf-8"))["key"]["seed_hex"])
+        TP = TK.test_pin(seed)
+        q = C.ask_event("20991126-f4f4f4", C.ASK_OPEN, "fitness", "which branch?", now=int(time.time()) - 60)
+        q["ask"]["kind"] = "answer"
+        q_lines = [json.dumps(q)]
+        pub = R.public_item({i["id"]: i for i in R.collect(q_lines, [])}["20991126-f4f4f4"])
+        raw = "use main\n  then tag  it "
+        OP = O.fixed(**TK.OPERATOR)
+        body = {"kind": "answer", "text": raw, "version": pub["version"], "resolver": TK.RESOLVER}
+        body.update(TK.test_signed_fields(seed, pub, answered_at=int(time.time()), seq=1, text=raw))
+        _append, caught = C.append_event, []
+        C.append_event = lambda e, *a, **k: (caught.append(e), True)[1]
+        try:
+            # C4: the config refusals come before every other check (404 included)
+            # and write nothing; the host gate and the token are stemd's, before this
+            unset = O._untrusted("absent")
+            for rid_, op_, keys_, code_ in (
+                    ("20991126-f4f4f4", unset, TP, "operator_not_configured"),
+                    ("20991231-nosuch", unset, TP, "operator_not_configured"),
+                    ("20991126-f4f4f4", unset, {}, "operator_not_configured"),
+                    ("20991126-f4f4f4", OP, {}, "answering_not_configured"),
+                    ("20991231-nosuch", OP, {}, "answering_not_configured"),
+                    ("20991126-f4f4f4", OP, {k: dict(e, status="revoked") for k, e in TP.items()},
+                     "answering_not_configured")):
+                st, out = R.respond_http(rid_, body, lines=q_lines, board=[], keys=keys_, op=op_)
+                assert (st, out.get("code")) == (503, code_), (rid_, keys_, st, out)
+            assert R.respond_http("20991231-nosuch", body, lines=q_lines, board=[], keys=TP, op=OP)[0] == 404
+            assert not caught, "a closed route writes nothing"
+            # the resolver is the operator's: another board login is refused, signed or not
+            other = O.fixed("someone-else", "someone-else", "someone-else-overview")
+            assert R.respond_http("20991126-f4f4f4", body, lines=q_lines, board=[], keys=TP,
+                                  op=other)[1]["code"] == "bad_attest", "the testkit operator's board is not board:someone-else"
+            elsewhere = dict(body, resolver="board:someone-else")
+            assert R.respond_http("20991126-f4f4f4", elsewhere, lines=q_lines, board=[], keys=TP,
+                                  op=other)[1]["code"] == "bad_attest", "signed for the testkit operator, not someone-else"
+            assert not caught
+            assert R.respond_http("20991126-f4f4f4", body, lines=q_lines, board=[], keys=TP, op=OP) == \
+                (200, {"ok": True, "id": "20991126-f4f4f4"})
+            del caught[:]
+            assert R.respond_http("20991126-f4f4f4", dict(body, text=" ".join(raw.split())),
+                                  lines=q_lines, board=[], keys=TP, op=OP)[1]["code"] == "bad_attest", \
+                "the collapsed text is not what was signed"
+            assert not caught, "a refused answer writes nothing"
+            C.append_event = lambda e, *a, **k: (caught.append(e), True)[1]
+            R.respond_http("20991126-f4f4f4", body, lines=q_lines, board=[], keys=TP, op=OP)
+        finally:
+            C.append_event = _append
+        res, rr = caught[0]["ask"], caught[1]["request"]
+        assert res["answer_text"] == raw and rr["response"]["text"] == raw, (res, rr)
+        assert rr["response"]["summary"] == "use main then tag it" and res["text"] != raw
+        ok, line, _ = R.verify_resolved("20991126-f4f4f4", q_lines + [json.dumps(caught[0])], keys=TP,
+                                        op=OP)
+        assert ok, line
+        ok, line, _ = R.verify_resolved("20991126-f4f4f4", q_lines + [json.dumps(caught[0])], keys=TP,
+                                        op=unset)
+        assert not ok and "the operator is not configured" in line, line
+        # P2-6 (a security reviewer): an ask whose first close is unsigned never borrows the
+        # route's attest from request-responded; a board decision still has it
+        unsigned = C.ask_event("20991126-f4f4f4", C.ASK_RESOLVED, "fitness", "closed first")
+        rr_ask = {"state": R.RESPONDED, "request": dict(caught[1]["request"])}
+        rr_board = {"state": R.RESPONDED, "request": dict(caught[1]["request"], id="pin-b1")}
+        got = R.decided_attests([json.dumps(unsigned), json.dumps(caught[0]),
+                                 json.dumps(rr_ask), json.dumps(rr_board)])
+        assert "20991126-f4f4f4" not in got, got
+        assert got["pin-b1"]["attest"] == caught[1]["request"]["attest"], got
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

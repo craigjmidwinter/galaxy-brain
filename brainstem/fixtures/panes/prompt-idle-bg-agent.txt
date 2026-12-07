@@ -1,0 +1,28 @@
+
+⏺ The release notes caches long file names when the input is empty. The test matrix logs a slow
+  disk before the export. The cache layer logs zero-length files after a restart.
+
+  - The export step keeps duplicate rows under load. The schema check logs a missing header when
+    the input is empty.
+  - The retry queue validates empty lines in the demo project. The upload path keeps late
+    updates before the export.
+  - The status view logs empty lines when the input is empty. The lint pass renders old
+    timestamps in both modes.
+  - The bench script keeps stale entries at the end of the batch. The retry queue validates
+    stale entries at the end of the batch.
+  - The alpha build rewrites old timestamps on the second pass. The schema check rewrites a
+    trailing comma.
+
+  The session list skips zero-length files before the export. The settings page renders late
+  updates before the export. The settings page no longer drops empty lines with the new flag.
+  The fix is behind a flag for now.
+
+✻ Waiting for 1 background agent to finish
+                                                              ✔ Update installed · /restart to apply
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · 2 shells · ← 1 agent · ↓ to manage
+
+  ⏺ main
+  ◯ demo-review  Reviewing the parser change                    27m 12s · ↓ 197.3k tokens

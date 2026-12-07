@@ -1,0 +1,9 @@
+  ✨ Update available! 0.149.0 -> 0.150.1
+
+  Release notes: https://example.com/codex/releases/latest
+
+› 1. Update now (runs `brew upgrade --cask codex`)
+  2. Skip
+  3. Skip until next version
+
+  Press enter to continue

@@ -1,0 +1,2033 @@
+#!/usr/bin/env python3
+"""stem-accounts — which account each session runs on, and the 2:1 plan.
+
+Multi-account support (S4). Allocation by session count, weighted by tier,
+because there is no usage signal without credentials and none is added.
+
+  stem-accounts                    each session's account, the count, the target
+  stem-accounts plan               what would move next, and what is held (DRY RUN)
+  stem-accounts stamp TARGET NAME  record that TARGET's claude runs on NAME
+  stem-accounts clear SESSION      lift a held move (after a human looked)
+  stem-accounts clear --account A  a human says account A is back
+  stem-accounts limit --account A --until ISO|WORDS [--tz ZONE]
+                                   a human says account A is limited until ISO
+  stem-accounts get TARGET         the account TARGET's live claude was recorded on
+  stem-accounts names              the account names accounts.json configures
+  stem-accounts usage [--json]     each account's 5h/7d usage, from stamped panes
+  stem-accounts view [--json]      each account's and lane's limit state, read-only (Overview)
+  stem-accounts run                one pass: plan, at most one move, logged (a timer runs it)
+  stem-accounts prepare NAME|--dir D   make D a config folder for a second login
+  stem-accounts check NAME|--dir D     is D fit to launch from (exit 1 if not)
+  stem-accounts sync-trust [NAME] [--dry-run]
+                                   copy folder trust + first-run flags into folder accounts
+
+`get` and `names` are for restore.sh (review S-b, S-d), so it never repeats
+the pid check or parses accounts.json itself. `get` prints the NAME only when
+the stamp's pid is the claude running in the pane now, else `unknown` and
+exit 1. `names` prints one name per line, exit 1 when there is no usable
+accounts.json.
+  stem-accounts --selftest
+
+`plan` never moves anything: it prints the one move the planner would make,
+the holds and the notices, and changes no state. `run` is the one that acts:
+one pass, at most one move, through restore.sh --relaunch NAME --account X
+(review U3; accounts.json `relaunch` overrides the path), the old claude
+stopped and gone first (F3), and an account-moved / account-move-held /
+account-move-skipped event on the bus. Nothing moves unless the session is
+in accounts.json `movable`, which is empty by default. `"movable": ["*"]`
+means every session and then needs `"never_move": ["conductor"]`;
+never_move always wins.
+
+Go-live (2026-11-10). The limit banner ("You've hit your ... limit · resets
+...") is read from the lane's own frame, since S1's usage-limited lines are not
+on main. It counts only as the lane's last word, with no prompt typed after
+it. A lane at the banner whose account was never stamped (launched before the
+launchers stamped, or on an inherited token) is RESCUED: it is relaunched
+onto the default login, once per 6 h, after which restore.sh's stamp lets
+the ordinary rules take over. A lane whose footer shows running shells,
+agents or workflows is never moved. The limit MENU hides that footer, so a
+lane at the menu is held unless accounts.json says `"move_menu_lanes":
+true` (an owner's call: background agents behind it would be lost), and
+held regardless when a shell runs under its claude. The Conductor ruled it
+false (2026-11-11): each held menu lane is flagged ONCE on the bus by name
+(account-notice, key menu:NAME) and moves on the guarded path once a human
+chooses option 1, Stop and wait. A skipped move sits out
+30 min so it cannot starve the others. The per-pass trust sync is opt-in
+(`"trust_sync": true`).
+
+`stamp` is for LAUNCHERS. It records the name against the claude pid it finds
+in the pane, so the name cannot outlive that process (G2). It never reads a
+token, an environment or a credential: the launcher knows the account because
+it chose it.
+
+Config: $CC_COCKPIT_STATE/accounts.json
+  {"accounts": {"ultra": {"weight": 2},
+                "max": {"weight": 1, "config_dir": "~/.claude-b"}},
+   "movable": []}
+The names must be the ones launchers stamp. `movable` lists the only sessions
+a move may ever touch, and is empty by default.
+
+`config_dir` (the review's 2026-11-09 revision): a setup token cannot open Remote
+Control, so an account other than the default login runs from its own Claude
+config folder, where the operator logs in once with /login. An account with no
+config_dir is the default login. `prepare` creates the folder 0700 and links
+projects/, settings.json, plugins/, skills/ and CLAUDE.md into ~/.claude, so
+hooks and transcripts are shared (C1); it never links the per-account entries
+(C2) and never creates, reads or copies a credentials file. `check` is the
+gate `stem-open --account` applies (C4): owner, 0700, a 0600 login file
+(stat only), the links in place. A launch always unsets
+CLAUDE_CODE_OAUTH_TOKEN, which would outrank the folder's login (C3).
+
+Trust (the operator, ask 20261110-2355e2: "copy trust + first-run flags only, never
+print, never other keys"). A lane moved into a folder account would stop at
+the folder-trust dialog and the first-run screens. `prepare` and
+`sync-trust`, and every `run` pass, copy from the default login's
+~/.claude.json into the folder's .claude.json only: each project's
+hasTrustDialogAccepted where it is true, and the onboarding pair
+hasCompletedOnboarding + lastOnboardingVersion (TRUST_TOP_KEYS; review N2). Nothing else is read out or copied, a grant is never
+removed, the folder's own identity keys are left alone, and only counts are
+printed. The folder's file must already exist (the login makes it), be a
+plain file of ours (never a link), and is written only while no claude may
+run from that folder: none recorded in its sessions/, and every live claude
+recorded in the default folder's sessions/ (review N1: a folder account's
+claude records nothing in its own). `run` skips a move into a folder account
+that has not trusted the lane's EXACT folder (N3), before stopping anything.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_flock as FL  # noqa: E402
+import _stem_accounts as A  # noqa: E402
+
+PROG = "stem-accounts"
+TAIL_BYTES = 4 * 1024 * 1024
+
+
+CLEARED = "cleared"
+
+
+def limit_events(path=None, tail=TAIL_BYTES):
+    """{session: (reset_at or None, line ts or None)} from the newest
+    `usage-limited` / `usage-cleared` line per session in the bus tail
+    (stemd, S1). A cleared session is dropped: its pane no longer reads
+    limited. The line's ts is what tells one episode from the next (R1).
+    A session whose newest line is usage-cleared maps to CLEARED: S1 has
+    retired its banner, even if a quiet pane still shows it."""
+    path = path or C.events_path()
+    out = {}
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - tail))
+            raw = f.read().decode("utf-8", "replace")
+    except OSError:
+        return out
+    for line in raw.splitlines():
+        if "usage-" not in line:
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        st, sess = ev.get("state"), ev.get("session")
+        if not sess:
+            continue
+        if st == "usage-limited":
+            r, ts = ev.get("reset_at"), ev.get("ts")
+            num = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) else None  # noqa: E731
+            out[sess] = (num(r), num(ts))
+        elif st == "usage-cleared":
+            out[sess] = CLEARED
+    return out
+
+
+def fleet():
+    """[{session, account, pane, reset_at, busy}] for every session."""
+    reply, _ = C.daemon({"op": "fleet"})
+    if reply and isinstance(reply.get("agents"), list):
+        rows = [{"session": a.get("session") or a.get("id") or "?",
+                 "pane": a.get("pane") or "-"} for a in reply["agents"]
+                if not a.get("viewer")]
+    else:
+        rows = [{"session": r["session"], "pane": r["pane"]}
+                for r in C.survey(C.CAPTURE_FOOTER, False)]
+    q, _ = C.daemon({"op": "queue"})
+    busy = {m.get("session") for m in ((q or {}).get("queue") or [])}
+    # ONE list-windows and ONE list-panes per pass, shared by every lane
+    # (the review's 800 ms budget for view: per-lane listing cost ~1.2 s on fabric)
+    wins, panes = C.list_windows(), C.list_panes()
+    accts = C.session_accounts([r["session"] for r in rows], wins, panes)
+    resets = limit_events()
+    now = time.time()
+    # the frames are read side by side (each is one tmux capture-pane): the
+    # budget again. Each stays in memory, as before.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        frames = dict(zip([r["session"] for r in rows], pool.map(
+            lambda sess: lane_frame(sess, wins, panes), [r["session"] for r in rows])))
+    for r in rows:
+        r["account"] = accts.get(r["session"], C.ACCOUNT_UNKNOWN)
+        got = resets.get(r["session"], (None, None))
+        r["cleared"] = got == CLEARED
+        r["reset_at"], r["limited_ts"] = (None, None) if r["cleared"] else got
+        r["busy"] = r["session"] in busy
+        lines = frames.get(r["session"])
+        r["bg_wait"] = lines is None or A.bg_waiting(lines)
+        r["readable"] = lines is not None
+        apply_banner(r, lines, now)
+        mark_shells(r, wins=wins, panes=panes)
+        # an idle lane moves only from an EMPTY composer (5th critic)
+        r["draft"] = lines is None or A._composer_top(
+            [(l or "").rstrip() for l in lines]) is None
+    return rows
+
+
+# the footer classes a lane at the limit banner reads as: its turn ended
+BANNER_CLASSES = ("dead", "prompt-idle", "limited")
+
+
+def apply_banner(r, lines, now):
+    """Fold the limit banner read from the lane's own frame into its row,
+    when no S1 line already says (S1 is not on main; this is the live signal
+    until it is). A stale banner (its dated reset passed) reads as cleared."""
+    if r.get("limited_ts") is not None or r.get("cleared"):
+        # S1 already says; still mark the menu, so the hold reason and the
+        # menu flag are right (re-critic on 121ce62)
+        if r.get("pane") in (A.LIMITED, "dialog") and lines and A.limit_menu(lines):
+            r["pane"], r["menu"] = A.LIMITED, True
+        return r
+    # a dialog counts only when it IS the limit menu (operator-c, meadow); any
+    # other dialog is a question for a human and never moved
+    if r.get("pane") not in BANNER_CLASSES and not (
+            r.get("pane") == "dialog" and A.limit_menu(lines)):
+        return r
+    hit, at, stale = A.limit_banner(lines or [], now)
+    if not hit:
+        return r
+    r["pane"] = A.LIMITED
+    r["menu"] = A.limit_menu(lines)
+    if stale:
+        r["cleared"] = True
+    else:
+        # the episode's time is fold_banners' to give, from state
+        r["banner"], r["banner_at"] = True, at
+    return r
+
+
+def mark_shells(r, find=None, wins=None, panes=None):
+    """Every lane at the limit (menu or not): a shell under its claude is
+    background work a footer may not show (fourth critic). No claude found
+    reads as shells present: held."""
+    if r.get("pane") != A.LIMITED:
+        return r
+    if find is None:
+        def find(session):
+            pane = lane_pane(session, wins, panes)
+            pid = C.agent_pid(pane) if pane else None
+            return pid is None or A.has_shell_below(pid, C._children, C._comm)
+    r["menu_shells"] = find(r["session"])
+    return r
+
+
+def lane_pane(session, wins=None, panes=None):
+    """The tmux pane running this session's claude, as list_panes() gives it,
+    or None. agent_target() alone answers a WINDOW for a shell-fronted lane
+    (a lane: sh -> bash -> claude) and can land on its server window, so the
+    pane the session owns that runs a claude is preferred."""
+    wins = wins if wins is not None else C.list_windows()
+    panes = panes if panes is not None else C.list_panes()
+    tgt = C.agent_target(session, wins, panes)
+    pane = next((p for p in panes if p["id"] == tgt), None) if tgt else None
+    if pane is None or C.pane_owner(pane) != session or C.agent_pid(pane) is None:
+        pane = next((p for p in panes if C.pane_owner(p) == session
+                     and C.agent_pid(p) is not None), None)
+    return pane
+
+
+def lane_frame(session, wins=None, panes=None):
+    """The last 30 lines of the session's claude pane, or None when there is
+    no such pane or it cannot be read (then nothing moves: R1)."""
+    try:
+        pane = lane_pane(session, wins, panes)
+        if pane is None:
+            return None
+        lines = C.capture(pane["id"], 30)
+    except Exception:  # noqa: BLE001
+        return None
+    return lines or None
+
+
+def pane_bg_wait(session):
+    """True when the session's claude pane shows work a relaunch would kill
+    (R1, B3). An unreadable pane is True: a move is never made on a frame
+    nobody saw."""
+    lines = lane_frame(session)
+    return lines is None or A.bg_waiting(lines)
+
+
+def usage_samples(home):
+    """Every per-pane sample stem-usage-capture left, parsed; junk skipped.
+
+    A sample is a JSON OBJECT. Anything else is junk, including a file that parses: a
+    100000-deep `[[[...]]]` raises RecursionError on most Pythons but parsed into a list on
+    the first real-Mac run (2026-12-03), and was then returned as a sample."""
+    d = os.path.join(home, "usage")
+    out = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out
+    for n in names:
+        if not n.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(d, n), encoding="utf-8") as f:
+                sample = json.load(f)
+        except Exception:  # noqa: BLE001 -- one bad file (even RecursionError) is
+            continue       # skipped alone, not every account's usage with it
+        if isinstance(sample, dict):
+            out.append(sample)
+    return out
+
+
+def live_stamps(panes=None, children=None, comm=None):
+    """{pane_id: (account, pid)} for panes whose account stamp is valid now."""
+    panes = C.list_panes() if panes is None else panes
+    out = {}
+    for p in panes:
+        name = C.pane_account(p, children, comm)
+        if name != C.ACCOUNT_UNKNOWN:
+            out[p["id"]] = (name, C.parse_account_stamp(p.get("account"))[1])
+    return out
+
+
+def render_usage(use, now):
+    if not use:
+        return ("no usage yet: no stamped pane has reported rate_limits "
+                "(statusLine must run stem-usage-capture)")
+    out = ["%-8s %-10s %6s  %s" % ("ACCT", "WINDOW", "USED", "RESETS")]
+    for a in sorted(use):
+        for w in A.USAGE_WINDOWS:
+            v = use[a].get(w)
+            if v:
+                out.append("%-8s %-10s %5.0f%%  in %s (from %s, %ds ago)" % (
+                    a, w, v["used"], _dur(v["resets_at"] - now), v["pane"],
+                    max(0, now - v["ts"])))
+    return "\n".join(out)
+
+
+def _dur(s):
+    s = max(0, int(s))
+    return "%dd%02dh" % (s // 86400, s % 86400 // 3600) if s >= 86400 \
+        else "%dh%02dm" % (s // 3600, s % 3600 // 60)
+
+
+# ----- run: one pass, at most one move (U4) ----------------------------------
+
+EV_SOURCE = "stem-accounts"
+
+
+def run_pass(home, now, deps):
+    """Plan once and carry out at most ONE move. Returns a one-line summary.
+
+    deps: fleet(), samples(), stamps(), pid(session), stop(session, pid),
+    alive(pid), relaunch(session, account) -> (status, text), recheck(session)
+    -> reason, emit(event), lock() -> context manager or None when another
+    pass holds it. Every effect goes through deps, so this is tested whole.
+
+    Events, identifiers and numbers only (review U4): account-moved,
+    account-move-held, account-move-skipped, and account-notice for the
+    planner's once-only notices (both accounts out, near, a held move)."""
+    cfg, problem = A.load_config(home)
+    if problem:
+        return "no allocation: " + problem
+    guard = deps.lock()
+    if guard is None:
+        return "another pass is running"
+    with guard:
+        # The operator's ruling (ask 20261110-2355e2): keep each folder account's
+        # trust + first-run flags in step with the default login, so a folder
+        # trusted later is trusted there too. Writes only to a folder no
+        # claude runs from; counts only on the bus.
+        for acct, n in (deps.sync_trust(cfg) if cfg.get("trust_sync") else []):
+            deps.emit({"ts": int(now), "session": "accounts", "window": "",
+                       "state": "account-trust-synced", "account": acct, "added": n,
+                       "msg": "%s: %d trust/first-run setting(s) copied" % (acct, n),
+                       "source": EV_SOURCE})
+        st = A.load_state(home)
+        rows = A.fold_banners(st, deps.fleet(), now)
+        try:
+            use = A.account_usage(deps.samples(), deps.stamps(), now)
+        except Exception:  # noqa: BLE001 -- bad usage files: plan on counts and banners
+            use = {}
+        p = A.plan(rows, cfg, st, now, use)
+        try:
+            # Overview's view of this pass (`view --cached`); never fails a pass
+            A.write_view(home, A.view(rows, cfg, st, use, p, now))
+        except Exception:  # noqa: BLE001 -- a report must not stop a move pass
+            pass
+        for n in p["notices"]:
+            deps.emit({"ts": int(now), "session": "accounts", "window": "",
+                       "state": "account-notice", "key": n["key"],
+                       "msg": n["text"], "source": EV_SOURCE})
+        A.save_state(home, st)
+        mv = p["move"]
+        if not mv:
+            return "no move" + (" (%d held)" % len(p["holds"]) if p["holds"] else "")
+        pid = deps.pid(mv["session"], mv["from"])
+        # R2 (review L5-L6): the conversation is read LIVE from the claude
+        # about to be stopped, not from restore.sh's snapshot (up to 5 min
+        # old, so a lane that /clear'd would resume its previous chat). No
+        # id, no move: skipped before anything is stopped.
+        sid = deps.session_id(pid) if pid is not None else None
+        if pid is None and mv["from"] == A.UNKNOWN:
+            # an unknown lane whose claude cannot be told from the pane
+            # process: skipped, never a hold that needs a human to clear
+            mv = dict(mv, _skip="claude pid not found in the pane")
+        # a lane moved into a folder account that has not trusted its folder
+        # would stop at the trust dialog, which no agent answers: skipped
+        # before anything is stopped, and tried again once the sync catches up
+        untrusted = deps.trust_ready(cfg, mv["to"], mv["session"]) \
+            if mv["to"] in cfg["dirs"] else None
+        if mv.get("_skip"):
+            status, detail = "skipped", mv["_skip"]
+        elif untrusted:
+            status, detail = "skipped", untrusted
+        elif pid is not None and not (sid and UUID_RE.match(sid)):
+            # a malformed id is skipped too, never dropped: dropping it would
+            # let restore.sh resume its stale snapshot (review N5 on e50ac35)
+            status, detail = "skipped", "conversation id unknown"
+        else:
+            status, detail = A.execute(
+                mv, st, pid, deps.stop, deps.alive,
+                lambda sess, acct: deps.relaunch(sess, acct, sid),
+                recheck=lambda sess: deps.recheck(sess, mv))
+        if status == "moved" and mv["from"] == A.UNKNOWN:
+            st.setdefault("rescued", {})[mv["session"]] = int(now)
+        if status == "moved":
+            # its banner belonged to the account it left
+            st.setdefault("banners", {}).pop(mv["session"], None)
+        elif status == "skipped":
+            st.setdefault("skipped", {})[mv["session"]] = {"at": int(now), "why": detail}
+        A.save_state(home, st)
+        state = {"moved": "account-moved", "held": "account-move-held"}.get(
+            status, "account-move-skipped")
+        nums = {w: v["used"] for w, v in (use.get(mv["from"]) or {}).items()}
+        ev = {"ts": int(now), "session": mv["session"], "window": "",
+              "state": state, "from": mv["from"], "to": mv["to"],
+              "why": mv["why"], "usage": nums, "source": EV_SOURCE,
+              "msg": "%s %s -> %s (%s)%s" % (
+                  mv["session"], mv["from"], mv["to"], mv["why"],
+                  "" if status == "moved" else ": " + detail)}
+        deps.emit(ev)
+        return "%s: %s" % (state, ev["msg"])
+
+
+UUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
+INTERRUPT_RE = re.compile(r"\besc to interrupt\b", re.I)
+
+
+def relaunch_argv(path, session, account, sid):
+    """restore.sh's command line. --session-id carries the live conversation
+    (R2); it is a uuid or nothing, never anything else on the command line."""
+    argv = [path, "--relaunch", session]
+    if account and account != A.UNKNOWN:
+        argv += ["--account", account]
+    if sid and UUID_RE.match(sid):
+        argv += ["--session-id", sid]
+    return argv
+
+
+def run_relaunch(argv, timeout=180):
+    """("ok", "") or ("failed", "rc N" | the exception name). The script's
+    OUTPUT IS NOT READ: restore.sh logs to its own file, and nothing it prints
+    may reach the bus (identifiers and numbers only). Its own session, so a
+    timeout kills the whole group and nothing it left behind holds a pipe or
+    the pass lock (critic on 3c451b0)."""
+    import signal
+    import subprocess
+    try:
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        return "failed", type(e).__name__
+    try:
+        rc = p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.wait()
+        return "failed", "timed out after %ds" % timeout
+    return ("ok", "") if rc == 0 else ("failed", "rc %d" % rc)
+
+
+def stamped_pid(display, children=None, comm=None):
+    """The claude pid to stop, from "pane_pid|@stem_account", or None (held).
+    Only the pid the account stamp names, and only while it is the claude
+    running in the pane (G2): the move was planned on that stamp (critic on
+    3c451b0). And never the pane's own process: stopping it would close the
+    pane before restore.sh can respawn it."""
+    ppid, _, stamp = (display or "").strip().partition("|")
+    if not ppid.isdigit():
+        return None
+    _, pid = C.parse_account_stamp(stamp)
+    live = C.agent_pid({"pid": ppid}, children, comm)
+    if pid is None or live != pid or pid == int(ppid):
+        return None
+    return pid
+
+
+def unstamped_pid(pane, children=None, comm=None):
+    """The claude pid in an UNSTAMPED pane, or None. Never the pane's own
+    process (stopping it closes the pane before restore.sh can respawn it),
+    and never a pane carrying a valid stamp (that one goes by stamped_pid)."""
+    raw = str((pane or {}).get("pid") or "")
+    if not raw.isdigit():
+        return None
+    if C.pane_account(pane, children, comm) != C.ACCOUNT_UNKNOWN:
+        return None
+    live = C.agent_pid(pane, children, comm)
+    return None if live is None or live == int(raw) else live
+
+
+def recheck_row(row, move):
+    """The reason a planned move is stale at the last moment, or "".
+    The same pane rule the planner used (critic on 3c451b0): an out-of-usage
+    move is OF a limited pane; every other move needs it idle; a limited pane
+    whose banner S1 has cleared counts as idle, as in plan()."""
+    if row is None:
+        return "session gone"
+    if row.get("busy"):
+        return "stemd has something queued for it"
+    if row.get("account") != move["from"]:
+        return "account changed since the plan"
+    if row.get("bg_wait"):
+        return "background shells, agents or a workflow still running in it"
+    if row.get("menu_shells"):
+        # review N9: a shell started between the plan and the stop
+        return "shell processes under its claude"
+    pane = row.get("pane")
+    if pane == A.LIMITED and row.get("cleared"):
+        pane = A.IDLE
+    ok = {A.IDLE, A.LIMITED} if move["why"].startswith("out of usage") else {A.IDLE}
+    if pane not in ok:
+        return "pane is %s" % pane
+    if row.get("draft") and (pane == A.IDLE or (pane == A.LIMITED and not row.get("menu"))):
+        # review N9: text typed between the plan and the stop
+        return "the composer is not empty"
+    return ""
+
+
+def ask_exit_windows(session, tmux=None, capture=None):
+    """Windows: ask the old claude to exit the way a person would, by typing `/exit` and Enter into ITS pane.
+    Returns "" when it did, or the REASON it did not (nothing typed at all for the first two).
+
+    NEVER os.kill here. On Windows os.kill(pid, SIGTERM) is TerminateProcess: a hard kill, not the polite request
+    SIGTERM is on POSIX, and the claude would have no chance to finish what it is writing. Nothing is forced: if it
+    does not exit within execute()'s wait, the move is HELD ("old claude process did not exit") and the lane stays
+    where it was.
+
+    A PANE AT THE LIMIT MENU IS LEFT ALONE. recheck_row lets a limited pane through while it shows the menu (an
+    out-of-usage move is OF a limited pane), and there Enter picks the menu's HIGHLIGHTED option: typing /exit +
+    Enter would answer the menu. Esc is not an alternative (it is only safe if the menu treats it as cancel).
+    So the frame is read first, and a menu, or a frame that cannot be read, types nothing.
+
+    The target is `=SESSION:0.0`, the pane recheck() insists is the claude pane before any move: a bare pane id
+    names a different pane in every session on psmux (ids repeat per session) and this must never type into
+    another session's pane."""
+    tmux = tmux or C.tmux
+    target = "=%s:0.0" % session
+    lines = (capture or C.capture)(target, 30)
+    if not lines:
+        return "its pane could not be read, so nothing was typed"
+    if A.limit_menu(lines):
+        return "its pane shows the limit menu (Enter would pick an option), so nothing was typed"
+    rc, _out = tmux(["send-keys", "-t", target, "-l", "/exit"])
+    if rc != 0:
+        return "typing /exit failed"
+    rc, _out = tmux(["send-keys", "-t", target, "Enter"])
+    return "" if rc == 0 else "typing Enter failed"
+
+
+class LiveDeps:
+    """The real effects. Nothing here reads a credential or an environment."""
+
+    def __init__(self, home):
+        self.home = home
+
+    def fleet(self):
+        return fleet()
+
+    def samples(self):
+        return usage_samples(self.home)
+
+    def stamps(self):
+        return live_stamps()
+
+    def pid(self, session, account=None):
+        pane = lane_pane(session)
+        if pane is None:
+            return None
+        if account == A.UNKNOWN:
+            # rule 0: nothing was stamped, so the claude the pane runs now is
+            # the one the plan saw at the banner (recheck re-reads it)
+            return unstamped_pid(pane)
+        rc, out = C.tmux(["display-message", "-p", "-t", pane["id"],
+                          "#{pane_pid}|#{%s}" % C.ACCOUNT_OPT])
+        return stamped_pid(out if rc == 0 else "")
+
+    def stop(self, session, pid):
+        if os.name == "nt":
+            return ask_exit_windows(session)     # "" or the reason nothing was typed: execute() holds on a reason
+        import signal
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    def alive(self, pid):
+        return A.pid_alive(pid)       # not /proc: that exists on Linux only (macOS and Windows were always "dead")
+
+    def recheck(self, session, move):
+        # the claude pane's own frame, the one about to be stopped: a live
+        # turn shows its interrupt hint whatever the daemon's class says
+        pane = lane_pane(session)
+        rc, zero = C.tmux(["display-message", "-p", "-t", "=%s:0.0" % session, "#{pane_id}"])
+        if pane is None or rc != 0 or zero.strip() != pane["id"]:
+            # restore.sh respawns NAME:0.0; stopping a claude in any other
+            # pane would leave it dead and relaunch a different one
+            return "claude pane is not %s:0.0" % session
+        lines = lane_frame(session)
+        if lines is None:
+            return "claude pane unreadable"
+        if any(INTERRUPT_RE.search(l or "") for l in lines):
+            return "a turn is running (interrupt hint on screen)"
+        return recheck_row(next((r for r in fleet() if r["session"] == session),
+                                None), move)
+
+    def session_id(self, pid):
+        return C.uuid_from_session_dirs([str(pid)], C.account_config_dirs()) or None
+
+    def sync_trust(self, cfg):
+        out = []
+        for acct, d in sorted(cfg["dirs"].items()):
+            n, why = A.sync_trust_files(A.default_state_file(), d)
+            if n and not why:
+                out.append((acct, n))
+        return out
+
+    def trust_ready(self, cfg, account, session):
+        tgt = C.agent_target(session)
+        rc, cwd = C.tmux(["display-message", "-p", "-t", tgt, "#{pane_current_path}"]) \
+            if tgt else (1, "")
+        if rc != 0 or not cwd.strip():
+            return "lane folder unknown"
+        return A.trust_problem(cfg["dirs"][account], cwd.strip())
+
+    def relaunch(self, session, account, sid):
+        cfg, _ = A.load_config(self.home)
+        path = (cfg or {}).get("relaunch") or os.path.expanduser(A.RELAUNCH_DEFAULT)
+        return run_relaunch(relaunch_argv(path, session, account, sid))
+
+    def emit(self, ev):
+        C.append_event(ev)
+
+    def lock(self):
+        f = open(os.path.join(self.home, "accounts.lock"), "a", encoding="utf-8", newline="")
+        try:
+            FL.lock_ex(f, block=False)
+        except OSError:
+            f.close()
+            return None
+        return f
+
+
+def target_account(target, children=None, comm=None):
+    """The valid account NAME for one tmux target, or "unknown"."""
+    rc, out = C.tmux(["display-message", "-p", "-t", target,
+                      "#{pane_pid}|#{%s}" % C.ACCOUNT_OPT])
+    if rc != 0 or "|" not in out:
+        return C.ACCOUNT_UNKNOWN
+    pid, _, stamp = out.strip().partition("|")
+    return C.pane_account({"pid": pid, "account": stamp}, children, comm)
+
+
+def show(rows, cfg, problem):
+    w = max([len(r["session"]) for r in rows] + [7])
+    out = ["%-*s  %-8s %s" % (w, "SESSION", "ACCT", "PANE")]
+    for r in sorted(rows, key=lambda r: (r["account"], r["session"])):
+        out.append("%-*s  %-8s %s" % (w, r["session"], r["account"], r["pane"]))
+    unknown = sum(1 for r in rows if r["account"] == C.ACCOUNT_UNKNOWN)
+    if problem:
+        out.append("no allocation: " + problem)
+    else:
+        cnt = A.counts(rows, cfg["weights"])
+        d = A.deficit(cnt, cfg["weights"])
+        out.append("count: " + ", ".join(
+            "%s %d (target %.1f)" % (a, cnt[a], cnt[a] + d[a]) for a in cfg["weights"]))
+    out.append("%d unknown (left out of the count)" % unknown)
+    return "\n".join(out)
+
+
+def render_plan(p):
+    out = []
+    m = p["move"]
+    out.append("move: " + ("%s %s -> %s (%s)" % (m["session"], m["from"], m["to"], m["why"])
+                           if m else "none"))
+    for h in p["holds"]:
+        out.append("hold: %s — %s" % (h["session"], h["reason"]))
+    for n in p["notices"]:
+        out.append("notice: " + n["text"])
+    for a in p["back"]:
+        out.append("back: " + a)
+    out.append("(dry run: nothing was moved and no state was written)")
+    return "\n".join(out)
+
+
+def folder_cmd(a, home):
+    """prepare / check one config folder. Never opens a file in it."""
+    if bool(a.name) == bool(a.dir):
+        sys.stderr.write("%s: %s takes an account NAME or --dir, one\n" % (PROG, a.cmd))
+        return 2
+    d = a.dir
+    if a.name:
+        cfg, problem = A.load_config(home)
+        if problem:
+            sys.stderr.write("%s: %s\n" % (PROG, problem))
+            return 1
+        d = cfg["dirs"].get(a.name)
+        if not d:
+            sys.stderr.write("%s: account %s has no config_dir (it is the default "
+                             "login, or not configured)\n" % (PROG, a.name))
+            return 1
+    if a.cmd == "check":
+        why = A.check_dir(d)
+        print("%s: %s" % (A.norm_dir(d), why or "fit to launch from"))
+        return 1 if why else 0
+    acts, why = A.prepare_dir(d, dry_run=a.dry_run)
+    for x in acts:
+        print(("would: " if a.dry_run else "done: ") + x)
+    if why:
+        sys.stderr.write("%s: %s\n" % (PROG, why))
+        return 1
+    if not acts:
+        print("%s: already prepared" % A.norm_dir(d))
+    print(trust_line(d, a.dry_run))
+    if not a.dry_run and not os.path.lexists(os.path.join(A.norm_dir(d), A.CREDS)):
+        print("next, the operator only: CLAUDE_CONFIG_DIR=%s claude, then /login, then /status"
+              % A.norm_dir(d))
+    return 0
+
+
+def trust_line(d, dry_run=False):
+    """Copy the default login's trust + first-run flags into folder D
+    (the operator, ask 20261110-2355e2) and say so in counts only: no key, no
+    folder name, no value is ever printed."""
+    n, why = A.sync_trust_files(A.default_state_file(), d, dry_run=dry_run)
+    if why:
+        return "trust: not synced: %s" % why
+    if not n:
+        return "trust: already in step"
+    return "trust: %s %d setting(s)" % ("would copy" if dry_run else "copied", n)
+
+
+def sync_trust_cmd(a, home):
+    """The re-sync for folders trusted after a folder account was made."""
+    cfg, problem = A.load_config(home)
+    if problem:
+        sys.stderr.write("%s: %s\n" % (PROG, problem))
+        return 1
+    dirs = cfg["dirs"]
+    if a.name and a.name not in dirs:
+        sys.stderr.write("%s: account %s has no config_dir\n" % (PROG, a.name))
+        return 1
+    rc = 0
+    for name in ([a.name] if a.name else sorted(dirs)):
+        line = trust_line(dirs[name], a.dry_run)
+        print("%s: %s" % (name, line))
+        if "not synced" in line and "running from it" not in line \
+                and "started from it" not in line:
+            rc = 1
+    return rc
+
+
+def _since_start_ms():
+    """Milliseconds since this process started (Python start-up and imports
+    included, which a timer set in main() would miss), or 0 if unknown."""
+    try:
+        with open("/proc/self/stat") as f:
+            start = int(f.read().rsplit(")", 1)[1].split()[19])
+        with open("/proc/uptime") as f:
+            up = float(f.read().split()[0])
+        return max(0, int((up - start / os.sysconf("SC_CLK_TCK")) * 1000))
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def _view_error(why):
+    return json.dumps({"v": A.VIEW_VERSION, "at": int(time.time()), "error": why},
+                      sort_keys=True)
+
+
+def arm_budget(budget_ms, since=_since_start_ms, out=None, exit_=os._exit):
+    """Past BUDGET_MS since the process started, print the budget error and
+    exit 1 at once: nothing a slow tmux is doing may hold the caller."""
+    import signal
+    left = budget_ms - since()
+
+    def fire(*_):
+        (out or sys.stdout).write(_view_error("budget") + "\n")
+        (out or sys.stdout).flush()
+        exit_(1)
+    if left <= 0:
+        fire()
+        return None
+    signal.signal(signal.SIGALRM, fire)
+    signal.setitimer(signal.ITIMER_REAL, left / 1000.0)
+    return left
+
+
+def disarm_budget():
+    """Cancel the budget timer. Without this, a timer still pending when the
+    interpreter shuts down (and resets its handlers) killed the process with
+    SIGALRM after the answer was printed (measured, rc 142)."""
+    import signal
+    signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def safe_usage(home, now):
+    """account_usage from the state home's samples; {} if anything in them
+    breaks it (a report or a dry run never dies on a bad file)."""
+    try:
+        return A.account_usage(usage_samples(home), live_stamps(), now)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def view_main(home, a, fleet_=None):
+    """(rc, text) for `view`. EVERY answer is built with the budget timer
+    disarmed, so nothing can follow it (critic on 7365389); the config is
+    checked before the fleet is read."""
+    if a.budget_ms is not None:
+        arm_budget(a.budget_ms)
+    try:
+        if a.cached:
+            return view_cached(home)
+        cfg, problem = A.load_config(home)
+        if problem:
+            return 1, (_view_error("no allocation") if a.json else "no allocation: " + problem)
+        rows = (fleet_ or fleet)()
+        return 0, view_cmd(home, cfg, rows, time.time(), a.json)
+    finally:
+        disarm_budget()
+
+
+def view_cached(home):
+    """The snapshot `run` wrote, re-checked as JSON, or an error object."""
+    try:
+        with open(A.view_path(home), encoding="utf-8") as f:
+            v = json.load(f)
+    except (OSError, ValueError):
+        return 1, _view_error("no snapshot")
+    if not isinstance(v, dict) or v.get("v") != A.VIEW_VERSION:
+        return 1, _view_error("no snapshot")
+    return 0, json.dumps(v, sort_keys=True)
+
+
+def limit_cmd(home, account, until_text, now, tz=None):
+    """`limit --account A --until ISO`: only a configured account, only a
+    zoned future time. It writes the remembered limit and nothing else: no
+    move, no bus line, no pane read."""
+    cfg, problem = A.load_config(home)
+    if problem:
+        sys.stderr.write("%s: %s\n" % (PROG, problem))
+        return 1
+    if account not in cfg["weights"]:
+        sys.stderr.write("%s: no account %r in accounts.json\n" % (PROG, account))
+        return 1
+    until, problem = A.parse_until(until_text, now, tz)
+    if problem:
+        sys.stderr.write("%s: %s\n" % (PROG, problem))
+        return 2
+    guard = LiveDeps(home).lock()
+    if guard is None:
+        # a run pass holds the state across its own load and save: writing
+        # now would be lost to its save (critic on 811a2cf)
+        sys.stderr.write("%s: a run pass is running; try again when it ends\n" % PROG)
+        return 1
+    with guard:
+        st = A.load_state(home)
+        A.set_limit(st, account, until, now)
+        A.save_state(home, st)
+    print("recorded account %s limited until %s" % (
+        account, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until))))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="account allocation (2:1 by tier)")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("show", help="each session's account and the count (default)")
+    sub.add_parser("plan", help="the next move and the holds, dry run")
+    sp = sub.add_parser("stamp", help="record TARGET's claude as running on NAME")
+    sp.add_argument("target")
+    sp.add_argument("name")
+    sp.add_argument("--wait", type=float, default=20.0,
+                    help="seconds to wait for claude to appear (default 20)")
+    gp = sub.add_parser("get", help="the account TARGET's live claude was recorded on")
+    gp.add_argument("target")
+    sub.add_parser("names", help="the account names accounts.json configures")
+    sub.add_parser("run", help="one pass: plan, carry out at most one move, "
+                   "log it to the bus (for a timer)")
+    tp = sub.add_parser("sync-trust", help="copy folder trust + first-run flags from "
+                        "the default login into folder accounts not running a claude "
+                        "(counts only)")
+    tp.add_argument("name", nargs="?", help="one account (default: every folder account)")
+    tp.add_argument("--dry-run", action="store_true", help="count, write nothing")
+    up = sub.add_parser("usage", help="each account's 5h/7d usage, from stamped panes")
+    up.add_argument("--json", action="store_true")
+    vp = sub.add_parser("view", help="each account's and lane's limit state, read-only "
+                        "(for Overview): names, codes, percentages and epochs only")
+    vp.add_argument("--json", action="store_true")
+    vp.add_argument("--cached", action="store_true",
+                    help="the last run pass's view (fast; check its at)")
+    vp.add_argument("--budget-ms", type=int, metavar="N",
+                    help="exit 1 with error \"budget\" past N ms since this "
+                    "process started")
+    cp = sub.add_parser("clear", help="lift a held move, or an account's limit")
+    cp.add_argument("session", nargs="?")
+    cp.add_argument("--account", help="say this account is back (a human's override)")
+    lp = sub.add_parser("limit", help="record an account's limit seen on screen, "
+                        "until its reset (a human's record; the counterpart of clear --account)")
+    lp.add_argument("--account", required=True, help="an accounts.json account")
+    lp.add_argument("--until", required=True, metavar="ISO",
+                    help="its reset: ISO 8601 with a zone (2026-11-13T11:00:00Z), or "
+                    "with --tz the banner's words (\"Nov 13, 6am\") or a zoneless ISO time")
+    lp.add_argument("--tz", metavar="ZONE",
+                    help="IANA zone the --until is in, e.g. America/Chicago (the "
+                    "banner's own zone), converted through zoneinfo")
+    for verb, what in (("prepare", "make a config folder for a second login: "
+                        "mkdir 0700 + link the shared entries (review condition C1)"),
+                       ("check", "is a config folder fit to launch from (C4)")):
+        pp = sub.add_parser(verb, help=what)
+        pp.add_argument("name", nargs="?", help="an accounts.json account with a config_dir")
+        pp.add_argument("--dir", help="the folder itself (before accounts.json exists)")
+        if verb == "prepare":
+            pp.add_argument("--dry-run", action="store_true",
+                            help="say what would be done, do nothing")
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    home = C.state_home()
+    if a.cmd in ("prepare", "check"):
+        return folder_cmd(a, home)
+    if a.cmd == "sync-trust":
+        return sync_trust_cmd(a, home)
+    if a.cmd == "stamp":
+        ok, got = C.stamp_account(a.target, a.name, wait=max(0.0, a.wait))
+        if not ok:
+            sys.stderr.write("%s: not recorded: %s\n" % (PROG, got))
+            return 1
+        print("recorded %s on %s" % (a.name, a.target))
+        return 0
+    if a.cmd == "get":
+        name = target_account(a.target)
+        print(name)
+        return 0 if name != C.ACCOUNT_UNKNOWN else 1
+    if a.cmd == "run":
+        print(run_pass(home, time.time(), LiveDeps(home)))
+        return 0
+    if a.cmd == "usage":
+        now = int(time.time())
+        use = safe_usage(home, now)
+        print(json.dumps(use, sort_keys=True) if a.json else render_usage(use, now))
+        return 0
+    if a.cmd == "names":
+        cfg, problem = A.load_config(home)
+        if problem:
+            sys.stderr.write("%s: %s\n" % (PROG, problem))
+            return 1
+        print("\n".join(sorted(cfg["weights"])))
+        return 0
+    if a.cmd == "clear":
+        if bool(a.session) == bool(a.account):
+            sys.stderr.write("%s: clear takes a SESSION or --account, one\n" % PROG)
+            return 2
+        if not os.path.isdir(home):
+            # a state home that does not exist yet holds nothing to clear
+            # (critic on 39b730e: opening the lock there crashed)
+            print("nothing to clear: no state in %s" % home)
+            return 0
+        guard = LiveDeps(home).lock()
+        if guard is None:
+            sys.stderr.write("%s: a run pass is running; try again when it ends\n" % PROG)
+            return 1
+        with guard:
+            st = A.load_state(home)
+            if a.account:
+                done = A.clear_limit(st, a.account)
+                what = "the limit on account %s" % a.account
+            else:
+                done = A.clear_hold(st, a.session)
+                what = "the hold on %s" % a.session
+            if not done:
+                print("nothing to clear: %s was not set" % what)
+                return 0
+            A.save_state(home, st)
+        print("cleared " + what)
+        return 0
+    if a.cmd == "limit":
+        return limit_cmd(home, a.account, a.until, time.time(), a.tz)
+    if a.cmd == "view":
+        rc, out = view_main(home, a)
+        print(out)
+        return rc
+    cfg, problem = A.load_config(home)
+    rows = fleet()
+    if a.cmd == "plan":
+        if problem:
+            print("no allocation: " + problem)
+            return 0
+        # The state is planned on and then dropped, never saved: a dry run
+        # must not record limits or spend a once-only notice.
+        now = time.time()
+        use = safe_usage(home, now)
+        st = A.load_state(home)
+        print(render_plan(A.plan(A.fold_banners(st, rows, now), cfg, st, now, use)))
+        return 0
+    print(show(rows, cfg, problem))
+    return 0
+
+
+def view_cmd(home, cfg, rows, now, as_json):
+    """`view`: plan() on a THROWAWAY copy of the state, as `plan` does, so a
+    read changes nothing and spends no once-only notice."""
+    use = safe_usage(home, now)
+    st = A.load_state(home)
+    folded = A.fold_banners(st, rows, now)
+    v = A.view(folded, cfg, st, use, A.plan(folded, cfg, st, now, use), now)
+    if as_json:
+        return json.dumps(v, sort_keys=True)
+    out = []
+    for name, x in v["accounts"].items():
+        out.append("%-8s %-8s%s" % (name, x["state"], "" if not x["reset_at"]
+                                    else "  back " + A._fmt(x["reset_at"])))
+    for l in v["lanes"]:
+        if l["limit"] == "limited" or l["hold"]:
+            out.append("  %-16s %-8s %-8s%s%s" % (
+                l["session"], l["account"], l["limit"], "  menu" if l["menu"] else "",
+                "  held: " + l["hold"] if l["hold"] else ""))
+    return "\n".join(out)
+
+
+def _selftest():
+    import shutil
+    import tempfile
+    assert A.selftest()
+    tmp = tempfile.mkdtemp(prefix="stem-accounts-selftest-")
+    try:
+        ev = os.path.join(tmp, "events.jsonl")
+        with open(ev, "w") as f:
+            for e in ({"state": "usage-limited", "session": "a", "reset_at": 5000, "ts": 100},
+                      {"state": "usage-limited", "session": "b", "reset_at": None, "ts": 101},
+                      {"state": "usage-limited", "session": "c", "reset_at": 7000, "ts": 102},
+                      {"state": "usage-cleared", "session": "c", "reset_at": None},
+                      {"state": "usage-limited", "session": "d", "reset_at": "3pm"},
+                      {"state": "sent", "session": "e"}):
+                f.write(json.dumps(e) + "\n")
+            f.write("not json usage-limited\n")
+        assert limit_events(ev) == {"a": (5000, 100), "b": (None, 101),
+                                    "c": CLEARED, "d": (None, None)}, limit_events(ev)
+        assert limit_events(os.path.join(tmp, "absent")) == {}
+        cfg, why = A.parse_config({"accounts": {"ultra": {"weight": 2}, "max": {"weight": 1}}})
+        rows = [{"session": "a", "account": "ultra", "pane": "prompt-idle"},
+                {"session": "b", "account": "unknown", "pane": "working"}]
+        text = show(rows, cfg, None)
+        assert "ultra 1 (target 0.7)" in text and "1 unknown" in text, text
+        assert "no allocation: x" in show(rows, None, "x")
+        p = {"move": None, "holds": [{"session": "b", "reason": "r"}],
+             "notices": [{"key": "k", "text": "t"}], "back": []}
+        text = render_plan(p)
+        assert "move: none" in text and "hold: b — r" in text and "dry run" in text, text
+        # config on disk: absent says why; clear lifts a hold
+        assert A.load_config(tmp)[0] is None and "no accounts.json" in A.load_config(tmp)[1]
+        st = A.load_state(tmp)
+        st["held"]["z"] = "relaunch blocked: x"
+        A.save_state(tmp, st)
+        old = os.environ.get("CC_COCKPIT_STATE")
+        os.environ["CC_COCKPIT_STATE"] = tmp
+        try:
+            assert main(["clear", "z"]) == 0 and A.load_state(tmp)["held"] == {}
+            st = A.load_state(tmp)
+            st["limited"]["max"] = {"since": 1, "until": None}
+            A.save_state(tmp, st)
+            assert main(["clear", "--account", "max"]) == 0
+            assert A.load_state(tmp)["limited"] == {}
+            # names: absent config is exit 1; a config lists its names
+            assert main(["names"]) == 1
+            with open(os.path.join(tmp, "accounts.json"), "w") as f:
+                json.dump({"accounts": {"ultra": {"weight": 2}, "max": {"weight": 1}}}, f)
+            assert main(["names"]) == 0
+            # limit: a human's record of a seen limit, until a zoned future time
+            T0 = 1794000000                          # 2026-11-06T...Z
+            iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(T0 + 86400))
+            assert limit_cmd(tmp, "nope", iso, T0) == 1           # not configured
+            for bad in ("tomorrow", "2026-11-13T12:00:00",        # no zone
+                        time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(T0 - 60)),
+                        "9999-01-01T00:00:00Z", "", "2026-13-01T00:00:00Z"):
+                assert limit_cmd(tmp, "max", bad, T0) == 2, bad
+            assert A.load_state(tmp)["limited"] == {}
+            assert limit_cmd(tmp, "max", iso, T0) == 0
+            assert A.load_state(tmp)["limited"]["max"] == {"since": T0, "until": T0 + 86400,
+                                                          "by": "human"}
+            off = time.strftime("%Y-%m-%dT%H:%M:%S-06:00", time.gmtime(T0 + 3600 - 6 * 3600))
+            assert limit_cmd(tmp, "max", off, T0 + 5) == 0       # an offset; since is kept
+            assert A.load_state(tmp)["limited"]["max"] == {"since": T0, "until": T0 + 3600,
+                                                          "by": "human"}
+            # the human's time survives a banner whose time is unreadable,
+            # but a banner's stated time still counts (the later wins)
+            sh = A.load_state(tmp)
+            row = {"account": "max", "pane": A.LIMITED, "limited_ts": T0 + 20, "reset_at": None}
+            A.update_limits(sh, [row], {"ultra": 2, "max": 1}, T0 + 30)
+            assert sh["limited"]["max"]["until"] == T0 + 3600, sh
+            A.update_limits(sh, [dict(row, reset_at=T0 + 7200)], {"ultra": 2, "max": 1}, T0 + 40)
+            assert sh["limited"]["max"]["until"] == T0 + 7200, sh
+            # a machine-remembered limit still takes the unstated time
+            sm = {"limited": {"max": {"since": 1, "until": T0 + 3600}}, "back_at": {}}
+            A.update_limits(sm, [row], {"ultra": 2, "max": 1}, T0 + 30)
+            assert sm["limited"]["max"]["until"] is None, sm
+            # set_limit drops the no-reset notice key; now itself is not future
+            sn = {"limited": {}, "said": ["no-reset:max", "no-reset:ultra"]}
+            A.set_limit(sn, "max", T0 + 60, T0)
+            assert sn["said"] == ["no-reset:ultra"], sn
+            assert A.parse_until(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(T0)), T0)[0] is None
+            assert A.parse_until(time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                               time.gmtime(T0 + 401 * 86400)), T0)[0] is None
+            assert A.parse_until("6am", T0, "America/Chicago")[0] is not None  # the next 6am
+            assert A.parse_until("2026-11-13T12:00:00Z", T0)[0] == 1794571200
+            # --tz: the banner's words or a zoneless ISO, through zoneinfo.
+            # an offset can change under us (Manitoba moved its zone in 2026, tzdata 2026e),
+            # so the expected value is zoneinfo's own, never hand arithmetic.
+            import datetime as _dt
+            from zoneinfo import ZoneInfo
+            want = int(_dt.datetime(2026, 11, 13, 6, tzinfo=ZoneInfo("America/Chicago")).timestamp())
+            W = "America/Chicago"
+            assert A.parse_until("Nov 13, 6am", T0, W) == (want, None)
+            assert A.parse_until("2026-11-13T06:00:00", T0, W) == (want, None)
+            assert A.parse_until("2026-11-13T06:00:00Z", T0, W)[0] is None   # both zones
+            assert A.parse_until("6am", T0, "Not/AZone")[0] is None
+            assert A.parse_until("whenever", T0, W)[0] is None
+            assert A.parse_until("2026-11-13T06:00:00", T0)[0] is None       # zoneless, no --tz
+            assert limit_cmd(tmp, "max", "Nov 13, 6am", T0, W) == 0
+            assert A.load_state(tmp)["limited"]["max"]["until"] == want
+            # critic on 811a2cf: hours that are not hours; a held lock refuses
+            for bad in ("Nov 13, 13am", "Nov 13, 0am", "25pm"):
+                assert A.parse_until(bad, T0, W)[0] is None, bad
+            assert A.parse_until("Nov 13, 12am", T0, W)[0] is not None
+            g = LiveDeps(tmp).lock()
+            try:
+                assert limit_cmd(tmp, "max", iso, T0) == 1
+                assert main(["clear", "--account", "max"]) == 1
+            finally:
+                g.close()
+            assert A.load_state(tmp)["limited"]["max"]["until"] == want
+            assert limit_cmd(tmp, "max", off, T0 + 5) == 0
+            st = A.load_state(tmp)
+            assert [m for m in st.get("moves", [])] == [] and st["held"] == {}
+            # the view reads it: the account is limited with that reset
+            v = A.view([], A.load_config(tmp)[0], st, {}, {"move": None, "holds": []}, T0 + 10)
+            assert v["accounts"]["max"]["state"] == "limited", v
+            assert v["accounts"]["max"]["reset_at"] == T0 + 3600, v
+            # and it lifts as any limit does: once its time passes
+            stp = A.load_state(tmp)
+            assert A.update_limits(stp, [], {"ultra": 2, "max": 1}, T0 + 3600) == {"max"}
+            assert main(["clear", "--account", "max"]) == 0 and A.load_state(tmp)["limited"] == {}
+            assert main(["clear"]) == 2 and main(["clear", "z", "--account", "m"]) == 2
+            os.environ["CC_COCKPIT_STATE"] = os.path.join(tmp, "absent")
+            assert main(["clear", "--account", "max"]) == 0
+            assert not os.path.exists(os.path.join(tmp, "absent"))
+            os.environ["CC_COCKPIT_STATE"] = tmp
+            assert main(["stamp", "%1", "Bad Name", "--wait", "0"]) == 1
+        finally:
+            if old is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = old
+        # get: the stamp is believed only for the live claude pid (S-b)
+        kids, names = {100: [101]}, {100: "bash", 101: "claude"}
+        ch, cm = (lambda p: kids.get(p, [])), (lambda p: names.get(p, ""))
+        for disp, want in (("100|max:101", "max"), ("100|max:999", "unknown"),
+                           ("100|max", "unknown"), ("100|", "unknown")):
+            d = os.path.join(tmp, "fake-get-" + str(abs(hash(disp))))
+            env = C.fake_tmux(d, [], {}, display=disp)
+            saved = os.environ.get("COCKPIT_TMUX"), os.environ.get("COCKPIT_FAKE_DIR")
+            os.environ["COCKPIT_TMUX"], os.environ["COCKPIT_FAKE_DIR"] = \
+                env["COCKPIT_TMUX"], env["COCKPIT_FAKE_DIR"]
+            try:
+                got = target_account("%1", ch, cm)
+            finally:
+                for k, v in zip(("COCKPIT_TMUX", "COCKPIT_FAKE_DIR"), saved):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            assert got == want, (disp, got)
+        # pid -> conversation across config folders (brainstem's gap; review L1-L3)
+        import builtins
+        U = "0f0e0d0c-0b0a-4908-8706-050403020100"
+        da, db, dx = (os.path.join(tmp, n) for n in ("cfg-a", "cfg-b", "cfg-x"))
+        for d in (da, db, dx):
+            os.makedirs(os.path.join(d, "sessions"))
+
+        def rec(d, pid, sid=U, ps="777", key=True):
+            r = {"sessionId": sid, "pid": int(pid)}
+            if ps is not None:
+                r["procStart"] = ps
+            with open(os.path.join(d, "sessions", "%s.json" % pid), "w") as f:
+                json.dump(r, f)
+            if key:
+                k = os.path.join(d, "sessions", "%s.%s.key" % (pid, "ab" * 32))
+                open(k, "w").close()
+                os.chmod(k, 0)
+        rec(db, 42)
+        rec(dx, 43)
+        opened = []
+        real_open = builtins.open
+
+        real_osopen = os.open
+
+        def spy(path, *aa, **kw):
+            opened.append(str(path))
+            return real_open(path, *aa, **kw)
+
+        def osspy(path, *aa, **kw):
+            opened.append(str(path))
+            return real_osopen(path, *aa, **kw)
+        start = {"42": "777", "43": "777", "44": "777", "45": "777", "46": "777"}.get
+        builtins.open, os.open = spy, osspy
+        try:
+            got = C.uuid_from_session_dirs(["42"], [da, db], start)
+            got_x = C.uuid_from_session_dirs(["43"], [da, db], start)
+        finally:
+            builtins.open, os.open = real_open, real_osopen
+        assert any(o.endswith(os.path.join("cfg-b", "sessions", "42.json")) for o in opened), opened
+        assert got == U, got                                 # B lane resolved
+        assert got_x == "", got_x                            # unmapped folder: not found
+        assert not any(o.endswith(".key") for o in opened), opened
+        assert not any(o.startswith(dx) for o in opened), opened
+        # a reused pid (stale procStart), a missing procStart, a non-uuid: ""
+        assert C.uuid_from_session_dirs(["42"], [da, db], {"42": "778"}.get) == ""
+        assert C.uuid_from_session_dirs(["42"], [da, db], lambda p: "") == ""
+        rec(db, 44, ps=None)
+        assert C.uuid_from_session_dirs(["44"], [da, db], start) == ""
+        rec(db, 45, sid="not-a-uuid")
+        assert C.uuid_from_session_dirs(["45"], [da, db], start) == ""
+        assert C.uuid_from_session_dirs(["x42"], [da, db], start) == ""
+        # the default folder is asked first; a hit there wins
+        rec(da, 42, sid="11111111-2222-4333-8444-555555555555")
+        assert C.uuid_from_session_dirs(["42"], [da, db], start).startswith("1111")
+        # the folder list: default first, then the map, never a glob
+        # field 22 is THIS process's start: ticks / CLK_TCK + boot time is
+        # within a few minutes of now (field 21, say, would read 0)
+        # (Linux only: the boot time is read from /proc/stat, which macOS does not have.)
+        if os.path.exists("/proc/stat"):
+            with real_open("/proc/stat") as f:
+                btime = next(int(l.split()[1]) for l in f if l.startswith("btime "))
+            began = int(C.proc_start(os.getpid())) / os.sysconf("SC_CLK_TCK") + btime
+            assert abs(time.time() - began) < 600, (began, time.time())
+        # a <pid>.json that is a symlink is not followed
+        os.symlink(os.path.join(db, "sessions", "42.json"),
+                   os.path.join(db, "sessions", "46.json"))
+        assert C.uuid_from_session_dirs(["46"], [da, db], start) == ""
+        assert C.proc_start("999999999") == ""
+        hd = os.path.join(tmp, "hd")
+        os.makedirs(os.path.join(hd, ".claude-zzz"))
+        oldh, oldc = os.environ.get("HOME"), os.environ.get("CC_COCKPIT_STATE")
+        oldu = os.environ.get("USERPROFILE")    # Windows: expanduser reads it and ignores HOME
+        os.environ["HOME"], os.environ["CC_COCKPIT_STATE"] = hd, hd
+        os.environ["USERPROFILE"] = hd
+        try:
+            assert C.account_config_dirs() == [os.path.join(hd, ".claude")]
+            with open(os.path.join(hd, "accounts.json"), "w") as f:
+                json.dump({"accounts": {"ultra": {"weight": 2},
+                                        "max": {"weight": 1, "config_dir": "~/.claude-b"}}}, f)
+            assert C.account_config_dirs() == [os.path.join(hd, ".claude"),
+                                               os.path.join(hd, ".claude-b")]
+        finally:
+            for k, v in (("CC_COCKPIT_STATE", oldc), ("HOME", oldh), ("USERPROFILE", oldu)):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # usage: samples from disk, joined to live stamps only
+        uh = os.path.join(tmp, "uh")
+        os.makedirs(os.path.join(uh, "usage"))
+        with open(os.path.join(uh, "usage", "1.json"), "w") as f:
+            json.dump({"pane": "%1", "pid": 101, "ts": 500, "rate_limits": {
+                "five_hour": {"used_percentage": 40, "resets_at": 9000}}}, f)
+        with open(os.path.join(uh, "usage", "2.json"), "w") as f:
+            f.write("not json")
+        smps = usage_samples(uh)
+        assert len(smps) == 1 and usage_samples(os.path.join(tmp, "none")) == []
+        kids2, names2 = {50: [101], 60: [999]}, {50: "bash", 101: "claude", 999: "claude"}
+        ch2, cm2 = (lambda p: kids2.get(p, [])), (lambda p: names2.get(p, ""))
+        pn = [{"id": "%1", "pid": "50", "account": "max:101"},
+              {"id": "%2", "pid": "60", "account": "max:101"},     # reused pane: stale
+              {"id": "%3", "pid": "60", "account": ""}]
+        assert live_stamps(pn, ch2, cm2) == {"%1": ("max", 101)}, live_stamps(pn, ch2, cm2)
+        use = A.account_usage(smps, live_stamps(pn, ch2, cm2), 1000)
+        r = render_usage(use, 1000)
+        assert "max" in r and "40%" in r and "2h13m" in r, r
+        assert "no usage yet" in render_usage({}, 0)
+
+        # run_pass: the whole pass with fake effects (U4)
+        import contextlib as _cl
+        rh = os.path.join(tmp, "rh")
+        os.makedirs(rh)
+
+        class Fake:
+            def __init__(self, rows, use_pct=None, relaunch=("ok", ""), recheck="",
+                         pid=4242, locked=False, sid="0f0e0d0c-0b0a-4908-8706-050403020100"):
+                self.rows, self.events, self.calls = rows, [], []
+                self.use_pct, self._rel, self._re, self._pid = use_pct, relaunch, recheck, pid
+                self.locked, self.dead = locked, set()
+                self._sid, self.sids = sid, []
+                self._synced, self._trust, self.syncs, self.asks = [], None, [], []
+
+            def fleet(self):
+                return [dict(r) for r in self.rows]
+
+            def samples(self):
+                if not self.use_pct:
+                    return []
+                return [{"pane": "%9", "pid": 9, "ts": 1, "rate_limits": {
+                    "five_hour": {"used_percentage": self.use_pct, "resets_at": 99999}}}]
+
+            def stamps(self):
+                return {"%9": ("max", 9)}
+
+            def pid(self, s, acct=None):
+                return self._pid
+
+            def stop(self, s, pid):
+                self.calls.append(("stop", s, pid))
+                self.dead.add(pid)
+
+            def alive(self, pid):
+                return pid not in self.dead
+
+            def session_id(self, pid):
+                return self._sid
+
+            def sync_trust(self, cfg):
+                self.syncs.append(tuple(sorted(cfg["dirs"])))
+                return self._synced
+
+            def trust_ready(self, cfg, acct, s):
+                self.asks.append((s, acct))
+                return self._trust
+
+            def relaunch(self, s, a, sid):
+                self.calls.append(("relaunch", s, a))
+                self.sids.append(sid)
+                return self._rel
+
+            def recheck(self, s, mv):
+                return self._re
+
+            def emit(self, ev):
+                self.events.append(ev)
+
+            def lock(self):
+                return None if self.locked else _cl.nullcontext()
+
+        R = lambda n, a, pane="prompt-idle": {  # noqa: E731
+            "session": n, "account": a, "pane": pane, "busy": False,
+            "reset_at": None, "limited_ts": None, "cleared": False}
+        rows = [R("a", "ultra"), R("b", "ultra"), R("c", "max")]
+        assert run_pass(rh, 1000, Fake(rows)).startswith("no allocation")
+        with open(os.path.join(rh, "accounts.json"), "w") as f:
+            json.dump({"accounts": {"ultra": {"weight": 2}, "max": {"weight": 1}},
+                       "movable": ["a", "b", "c"]}, f)
+        assert run_pass(rh, 1000, Fake(rows, locked=True)) == "another pass is running"
+        # view: read-only (state file byte-identical), names/codes/epochs only
+        g = globals()
+        saved_v = (g["usage_samples"], g["live_stamps"])
+        try:
+            g["usage_samples"], g["live_stamps"] = (lambda h: []), (lambda: {})
+            A.save_state(rh, {"said": ["near:max"], "limited": {"max": {"since": 1, "until": 5000}}})
+            before = open(os.path.join(rh, "accounts-state.json"), "rb").read()
+            vr = [R("a", "ultra"), dict(R("c", "max", A.LIMITED), menu=True, banner_at=5000)]
+            cfgv, _ = A.load_config(rh)
+            vj = json.loads(view_cmd(rh, cfgv, vr, 1000, True))
+            assert open(os.path.join(rh, "accounts-state.json"), "rb").read() == before
+            assert vj["accounts"]["max"]["state"] == "limited" and vj["accounts"]["max"]["reset_at"] == 5000, vj
+            assert vj["accounts"]["ultra"]["state"] == "ok", vj
+            lc = [l for l in vj["lanes"] if l["session"] == "c"][0]
+            assert lc["limit"] == "limited" and lc["menu"] and lc["hold"] == "menu", lc
+            txt = view_cmd(rh, cfgv, vr, 1000, False)
+            assert "max" in txt and "limited" in txt and "held: menu" in txt, txt
+        finally:
+            g["usage_samples"], g["live_stamps"] = saved_v
+            os.unlink(os.path.join(rh, "accounts-state.json"))
+        # view_main: the timer is off after EVERY answer; no config -> no fleet read
+        import signal as _sg0
+        from types import SimpleNamespace as _NS
+
+        def _boom():
+            raise AssertionError("fleet read before the config check")
+        noh = os.path.join(tmp, "nocfg")
+        os.makedirs(noh, exist_ok=True)
+        _sg0.signal(_sg0.SIGALRM, lambda *x: None)
+        for args, home_, want in (
+                (_NS(budget_ms=60000, cached=True, json=True), rh, 1),
+                (_NS(budget_ms=60000, cached=False, json=True), noh, 1)):
+            rc_, out_ = view_main(home_, args, fleet_=_boom)
+            assert rc_ == want and json.loads(out_)["error"] in ("no snapshot", "no allocation"), out_
+            assert _sg0.getitimer(_sg0.ITIMER_REAL)[0] == 0, "timer left armed"
+        gl = globals()
+        sv0 = (gl["usage_samples"], gl["live_stamps"])
+        try:
+            gl["usage_samples"], gl["live_stamps"] = (lambda h: []), (lambda: {})
+            rc_, out_ = view_main(rh, _NS(budget_ms=60000, cached=False, json=True),
+                                  fleet_=lambda: [R("a", "ultra")])
+            assert rc_ == 0 and [l["session"] for l in json.loads(out_)["lanes"]] == ["a"], out_
+            assert _sg0.getitimer(_sg0.ITIMER_REAL)[0] == 0, "timer left armed"
+        finally:
+            gl["usage_samples"], gl["live_stamps"] = sv0
+            try:
+                os.unlink(os.path.join(rh, "accounts-state.json"))
+            except OSError:
+                pass
+        _sg0.signal(_sg0.SIGALRM, _sg0.SIG_DFL)
+        # --cached: no snapshot is an error object; a pass writes one
+        rc_, out_ = view_cached(rh)
+        assert rc_ == 1 and json.loads(out_)["error"] == "no snapshot", out_
+        # --budget-ms: past it, the budget error and exit 1 at once
+        import io
+        buf, code = io.StringIO(), []
+        assert arm_budget(800, since=lambda: 900, out=buf, exit_=code.append) is None
+        assert code == [1] and json.loads(buf.getvalue())["error"] == "budget", buf.getvalue()
+        import signal as _sg
+        buf, code = io.StringIO(), []
+        left = arm_budget(800, since=lambda: 790, out=buf, exit_=code.append)
+        assert left == 10 and not code
+        # Polled, not one fixed 50 ms sleep: macOS can deliver a 10 ms timer late under load (the
+        # first real-Mac run failed with ([1], ''): the timer fired while the assert's message
+        # was being built, after the check had already seen nothing).
+        deadline = time.time() + 2
+        while not code and time.time() < deadline:
+            time.sleep(0.01)
+        assert code == [1] and "budget" in buf.getvalue(), (list(code), buf.getvalue())
+        buf, code = io.StringIO(), []
+        arm_budget(800, since=lambda: 750, out=buf, exit_=code.append)
+        disarm_budget()
+        time.sleep(0.08)
+        assert not code and not buf.getvalue(), (code, buf.getvalue())   # disarmed
+        _sg.signal(_sg.SIGALRM, _sg.SIG_DFL)
+        assert 0 <= _since_start_ms() < 600000
+        # balanced, no usage: nothing happens, nothing emitted
+        fk = Fake(rows)
+        assert run_pass(rh, 1000, fk) == "no move" and not fk.events and not fk.calls
+        # a view that crashes never stops a pass, and a failed write leaves no tmp
+        saved_view = A.view
+        try:
+            def _bad(*a_, **k_):
+                raise AttributeError("x")
+            A.view = _bad
+            assert run_pass(rh, 1000, Fake(rows)) == "no move"
+        finally:
+            A.view = saved_view
+        try:
+            A.write_view(rh, {"v": 1, "bad": float("nan")})
+            raise AssertionError("NaN written")
+        except ValueError:
+            pass
+        assert not [f_ for f_ in os.listdir(rh) if f_.endswith(".tmp")], os.listdir(rh)
+        assert run_pass(rh, 1000, Fake(rows)) == "no move"
+        ud = os.path.join(tmp, "uh", "usage")
+        os.makedirs(ud, exist_ok=True)
+        with open(os.path.join(ud, "1.json"), "w") as f:
+            f.write("[" * 100000 + "]" * 100000)
+        with open(os.path.join(ud, "2.json"), "w") as f:
+            json.dump({"pane": "%2", "pid": 9, "ts": 1, "rate_limits": {}}, f)
+        for junk_name, junk in (("3.json", "[1, 2]"), ("4.json", "7"), ("5.json", "null")):
+            with open(os.path.join(ud, junk_name), "w") as f:
+                f.write(junk)              # parses, but is not an object: not a sample
+        assert usage_samples(os.path.join(tmp, "uh")) == [
+            {"pane": "%2", "pid": 9, "ts": 1, "rate_limits": {}}]
+        # review N10: fleet() itself sets readable from the frame (None -> False)
+        gf = globals()
+        sv_f = (C.daemon, C.list_windows, C.list_panes, C.session_accounts,
+                gf["lane_frame"], gf["limit_events"])
+        try:
+            C.daemon = lambda req: ({"agents": [{"session": "s1", "pane": "prompt-idle"},
+                                                {"session": "s2", "pane": "dialog"}]}, None) \
+                if req.get("op") == "fleet" else ({"queue": []}, None)
+            C.list_windows, C.list_panes = (lambda: []), (lambda: [])
+            C.session_accounts = lambda names, w=None, p=None: {}
+            gf["limit_events"] = lambda: {}
+            fr = {"s1": A._frames()["katra"], "s2": None}
+            gf["lane_frame"] = lambda sess, w=None, p=None: fr[sess]
+            got = {r["session"]: r for r in fleet()}
+            assert got["s1"]["readable"] is True and got["s2"]["readable"] is False, got
+            assert got["s2"]["bg_wait"] is True and got["s2"]["draft"] is True, got
+        finally:
+            (C.daemon, C.list_windows, C.list_panes, C.session_accounts,
+             gf["lane_frame"], gf["limit_events"]) = sv_f
+        class _BadSamples(Fake):
+            def samples(self):
+                raise ValueError("a bad usage file")
+        assert run_pass(rh, 1000, _BadSamples(rows)) == "no move"     # counts and banners only
+        rc_, out_ = view_cached(rh)                         # the pass wrote its view
+        vc = json.loads(out_)
+        assert rc_ == 0 and vc["at"] == 1000 and [l["session"] for l in vc["lanes"]] == ["a", "b", "c"], vc
+        assert oct(os.stat(A.view_path(rh)).st_mode & 0o777) == "0o600"
+        # max near: c moves to ultra; stop before relaunch (F3); one event, ids only
+        fk = Fake(rows, use_pct=90)
+        out = run_pass(rh, 1000, fk)
+        assert out.startswith("account-moved"), out
+        assert fk.calls == [("stop", "c", 4242), ("relaunch", "c", "ultra")], fk.calls
+        moved = [e for e in fk.events if e["state"] == "account-moved"]
+        assert len(moved) == 1 and moved[0]["from"] == "max" and moved[0]["to"] == "ultra" \
+            and moved[0]["why"] == "near its limit" and moved[0]["usage"] == {"five_hour": 90.0}, fk.events
+        assert set(moved[0]) == {"ts", "session", "window", "state", "from", "to", "why",
+                                 "usage", "source", "msg"}, moved[0]
+        assert [e["key"] for e in fk.events if e["state"] == "account-notice"] == ["near:max"]
+        # the notice was saved as said: a second pass does not repeat it
+        fk2 = Fake(rows, use_pct=90)
+        run_pass(rh, 1001, fk2)
+        assert not [e for e in fk2.events if e["state"] == "account-notice"], fk2.events
+        assert fk.sids == ["0f0e0d0c-0b0a-4908-8706-050403020100"], fk.sids   # R2: live id
+        # R2: no live conversation id -> skipped, nothing stopped
+        os.unlink(os.path.join(rh, "accounts-state.json"))
+        fk = Fake(rows, use_pct=90, sid=None)
+        assert run_pass(rh, 1000, fk).startswith("account-move-skipped") and not fk.calls
+        # a skipped move sits out SKIP_COOLDOWN (third critic: no starving)
+        assert A.load_state(rh)["skipped"]["c"]["why"] == "conversation id unknown"
+        fk = Fake(rows, use_pct=90)
+        assert run_pass(rh, 1000 + 60, fk).startswith("no move") and not fk.calls
+        fk = Fake(rows, use_pct=90)
+        assert run_pass(rh, 1000 + A.SKIP_COOLDOWN + 1, fk).startswith("account-moved")
+        os.unlink(os.path.join(rh, "accounts-state.json"))
+        fk = Fake(rows, use_pct=90, sid="x; rm -rf /")              # N5: skip, not drop
+        assert run_pass(rh, 1000, fk).startswith("account-move-skipped") and not fk.calls
+        # the operator's trust ruling: every pass syncs; a move into a folder account
+        # that has not trusted the lane's folder is skipped, nothing stopped
+        with open(os.path.join(rh, "accounts.json"), "w") as f:
+            json.dump({"accounts": {"ultra": {"weight": 2, "config_dir": "/x/.claude-u"},
+                                    "max": {"weight": 1}},
+                       "movable": ["a", "b", "c"], "trust_sync": True}, f)
+        os.unlink(os.path.join(rh, "accounts-state.json"))
+        fk = Fake(rows, use_pct=90)
+        fk._trust = "target account has not trusted this folder yet"
+        out = run_pass(rh, 1000, fk)
+        assert out.startswith("account-move-skipped") and "not trusted" in out, out
+        assert not fk.calls and fk.asks == [("c", "ultra")] and fk.syncs == [("ultra",)]
+        fk = Fake(rows, use_pct=90)
+        fk._synced = [("ultra", 3)]
+        os.unlink(os.path.join(rh, "accounts-state.json"))
+        assert run_pass(rh, 1000, fk).startswith("account-moved")
+        ts = [e for e in fk.events if e["state"] == "account-trust-synced"]
+        assert len(ts) == 1 and ts[0]["account"] == "ultra" and ts[0]["added"] == 3, ts
+        assert set(ts[0]) == {"ts", "session", "window", "state", "account", "added",
+                              "msg", "source"}, ts
+        assert fk.calls == [("stop", "c", 4242), ("relaunch", "c", "ultra")]
+        # trust_sync off (the default): no per-pass sync, the gate still holds
+        with open(os.path.join(rh, "accounts.json"), "w") as f:
+            json.dump({"accounts": {"ultra": {"weight": 2, "config_dir": "/x/.claude-u"},
+                                    "max": {"weight": 1}}, "movable": ["a", "b", "c"]}, f)
+        A.save_state(rh, {})
+        fk = Fake(rows, use_pct=90)
+        fk._trust = "target account has not trusted this folder yet"
+        assert run_pass(rh, 1000, fk).startswith("account-move-skipped") and fk.syncs == []
+        # a move to the default login (no folder) is not gated
+        os.unlink(os.path.join(rh, "accounts-state.json"))
+        fk = Fake([R("a", "ultra"), R("b", "ultra"), R("d", "ultra")])
+        fk._trust = "never asked"
+        out = run_pass(rh, 1000, fk)
+        assert out.startswith("account-moved") and "-> max" in out, out
+        assert fk.asks == [], fk.asks
+        # rule 0 whole: an unknown lane at the banner is relaunched onto the
+        # default login with no --account guess on the way back, marked
+        # rescued, and not rescued again next pass
+        with open(os.path.join(rh, "accounts.json"), "w") as f:
+            json.dump({"accounts": {"ultra": {"weight": 2}, "max": {"weight": 1}},
+                       "default": "ultra", "movable": ["a", "b", "c", "x"]}, f)
+        A.save_state(rh, {})
+        ux = dict(R("x", "unknown", A.LIMITED), reset_at=9e9, limited_ts=900)
+        fk = Fake(rows + [ux])
+        out = run_pass(rh, 1000, fk)
+        assert out.startswith("account-moved") and "x unknown -> ultra" in out, out
+        assert fk.calls == [("stop", "x", 4242), ("relaunch", "x", "ultra")], fk.calls
+        assert A.load_state(rh)["rescued"] == {"x": 1000}
+        fk = Fake(rows + [ux])
+        assert run_pass(rh, 1001, fk).startswith("no move") and not fk.calls
+        # a successful move drops the lane's banner record (third critic, 1)
+        st_ = A.load_state(rh)
+        st_["banners"] = {"x": {"first": 900, "at": 9e9, "acct": "unknown"}}
+        st_["rescued"] = {}
+        A.save_state(rh, st_)
+        fk = Fake(rows + [ux])
+        assert run_pass(rh, 1002, fk).startswith("account-moved")
+        assert A.load_state(rh)["banners"] == {}
+        st_ = A.load_state(rh)
+        st_["_move_menu"] = True
+        A.save_state(rh, st_)
+        assert "_move_menu" not in A.load_state(rh)          # runtime keys not saved
+        # no claude pid in an unknown pane: skipped, never a hold
+        A.save_state(rh, {})
+        fk = Fake(rows + [ux], pid=None)
+        out = run_pass(rh, 1000, fk)
+        assert out.startswith("account-move-skipped") and "pid not found" in out, out
+        assert not fk.calls and A.load_state(rh)["held"] == {}
+        # a failed rescue goes back with no account named (restore.sh keeps
+        # what it had), never "--account unknown"
+        A.save_state(rh, {})
+        fk = Fake(rows + [ux], relaunch=("failed", "rc 1"))
+        assert run_pass(rh, 1000, fk).startswith("account-move-held")
+        assert fk.calls[1:] == [("relaunch", "x", "ultra"), ("relaunch", "x", "unknown")], fk.calls
+        assert "x" not in A.load_state(rh)["rescued"]
+        with open(os.path.join(rh, "accounts.json"), "w") as f:
+            json.dump({"accounts": {"ultra": {"weight": 2}, "max": {"weight": 1}},
+                       "movable": ["a", "b", "c"]}, f)
+        A.save_state(rh, {})
+        assert relaunch_argv("/r", "c", "max", "0f0e0d0c-0b0a-4908-8706-050403020100")[-2:] \
+            == ["--session-id", "0f0e0d0c-0b0a-4908-8706-050403020100"]
+        assert relaunch_argv("/r", "c", "max", "x; rm") == ["/r", "--relaunch", "c", "--account", "max"]
+        assert relaunch_argv("/r", "c", "max", None)[-1] == "max"
+        # R1 from the live pane: the wait line, a clean frame, an unreadable pane
+        g = globals()
+        saved = g["lane_pane"], C.capture
+        try:
+            g["lane_pane"] = lambda s_, w=None, p=None: {"id": "%1", "pid": "10"}
+            for frame, want in ((["✻ Waiting for 1 dynamic workflow to finish", "❯ "], True),
+                                (["⏺ done.", "❯ "], False), ([], True),
+                                (["  ⏵⏵ bypass permissions on · 4 shells · ← 1 agent"], True)):
+                C.capture = lambda t, n, f=frame: f
+                assert pane_bg_wait("c") is want, (frame, want)
+            g["lane_pane"] = lambda s_, w=None, p=None: None
+            assert pane_bg_wait("c") is True
+        finally:
+            g["lane_pane"], C.capture = saved
+        # lane_pane: a shell-fronted lane whose agent_target is its server
+        # window (a lane, 2026-11-10) resolves to the pane running claude
+        saved = C.agent_target, C.agent_pid
+        try:
+            pz = [{"id": "%25", "pid": "100", "session": "bo", "home": "", "window": "@25", "cmd": "bash"},
+                  {"id": "%26", "pid": "200", "session": "bo", "home": "", "window": "@26", "cmd": "sh"}]
+            C.agent_target = lambda s_, w=None, p=None: "@26"
+            C.agent_pid = lambda p, *a: 101 if p["id"] == "%25" else None
+            assert lane_pane("bo", [], pz)["id"] == "%25"
+            C.agent_target = lambda s_, w=None, p=None: "%26"       # a pane, no claude in it
+            assert lane_pane("bo", [], pz)["id"] == "%25"
+            assert lane_pane("zz", [], pz) is None
+        finally:
+            C.agent_target, C.agent_pid = saved
+        # unstamped_pid: the claude below the pane, never the pane process,
+        # never a pane with a valid stamp
+        kids = {100: [101]}.get
+        cm = {100: "bash", 101: "claude", 300: "claude"}.get
+        assert unstamped_pid({"pid": "100", "account": ""}, kids, cm) == 101
+        assert unstamped_pid({"pid": "100", "account": "gmail:101"}, kids, cm) is None
+        assert unstamped_pid({"pid": "100", "account": "gmail:999"}, kids, cm) == 101
+        assert unstamped_pid({"pid": "300", "account": ""}, lambda p: [], cm) is None
+        # apply_banner: the live banner, a stale one, a prompt after it, S1 first
+        F = A._frames()
+        bl = F["maple"]
+        now_ = 1794340000
+        R0 = lambda pane: {"pane": pane, "limited_ts": None, "cleared": False}  # noqa: E731
+        r = apply_banner(R0("dead"), bl, now_)
+        assert r["pane"] == A.LIMITED and r["banner_at"] == 1794571200 and r["banner"], r
+        assert r["limited_ts"] is None, r                # the episode time is fold_banners'
+        r = apply_banner(R0("dead"), bl, 1794571201)
+        assert r["pane"] == A.LIMITED and r["cleared"] is True, r
+        assert apply_banner(R0("working"), bl, now_)["pane"] == "working"
+        assert mark_shells({"session": "q", "pane": A.LIMITED}, lambda s_: True)["menu_shells"]
+        assert mark_shells({"session": "q", "pane": A.LIMITED, "menu": False},
+                           lambda s_: True)["menu_shells"]
+        assert "menu_shells" not in mark_shells({"session": "q", "pane": "prompt-idle"},
+                                                lambda s_: True)
+        rk = apply_banner(R0("dialog"), F["operator-c"], now_)
+        assert rk["pane"] == A.LIMITED and rk["menu"] is True, rk
+        assert apply_banner(R0("dead"), bl, now_)["menu"] is False
+        # the re-critic's attacks: quoted banner, permission dialog, fake menu
+        for k, pane in (("quoted", "prompt-idle"), ("perm", "dialog"), ("fake_menu", "dialog"), ("echo", "prompt-idle"),
+                        ("katra", "prompt-idle")):
+            assert apply_banner(R0(pane), F[k], now_)["pane"] == pane, k
+        rs = apply_banner({"pane": A.LIMITED, "limited_ts": 5, "reset_at": 9, "cleared": False},
+                          F["operator-c"], now_)
+        assert rs["menu"] is True and rs["reset_at"] == 9, rs
+        rd = apply_banner({"pane": "dialog", "limited_ts": 5, "reset_at": 9, "cleared": False},
+                          F["operator-c"], now_)
+        assert rd["pane"] == A.LIMITED and rd["menu"] is True, rd
+        assert apply_banner({"pane": "dialog", "limited_ts": 5, "reset_at": 9, "cleared": False},
+                            F["perm"], now_)["pane"] == "dialog"
+        assert "menu" not in apply_banner({"pane": A.LIMITED, "limited_ts": 5, "reset_at": 9,
+                                           "cleared": False}, bl, now_)
+        r = apply_banner({"pane": "dead", "limited_ts": 5, "reset_at": 9, "cleared": False}, bl, now_)
+        assert r["reset_at"] == 9 and r["pane"] == "dead", r
+        assert relaunch_argv("/r", "c", "unknown", None) == ["/r", "--relaunch", "c"]
+        # review N9: a draft or a shell that appeared after the plan
+        mvn = {"session": "c", "from": "max", "to": "ultra", "why": "near its limit"}
+        assert recheck_row(dict(R("c", "max"), draft=True), mvn) == "the composer is not empty"
+        assert recheck_row(dict(R("c", "max", A.LIMITED), menu_shells=True),
+                           dict(mvn, why="out of usage")).startswith("shell processes")
+        assert recheck_row(dict(R("c", "max", A.LIMITED), draft=True, menu=True),
+                           dict(mvn, why="out of usage")) == ""      # the menu has no composer
+        assert recheck_row(dict(R("c", "max", A.LIMITED), draft=True),
+                           dict(mvn, why="out of usage")) == "the composer is not empty"
+        # review N7: LiveDeps.recheck's NAME:0.0 guard and whole-frame interrupt hint
+        g = globals()
+        saved7 = (g["lane_pane"], g["lane_frame"], g["fleet"], C.tmux)
+        try:
+            frame7 = list(F["katra"])
+            g["lane_pane"] = lambda s_, w=None, p=None: {"id": "%7"}
+            g["lane_frame"] = lambda s_: frame7
+            g["fleet"] = lambda: [R("c", "max")]
+            zero7 = [(0, "%7\n")]
+            seen7 = []
+            C.tmux = lambda argv: (seen7.append(list(argv)), zero7[0])[1]
+            ld = LiveDeps(rh)
+            assert ld.recheck("c", mvn) == ""
+            assert any(a[a.index("-t") + 1] == "=c:0.0" for a in seen7 if "-t" in a), seen7
+            zero7[0] = (0, "%8\n")
+            assert ld.recheck("c", mvn) == "claude pane is not c:0.0"
+            zero7[0] = (1, "")
+            assert ld.recheck("c", mvn) == "claude pane is not c:0.0"
+            zero7[0] = (0, "%7\n")
+            g["lane_pane"] = lambda s_, w=None, p=None: None
+            assert ld.recheck("c", mvn) == "claude pane is not c:0.0"
+            g["lane_pane"] = lambda s_, w=None, p=None: {"id": "%7"}
+            frame7[0] = "  esc to interrupt"                 # the TOP line, not the footer
+            assert ld.recheck("c", mvn).startswith("a turn is running")
+            frame7[0] = "x"
+            g["lane_frame"] = lambda s_: None
+            assert ld.recheck("c", mvn) == "claude pane unreadable"
+        finally:
+            g["lane_pane"], g["lane_frame"], g["fleet"], C.tmux = saved7
+        rmv = {"session": "x", "from": "unknown", "to": "ultra",
+               "why": "out of usage, account unknown"}
+        assert recheck_row(dict(R("x", "unknown", A.LIMITED)), rmv) == ""
+        assert recheck_row(dict(R("x", "unknown", "working")), rmv) == "pane is working"
+        assert recheck_row(dict(R("x", "gmail", A.LIMITED)), rmv) == "account changed since the plan"
+        # R1 at the last moment
+        assert recheck_row(dict(R("c", "max"), bg_wait=True),
+                           {"session": "c", "from": "max", "to": "ultra",
+                            "why": "near its limit"}).startswith("background")
+        # a failed relaunch is held, said, and not retried
+        os.unlink(os.path.join(rh, "accounts-state.json"))
+        fk = Fake(rows, use_pct=90, relaunch=("failed", "rc 2: usage"))
+        assert run_pass(rh, 1000, fk).startswith("account-move-held")
+        assert A.load_state(rh)["held"]["c"].startswith("relaunch failed: rc 2: usage; back on max"), \
+            A.load_state(rh)["held"]
+        assert [c for c in fk.calls if c[0] == "relaunch"] == [
+            ("relaunch", "c", "ultra"), ("relaunch", "c", "max")], fk.calls
+        fk = Fake(rows, use_pct=90)
+        assert run_pass(rh, 1001, fk).startswith("no move") and not fk.calls
+        # the pane went busy between plan and move: skipped, nothing stopped
+        os.unlink(os.path.join(rh, "accounts-state.json"))
+        fk = Fake(rows, use_pct=90, recheck="pane is working, not idle")
+        assert run_pass(rh, 1000, fk).startswith("account-move-skipped") and not fk.calls
+        assert A.load_state(rh)["held"] == {}
+        # pid unknown: held, never relaunched (F3)
+        os.unlink(os.path.join(rh, "accounts-state.json"))
+        fk = Fake(rows, use_pct=90, pid=None)
+        assert run_pass(rh, 1000, fk).startswith("account-move-held")
+        assert not any(c[0] == "relaunch" for c in fk.calls), fk.calls
+        # nothing movable (the default): never a move, whatever the usage
+        with open(os.path.join(rh, "accounts.json"), "w") as f:
+            json.dump({"accounts": {"ultra": {"weight": 2}, "max": {"weight": 1}}}, f)
+        os.unlink(os.path.join(rh, "accounts-state.json"))
+        fk = Fake(rows, use_pct=99)
+        assert run_pass(rh, 1000, fk).startswith("no move") and not fk.calls
+        # the no-move pass SAVES state: the near memory and the said notice
+        os.unlink(os.path.join(rh, "accounts-state.json"))
+        with open(os.path.join(rh, "accounts.json"), "w") as f:
+            json.dump({"accounts": {"ultra": {"weight": 2}, "max": {"weight": 1}}}, f)
+        run_pass(rh, 1000, Fake(rows, use_pct=99))
+        sv = A.load_state(rh)
+        assert sv["near"] == {"max": {"five_hour": 99999}} and "near:max" in sv["said"], sv
+        # the recheck uses the planner's pane rule
+        mv_o = {"session": "c", "from": "max", "to": "ultra", "why": "out of usage"}
+        mv_n = dict(mv_o, why="near its limit")
+        assert recheck_row(R("c", "max", "limited"), mv_o) == ""
+        assert recheck_row(R("c", "max"), mv_o) == ""      # banner gone at the last moment
+        assert recheck_row(R("c", "max", "limited"), mv_n) == "pane is limited"
+        assert recheck_row(dict(R("c", "max", "limited"), cleared=True), mv_n) == ""
+        assert recheck_row(R("c", "max"), mv_n) == ""
+        assert recheck_row(R("c", "max", "working"), mv_o) == "pane is working"
+        assert recheck_row(dict(R("c", "max"), busy=True), mv_n).startswith("stemd")
+        assert recheck_row(R("c", "ultra"), mv_n) == "account changed since the plan"
+        assert recheck_row(None, mv_n) == "session gone"
+        # the pid to stop is the stamped live claude, never the pane's own process
+        k3, n3 = {50: [101], 101: []}, {50: "bash", 101: "claude"}
+        c3, m3 = (lambda p: k3.get(p, [])), (lambda p: n3.get(p, ""))
+        assert stamped_pid("50|max:101", c3, m3) == 101
+        assert stamped_pid("50|max:999", c3, m3) is None       # stale stamp
+        assert stamped_pid("50|", c3, m3) is None              # unstamped
+        assert stamped_pid("x|max:101", c3, m3) is None
+        n3[50] = "claude"                                      # claude IS the pane process
+        assert stamped_pid("50|max:50", c3, m3) is None
+        # run_relaunch: rc, no output read, a timeout kills the group
+        sh = os.path.join(tmp, "fake-restore.sh")
+        with open(sh, "w") as f:
+            f.write("#!/bin/sh\necho SECRET-LINE; [ \"$1\" = --relaunch ] && exit \"${RC:-0}\"\n")
+        os.chmod(sh, 0o755)
+        assert run_relaunch([sh, "--relaunch", "x"]) == ("ok", "")
+        os.environ["RC"] = "3"
+        try:
+            assert run_relaunch([sh, "--relaunch", "x"]) == ("failed", "rc 3")
+        finally:
+            os.environ.pop("RC")
+        assert run_relaunch([os.path.join(tmp, "nope")])[0] == "failed"
+        hang = os.path.join(tmp, "hang.sh")
+        with open(hang, "w") as f:
+            f.write("#!/bin/sh\nsleep 30 & echo $! > \"$0.pid\"; sleep 30\n")
+        os.chmod(hang, 0o755)
+        t0 = time.time()
+        assert run_relaunch([hang], timeout=1) == ("failed", "timed out after 1s")
+        assert time.time() - t0 < 10
+        with open(hang + ".pid") as f:
+            orphan = int(f.read())
+        for _ in range(20):                    # the whole group is gone
+            if not A.pid_alive(orphan):
+                break
+            time.sleep(0.1)
+        assert not A.pid_alive(orphan), orphan
+        # pid_alive: real children, never /proc (macOS and Windows have none; the old test said "dead" there)
+        import subprocess
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            assert A.pid_alive(child.pid), "a running child is alive"
+            assert LiveDeps.alive(None, child.pid), "LiveDeps.alive asks pid_alive"
+            assert A.pid_alive(os.getpid()) and A.pid_alive(str(os.getpid()))
+            child.terminate()
+            child.wait(timeout=20)                     # reaped: a zombie still answers alive, as it does to ps
+            assert not A.pid_alive(child.pid), "an exited, reaped child is not alive"
+            assert not LiveDeps.alive(None, child.pid)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        assert not A.pid_alive(0) and not A.pid_alive(-1) and not A.pid_alive(None) and not A.pid_alive("x")
+        if os.name != "nt":
+            sent = []
+            real_kill = os.kill
+            os.kill = lambda p, s: sent.append((p, s)) or real_kill(p, s)
+            try:
+                A.pid_alive(os.getpid())
+            finally:
+                os.kill = real_kill
+            assert sent == [(os.getpid(), 0)], "POSIX probes with signal 0 and nothing else: %r" % sent
+
+        # stop() on Windows asks, it does not kill: /exit + Enter typed into =SESSION:0.0, and os.kill is never reached
+        frames = A._frames()
+        idle_frame, menu_frame = frames["katra"], frames["operator-c"]       # a real idle composer; a REAL limit menu
+        assert not A.limit_menu(idle_frame) and A.limit_menu(menu_frame), "the fixtures are what they claim"
+        sent = []
+        screen = {"lines": idle_frame}
+
+        def fake_tmux(args, timeout=10):
+            if args[0] == "capture-pane":
+                return (0, "\n".join(screen["lines"])) if screen["lines"] else (1, "")
+            sent.append(args)
+            return 0, ""
+        real_kill, real_name, real_tmux = os.kill, os.name, C.tmux
+
+        def _no_kill(*a):
+            raise AssertionError("os.kill on the Windows stop path: %r" % (a,))
+        os.kill, C.tmux, os.name = _no_kill, fake_tmux, "nt"
+        try:
+            assert LiveDeps.stop(None, "lane-a", 4242) == "", "an idle composer is asked to exit"
+            assert sent == [["send-keys", "-t", "=lane-a:0.0", "-l", "/exit"],
+                            ["send-keys", "-t", "=lane-a:0.0", "Enter"]], sent
+            # THE LIMIT MENU: Enter would pick its highlighted option, so NO KEY IS TYPED and a reason comes back
+            sent[:] = []
+            screen["lines"] = menu_frame
+            why = LiveDeps.stop(None, "lane-a", 4242)
+            assert sent == [] and "limit menu" in why and "nothing was typed" in why, (sent, why)
+            # a pane that cannot be read is not typed into either
+            screen["lines"] = []
+            why = LiveDeps.stop(None, "lane-a", 4242)
+            assert sent == [] and "could not be read" in why, (sent, why)
+            # execute() on that reason: HELD, relaunch never called, the old pid never waited on
+            st_h = {"held": {}}
+            calls_h = []
+            res = A.execute({"session": "lane-a", "to": "b", "from": "a"}, st_h, 4242,
+                            lambda s_, p_: LiveDeps.stop(None, s_, p_), lambda p_: calls_h.append("alive") or True,
+                            lambda s_, a_: calls_h.append("relaunch") or ("ok", ""), wait=0.0, sleep=lambda x: None)
+            assert res[0] == "held" and "old claude not stopped" in res[1] and calls_h == [], (res, calls_h)
+            assert st_h["held"]["lane-a"].startswith("old claude not stopped"), st_h
+        finally:
+            os.kill, C.tmux, os.name = real_kill, real_tmux, real_name
+        sent2 = []
+        screen["lines"] = idle_frame
+        why = ask_exit_windows("lane-b", tmux=lambda a, timeout=10: (sent2.append(a) or (1, "")),
+                               capture=lambda t, n: idle_frame)
+        assert why == "typing /exit failed" and len(sent2) == 1, (why, sent2)
+        if os.name != "nt":
+            term = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            try:
+                LiveDeps.stop(None, "lane-a", term.pid)         # POSIX still sends SIGTERM
+                term.wait(timeout=20)
+                assert term.returncode == -15, term.returncode
+            finally:
+                if term.poll() is None:
+                    term.kill()
+                    term.wait()
+
+        # the Windows branch, driven off Windows through a fake kernel32; os.kill must never be reached from it
+        class FakeK32:
+            def __init__(self, handle, last_error=0, exit_code=A._STILL_ACTIVE, got=True, wait=None):
+                self.handle, self.err, self.exit_code, self.got = handle, last_error, exit_code, got
+                # wait: what WaitForSingleObject says; by default derived from the exit code like a real process
+                self.wait = wait if wait is not None else (A._WAIT_TIMEOUT if exit_code == A._STILL_ACTIVE
+                                                           else A._WAIT_OBJECT_0)
+                self.calls = []
+            def OpenProcess(self, access, inherit, pid):
+                self.calls.append(("OpenProcess", access, inherit, pid))
+                return self.handle
+            def GetLastError(self):
+                return self.err
+            def WaitForSingleObject(self, handle, ms):
+                self.calls.append(("WaitForSingleObject", handle, ms))
+                return self.wait
+            def GetExitCodeProcess(self, handle, ref):
+                self.calls.append(("GetExitCodeProcess", handle))
+                ref._obj.value = self.exit_code
+                return self.got
+            def CloseHandle(self, handle):
+                self.calls.append(("CloseHandle", handle))
+                return 1
+        real_kill = getattr(os, "kill", None)
+        def _never(*a):
+            raise AssertionError("os.kill on the Windows path: %r" % (a,))
+        os.kill = _never
+        try:
+            k = FakeK32(77)
+            assert A._pid_alive_windows(4242, k) is True
+            assert k.calls[0] == ("OpenProcess", 0x1000 | 0x100000, False, 4242), k.calls
+            assert ("WaitForSingleObject", 77, 0) in k.calls, "the wait is the authority, not the exit code"
+            assert k.calls[-1] == ("CloseHandle", 77), "the handle is always closed"
+            k = FakeK32(77, exit_code=0)
+            assert A._pid_alive_windows(4242, k) is False and k.calls[-1] == ("CloseHandle", 77)
+            k = FakeK32(77, exit_code=A._STILL_ACTIVE, wait=A._WAIT_OBJECT_0)
+            assert A._pid_alive_windows(4242, k) is False, "EXITED with code 259: signalled handle means dead"
+            assert k.calls[-1] == ("CloseHandle", 77)
+            k = FakeK32(77, wait=0xFFFFFFFF, got=False)     # WAIT_FAILED, then GetExitCodeProcess fails
+            assert A._pid_alive_windows(4242, k) is False and k.calls[-1] == ("CloseHandle", 77)
+            k = FakeK32(77, wait=0xFFFFFFFF)                # WAIT_FAILED falls back to the exit code
+            assert A._pid_alive_windows(4242, k) is True and k.calls[-1] == ("CloseHandle", 77)
+            assert A._pid_alive_windows(4242, FakeK32(0, last_error=87)) is False, "invalid parameter: no such pid"
+            assert A._pid_alive_windows(4242, FakeK32(0, last_error=5)) is True, "access denied: it exists"
+            assert A._pid_alive_windows(0, FakeK32(77)) is False and A._pid_alive_windows(-3, FakeK32(77)) is False
+            seen = []
+            real_name, real_w = os.name, A._pid_alive_windows
+            A._pid_alive_windows = lambda pid, k32=None: seen.append(pid) or True
+            os.name = "nt"
+            try:
+                assert A.pid_alive(4242) is True
+            finally:
+                os.name = real_name
+                A._pid_alive_windows = real_w
+            assert seen == [4242], "on nt pid_alive goes to the Windows branch"
+        finally:
+            if real_kill is not None:
+                os.kill = real_kill
+        # LiveDeps.lock: a second holder is refused
+        ld = LiveDeps(rh)
+        g1 = ld.lock()
+        assert g1 is not None and ld.lock() is None
+        g1.close()
+        assert ld.lock() is not None
+
+        # prepare / check through the CLI, on a scratch HOME
+        import contextlib
+        import io
+        h = os.path.join(tmp, "h")
+        os.makedirs(os.path.join(h, ".claude", "projects"))
+        oldh, oldc = os.environ.get("HOME"), os.environ.get("CC_COCKPIT_STATE")
+        oldu = os.environ.get("USERPROFILE")    # Windows: expanduser reads it and ignores HOME
+        os.environ["HOME"] = os.environ["USERPROFILE"] = h
+        try:
+            def cli(*args):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    rc = main(list(args))
+                return rc, out.getvalue()
+            b = os.path.join(h, ".claude-b")
+            assert cli("prepare")[0] == 2 and cli("check", "x", "--dir", b)[0] == 2
+            rc, out = cli("prepare", "--dir", b, "--dry-run")
+            assert rc == 0 and "would: mkdir" in out and not os.path.exists(b), out
+            rc, out = cli("prepare", "--dir", b)
+            assert rc == 0 and "/login" in out and os.path.islink(os.path.join(b, "projects")), out
+            assert cli("check", "--dir", b)[0] == 1
+            assert "already prepared" in cli("prepare", "--dir", b)[1]
+            os.environ["CC_COCKPIT_STATE"] = h
+            with open(os.path.join(h, "accounts.json"), "w") as f:
+                json.dump({"accounts": {"ultra": {"weight": 2},
+                                        "max": {"weight": 1, "config_dir": "~/.claude-b"}}}, f)
+            assert cli("prepare", "ultra")[0] == 1          # the default login has no folder
+            assert "already prepared" in cli("prepare", "max")[1]
+            # trust (the operator, ask 2355e2): before the login, prepare says so.
+            # No live claude outside the scratch default folder (N1's rule
+            # would otherwise see this machine's own lanes)
+            A.live_claude_pids = lambda: []
+            assert "trust: not synced: no .claude.json there yet" in cli("prepare", "max")[1]
+            def put(path, obj):
+                fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    json.dump(obj, f)
+            put(os.path.join(h, ".claude.json"), {
+                "hasCompletedOnboarding": True, "oauthAccount": {"emailAddress": "SECRET"},
+                "projects": {"/w/secretproj": {"hasTrustDialogAccepted": True,
+                                               "history": ["SECRET"]}}})
+            put(os.path.join(b, ".claude.json"), {"oauthAccount": {"emailAddress": "B"}})
+            rc, out = cli("prepare", "max", "--dry-run")
+            assert rc == 0 and "trust: would copy 2 setting(s)" in out, out
+            rc, out = cli("sync-trust", "--dry-run")
+            assert rc == 0 and out == "max: trust: would copy 2 setting(s)\n", out
+            rc, out = cli("sync-trust")
+            assert rc == 0 and out == "max: trust: copied 2 setting(s)\n", out
+            assert "SECRET" not in out and "secretproj" not in out
+            with open(os.path.join(b, ".claude.json")) as f:
+                got = json.load(f)
+            assert got == {"oauthAccount": {"emailAddress": "B"}, "hasCompletedOnboarding": True,
+                           "projects": {"/w/secretproj": {"hasTrustDialogAccepted": True}}}, got
+            assert cli("sync-trust", "max") == (0, "max: trust: already in step\n")
+            A.live_claude_pids = lambda: [999999]      # a claude no default record names
+            assert cli("sync-trust", "max") == (0, "max: trust: not synced: a claude is "
+                                                "running from it\n")
+            A.live_claude_pids = lambda: []
+            assert cli("sync-trust", "ultra")[0] == 1       # no folder: refused
+            os.unlink(os.path.join(b, ".claude.json"))
+            os.symlink(os.path.join(h, ".claude.json"), os.path.join(b, ".claude.json"))
+            rc, out = cli("sync-trust")
+            assert rc == 1 and "target unopenable (a link)" in out, out
+        finally:
+            for k, v in (("CC_COCKPIT_STATE", oldc), ("HOME", oldh), ("USERPROFILE", oldu)):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

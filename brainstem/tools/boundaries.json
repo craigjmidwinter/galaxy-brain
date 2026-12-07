@@ -1,0 +1,184 @@
+{
+  "_what": "The import-boundary allowlist for the galaxy-brain monorepo (M2). DEFAULT DENY: every Python import and every invocation of another layer's CLI is forbidden unless an entry below allows it, and every entry quotes docs/BOUNDARIES.md verbatim so `tools/boundaries.py check --map` can verify it against the map rather than trust a hand copy. Nothing here restates the map; the map is canonical and is not mirrored.",
+  "map": {
+    "name": "docs/BOUNDARIES.md",
+    "canonical": "docs/BOUNDARIES.md (in this repository, at the monorepo root)",
+    "repo_root_from_tools": "../..",
+    "sha256": "74d2b3cfb59a096236c4ac6d34f15d55dad4fc5ffd39e4225df430016082255e",
+    "sha256_measured": "2026-11-28, pinned when docs/BOUNDARIES.md became the repo-owned map; --map verified every citation against these bytes",
+    "pin_rule": "The map is owned by this repository. An edit to it changes its sha256 and fails the gate until the citations are re-read with --map and the pin is moved in the same commit."
+  },
+  "layers": {
+    "galaxy-brain": {
+      "path": "galaxy-brain",
+      "packages": [
+        "galaxybrain"
+      ]
+    },
+    "brainstem": {
+      "path": "brainstem",
+      "packages": [
+        "_stem"
+      ]
+    },
+    "minds-eye": {
+      "path": "minds-eye",
+      "packages": [
+        "mindseye"
+      ]
+    }
+  },
+  "ambiguous_cli_names": {
+    "cockpit": "also brainstem's state-home name (~/.cockpit), which galaxy-brain legitimately names — it selects the cockpit event file on a conductor machine",
+    "perch": "also a tmux session and actor label (Mind's Eye's dead name) that brainstem's fixtures and actor() read",
+    "stem": "also an English word",
+    "eye": "also the workspace's tmux session name, which fixtures and fleet diagnostics read as data",
+    "stem-project": "also the `source` value of project events on the bus, which tests write as data"
+  },
+  "refusals": [
+    {
+      "rule": "galaxy-brain imports neither other layer and invokes no brainstem or minds-eye command",
+      "cites": [
+        "inject keystrokes",
+        "make Mind's Eye a dependency"
+      ]
+    },
+    {
+      "rule": "neither brainstem nor galaxy-brain imports or invokes minds-eye",
+      "cites": [
+        "neither lower layer imports or shells out to Mind's Eye"
+      ]
+    },
+    {
+      "rule": "brainstem imports nothing of galaxy-brain but the bus append, below",
+      "cites": [
+        "Brainstem may consume Galaxy Brain records"
+      ]
+    }
+  ],
+  "allow": [
+    {
+      "from": "brainstem",
+      "to": "galaxy-brain",
+      "kind": "import",
+      "name": "galaxybrain.bus",
+      "cites": [
+        "its event constructors and append implementation"
+      ],
+      "evidence": "docs/receipts/2026-09-26-stack-boundaries-brainstem.md — 'Codex events depend on Galaxy Brain': stem-codex-hook appends Codex events through galaxybrain.bus, and a stemd selftest guard imports it"
+    },
+    {
+      "from": "brainstem",
+      "to": "galaxy-brain",
+      "kind": "cli",
+      "name": "fab",
+      "cites": [
+        "fab <resource> --json"
+      ],
+      "evidence": "bin/stem reads the fabric through its read CLI; the gate cannot tell a read subcommand from a write one, and says so"
+    },
+    {
+      "from": "minds-eye",
+      "to": "galaxy-brain",
+      "kind": "import",
+      "name": "galaxybrain.ensure_dir",
+      "cites": [
+        "Mind's Eye may read Galaxy Brain and Brainstem surfaces"
+      ],
+      "evidence": "mindseye/skein.py"
+    },
+    {
+      "from": "minds-eye",
+      "to": "galaxy-brain",
+      "kind": "import",
+      "name": "galaxybrain.state_home",
+      "cites": [
+        "Mind's Eye may read Galaxy Brain and Brainstem surfaces"
+      ],
+      "evidence": "mindseye/skein.py"
+    },
+    {
+      "from": "minds-eye",
+      "to": "galaxy-brain",
+      "kind": "import",
+      "name": "galaxybrain.labels",
+      "cites": [
+        "Mind's Eye may read Galaxy Brain and Brainstem surfaces"
+      ],
+      "evidence": "mindseye/skein.py"
+    },
+    {
+      "from": "minds-eye",
+      "to": "galaxy-brain",
+      "kind": "import",
+      "name": "galaxybrain.tui.observe",
+      "cites": [
+        "Mind's Eye may read Galaxy Brain and Brainstem surfaces"
+      ],
+      "evidence": "mindseye/skein.py"
+    },
+    {
+      "from": "minds-eye",
+      "to": "galaxy-brain",
+      "kind": "import",
+      "name": "galaxybrain.tui.screen.MIN_COLS",
+      "cites": [
+        "Mind's Eye may read Galaxy Brain and Brainstem surfaces"
+      ],
+      "evidence": "mindseye/skein.py"
+    },
+    {
+      "from": "minds-eye",
+      "to": "galaxy-brain",
+      "kind": "cli",
+      "name": "fab",
+      "cites": [
+        "Mind's Eye may read Galaxy Brain and Brainstem surfaces"
+      ],
+      "evidence": "mindseye/cli.py, workspace.py — the navigator pane"
+    },
+    {
+      "from": "minds-eye",
+      "to": "galaxy-brain",
+      "kind": "cli",
+      "name": "gb",
+      "cites": [
+        "Mind's Eye may read Galaxy Brain and Brainstem surfaces"
+      ],
+      "evidence": "mindseye/cli.py — the navigator's fallback"
+    },
+    {
+      "from": "minds-eye",
+      "to": "brainstem",
+      "kind": "cli",
+      "name": "cockpit-board-tui",
+      "cites": [
+        "read-only rendering of session, board"
+      ],
+      "evidence": "mindseye/workspace.py BOARD_COMMAND — the board pane runs brainstem's own UI; its writes are brainstem's"
+    },
+    {
+      "from": "minds-eye",
+      "to": "brainstem",
+      "kind": "cli",
+      "name": "stem-board-tui",
+      "cites": [
+        "read-only rendering of session, board"
+      ],
+      "evidence": "minds-eye tests — the same pane under the new name"
+    },
+    {
+      "from": "brainstem",
+      "to": "galaxy-brain",
+      "kind": "import",
+      "name": "galaxybrain.federation",
+      "cites": [
+        "ask Galaxy Brain's federation module"
+      ],
+      "evidence": "bin/_stem_sessions.py is_conductor(): imports galaxybrain.federation.is_conductor when it can, so both layers agree which machine is the conductor; falls back to the same conductor.json presence test when the import fails"
+    }
+  ],
+  "gate_copies": {
+    "brainstem/tools/boundaries.py": "brainstem's copy of this gate (standalone brainstem runs it as a suite); excused only while byte-identical to tools/boundaries.py"
+  }
+}

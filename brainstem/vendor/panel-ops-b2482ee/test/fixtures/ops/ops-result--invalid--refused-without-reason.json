@@ -1,0 +1,8 @@
+{
+  "schema": "ops-result/1",
+  "request_id": "pac-dash:20261021-0001",
+  "panel": "pac",
+  "capability": "shopping.add",
+  "status": "refused",
+  "at": "2026-10-21T15:00:00Z"
+}

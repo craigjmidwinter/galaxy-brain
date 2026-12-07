@@ -1,0 +1,1002 @@
+#!/usr/bin/env python3
+"""stem-recall — search every transcript in the fleet, subagents included.
+
+THE FAILURE THIS EXISTS FOR. "Did this Windows crash come from our own dev
+testing?" was answerable from the transcripts, and a hand-written Python glob
+over `~/.claude/projects/*/*.jsonl` was both slower AND less correct than one
+`rg`: it missed two of the four files outright, because **subagent transcripts
+are not at the top level**. They nest, and not by one level either —
+
+    <project>/<session>.jsonl                                    the session
+    <project>/<session>/subagents/agent-*.jsonl                   its subagents
+    <project>/<session>/subagents/workflows/wf_*/agent-*.jsonl    and theirs
+
+Measured 2026-08-27: 2348 transcripts, of which **721 (31%) are below the top
+level**. A glob that stops at `*/*.jsonl` silently drops nearly a third of the
+corpus, and silence is the whole problem — it drops them without saying so, and
+a lot of the actual work happens in subagents.
+
+SO WHY NOT JUST USE rg. rg is already fast (1.2s over the whole corpus) and it
+is already correct about the bytes. What it cannot do is answer a STRUCTURED
+question: which session, whose subagent, when, in what cwd, bounded to a date
+range. A tool that is merely fast and hands back raw JSON lines has bought
+nothing. So this is rg's recall with the structure rg has no way to know about.
+
+  stem-recall index                     build or update the index
+  stem-recall 'ENOTFOUND'               every mention, newest first
+  stem-recall 'ENOTFOUND' --since 2026-08-20 --until 2026-08-27
+  stem-recall 'install id' --session 208dce3c --role user --json
+  stem-recall --verify 'ENOTFOUND'      prove it against rg, on the real corpus
+  stem-recall --stats                   what is indexed, and what it cost
+
+WHAT IT MATCHES, STATED RATHER THAN DISCOVERED. The default matches at TOKEN
+boundaries: `ENOTFOUND` finds `ENOTFOUND` and not the `eNotFound` buried inside
+`ModuleNotFoundError`, which `rg -i` does return. That is usually the answer
+somebody wanted and it is not always, so `--substring` is exactly rg's recall,
+paid for with a scan. `--verify` prints both numbers against rg on the real
+corpus, so the choice is made on evidence rather than on this paragraph.
+
+WHY FTS5 AND NOT EMBEDDINGS, decided rather than defaulted. The queries that
+actually came up were an error string, a machine model, an install id and a date
+range — exact recall, four times in one evening. FTS5 answers those with no
+model, no embedding pipeline, nothing to go stale, and it can be given vectors
+later over the same rows if anyone ever produces evidence they need "what did we
+discuss about X". Building the embedding pipeline first would be choosing the
+more interesting problem over the measured one.
+
+THE INDEX STORES NO TEXT, and that is a disk decision, not an elegance one. This
+machine had **5.3 GiB free of 460 GiB (99% full)** when this was written;
+duplicating 3.2 GB of transcripts into an FTS content table would have been most
+of what was left. So the index is contentless — it keeps `(path, offset, len)`
+and re-reads the original line to confirm a hit and to show it. That also makes
+the answer incapable of disagreeing with the source, which a copy could.
+
+THE DISK IS PART OF THE DESIGN. The full corpus indexes to ~1.9GB, and the
+machine this was built on had 5.3GiB free of 460GiB — a full index actually ran
+it out of space mid-build. So `--index --newer-than YYYY-MM-DD` bounds it to
+recently-touched transcripts and `--stats` prints what the index COVERS, because
+a bounded index that does not announce its bound is the `*/*.jsonl` glob again:
+correct about what it looked at, silent about the rest.
+
+Exit codes: 0 (hits found, or a successful index/verify) · 1 usage or no index ·
+2 no hits.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-recall"
+DEFAULT_ROOT = os.path.expanduser("~/.claude/projects")
+COMMIT_EVERY = 200          # files between commits, so a kill loses little
+
+
+def db_path():
+    return os.path.join(C.state_home(), "recall.db")
+
+
+# ----- the corpus ------------------------------------------------------------
+
+
+def walk(root):
+    """Every transcript under `root`, at ANY depth.
+
+    os.walk rather than a glob, and that is the entire bug this tool was built
+    out of: `*/*.jsonl` is a shape somebody assumed, and the corpus has three
+    shapes and may grow a fourth. Recursion cannot go stale the way a depth can."""
+    for dirpath, _dirs, names in os.walk(root):
+        for n in names:
+            if n.endswith(".jsonl"):
+                yield os.path.join(dirpath, n)
+
+
+def attribution(path, root):
+    """(project, session, agent) for a transcript path.
+
+    `agent` is the sub-path BELOW the session directory — `subagents/agent-abc`,
+    or `subagents/workflows/wf_x/agent-y` — and empty for the session's own
+    transcript. Keeping it as a path rather than parsing it into named levels is
+    deliberate: it survives a nesting level nobody has invented yet, which is
+    exactly what went wrong upstream of this tool."""
+    rel = os.path.relpath(path, root)
+    parts = rel.split(os.sep)
+    project = parts[0] if parts else ""
+    if len(parts) == 2:
+        return project, parts[1][:-len(".jsonl")], ""
+    if len(parts) > 2:
+        return project, parts[1], os.sep.join(parts[2:])[:-len(".jsonl")]
+    return project, "", ""
+
+
+# ----- what is searchable ----------------------------------------------------
+
+
+def strings_in(node, out, depth=0):
+    """Every string leaf in a decoded record, in order.
+
+    TOTAL BY CONSTRUCTION, and that is the correctness argument. A hand-written
+    extractor that walks `message.content` blocks looks tidier and is how the
+    original glob went wrong one level down: it omits whatever nobody thought of.
+    This corpus carries text in `message.content` blocks (text, thinking,
+    tool_use, tool_result), in `toolUseResult`, and in `attachment.snippet` —
+    3636 and 4943 records respectively in a six-file sample — and a
+    block-walking extractor that knew about the first would have silently
+    dropped the other two.
+
+    So: no allow-list of fields. Every string in the record is searchable, which
+    is the only version of this that cannot omit something in silence. It costs
+    index size (uuids and model ids become tokens) and buys the one property the
+    tool is for."""
+    if depth > 24:                       # cycles are impossible in JSON; depth is not
+        return
+    if isinstance(node, str):
+        out.append(node)
+    elif isinstance(node, dict):
+        for v in node.values():
+            strings_in(v, out, depth + 1)
+    elif isinstance(node, list):
+        for v in node:
+            strings_in(v, out, depth + 1)
+
+
+def record_text(rec, raw):
+    """The searchable text of one record.
+
+    Falls back to the raw line when a record decodes to no strings at all, so a
+    shape this does not understand is still findable rather than invisible."""
+    out = []
+    strings_in(rec, out)
+    text = "\n".join(out)
+    return text if text.strip() else raw
+
+
+def record_meta(rec):
+    ts = rec.get("timestamp") or ""
+    msg = rec.get("message")
+    role = ""
+    if isinstance(msg, dict):
+        role = msg.get("role") or ""
+    if not role:
+        role = rec.get("type") or ""
+    return ts, ts[:10], role, rec.get("cwd") or ""
+
+
+# ----- the index -------------------------------------------------------------
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS files(
+  path   TEXT PRIMARY KEY,
+  bytes  INTEGER NOT NULL,      -- offset just past the last COMPLETE line read
+  mtime  REAL,
+  msgs   INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS msg(
+  id      INTEGER PRIMARY KEY,
+  path    TEXT NOT NULL,
+  off     INTEGER NOT NULL,
+  len     INTEGER NOT NULL,
+  ts      TEXT,
+  day     TEXT,
+  project TEXT,
+  session TEXT,
+  agent   TEXT,
+  role    TEXT,
+  cwd     TEXT
+);
+CREATE INDEX IF NOT EXISTS msg_day     ON msg(day);
+CREATE INDEX IF NOT EXISTS msg_session ON msg(session);
+CREATE INDEX IF NOT EXISTS msg_path    ON msg(path);
+CREATE VIRTUAL TABLE IF NOT EXISTS msg_fts USING fts5(
+  text, content=''{delete_opt}, detail=none);
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+"""
+
+# `detail=none` DROPS TERM POSITIONS, WHICH COSTS NOTHING HERE AND SAVES A
+# THIRD OF THE DISK. Measured on a 60-file sample spread across the corpus:
+# 77% of source at detail=full, 69% at detail=column, 62% at detail=none —
+# 2.4GB / 2.2GB / 1.9GB extrapolated to the whole 3.1GB of transcripts.
+#
+# Positions exist so FTS5 can evaluate a PHRASE. This never asks it to: the
+# index is a candidate generator and the answer comes from re-reading the
+# original line and looking for the literal substring. An AND of tokens returns
+# a superset of what a phrase query would, and the confirm step removes the
+# difference — so precision is identical and recall is unharmed.
+#
+# WHAT WAS TRIED AND REJECTED, so nobody re-derives it: skipping the record
+# plumbing (uuid, parentUuid, requestId, sessionId, promptId — five or six
+# identifiers per record that nobody searches by) saved **2%**. The cost is the
+# content, not the ids, and buying 2% by making the index non-total would have
+# traded the one property this tool is for.
+SCHEMA_VERSION = "2:detail=none"
+
+
+def fts_can_delete():
+    """True when this SQLite has FTS5's `contentless_delete` (3.43+).
+
+    The 3.8 floor (host-a, Python 3.8.10 on an older SQLite) does not, and
+    asking for it there failed every index with 'unrecognized option'. Without
+    it the index cannot forget a row, so forget_file() leaves the old postings
+    behind. That costs disk, never answers: search joins every hit to `msg` and
+    then re-reads the source line for the literal needle, so a stale posting
+    pointing at a forgotten (or reused) id is a candidate the confirm step
+    throws away. Measured on fabric 2026-10-23: a reused rowid inserts cleanly
+    into such a table, and its stale tokens only ever add candidates."""
+    try:
+        sqlite3.connect(":memory:").execute(
+            "CREATE VIRTUAL TABLE t USING fts5(x, content='', contentless_delete=1)")
+        return True
+    except sqlite3.OperationalError:
+        return False
+
+
+FTS_CAN_DELETE = fts_can_delete()
+
+
+def schema_version():
+    """The index's schema stamp. The no-delete form is its own version, so an
+    index built on an old SQLite is rebuilt properly once SQLite is upgraded."""
+    return SCHEMA_VERSION + ("" if FTS_CAN_DELETE else ":nodelete")
+
+
+def connect(path, create=True):
+    if not create and not os.path.exists(path):
+        return None
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    conn = sqlite3.connect(path, isolation_level=None)
+    # PRAGMAs before anything opens a transaction — `synchronous` cannot be set
+    # inside one, and sqlite3's implicit-transaction default opens one on the
+    # first DDL statement.
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    # A SCHEMA CHANGE MUST NOT BE SURVIVED BY THE OLD INDEX. `CREATE TABLE IF
+    # NOT EXISTS` is silent about a table that already exists with different
+    # options, so an index built at detail=full would keep answering — and
+    # answering slightly differently — for ever. Version it, and rebuild rather
+    # than pretend.
+    have = None
+    try:
+        row = conn.execute("SELECT v FROM meta WHERE k='schema'").fetchone()
+        have = row[0] if row else None
+    except sqlite3.Error:
+        have = None
+    if have is not None and have != schema_version():
+        for t in ("msg_fts", "msg", "files", "meta"):
+            conn.execute("DROP TABLE IF EXISTS %s" % t)
+        commit(conn)
+    conn.executescript(SCHEMA.format(
+        delete_opt=", contentless_delete=1" if FTS_CAN_DELETE else ""))
+    conn.execute("INSERT INTO meta(k,v) VALUES('schema',?) "
+                 "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (schema_version(),))
+    return conn
+
+
+# EXPLICIT TRANSACTIONS, because the connection runs in autocommit. sqlite3's
+# implicit-transaction mode cannot set `synchronous` (it has already opened one
+# by the time the pragma runs), and autocommit per INSERT would make a million
+# rows unbearable. So the batching is stated rather than inherited: a kill
+# between commits loses at most COMMIT_EVERY files, each of which is re-read
+# from its recorded offset next time.
+def begin(conn):
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
+
+
+def commit(conn):
+    if conn.in_transaction:
+        conn.execute("COMMIT")
+
+
+def forget_file(conn, path):
+    """Drop every row for one transcript.
+
+    A plain DELETE, which only works because the table is declared
+    `contentless_delete=1`. A bare `content=''` table cannot forget a row
+    without being handed the original text back — and the whole point of the
+    contentless design here is that we never stored it. Without that pragma a
+    rewritten transcript would leave its old rows in the index for ever,
+    pointing at byte offsets that no longer mean anything."""
+    if FTS_CAN_DELETE:
+        conn.execute("DELETE FROM msg_fts WHERE rowid IN "
+                     "(SELECT id FROM msg WHERE path=?)", (path,))
+    # else: the postings stay; see fts_can_delete() for why that is safe.
+    n = conn.execute("DELETE FROM msg WHERE path=?", (path,)).rowcount
+    conn.execute("DELETE FROM files WHERE path=?", (path,))
+    return n
+
+
+def index_file(conn, path, root, force=False):
+    """Index the part of `path` that is not indexed yet. (added, reset).
+
+    APPEND-ONLY IS AN ASSUMPTION WITH A CHECK ON IT. Transcripts only grow, so
+    the normal path seeks to the recorded offset and reads the remainder — the
+    difference between a 2-second update and a 20-minute rebuild. But a file
+    that SHRANK was rewritten, and everything recorded about it may describe
+    content that is no longer there. That is the same defect the event bus calls
+    `bus-rewritten`, and it is handled the same way: notice, drop what we knew,
+    start over. Silently seeking past the end of a rewritten file would leave
+    the index confidently describing bytes nobody can read."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return 0, False
+    row = conn.execute("SELECT bytes FROM files WHERE path=?", (path,)).fetchone()
+    start = row[0] if row else 0
+    reset = False
+    if force or (row and st.st_size < start):
+        forget_file(conn, path)
+        start, reset = 0, bool(row)
+    if row and not reset and st.st_size == start:
+        return 0, False
+
+    project, session, agent = attribution(path, root)
+    added, off = 0, start
+    with open(path, "rb") as f:
+        f.seek(start)
+        buf = f.read()
+    # ONLY COMPLETE LINES. A transcript can be appended to while this runs, so
+    # the tail may be half a record; indexing it would file a truncated line and
+    # then never revisit it, because the offset would have moved past.
+    end = buf.rfind(b"\n")
+    if end < 0:
+        return 0, reset
+    for raw in buf[:end + 1].splitlines(keepends=True):
+        line_off, line_len = off, len(raw)
+        off += line_len
+        text = raw.decode("utf-8", "replace").strip()
+        if not text:
+            continue
+        try:
+            rec = json.loads(text)
+        except ValueError:
+            rec = None
+        if isinstance(rec, dict):
+            ts, day, role, cwd = record_meta(rec)
+            body = record_text(rec, text)
+        else:
+            ts, day, role, cwd = "", "", "", ""
+            body = text
+        cur = conn.execute(
+            "INSERT INTO msg(path,off,len,ts,day,project,session,agent,role,cwd)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (path, line_off, line_len, ts, day, project, session, agent, role, cwd))
+        conn.execute("INSERT INTO msg_fts(rowid, text) VALUES(?, ?)",
+                     (cur.lastrowid, body))
+        added += 1
+    conn.execute(
+        "INSERT INTO files(path,bytes,mtime,msgs) VALUES(?,?,?,?)"
+        " ON CONFLICT(path) DO UPDATE SET bytes=excluded.bytes,"
+        " mtime=excluded.mtime, msgs=files.msgs+excluded.msgs",
+        (path, start + end + 1, st.st_mtime, added))
+    return added, reset
+
+
+def cmd_index(a):
+    root = a.root
+    if not os.path.isdir(root):
+        C.die(PROG, "no transcript root at %s" % root)
+    conn = connect(db_path())
+    begin(conn)
+    t0 = time.time()
+    files = sorted(walk(root))
+    floor = None
+    if a.newer_than:
+        floor = day_epoch(a.newer_than)
+        if floor is None:
+            C.die(PROG, "--newer-than wants YYYY-MM-DD, got %r" % a.newer_than)
+        kept = [f for f in files if mtime_of(f) >= floor]
+        # SAY WHAT IS BEING LEFT OUT, in the same breath as doing it. A bounded
+        # index that does not announce its bound is the `*/*.jsonl` glob again:
+        # correct for what it looked at, silent about the rest.
+        print("bounded index: %d of %d transcripts touched since %s; the other "
+              "%d are NOT searchable" % (len(kept), len(files), a.newer_than,
+                                         len(files) - len(kept)))
+        files = kept
+        conn.execute("INSERT INTO meta(k,v) VALUES('covers',?) "
+                     "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                     ("transcripts touched since %s" % a.newer_than,))
+    else:
+        conn.execute("INSERT INTO meta(k,v) VALUES('covers','every transcript') "
+                     "ON CONFLICT(k) DO UPDATE SET v=excluded.v")
+    added = scanned = resets = 0
+    for i, path in enumerate(files, 1):
+        n, reset = index_file(conn, path, root, force=a.rebuild)
+        added += n
+        resets += 1 if reset else 0
+        scanned += 1
+        if i % COMMIT_EVERY == 0:
+            commit(conn)
+            begin(conn)
+            if not a.quiet:
+                sys.stderr.write("\r  %d/%d files, %d messages" % (i, len(files), added))
+                sys.stderr.flush()
+    commit(conn)
+    if not a.quiet:
+        sys.stderr.write("\r" + " " * 60 + "\r")
+    size = os.path.getsize(db_path()) if os.path.exists(db_path()) else 0
+    print("indexed %d new messages from %d transcripts in %.1fs"
+          % (added, scanned, time.time() - t0))
+    if resets:
+        print("  %d transcript(s) had SHRUNK and were re-indexed from scratch "
+              "— they were rewritten, not appended to" % resets)
+    print("  index: %s (%s)" % (db_path(), human(size)))
+    return 0
+
+
+def mtime_of(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
+def day_epoch(day):
+    """YYYY-MM-DD -> epoch seconds at local midnight, or None."""
+    try:
+        return time.mktime(time.strptime(day, "%Y-%m-%d"))
+    except (ValueError, OverflowError):
+        return None
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return "%.1f%s" % (n, unit)
+        n /= 1024.0
+
+
+# ----- searching -------------------------------------------------------------
+
+_TOKEN = re.compile(r"[0-9A-Za-z_]+")
+
+
+def fts_query(needle):
+    """An FTS5 query for a literal needle, or None when it has no tokens.
+
+    AND of tokens, not a phrase: `detail=none` has no positions, so a phrase is
+    not expressible — and it is not wanted. This is a candidate generator; the
+    literal substring is confirmed against the source line afterwards, which is
+    strictly more exact than a phrase match would have been.
+
+    None is a real answer and the caller must handle it rather than guess: a
+    needle of pure punctuation (`-->`, `::`) tokenizes to nothing, and an empty
+    MATCH would either error or match everything. Both are worse than saying so."""
+    toks = _TOKEN.findall(needle)
+    if not toks:
+        return None
+    return " AND ".join('"%s"' % t for t in toks)
+
+
+def read_line(path, off, length):
+    try:
+        with open(path, "rb") as f:
+            f.seek(off)
+            return f.read(length).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def hit_text(raw):
+    """The searchable text of a stored line, recomputed from the source."""
+    try:
+        rec = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(rec, dict):
+        return raw
+    return record_text(rec, raw)
+
+
+def search(conn, needle, since=None, until=None, session=None, project=None,
+           role=None, limit=40, ignore_case=True, substring=False):
+    """(hits, scanned, mode). Exact substring, never a token guess.
+
+    FTS5 IS THE CANDIDATE GENERATOR AND NOT THE ANSWER. Its tokenizer splits on
+    punctuation, so a phrase query for `foo.bar` also matches a line reading
+    `foo bar`, and reporting that as a hit would make this LESS correct than the
+    rg it replaces. Every candidate is confirmed by re-reading the original line
+    and looking for the literal substring, which makes precision exact.
+
+    RECALL IS THE TOKENIZER'S, AND THAT IS A REAL LIMIT WITH A MEASUREMENT
+    BEHIND IT. FTS5 indexes whole tokens, so a needle that sits INSIDE a longer
+    word is invisible to it: searching `ENOTFOUND` does not match
+    `ModuleNotFoundError`, which `rg -i` does match. Found by `--verify` against
+    the live corpus rather than reasoned about — 21 files, all of them that one
+    word.
+
+    Whether that is a miss or a mercy depends on the needle, and this does not
+    decide for the caller. Token matching is the default because "every mention
+    of this error string" almost never wants the substring buried in an
+    unrelated identifier. `substring=True` is exact rg-equivalent recall, paid
+    for with a scan of every candidate row, and `--verify` reports both numbers
+    so the choice is made on evidence."""
+    where, args = [], []
+    if since:
+        where.append("m.day >= ?"); args.append(since)
+    if until:
+        where.append("m.day <= ?"); args.append(until)
+    if session:
+        where.append("m.session LIKE ?"); args.append(session + "%")
+    if project:
+        where.append("m.project LIKE ?"); args.append("%" + project + "%")
+    if role:
+        where.append("m.role = ?"); args.append(role)
+    filt = (" AND " + " AND ".join(where)) if where else ""
+
+    q = None if substring else fts_query(needle)
+    mode = "fts"
+    if q is None:
+        mode = "scan"
+        sql = ("SELECT m.id,m.path,m.off,m.len,m.ts,m.project,m.session,m.agent,"
+               "m.role,m.cwd FROM msg m WHERE 1=1" + filt + " ORDER BY m.ts DESC")
+        rows = conn.execute(sql, args)
+    else:
+        sql = ("SELECT m.id,m.path,m.off,m.len,m.ts,m.project,m.session,m.agent,"
+               "m.role,m.cwd FROM msg_fts f JOIN msg m ON m.id=f.rowid"
+               " WHERE msg_fts MATCH ?" + filt + " ORDER BY m.ts DESC")
+        rows = conn.execute(sql, [q] + args)
+
+    probe = needle.lower() if ignore_case else needle
+    hits, scanned = [], 0
+    for r in rows:
+        scanned += 1
+        raw = read_line(r[1], r[2], r[3])
+        body = hit_text(raw)
+        hay = body.lower() if ignore_case else body
+        if probe not in hay:
+            continue
+        hits.append({"id": r[0], "path": r[1], "ts": r[4], "project": r[5],
+                     "session": r[6], "agent": r[7], "role": r[8], "cwd": r[9],
+                     "snippet": snippet(body, probe, ignore_case)})
+        if len(hits) >= limit:
+            break
+    return hits, scanned, mode
+
+
+def snippet(body, probe, ignore_case, width=140):
+    hay = body.lower() if ignore_case else body
+    i = hay.find(probe)
+    if i < 0:
+        return body[:width].replace("\n", " ")
+    a = max(0, i - width // 3)
+    b = min(len(body), i + len(probe) + width // 2)
+    s = body[a:b].replace("\n", " ")
+    return ("…" if a else "") + s + ("…" if b < len(body) else "")
+
+
+def where_label(h):
+    """Which session — and whose subagent, which is the whole point."""
+    who = h["session"][:8] if h["session"] else "?"
+    if h["agent"]:
+        # Named as a path so a workflow's agent is not flattened into looking
+        # like a direct child of the session.
+        return "%s › %s" % (who, h["agent"])
+    return who
+
+
+# ----- verify: the claim, against rg, on the real corpus ---------------------
+
+
+def cmd_verify(a):
+    """Prove the index finds everything rg finds. The acceptance test, runnable.
+
+    rg reads the raw bytes and is the incumbent, so it is the right adversary:
+    if this misses a file rg finds, the structure it adds was bought with recall
+    and is not worth having. The comparison is at FILE level because that is
+    what rg reports and what the original glob got wrong."""
+    if not shutil.which("rg"):
+        print("skip: rg is not installed — nothing to verify against")
+        return 0
+    conn = connect(db_path(), create=False)
+    if conn is None:
+        C.die(PROG, "no index yet — run `%s index` first" % PROG)
+    needle = a.query
+    # BOTH MODES, because they make different claims and only one of them is
+    # rg-equivalent. The fast one is the default and matches at token
+    # boundaries; the scan matches anywhere, as rg does. Reporting only the
+    # first would hide a recall gap; reporting only the second would hide that
+    # the default is not what was measured.
+    t0 = time.time()
+    fast, _s, _m = search(conn, needle, limit=10 ** 9, ignore_case=not a.case)
+    t_fast = time.time() - t0
+    mine_fast = set(h["path"] for h in fast)
+
+    t0 = time.time()
+    full, _s, _m = search(conn, needle, limit=10 ** 9, ignore_case=not a.case,
+                          substring=True)
+    t_full = time.time() - t0
+    mine = set(h["path"] for h in full)
+
+    cmd = ["rg", "-l", "--no-messages"] + ([] if a.case else ["-i"]) + \
+          ["-F", needle, a.root]
+    t1 = time.time()
+    out = subprocess.run(cmd, capture_output=True, text=True).stdout
+    theirs = set(l for l in out.splitlines() if l.strip().endswith(".jsonl"))
+    t_rg = time.time() - t1
+
+    # COMPARE LIKE WITH LIKE, OR THE BOUND READS AS A BUG. A bounded index
+    # (--newer-than) covers a subset of the corpus on purpose; rg does not know
+    # that, so every file outside the window would show up as a miss and this
+    # would report a recall failure that is really a stated coverage limit.
+    covered = set(r[0] for r in conn.execute("SELECT path FROM files"))
+    in_scope = theirs & covered
+    uncovered = theirs - covered
+    missed = in_scope - mine
+    boundary = in_scope - mine_fast
+    extra = mine - theirs
+
+    print("needle: %r" % needle)
+    print("  %-22s %4d files  %.2fs" % ("stem-recall (default)", len(mine_fast), t_fast))
+    print("  %-22s %4d files  %.2fs" % ("stem-recall --substring", len(mine), t_full))
+    print("  %-22s %4d files  %.2fs" % ("rg -l -F", len(theirs), t_rg))
+    if uncovered:
+        covers = conn.execute("SELECT v FROM meta WHERE k='covers'").fetchone()
+        print("  %d file(s) rg found are OUTSIDE this index (%s) — a bound, "
+              "not a miss" % (len(uncovered), covers[0] if covers
+                              else "coverage not recorded"))
+    if boundary:
+        # EXPLAINED, NOT EXCUSED. The default indexes whole tokens, so a needle
+        # inside a longer word does not match it — `ENOTFOUND` does not find
+        # `ModuleNotFoundError`. Usually that is the answer somebody wanted;
+        # when it is not, --substring is exactly rg.
+        print("  %d file(s) the DEFAULT missed and --substring found: the "
+              "needle sits inside a longer word there" % len(boundary))
+        for p in sorted(boundary)[:3]:
+            print("      %s" % os.path.relpath(p, a.root))
+    if extra:
+        # rg matches the raw JSON bytes; this matches the DECODED strings, so a
+        # needle broken by JSON escaping is invisible to rg and visible here.
+        print("  %d file(s) this found and rg did not — decoded text, not raw "
+              "bytes:" % len(extra))
+        for p in sorted(extra)[:3]:
+            print("      %s" % os.path.relpath(p, a.root))
+    if missed:
+        print("  MISSED %d file(s) rg found inside the indexed set, in BOTH "
+              "modes:" % len(missed))
+        for p in sorted(missed)[:10]:
+            print("      %s" % os.path.relpath(p, a.root))
+        print("  that is a recall bug, not a stated limit.")
+        return 1
+    print("  --substring is a superset of rg over the %d indexed file(s) it "
+          "found." % len(in_scope))
+    return 0
+
+
+def cmd_stats(a):
+    conn = connect(db_path(), create=False)
+    if conn is None:
+        C.die(PROG, "no index yet — run `%s index` first" % PROG)
+    n_files, n_msg = conn.execute(
+        "SELECT (SELECT COUNT(*) FROM files), (SELECT COUNT(*) FROM msg)").fetchone()
+    subs = conn.execute("SELECT COUNT(*) FROM files WHERE path LIKE '%/subagents/%'").fetchone()[0]
+    days = conn.execute("SELECT MIN(day), MAX(day) FROM msg WHERE day != ''").fetchone()
+    size = os.path.getsize(db_path())
+    src = sum(r[0] for r in conn.execute("SELECT bytes FROM files"))
+    covers = conn.execute("SELECT v FROM meta WHERE k='covers'").fetchone()
+    print("%s" % db_path())
+    # THE COVERAGE LINE IS FIRST because it is the one that decides whether an
+    # empty result means "it did not happen" or "it was not indexed".
+    print("  covers: %s" % (covers[0] if covers else "unknown — built before "
+                            "this was recorded; re-run --index to be sure"))
+    print("  %d transcripts (%d of them subagents), %d messages" % (n_files, subs, n_msg))
+    print("  %s to %s" % (days[0] or "-", days[1] or "-"))
+    print("  %s indexed from %s of transcripts (%.0f%%)"
+          % (human(size), human(src), 100.0 * size / src if src else 0))
+    return 0
+
+
+# ----- main ------------------------------------------------------------------
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog=PROG, description="search every transcript in the fleet, "
+                               "subagents included")
+    ap.add_argument("query", nargs="?", help="literal text to find")
+    ap.add_argument("--root", default=DEFAULT_ROOT, help=argparse.SUPPRESS)
+    ap.add_argument("--index", action="store_true", help="build or update the index")
+    ap.add_argument("--rebuild", action="store_true",
+                    help="with --index: re-read every transcript from zero")
+    ap.add_argument("--newer-than", metavar="YYYY-MM-DD",
+                    help="with --index: only transcripts touched on or after "
+                         "this day. The full corpus costs ~1.9GB of index and "
+                         "this machine is short of disk; a bounded index is a "
+                         "legitimate answer PROVIDED it says what it covers, "
+                         "which --stats does")
+    ap.add_argument("--verify", action="store_true",
+                    help="prove the query's recall against `rg` on the real corpus")
+    ap.add_argument("--stats", action="store_true", help="what is indexed")
+    ap.add_argument("--since", metavar="YYYY-MM-DD", help="on or after this day")
+    ap.add_argument("--until", metavar="YYYY-MM-DD", help="on or before this day")
+    ap.add_argument("--session", help="session id, or a unique prefix of one")
+    ap.add_argument("--project", help="substring of the project directory")
+    ap.add_argument("--role", help="user | assistant | …")
+    ap.add_argument("--case", action="store_true", help="case-sensitive")
+    ap.add_argument("--substring", action="store_true",
+                    help="match anywhere, not only at token boundaries — finds "
+                         "ENOTFOUND inside ModuleNotFoundError, the way rg does. "
+                         "Scans every candidate row, so it is slower and says so")
+    ap.add_argument("-n", "--limit", type=int, default=40, help="max hits (default 40)")
+    ap.add_argument("--json", action="store_true", help="one JSON object per hit")
+    ap.add_argument("--quiet", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+
+    if a.selftest:
+        return _selftest()
+    if a.index or (a.query == "index" and not a.verify):
+        return cmd_index(a)
+    if a.stats:
+        return cmd_stats(a)
+    if not a.query:
+        C.die(PROG, "usage: %s [--index] [--verify] <query> [--since D] "
+                    "[--session ID]" % PROG)
+    if a.verify:
+        return cmd_verify(a)
+
+    conn = connect(db_path(), create=False)
+    if conn is None:
+        C.die(PROG, "no index yet — run `%s --index` first" % PROG)
+    t0 = time.time()
+    hits, scanned, mode = search(conn, a.query, a.since, a.until, a.session,
+                                 a.project, a.role, a.limit, not a.case,
+                                 a.substring)
+    took = time.time() - t0
+    if a.json:
+        for h in hits:
+            print(json.dumps(h, ensure_ascii=False))
+    else:
+        for h in hits:
+            print("%s  %-11s %-22s %s" % (
+                (h["ts"] or "")[:19].replace("T", " "), h["role"][:11],
+                where_label(h)[:22], h["project"][:28]))
+            print("    %s" % h["snippet"])
+    if not hits:
+        # A MODE THE CALLER DID NOT ASK FOR MUST BE SAID OUT LOUD, especially on
+        # an empty result: "no hits" from a full scan and "no hits" from an FTS
+        # query mean different things about how hard it looked.
+        sys.stderr.write("%s: no hits for %r%s\n"
+                         % (PROG, a.query,
+                            " (scanned every message; the needle has no "
+                            "searchable tokens)" if mode == "scan" else ""))
+        return 2
+    sys.stderr.write("%d hit%s in %.2fs (%d candidate%s%s)\n"
+                     % (len(hits), "" if len(hits) == 1 else "s", took, scanned,
+                        "" if scanned == 1 else "s",
+                        ", FULL SCAN — no searchable tokens" if mode == "scan" else ""))
+    return 0
+
+
+# ----- selftest --------------------------------------------------------------
+
+
+def _selftest():
+    """The whole battery twice: with FTS5's contentless_delete when this SQLite
+    has it, and again WITHOUT it, as on the 3.8 floor (SQLite < 3.43). The
+    rewritten-file and search claims must hold in both: the no-delete index
+    keeps stale postings, and the confirm step must still make answers exact."""
+    global FTS_CAN_DELETE
+    real = FTS_CAN_DELETE
+    try:
+        for mode in ([True, False] if real else [False]):
+            FTS_CAN_DELETE = mode
+            rc = _selftest_once()
+            if rc:
+                return rc
+    finally:
+        FTS_CAN_DELETE = real
+    return 0
+
+
+def _selftest_once():
+    """A synthetic corpus in a temp tree. No live transcripts, no rg needed.
+
+    Ordered so the CORRECTNESS claims come before the convenience ones: that
+    nesting is found at every depth, that a tokenizer false positive is rejected,
+    and that a rewritten file is noticed — then the filters."""
+    tmp = tempfile.mkdtemp(prefix="stem-recall-selftest-")
+    root = os.path.join(tmp, "projects")
+    state = os.path.join(tmp, "cockpit")
+    os.environ["CC_COCKPIT_STATE"] = state
+
+    def rec(ts, role, text, **kw):
+        d = {"type": role, "timestamp": ts, "cwd": "/w/proj",
+             "message": {"role": role, "content": [{"type": "text", "text": text}]}}
+        d.update(kw)
+        return json.dumps(d, ensure_ascii=False) + "\n"
+
+    def write(rel, lines, mode="w"):
+        # normpath: `rel` is written with "/", and on Windows os.walk yields "\\" throughout, so
+        # an un-normalised path names the same file in a different spelling and the set compares
+        # below failed there with all four transcripts found (the real Windows run of row 26)
+        p = os.path.normpath(os.path.join(root, rel))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, mode, encoding="utf-8") as f:
+            f.write("".join(lines))
+        return p
+
+    S = "11111111-2222-3333-4444-555555555555"
+    top = write("-w-proj/%s.jsonl" % S,
+                [rec("2026-08-20T10:00:00Z", "user", "the main session speaking"),
+                 rec("2026-08-21T10:00:00Z", "assistant", "STOP 0x0000007E on the ARM box")])
+    sub = write("-w-proj/%s/subagents/agent-aaa.jsonl" % S,
+                [rec("2026-08-22T10:00:00Z", "assistant",
+                     "subagent saw STOP 0x0000007E too")])
+    deep = write("-w-proj/%s/subagents/workflows/wf_x/agent-bbb.jsonl" % S,
+                 [rec("2026-08-23T10:00:00Z", "assistant",
+                      "workflow agent: STOP 0x0000007E again")])
+    # A record with its text somewhere a block-walking extractor would miss.
+    odd = write("-w-other/%s.jsonl" % S,
+                [json.dumps({"type": "attachment", "timestamp": "2026-08-24T10:00:00Z",
+                             "attachment": {"snippet": "STOP 0x0000007E in an attachment"}}) + "\n"])
+
+    conn = connect(db_path())
+    begin(conn)
+    for p in sorted(walk(root)):
+        index_file(conn, p, root)
+    commit(conn)
+
+    try:
+        # 1) NESTING IS FOUND AT EVERY DEPTH. This is the bug the tool exists
+        #    for: a `*/*.jsonl` glob finds `top` and `odd` and silently drops
+        #    the two subagents, which is 2 of 4 — the exact ratio measured on
+        #    the real corpus, where it is 721 of 2348.
+        hits, _s, _m = search(conn, "STOP 0x0000007E", limit=100)
+        # compared as normcase(realpath()): robust to separators (the cause on Windows, fixed in
+        # write()) and to an 8.3 short name versus its long form (a reviewer's review)
+        _same = lambda ps: set(os.path.normcase(os.path.realpath(p)) for p in ps)
+        paths = set(h["path"] for h in hits)
+        assert _same(paths) == _same({top, sub, deep, odd}), sorted(
+            os.path.relpath(p, root) for p in paths)
+        assert len(walk_list(root)) == 4, walk_list(root)
+
+        # 2) ...AND EACH HIT SAYS WHOSE IT IS. An unattributable hit is the
+        #    thing that makes a subagent result useless even when it is found.
+        by_path = {h["path"]: h for h in hits}
+        assert by_path[top]["agent"] == "", by_path[top]
+        assert by_path[sub]["agent"] == os.path.join("subagents", "agent-aaa"), by_path[sub]
+        assert by_path[deep]["agent"] == os.path.join(
+            "subagents", "workflows", "wf_x", "agent-bbb"), by_path[deep]
+        assert all(h["session"] == S for h in hits), hits
+        assert "›" in where_label(by_path[sub]), where_label(by_path[sub])
+
+        # 3) TEXT A BLOCK-WALKING EXTRACTOR WOULD HAVE MISSED. The attachment
+        #    record has no `message` at all. It is found because every string
+        #    leaf is indexed, not because somebody remembered attachments.
+        assert odd in paths, "an attachment's text must be searchable"
+
+        # 4) EXACT SUBSTRING, NOT A TOKEN GUESS. FTS5 splits on punctuation, so
+        #    a phrase query for `foo.bar` also matches a line reading `foo bar`.
+        #    Reporting that would make this LESS correct than rg, which is the
+        #    one thing it may not be.
+        fp = write("-w-proj/fp.jsonl", [rec("2026-08-25T10:00:00Z", "user",
+                                            "foo bar are two separate words")])
+        write("-w-proj/tp.jsonl", [rec("2026-08-25T11:00:00Z", "user",
+                                       "the literal foo.bar appears here")])
+        begin(conn)
+        for p in sorted(walk(root)):
+            index_file(conn, p, root)
+        commit(conn)
+        hits, scanned, _m = search(conn, "foo.bar", limit=100)
+        assert len(hits) == 1, [h["snippet"] for h in hits]
+        assert fp not in set(h["path"] for h in hits), "tokenizer false positive kept"
+        assert scanned >= 2, ("the candidate set must have CONTAINED the false "
+                              "positive, or this proves nothing", scanned)
+
+        # 4b) THE TOKENIZER'S RECALL LIMIT, PINNED. FTS indexes whole words,
+        #     so a needle INSIDE a longer word does not match the default mode
+        #     — `ENOTFOUND` does not find `ModuleNotFoundError`. Found by
+        #     --verify against the live corpus (21 files, all that one word),
+        #     not reasoned about. It is asserted in both directions so neither
+        #     half can drift: the default must NOT match, and --substring MUST.
+        inside = write("-w-proj/inside.jsonl",
+                       [rec("2026-08-25T13:00:00Z", "assistant",
+                            "ModuleNotFoundError: No module named 'x'")])
+        begin(conn)
+        for p in sorted(walk(root)):
+            index_file(conn, p, root)
+        commit(conn)
+        hits, _s, _m = search(conn, "ENOTFOUND", limit=100)
+        assert inside not in set(h["path"] for h in hits), \
+            "the default matches whole tokens; this would be rg's noise"
+        hits, _s, mode = search(conn, "ENOTFOUND", limit=100, substring=True)
+        assert inside in set(h["path"] for h in hits), \
+            "--substring must be rg-equivalent, or the escape hatch is a lie"
+        assert mode == "scan", mode
+
+        # 5) A NEEDLE WITH NO TOKENS still answers, and says how it looked.
+        write("-w-proj/punct.jsonl", [rec("2026-08-25T12:00:00Z", "user", "a --> b")])
+        begin(conn)
+        for p in sorted(walk(root)):
+            index_file(conn, p, root)
+        commit(conn)
+        hits, _s, mode = search(conn, "-->", limit=100)
+        assert mode == "scan" and len(hits) == 1, (mode, hits)
+
+        # 6) INCREMENTAL, AND ONLY THE NEW BYTES. Appending one record must not
+        #    re-read the file — a full rebuild of the real corpus is minutes.
+        before = conn.execute("SELECT COUNT(*) FROM msg WHERE path=?", (top,)).fetchone()[0]
+        write("-w-proj/%s.jsonl" % S,
+              [rec("2026-08-26T10:00:00Z", "user", "appended later")], mode="a")
+        begin(conn)
+        added, reset = index_file(conn, top, root)
+        commit(conn)
+        after = conn.execute("SELECT COUNT(*) FROM msg WHERE path=?", (top,)).fetchone()[0]
+        assert (added, reset) == (1, False), (added, reset)
+        assert after == before + 1, (before, after)
+
+        # 7) A HALF-WRITTEN LAST LINE IS NOT INDEXED. A transcript can be
+        #    appended to WHILE this runs; filing a truncated record would also
+        #    move the offset past it, so it would never be seen whole again.
+        with open(top, "a", encoding="utf-8", newline="") as f:
+            f.write('{"type":"user","timestamp":"2026-08-26T11')
+        begin(conn)
+        added, _r = index_file(conn, top, root)
+        commit(conn)
+        assert added == 0, "a partial line must wait for its newline"
+        with open(top, "a", encoding="utf-8", newline="") as f:
+            f.write('!:00Z","message":{"role":"user","content":"finished now"}}\n')
+        begin(conn)
+        added, _r = index_file(conn, top, root)
+        commit(conn)
+        assert added == 1, added
+        hits, _s, _m = search(conn, "finished now", limit=5)
+        assert len(hits) == 1, hits
+
+        # 8) A REWRITTEN FILE IS NOTICED, not seeked past. Append-only is an
+        #    assumption; a file that SHRANK broke it, and everything recorded
+        #    about it may describe bytes that are gone. Same defect the bus
+        #    calls `bus-rewritten`, handled the same way.
+        write("-w-proj/%s.jsonl" % S,
+              [rec("2026-08-27T10:00:00Z", "user", "rewritten from scratch")])
+        begin(conn)
+        added, reset = index_file(conn, top, root)
+        commit(conn)
+        assert reset is True, "a shrunken file must be re-indexed, not resumed"
+        hits, _s, _m = search(conn, "the main session speaking", limit=5)
+        assert hits == [], "rows describing bytes that are gone must not survive"
+        hits, _s, _m = search(conn, "rewritten from scratch", limit=5)
+        assert len(hits) == 1, hits
+
+        # 9) THE FILTERS. A date range is what bounds "was this us, that week".
+        hits, _s, _m = search(conn, "STOP 0x0000007E", since="2026-08-22",
+                              until="2026-08-23", limit=100)
+        assert set(h["path"] for h in hits) == {sub, deep}, \
+            sorted(os.path.relpath(h["path"], root) for h in hits)
+        hits, _s, _m = search(conn, "STOP 0x0000007E", session=S[:8], limit=100)
+        assert len(hits) == 3, hits          # top was rewritten in (8)
+        hits, _s, _m = search(conn, "STOP 0x0000007E", project="other", limit=100)
+        assert set(h["path"] for h in hits) == {odd}, hits
+        hits, _s, _m = search(conn, "separate words", role="assistant", limit=100)
+        assert hits == [], "role filter must exclude the user record"
+
+        # 10) THE SNIPPET CARRIES THE MATCH, not the head of the record. A hit
+        #     you have to open the file to understand is a raw JSON line with
+        #     extra steps.
+        hits, _s, _m = search(conn, "0x0000007E", limit=100)
+        assert all("0x0000007E" in h["snippet"] for h in hits), \
+            [h["snippet"] for h in hits]
+    finally:
+        conn.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.environ.pop("CC_COCKPIT_STATE", None)
+    print("selftest ok")
+    return 0
+
+
+def walk_list(root):
+    return sorted(walk(root))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

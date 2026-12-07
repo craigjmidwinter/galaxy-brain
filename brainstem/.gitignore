@@ -1,0 +1,60 @@
+# Python bytecode. Four of these were tracked until 2026-08-21, which is why
+# `git status` in this repo was never clean and every selftest run showed up as
+# a diff. They are build output of the interpreter, they change on every run,
+# and they are architecture- and version-stamped (`cpython-314`).
+__pycache__/
+*.pyc
+*.pyo
+
+# macOS
+.DS_Store
+
+# Editor and scratch
+*.swp
+*~
+.idea/
+.vscode/
+
+# Local state written by the tools themselves. The real home is ~/.cockpit (or
+# $CC_COCKPIT_STATE); these are the shapes a test run or a `CC_COCKPIT_STATE=.`
+# experiment leaves behind in the working tree.
+.cockpit/
+events.jsonl
+events.cursor
+sweep.json
+groom.json
+board.jsonl
+
+# katra's session hooks — the STORE is committed, the HOOKS are not.
+#
+# `katra setup` writes .claude/settings.json with seven hooks that invoke the
+# `katra` binary unguarded, including a PreToolUse gate on Bash. Committing that
+# would put a hard dependency on an unlisted binary into a repo whose README and
+# READINESS-REPORT both say "Python 3 stdlib only, no dependencies" — and a
+# contributor who cloned without katra installed would meet a commit gate
+# calling a command they do not have.
+#
+# The chronicle under katra/ IS committed: that is the durable roadmap the
+# 2026-08-27 seam ruling puts in the Manager's hands, and it is the half that
+# has to survive a session, a clear and a machine. Stamping it is local
+# ergonomics and stays local. Run `katra setup` yourself if you want the hooks.
+.claude/settings.json
+.claude/skills/
+
+# Skills that stem-skill materialises for THIS repo (project scope). Admission is
+# a record on one node's bus, so a committed copy would read as unadmitted on
+# every other clone — the detector's `skill-unadmitted` — and a clone would load
+# bytes nobody on that machine admitted. Brainstem's own copy stays local.
+.claude/skills/
+.agents/skills/
+
+# Agent worktrees (Claude Code isolation) — scratch checkouts, never content.
+.claude/worktrees/
+
+# A metadata-verified copy of host-b's unpacked brainstem fork, kept for porting its
+# Windows support (job 20260928-022737-e7e79e). Evidence, not source: never committed.
+.fork-snapshot/
+
+# Conductor runtime state (flight plans, per-session briefs) — written by the fleet, not source.
+plans/
+briefs/

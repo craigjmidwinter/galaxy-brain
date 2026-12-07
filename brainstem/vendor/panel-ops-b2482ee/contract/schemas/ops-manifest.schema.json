@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:panel-ops:contract:1:ops-manifest",
+  "title": "ops manifest (panel ops, ops-manifest/1)",
+  "description": "What a panel serves at GET /api/ops/manifest; its `capabilities` are also the `ops` list of the panel's entry in config/panels.json (where, only, `params` may instead name the schema file: server/panel-ops.js registryOpsFindings). v1 has NO dangerous capability (A5): effect is read or write, and conformance also refuses a capability whose id or summary names a delete, a settings or login change, or a mail send (server/panel-ops.js DANGEROUS_WORDS). Each capability entry is strict (additionalProperties false); the envelope is additive.",
+  "type": "object",
+  "required": ["schema", "panel", "capabilities"],
+  "properties": {
+    "schema": { "const": "ops-manifest/1" },
+    "panel": { "type": "string", "maxLength": 31, "pattern": "^[a-z][a-z0-9-]{0,30}$" },
+    "capabilities": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "required": ["id", "effect", "params", "dry_run", "summary"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_-]{0,31}(\\.[a-z][a-z0-9_-]{0,31}){0,3}$"
+          },
+          "effect": { "enum": ["read", "write"], "description": "dangerous is not allowed in v1 (A5)" },
+          "params": {
+            "type": "object",
+            "description": "the capability's RESOLVED params schema, served inline, always (a params file name is a source-repo and registry convenience only: config/panels.json `ops[].params` may name one, a served ops-manifest/1 never does, because the broker cannot see a file). In the contract's subset (server/jsonschema.js SUPPORTED_KEYWORDS, no $ref): type object, additionalProperties false at every object level"
+          },
+          "needs": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"
+            },
+            "description": "names of what the capability needs (another capability, a setting the panel must have); labels only"
+          },
+          "dry_run": { "const": true, "description": "every capability supports a dry run (P5)" },
+          "max_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16777216,
+            "description": "the largest request (in bytes) the door and the panel's guard accept for this capability; 65536 when absent (PANEL-OPS.md D1)"
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "one line of plain text: no control or invisible character, no secret"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": true
+}

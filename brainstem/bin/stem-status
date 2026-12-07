@@ -1,0 +1,914 @@
+#!/usr/bin/env python3
+"""stem-status — the Conductor's ground-truth view of every session.
+
+One line per tmux session: the session name, the @cc_state hint the hooks set,
+how long since that session's agent window did anything, and — the part that
+actually matters — a FOOTER CLASSIFICATION read live off the pane:
+
+  dead           the last thing this pane said was a fatal error. NOT idle.
+  dialog         a permission/choice dialog is on screen. Hands off. Never send.
+  stalled        says `working`, but the pane has not repainted in seconds —
+                 a turn that never ended. Measured, not guessed.
+  never-started  a shell prompt, no Claude Code in this window at all.
+  prompt-idle    a bare ❯ composer on a session that FINISHED: safe to dispatch.
+  unknown        nothing recognizable — peek before doing anything.
+  working        the turn is running ("esc to interrupt", live spinner).
+
+The first, third and fourth of those used to read `idle` or `working`, which is
+how a session that died at 13:50 sat unnoticed until 16:30: `idle` was
+byte-identical whether the session had finished its turn or lost the API three
+hours earlier. `prompt-idle` now means finished, and only finished.
+
+Plus the "/clear to save …" token nudge when Claude is showing it, and the
+count of events nobody has consumed yet. @cc_state is a hint that goes stale;
+the pane is the truth, which is why this reads both and prints both.
+
+  stem-status
+  stem-status --lines 25     # widen the footer window
+  stem-status --why          # show the line each verdict came from
+  stem-status --no-probe     # skip the freeze probe (no 1.5s pause)
+  stem-status --selftest
+
+Rows sort attention-first (dead, dialog, stalled, never-started, prompt-idle,
+unknown, working) then by name. Exit is always 0 unless the arguments are bad:
+no tmux server, no ~/.cockpit and no events all degrade to a printed line,
+because the Conductor calls this on a schedule and a crash would be worse than
+a shrug.
+
+Nothing here notifies anybody. It reports; the Conductor decides who is told.
+"""
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-status"
+RANK = {"dead": 0, "dialog": 1, "stalled": 2, "never-started": 3,
+        "prompt-idle": 4, "unknown": 5, "working": 6}
+
+
+def rows(lines=C.CAPTURE_FOOTER, probe=True, gap=C.STALL_GAP,
+         rounds=C.STALL_ROUNDS, sleep=None, use_daemon=True):
+    """(rows, via) — one row per session, attention-first, and which path
+    produced them.
+
+    The daemon already holds this, continuously, and its `stalled` verdict is
+    better than the one this can compute: it comes from a live byte stream
+    rather than from stopping to watch a pane for three seconds. So when the
+    daemon answers, use its answer and skip the probe entirely.
+
+    When it does not answer, fall back to surveying tmux directly — exactly
+    what this did before the daemon existed. A daemon that is down must not be
+    the thing that stops the Conductor working."""
+    if use_daemon:
+        reply, why = C.daemon({"op": "fleet"})
+        if reply and isinstance(reply.get("agents"), list):
+            out = []
+            for a in reply["agents"]:
+                out.append({"session": a.get("session") or a.get("id") or "?",
+                            "state": a.get("cc_state") or "-",
+                            "activity": a.get("activity") or 0,
+                            "pane": a.get("pane") or "-",
+                            "note": a.get("note") or "",
+                            "why": a.get("why") or "",
+                            "wid": a.get("window"), "via": "stemd"})
+            out.sort(key=lambda r: (RANK.get(r["pane"], 9), r["session"]))
+            return out, "stemd"
+    out = C.survey(lines, probe, gap, rounds, sleep)
+    for r in out:
+        r["via"] = "tmux"
+    out.sort(key=lambda r: (RANK.get(r["pane"], 9), r["session"]))
+    return out, "tmux"
+
+
+def work_cell(w):
+    """One column of the WORK axis, or "" when there is no katra.
+
+    ABSENT IS BLANK, NOT ZERO. A session with no katra prints nothing here —
+    printing `0 tasks` would put a reading where there is no instrument, and
+    six of nine sessions on this machine have no katra at all."""
+    if not w or not w.get("present"):
+        return ""
+    t = w.get("tasks") or {}
+    bits = []
+    if not t.get("total"):
+        bits.append("no tasks")          # a dev log with no task ledger
+    else:
+        bits.append("%d doing/%d todo" % (len(t.get("doing") or []), t.get("todo", 0)))
+    if w.get("drafts_n"):
+        bits.append("%d draft" % w["drafts_n"])
+    if w.get("gate") == "would-fail":
+        bits.append("GATE")
+    r = w.get("reconcile") or {}
+    if r.get("kind") == "none":
+        bits.append("no-task")           # the session's own last declaration
+    elif r.get("kind"):
+        bits.append(r["kind"])
+    return " ".join(bits)
+
+
+def snoozed_members(home=None):
+    """{session name: project} for every member of a snoozed project (project
+    snooze, step 2). Empty when nothing is snoozed or the registry is absent."""
+    try:
+        import _stem_project as P
+        reg = P.registry(home)
+        asleep = {pid for pid, st in P.read_projects().items() if st.get("state") == "snoozed"}
+    except Exception:  # noqa: BLE001 - status must print whatever this says
+        return {}
+    out = {}
+    for pid in asleep:
+        for name in (reg.get(pid) or {}).get("members") or [pid]:
+            out[name] = pid
+    return out
+
+
+def apply_snooze(data, asleep, show_all):
+    """(rows to print, how many were hidden). Hidden rows are members of a
+    snoozed project; with --all they print, marked."""
+    if not asleep:
+        return data, 0
+    shown, hidden = [], 0
+    for r in data:
+        pid = asleep.get(r["session"])
+        if pid is None:
+            shown.append(r)
+        elif show_all:
+            r = dict(r, note=("snoozed (%s)" % pid) + ("  " + r["note"] if r["note"] else ""))
+            shown.append(r)
+        else:
+            hidden += 1
+    return shown, hidden
+
+
+def render(data, events, home, no_server, via="tmux", work=None, hidden=0,
+           accts=None):
+    lines = []
+    if no_server:
+        lines.append("no tmux server (or tmux not on PATH) — nothing to report")
+    else:
+        w = max([len(r["session"]) for r in data] + [7])
+        # THE WORK AXIS, BESIDE THE PROCESS AXIS. PANE is a measurement of a
+        # process; WORK is what the repo's own katra says the work is. They
+        # answer different questions and are never merged into one verdict.
+        cells = {r["session"]: work_cell((work or {}).get(r["session"]))
+                 for r in data} if work is not None else {}
+        ww = max([len(v) for v in cells.values()] + [4]) if cells else 0
+        head = "%-*s  %-8s %-5s %-13s" % (w, "SESSION", "STATE", "AGE", "PANE")
+        # THE ACCOUNT, BY NAME ONLY (multi-account S5). Read from the pane's
+        # `@stem_account`, which its launcher records; `unknown` when nothing
+        # was recorded or the record is for a process that is gone (G1, G2).
+        # Never an email, never a token, and never inferred.
+        aw = max([len(v) for v in accts.values()] + [4]) if accts else 0
+        if aw:
+            head += " %-*s" % (aw, "ACCT")
+        if ww:
+            head += " %-*s" % (ww, "WORK")
+        lines.append(head + " NOTE")
+        for r in data:
+            row = "%-*s  %-8s %-5s %-13s" % (
+                w, r["session"], r["state"], C.fmt_age(r["activity"]), r["pane"])
+            if aw:
+                row += " %-*s" % (aw, accts.get(r["session"], C.ACCOUNT_UNKNOWN))
+            if ww:
+                row += " %-*s" % (ww, cells.get(r["session"], ""))
+            row += " " + r["note"]
+            lines.append(row.rstrip())
+    tail = "events: %d unconsumed" % events
+    # Say which mouth the answer came out of. The daemon's `stalled` is read
+    # off a live byte stream and this one is read off a three-second stare;
+    # they should agree, and when they do not it matters which is speaking.
+    tail += "  ·  via %s" % via
+    if hidden:
+        tail += "  ·  %d snoozed (stem-project list; --all shows them)" % hidden
+    if not os.path.isdir(home):
+        tail += "  (%s does not exist yet)" % home
+    lines.append(tail)
+    return "\n".join(lines)
+
+
+class _InProgress(argparse.Action):
+    """--in-progress TEXT starts an item; a following --progress N/M|P% sets
+    ITS progress. argparse runs actions in command-line order, so the pairing
+    is the order the caller typed."""
+    def __call__(self, parser, ns, value, option=None):
+        items = getattr(ns, "in_progress", None) or []
+        if option == "--progress":
+            if not items:
+                parser.error("--progress needs an --in-progress before it")
+            if "progress" in items[-1]:
+                parser.error("one --progress per --in-progress")
+            try:
+                items[-1]["progress"] = C.parse_progress(value)
+            except ValueError as e:
+                parser.error(str(e))
+        else:
+            items.append({"text": value})
+        ns.in_progress = items
+
+
+def set_main(argv):
+    """`stem-status set`: write this project's STATUS keys into its plan."""
+    ap = argparse.ArgumentParser(
+        prog=PROG + " set",
+        description="Set what is LIVE and IN PROGRESS for a project's Overview status card "
+                    "(plans/<session>.yml; status-cards.py pushes it every 5 min). Each run "
+                    "stamps status_updated; a given list REPLACES the old one, an omitted one "
+                    "is kept. With no list at all it only confirms the status is still current. "
+                    "The waiting-on section is computed by Overview from your open asks: never write it.")
+    ap.add_argument("--session", help="whose plan (default: this session, from KATRA_AUTHOR or "
+                                      "tmux). Another lane's needs --for-other (or the Conductor)")
+    ap.add_argument("--for-other", action="store_true",
+                    help="allow setting ANOTHER session's status; recorded on the bus as "
+                         "status-set-other (identifiers only)")
+    ap.add_argument("--live", action="append", metavar="TEXT",
+                    help="a shipped, working thing; one line, <=160 chars; repeat for more")
+    ap.add_argument("--no-live", action="store_true", help="set LIVE to empty")
+    ap.add_argument("--in-progress", action=_InProgress, dest="in_progress", metavar="TEXT",
+                    help="a thing being built; repeat for more")
+    ap.add_argument("--progress", action=_InProgress, dest="in_progress", metavar="N/M|P%",
+                    help="progress of the --in-progress just before it (3/7 or 40%%)")
+    ap.add_argument("--no-in-progress", action="store_true", help="set IN PROGRESS to empty")
+    a = ap.parse_args(argv)
+    if a.live and a.no_live:
+        ap.error("--live and --no-live together")
+    if a.in_progress and a.no_in_progress:
+        ap.error("--in-progress and --no-in-progress together")
+    # WHO IS SETTING IT (a security reviewer's N1): restamping ANOTHER lane's status would hide
+    # its stale page from Overview's 24 h flag. Your own session needs nothing;
+    # another one needs --for-other, or the Conductor; either way it is recorded.
+    me = C.actor()
+    if not me and os.environ.get("TMUX_PANE"):
+        rc, out = C.tmux(["display-message", "-p", "-t", os.environ["TMUX_PANE"], "#{session_name}"])
+        me = out.strip() if rc == 0 else ""
+    session = a.session or me
+    if not session:
+        C.die(PROG, "set: cannot tell which session this is; pass --session")
+    other = session != me
+    if other and not (a.for_other or me == "conductor"):
+        C.die(PROG, "set: %s is not this session (%s); setting another lane's status needs "
+                    "--for-other, and it is recorded" % (session, me or "unknown"))
+    live = [] if a.no_live else a.live
+    inp = [] if a.no_in_progress else a.in_progress
+    try:
+        new = C.write_plan_status(session, live=live, in_progress=inp)
+    except ValueError as e:
+        C.die(PROG, "set: %s" % e)
+    except OSError as e:
+        C.die(PROG, "set: could not write the plan (%s)" % e.__class__.__name__)
+    if other:
+        ev = {"ts": int(time.time()), "session": session, "window": "", "state": "status-set-other",
+              "msg": "status of %s set by %s" % (session, me or "unknown"), "cwd": "", "ntype": "",
+              "source": PROG, "last_msg": "", "status": {"target": session, "by": me or ""}}
+        if not C.append_event(ev):
+            sys.stderr.write("%s: set, but could not record it on the bus\n" % PROG)
+    plan = C.read_plan(session)
+    print("%s status %s: %d live, %d in progress" % (session, new["status_updated"],
+                                                    len(plan["live"]), len(plan["in_progress"])))
+    return 0
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["set"]:
+        return set_main(argv[1:])
+    ap = argparse.ArgumentParser(prog=PROG, description="ground-truth view of every session "
+                                 "(`stem-status set --help`: set a project's Overview status)")
+    ap.add_argument("-n", "--lines", type=int, default=C.CAPTURE_FOOTER,
+                    help="pane lines to classify (default %d)" % C.CAPTURE_FOOTER)
+    ap.add_argument("--why", action="store_true",
+                    help="append the line that decided each classification")
+    ap.add_argument("--no-probe", dest="probe", action="store_false",
+                    help="skip the freeze probe for `working` panes "
+                         "(faster; `stalled` can then never be reported)")
+    ap.add_argument("--stall-gap", type=float, default=C.STALL_GAP,
+                    help=argparse.SUPPRESS)
+    ap.add_argument("--stall-rounds", type=int, default=C.STALL_ROUNDS,
+                    help=argparse.SUPPRESS)
+    ap.add_argument("--no-daemon", dest="daemon", action="store_false",
+                    help="survey tmux directly instead of asking stemd")
+    ap.add_argument("--work", action="store_true",
+                    help="add the WORK axis from each repo's katra "
+                         "(open tasks, drafts, last reconcile claim, commit gate)")
+    ap.add_argument("--all", dest="show_all", action="store_true",
+                    help="include sessions of snoozed projects, marked")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+
+    # `via` comes from which path ANSWERED, never inferred from the rows —
+    # an empty fleet and an absent daemon look identical in the data.
+    data, via = rows(max(1, a.lines), probe=a.probe, gap=max(0.0, a.stall_gap),
+                     rounds=max(1, a.stall_rounds), use_daemon=a.daemon)
+    if a.why:
+        for r in data:
+            if r["why"]:
+                r["note"] = (r["note"] + "  " if r["note"] else "") + "· " + r["why"]
+    # "no tmux server" only when we looked ourselves and found none — if the
+    # daemon answered, its (possibly empty) fleet IS the answer.
+    empty = not data and via == "tmux" and not C.list_windows()
+    work = None
+    if a.work:
+        # Read-only, and never allowed to break the process axis: if katra is
+        # missing or slow, the status this command exists for still prints.
+        try:
+            work = {w["session"]: w for w in C.read_work_all()}
+        except Exception:
+            work = None
+    data, hidden = apply_snooze(data, snoozed_members(), a.show_all)
+    # Read-only like WORK, and never allowed to break the rows: a failure here
+    # prints every session as unknown rather than no status at all.
+    try:
+        accts = C.session_accounts([r["session"] for r in data])
+    except Exception:  # noqa: BLE001
+        accts = {r["session"]: C.ACCOUNT_UNKNOWN for r in data}
+    print(render(data, C.unconsumed_count(), C.state_home(), empty, via, work,
+                 hidden, accts))
+    return 0
+
+
+# ----- selftest --------------------------------------------------------------
+
+
+def _selftest():
+    """Drive a fake tmux with one pane of each kind plus a real events.jsonl in
+    a temp state home: all seven classifications, the ordering, the token nudge,
+    the unconsumed count, and the two degradation paths (no server, no
+    ~/.cockpit). No live tmux server is touched.
+
+    The `dead` fixture is a VERBATIM capture of a real Claude Code pane that
+    lost its API (2026-08-15), not an approximation of one — the whole bug was
+    that a hand-written guess at what a dead pane looks like would have looked
+    exactly like an idle one."""
+    tmp = tempfile.mkdtemp(prefix="stem-status-selftest-")
+    me = os.path.realpath(__file__)
+    RULE = "─" * 41
+    try:
+        home = os.path.join(tmp, "cockpit")
+        panes = {
+            "@1": "  ✻ Cooking… (34s · esc to interrupt)",
+            "@2": ("※ recap: shipped the parser.\n"
+                   "                    new task? /clear to save 760.5k tokens\n"
+                   + RULE + "\n"
+                   "❯ \n"
+                   + RULE + "\n"
+                   "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent"),
+            "@3": ("╭──────────────────────────────────────────╮\n"
+                   "│ Bash command                             │\n"
+                   "│ rm -rf build/                            │\n"
+                   "│ Do you want to proceed?                  │\n"
+                   "│ ❯ 1. Yes                                 │\n"
+                   "│   2. No, and tell Claude what to do      │\n"
+                   "╰──────────────────────────────────────────╯"),
+            "@5": "  totally unparseable pane content",
+            # THE BUG, verbatim off a session killed by pointing it at an
+            # unreachable API host. The error, then the same turn-closing
+            # summary a CLEAN ending prints, then the composer handed back.
+            # Nothing here distinguishes it from @2 except the one line — and
+            # "✻ Crunched for 2m 59s" is why: a first pass read that as the
+            # session carrying on after the error and put this straight back to
+            # `prompt-idle`. Keep the line in the fixture.
+            "@6": ("❯ say hello\n"
+                   "\n"
+                   "⏺ API Error: Can't reach the API server — check your "
+                   "internet or DNS (ENOTFOUND)\n"
+                   "\n"
+                   "✻ Crunched for 2m 59s\n"
+                   "\n"
+                   + RULE + "\n"
+                   "❯\xa0\n"
+                   + RULE + "\n"
+                   "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent"),
+            # a window where claude was never launched — and the prompt char is
+            # `❯`, which is exactly what makes this dangerous rather than merely
+            # untidy: it used to read `prompt-idle` and invite a stem-send.
+            "@7": "alice@host-a orchard ❯ ",
+        }
+        wins = [
+            ("busy", 1, "@1", "agent", "working", 1700000000),
+            ("busy", 2, "@9", "server", "", 1700000000),
+            ("free", 1, "@2", "agent", "done", 1700000000),
+            ("asking", 1, "@3", "agent", "needs_me", 1700000000),
+            ("odd", 1, "@5", "notagent", "", 1700000000),
+            ("lost", 1, "@6", "agent", "idle", 1700000000),
+            ("empty", 1, "@7", "agent", "", 1700000000),
+        ]
+        env = C.fake_tmux(os.path.join(tmp, "fake"), wins, panes)
+        env["CC_COCKPIT_STATE"] = home
+        # --no-probe throughout: the freeze probe gets its own fixtures below,
+        # and here it would (correctly) call the single-frame @1 stalled.
+        BASE = ["--no-probe"]
+
+        # 1) no ~/.cockpit at all: still prints, still exit 0, says so.
+        rc, out, err = C.run_tool(me, BASE, env)
+        assert rc == 0, (rc, err)
+        assert "does not exist yet" in out and "events: 0 unconsumed" in out, out
+
+        # 2) classification + attention-first ordering + the token nudge.
+        order = [l.split()[0] for l in out.splitlines()[1:-1]]
+        assert order == ["lost", "asking", "empty", "free", "odd", "busy"], order
+        assert "asking" in out and "dialog" in out, out
+        assert "working" in out and "prompt-idle" in out, out
+        assert "/clear to save 760.5k tokens" in out, out
+        # the footer HINT "bypass permissions on (shift+tab…)" must not read as
+        # a dialog — that pane is the idle one.
+        free = [l for l in out.splitlines() if l.startswith("free")][0]
+        assert "prompt-idle" in free, free
+        # a session whose agent window is neither named 'agent' nor at index 1
+        # still resolves (lowest index) instead of vanishing.
+        assert any(l.startswith("odd") and "unknown" in l for l in out.splitlines()), out
+
+        # 3) THE REGRESSION. A pane whose last word was an API error must not
+        #    read `prompt-idle`, and must not read like the pane above it that
+        #    genuinely finished. Its @cc_state still says `idle` — that hint is
+        #    the stale thing the pane is here to overrule.
+        lost = [l for l in out.splitlines() if l.startswith("lost")][0].split()
+        assert lost[1] == "idle" and lost[3] == "dead", lost
+        # and the error text itself is the evidence, so the Conductor can tell a
+        # network blip (restart it) from a login expiry (ledger it).
+        rc, out2, err = C.run_tool(me, BASE + ["--why"], env)
+        assert "API Error: Can't reach the API server" in out2, out2
+
+        # 4) a shell prompt is `never-started`, not `prompt-idle`, even though
+        #    its prompt character is the same `❯` the composer uses.
+        empty = [l for l in out.splitlines() if l.startswith("empty")][0]
+        assert "never-started" in empty, empty
+
+        # 5) unconsumed events are counted, and a cursor mid-file is respected.
+        os.makedirs(home, exist_ok=True)
+        first = '{"ts":1,"session":"a","state":"done"}\n'
+        with open(os.path.join(home, "events.jsonl"), "w") as f:
+            f.write(first)
+            f.write('{"ts":2,"session":"b","state":"needs_me"}\n')
+        rc, out, err = C.run_tool(me, BASE, env)
+        assert rc == 0 and "events: 2 unconsumed" in out, out
+        with open(os.path.join(home, "events.cursor"), "w") as f:
+            f.write("%d\n" % len(first))   # past the first line
+        rc, out, err = C.run_tool(me, BASE, env)
+        assert "events: 1 unconsumed" in out, out
+
+        # 6) --why surfaces the deciding line.
+        rc, out, err = C.run_tool(me, BASE + ["--why"], env)
+        assert rc == 0 and "esc to interrupt" in out, out
+
+        # 7) dead server: one honest line, exit 0, events still reported.
+        gone = dict(env)
+        gone["COCKPIT_FAKE_FAIL"] = "1"
+        rc, out, err = C.run_tool(me, BASE, gone)
+        assert rc == 0, (rc, err)
+        assert "no tmux server" in out and "events: 1 unconsumed" in out, out
+
+        # 8) the freeze probe, on its own fixtures so the frame counter is
+        #    exact. A live turn repaints — the spinner's elapsed counter alone
+        #    guarantees it — so frame 2 differing is proof of life.
+        spin = "  ✻ Cooking… (%ds · esc to interrupt)"
+        alive = C.fake_tmux(
+            os.path.join(tmp, "fake-alive"),
+            [("turning", 1, "@1", "agent", "working", 1700000000)],
+            {"@1": [spin % 34, spin % 36, spin % 37]})
+        alive["CC_COCKPIT_STATE"] = home
+        rc, out, err = C.run_tool(me, ["--stall-gap", "0"], alive)
+        assert rc == 0 and "working" in out and "stalled" not in out, (out, err)
+
+        # ...and a pane that says `working` while repainting nothing is the
+        # turn that never ended: no event will ever arrive for it, which is
+        # precisely why this has to be measured here.
+        wedged = C.fake_tmux(
+            os.path.join(tmp, "fake-wedged"),
+            [("hung", 1, "@1", "agent", "working", 1700000000)],
+            {"@1": spin % 34})
+        wedged["CC_COCKPIT_STATE"] = home
+        rc, out, err = C.run_tool(me, ["--stall-gap", "0"], wedged)
+        assert rc == 0 and "stalled" in out, (out, err)
+        assert "turn never ended" in out, out
+        # --no-probe buys back the pause and gives up the verdict, honestly.
+        rc, out, err = C.run_tool(me, ["--no-probe"], wedged)
+        assert rc == 0 and "stalled" not in out and "working" in out, out
+
+        # 8b) THE DAEMON PATH. stemd already holds the fleet continuously,
+        #     so when it answers we take its answer and skip the probe. Stood
+        #     up here as a real socket serving a canned reply, because the
+        #     thing worth testing is that this prefers it AND that it says so —
+        #     `via` must come from which path answered, never be inferred from
+        #     the rows, since an empty fleet and an absent daemon look the same.
+        import json as _json
+        import socket as _socket
+        import threading as _threading
+        fake_fleet = {"agents": [
+            {"id": "orchard", "session": "orchard", "cc_state": "working",
+             "activity": 1700000000, "pane": "stalled", "note": "no output for 12s",
+             "why": "esc to interrupt", "window": "@7", "quiet_for": 12.0}]}
+
+        os.makedirs(home, exist_ok=True)
+        dstop = _threading.Event()
+        # On this platform's transport (unix, or keyed tcp on Windows):
+        # C.serve_fake_daemon derives the endpoint exactly as the client will.
+        undo = C.serve_fake_daemon(home, fake_fleet, dstop)
+        try:
+            rc, out, err = C.run_tool(me, ["--stall-gap", "0"], env)
+            assert rc == 0, (rc, err)
+            assert "via stemd" in out, out
+            assert "orchard" in out and "stalled" in out, out
+            # the daemon's fleet is the whole answer: the fake tmux sessions
+            # are NOT in it, which proves this did not quietly merge the two
+            assert "asking" not in out and "free" not in out, out
+            # and --no-daemon goes back to surveying tmux itself
+            rc, out, err = C.run_tool(me, BASE + ["--no-daemon"], env)
+            assert rc == 0 and "via tmux" in out and "orchard" not in out, out
+            assert "asking" in out, out
+        finally:
+            undo()
+
+        # 8c) a daemon that is DOWN is not an error — the CLI must keep working
+        #     exactly as it did before the daemon existed.
+        rc, out, err = C.run_tool(me, BASE, env)
+        assert rc == 0 and "via tmux" in out, (rc, out, err)
+
+        # 9) a pane frozen because a HUMAN scrolled it back is frozen on
+        #    purpose. copy-mode is never stalled.
+        scrolled = C.fake_tmux(
+            os.path.join(tmp, "fake-scrolled"),
+            [("reading", 1, "@1", "agent", "working", 1700000000)],
+            {"@1": spin % 34}, display="1")     # #{pane_in_mode} -> 1
+        scrolled["CC_COCKPIT_STATE"] = home
+        rc, out, err = C.run_tool(me, ["--stall-gap", "0"], scrolled)
+        assert rc == 0 and "stalled" not in out and "working" in out, (out, err)
+
+        # 10) PROJECT SNOOZE (step 2): members of a snoozed project are hidden
+        #     and counted; --all shows them, marked. Nothing else moves.
+        rows10 = [{"session": "recyclarr", "state": "idle", "activity": 0, "pane": "prompt-idle",
+                   "note": ""},
+                  {"session": "orchard", "state": "idle", "activity": 0, "pane": "prompt-idle",
+                   "note": "n"}]
+        shown, hid = apply_snooze(rows10, {"recyclarr": "recyclarr"}, False)
+        assert [r["session"] for r in shown] == ["orchard"] and hid == 1, (shown, hid)
+        text = render(shown, 0, home, False, hidden=hid)
+        assert "1 snoozed (stem-project list" in text and "recyclarr" not in text, text
+        shown, hid = apply_snooze(rows10, {"recyclarr": "recyclarr"}, True)
+        assert hid == 0 and shown[0]["note"] == "snoozed (recyclarr)" and shown[1]["note"] == "n", shown
+        assert apply_snooze(rows10, {}, False) == (rows10, 0)
+        os.makedirs(os.path.join(home, "briefs"), exist_ok=True)
+        with open(os.path.join(home, "briefs", "conductor-holds.yml"), "w") as f:
+            f.write("projects:\n  recyclarr:\n    owner: recyclarr\n    members: [recyclarr, shelf]\n")
+        with open(os.path.join(home, "events.jsonl"), "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps({"ts": 1, "session": "recyclarr", "state": "project-snoozed",
+                                "project": {"id": "recyclarr"}}) + "\n")
+        old_home = os.environ.get("CC_COCKPIT_STATE")
+        os.environ["CC_COCKPIT_STATE"] = home
+        try:
+            assert snoozed_members(home) == {"recyclarr": "recyclarr", "shelf": "recyclarr"}, \
+                snoozed_members(home)
+        finally:
+            if old_home is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = old_home
+
+        # `stem-status set` — the STATUS keys Overview's status card reads.
+        _selftest_set(tmp, me)
+        # 11) THE ACCOUNT COLUMN (multi-account S5, G1, G2). A process table
+        #     stands in for /proc: pane pid 100 is a shell, 101 its claude.
+        kids = {100: [101], 200: [201], 300: [], 400: [401]}
+        names = {100: "bash", 101: "claude", 200: "bash", 201: "claude",
+                 300: "bash", 400: "claude", 401: "node"}
+        ch, cm = (lambda p: kids.get(p, [])), (lambda p: names.get(p, ""))
+        acct = lambda pane: C.pane_account(pane, ch, cm)  # noqa: E731
+        assert C.agent_pid({"pid": "100"}, ch, cm) == 101
+        assert C.agent_pid({"pid": "400"}, ch, cm) == 400     # claude IS the pane
+        assert C.agent_pid({"pid": "300"}, ch, cm) is None
+        assert acct({"pid": "100", "account": "max:101"}) == "max"
+        assert acct({"pid": "400", "account": "ultra:400"}) == "ultra"
+        # G1: nothing recorded is unknown, never the default account
+        assert acct({"pid": "100", "account": ""}) == "unknown"
+        assert acct(None) == "unknown"
+        # G2: a reused pane (a new claude, pid 201, under the old stamp) and a
+        # pane whose claude is gone both read unknown
+        assert acct({"pid": "200", "account": "max:101"}) == "unknown"
+        assert acct({"pid": "300", "account": "max:301"}) == "unknown"
+        # a bare name, or anything that is not a name, is not believed
+        for bad in ("max", "max:", ":101", "Max:101", "a@b.c:101", "max:1x",
+                    "x" * 17 + ":101"):
+            assert acct({"pid": "100", "account": bad}) == "unknown", bad
+        # the column prints names and unknown, nothing else
+        rows11 = [{"session": "a", "state": "idle", "activity": 0,
+                   "pane": "prompt-idle", "note": ""},
+                  {"session": "b", "state": "idle", "activity": 0,
+                   "pane": "prompt-idle", "note": ""}]
+        text = render(rows11, 0, home, False, accts={"a": "ultra", "b": "unknown"})
+        head, ra, rb = text.splitlines()[:3]
+        assert "ACCT" in head and " ultra" in ra and " unknown" in rb, text
+        # session_accounts joins session -> agent pane -> stamp
+        w11 = [{"session": "a", "index": "1", "id": "@1", "name": "agent",
+                "state": "", "activity": 0}]
+        p11 = [{"id": "%1", "session": "a", "window": "@1", "home": "",
+                "cmd": "claude", "harness": "", "claim": "", "role": "",
+                "pid": str(os.getpid()), "account": "max:%d" % os.getpid()}]
+        got = C.session_accounts(["a", "ghost"], w11, p11)
+        assert got["ghost"] == "unknown", got
+        # the join itself, with a process table: a shell-fronted claude (pid
+        # 100 -> 101) stamped max reads max; and a perch-borrowed guest in the
+        # HOST's window credits neither the host nor anyone else wrongly
+        def P(pid, sess, win, home="", acct=""):
+            return {"id": "%" + pid, "session": sess, "window": win,
+                    "home": home, "cmd": "bash", "harness": "", "claim": "",
+                    "role": "", "pid": pid, "account": acct}
+        w11 = [{"session": "s", "index": "1", "id": "@1", "name": "agent",
+                "state": "", "activity": 0},
+               {"session": "perch", "index": "1", "id": "@2", "name": "agent",
+                "state": "", "activity": 0}]
+        got = C.session_accounts(["s"], w11, [P("100", "s", "@1", acct="max:101")],
+                                 ch, cm)
+        assert got == {"s": "max"}, got
+        got = C.session_accounts(["s", "perch"], w11,
+                                 [P("100", "perch", "@2", home="s", acct="max:101")],
+                                 ch, cm)
+        assert got == {"s": "max", "perch": "unknown"}, got
+        # stamp_account records NAME:PID, only for a real claude, never a bad name
+        sd = os.path.join(tmp, "fake-stamp")
+        senv = C.fake_tmux(sd, [], {}, display="100")
+        saved = os.environ.get("COCKPIT_TMUX"), os.environ.get("COCKPIT_FAKE_DIR")
+        os.environ["COCKPIT_TMUX"], os.environ["COCKPIT_FAKE_DIR"] = \
+            senv["COCKPIT_TMUX"], senv["COCKPIT_FAKE_DIR"]
+        try:
+            assert C.stamp_account("%1", "max", children=ch, comm=cm) == (True, 101)
+            assert ["set-option", "-p", "-t", "%1", C.ACCOUNT_OPT, "max:101"] \
+                in C.fake_log(sd), C.fake_log(sd)
+            ok, why = C.stamp_account("%1", "a@b.c", children=ch, comm=cm)
+            assert not ok and "not an account name" in why, why
+            n0 = len(C.fake_log(sd))
+            ok, why = C.stamp_account("%1", "max", wait=0, children=lambda p: [],
+                                      comm=lambda p: "bash")
+            assert not ok and "no claude" in why, why
+            assert not any(c[:1] == ["set-option"] for c in C.fake_log(sd)[n0:])
+        finally:
+            for k, v in zip(("COCKPIT_TMUX", "COCKPIT_FAKE_DIR"), saved):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+def _selftest_set(tmp, me):
+    import subprocess
+    home2 = os.path.join(tmp, "set-home")
+    pdir = os.path.join(home2, "plans")
+    os.makedirs(pdir)
+    plan = os.path.join(pdir, "lane.yml")
+    conductor = ("# the Conductor's plan, comments and all\n"
+                 "goal: ship the opening book\n"
+                 "on_deck:\n"
+                 "  - |\n"
+                 "    a paragraph the Conductor wrote,\n"
+                 "    over two lines\n"
+                 "  - \"second\"\n"
+                 "live:\n"
+                 "  - hand-written, replaced on --live\n"
+                 "\n"
+                 "notes: >\n"
+                 "  folded text\n"
+                 "autonomy: dispatch\n")
+    with open(plan, "w", encoding="utf-8") as f:
+        f.write(conductor)
+    os.chmod(plan, 0o600)
+    env = dict(os.environ, CC_COCKPIT_STATE=home2)
+    env.pop("KATRA_AUTHOR", None)
+    env.pop("TMUX_PANE", None)
+
+    def run(*args):
+        r = subprocess.run([sys.executable, me, "set"] + list(args),
+                           env=dict(env, KATRA_AUTHOR="lane"), capture_output=True, text=True)
+        return r.returncode, r.stdout, r.stderr
+
+    def body():
+        return open(plan, encoding="utf-8").read()
+
+    def plan_now():
+        old = os.environ.get("CC_COCKPIT_STATE")
+        os.environ["CC_COCKPIT_STATE"] = home2
+        try:
+            return C.read_plan("lane")
+        finally:
+            if old is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = old
+
+    # the hand-written block is not guessed at: it reads as absent
+    assert plan_now()["live"] == [], plan_now()
+
+    # 1) set both lists: every Conductor line kept byte for byte, the status
+    #    lines replaced/appended, mode kept, the reader and the shape agree
+    rc, out, err = run("--live", "book v1 on prod", "--live", "café ünïcode ok",
+                       "--in-progress", "eval loop", "--progress", "3/7",
+                       "--in-progress", "docs")
+    assert rc == 0 and "2 live, 2 in progress" in out, (rc, out, err)
+    b = body()
+    kept = conductor.replace("live:\n  - hand-written, replaced on --live\n", "")
+    assert b.startswith(kept.rstrip("\n") + "\n"), b
+    assert "hand-written" not in b
+    assert oct(os.stat(plan).st_mode & 0o777) == "0o600"
+    p = plan_now()
+    assert p["live"] == ["book v1 on prod", "café ünïcode ok"], p
+    assert p["in_progress"] == [{"text": "eval loop", "progress": {"done": 3, "total": 7}},
+                                {"text": "docs"}], p
+    assert p["goal"] == "ship the opening book" and p["session_autonomy"] == "dispatch"
+    assert p["on_deck"] == ["a paragraph the Conductor wrote, over two lines", "second"], p
+    assert p["notes"] == "folded text" and p["status_updated"].endswith("Z"), p
+    try:
+        import yaml                              # what status-cards.py reads it with
+        y = yaml.safe_load(b)
+        assert y["live"] == p["live"] and y["in_progress"] == p["in_progress"], y
+        assert y["status_updated"] == p["status_updated"] and y["autonomy"] == "dispatch"
+    except ImportError:
+        pass
+
+    # 2) an omitted list is KEPT; only the stamp moves (pct progress too)
+    rc, out, err = run("--in-progress", "only this", "--progress", "40%")
+    p2 = plan_now()
+    assert rc == 0 and p2["live"] == p["live"], p2
+    assert p2["in_progress"] == [{"text": "only this", "progress": {"pct": 40}}], p2
+    assert b.count("live:") == 1 and body().count("live:") == 1 and body().count("in_progress:") == 1
+    # --progress belongs to the --in-progress just before it, not the first
+    rc, out, err = run("--in-progress", "first", "--in-progress", "second", "--progress", "2/5")
+    assert rc == 0 and plan_now()["in_progress"] == [
+        {"text": "first"}, {"text": "second", "progress": {"done": 2, "total": 5}}], plan_now()
+    rc, out, err = run("--in-progress", "only this", "--progress", "40%")
+    # 3) no lists: only status_updated is rewritten
+    before = body()
+    rc, out, err = run()
+    assert rc == 0 and plan_now()["in_progress"] == p2["in_progress"]
+    strip = lambda t: [l for l in t.splitlines() if not l.startswith("status_updated:")]
+    assert strip(before) == strip(body())
+    # R1: characters PyYAML refuses raw are written escaped, and round-trip exactly
+    odd = ["c1 \u0080 ctl", "nonchar \ufffe x", "nel \u0085 y", "café"]
+    rc, out, err = run(*sum([["--live", t] for t in odd], []))
+    assert rc == 0 and plan_now()["live"] == odd, (rc, err, plan_now()["live"])
+    assert all(ord(c) < 128 for c in open(plan, encoding="utf-8").read().split("live:", 1)[1].splitlines()[0])
+    try:
+        import yaml
+        assert yaml.safe_load(body())["live"] == odd, "PyYAML no longer reads the plan"
+    except ImportError:
+        pass
+    # a refused argv (bad UTF-8) leaves no .tmp behind
+    before = body()
+    r = subprocess.run([sys.executable.encode(), me.encode(), b"set", b"--live", b"\xff"],
+                       env=dict(env, KATRA_AUTHOR="lane"), capture_output=True)
+    assert r.returncode != 0 and body() == before, r
+    assert not [f for f in os.listdir(pdir) if ".tmp" in f], os.listdir(pdir)
+    # ...and a write that fails AFTER the tmp file exists (the rename) cleans it up
+    real_replace = os.replace
+    old_home = os.environ.get("CC_COCKPIT_STATE")
+    os.environ["CC_COCKPIT_STATE"] = home2
+
+    def broken(*a, **k):
+        raise OSError(28, "No space left on device")
+    os.replace = broken
+    try:
+        C.write_plan_status("lane", live=["never lands"])
+        raise AssertionError("a failed rename was not an error")
+    except OSError:
+        pass
+    finally:
+        os.replace = real_replace
+        if old_home is None:
+            os.environ.pop("CC_COCKPIT_STATE", None)
+        else:
+            os.environ["CC_COCKPIT_STATE"] = old_home
+    assert not [f for f in os.listdir(pdir) if ".tmp" in f], os.listdir(pdir)
+    assert "never lands" not in body()
+
+    # 4) --no-live empties it
+    rc, out, err = run("--no-live")
+    assert rc == 0 and plan_now()["live"] == [] and "live: []" in body()
+
+    # 5) BAD INPUT IS REFUSED AND WRITES NOTHING
+    before = body()
+    for args in (["--progress", "3/7"],                                  # no item yet
+                 ["--in-progress", "x", "--progress", "8/7"],
+                 ["--in-progress", "x", "--progress", "0/0"],
+                 ["--in-progress", "x", "--progress", "101%"],
+                 ["--in-progress", "x", "--progress", "3/7", "--progress", "4/7"],
+                 ["--live", "x" * 161],
+                 ["--live", "two\nlines"],
+                 ["--live", "   "],
+                 ["--live", "a", "--no-live"]):
+        rc, out, err = run(*args)
+        assert rc != 0 and body() == before, (args, rc, err)
+    rc, out, err = run("--live", "a", "--live", "b", *(x for i in range(20) for x in ("--live", str(i))))
+    assert rc != 0 and body() == before, "over 20 items"
+    r = subprocess.run([sys.executable, me, "set", "--session", "../escape", "--for-other", "--live", "x"],
+                       env=env, capture_output=True, text=True)
+    assert r.returncode != 0 and not os.path.exists(os.path.join(home2, "escape.yml"))
+
+    # 6) a lane with no plan gets one holding only status keys, which grants nothing
+    rc, out, err = subprocess.run([sys.executable, me, "set", "--live", "x"],
+                                  env=dict(env, KATRA_AUTHOR="fresh"), capture_output=True,
+                                  text=True).returncode, "", ""
+    assert rc == 0
+    old = os.environ.get("CC_COCKPIT_STATE")
+    os.environ["CC_COCKPIT_STATE"] = home2
+    try:
+        f = C.read_plan("fresh")
+    finally:
+        if old is None:
+            os.environ.pop("CC_COCKPIT_STATE", None)
+        else:
+            os.environ["CC_COCKPIT_STATE"] = old
+    assert f["live"] == ["x"] and f["session_autonomy"] == "watch", f
+
+    # 6a) AN INLINE COMMENT IS NOT THE VALUE (katra 2026-09-27): the charter's
+    #     own example line grants what it says, a quoted '#' stays text, and a
+    #     value outside the vocabulary still fails safe to watch
+    def plan_of(name, text):
+        with open(os.path.join(pdir, name + ".yml"), "w", encoding="utf-8") as pf:
+            pf.write(text)
+        old = os.environ.get("CC_COCKPIT_STATE")
+        os.environ["CC_COCKPIT_STATE"] = home2
+        try:
+            return C.read_plan(name)
+        finally:
+            if old is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = old
+    p = plan_of("cmt1", "autonomy: dispatch   # dispatch | confirm | watch\n")
+    assert p["session_autonomy"] == "dispatch", p
+    p = plan_of("cmt2", "autonomy: confirm # x\n")
+    assert p["session_autonomy"] == "confirm", p
+    p = plan_of("cmt3", "goal: \"ship # 1\"\non_deck:\n  - \"fix issue # 12 first\"\n"
+                        "autonomy: 'confirm' # quoted\n")
+    assert p["goal"] == "ship # 1" and p["on_deck"] == ["fix issue # 12 first"], p
+    assert p["session_autonomy"] == "confirm", p
+    # A security reviewer's G5-2: the comment rule is autonomy's alone; a hand-written goal or
+    # note with ` #` keeps its full text beside a commented autonomy line
+    p = plan_of("cmt5", "goal: land PR #12 today\nnotes: see #4 first\n"
+                        "autonomy: dispatch   # dispatch | confirm | watch\n")
+    assert p["goal"] == "land PR #12 today" and p["notes"] == "see #4 first", p
+    assert p["session_autonomy"] == "dispatch", p
+    p = plan_of("cmt4", "autonomy: yolo   # dispatch | confirm | watch\n")
+    assert p["session_autonomy"] == "watch", p
+    # A security reviewer's G5-1: malformed quoting is not a grant. An unterminated quote, a
+    # `#` glued to the closing quote, or a stray closing quote all read watch;
+    # a well-formed quoted value with a spaced comment still grants
+    for n, bad in (("cmt6", '"dispatch'), ("cmt7", '"dispatch"#x'),
+                   ("cmt8", 'dispatch"')):
+        p = plan_of(n, "autonomy: %s\n" % bad)
+        assert p["session_autonomy"] == "watch", (bad, p)
+    p = plan_of("cmt9", 'autonomy: "dispatch"  # ok\n')
+    assert p["session_autonomy"] == "dispatch", p
+    p = plan_of("cmt10", "autonomy: 'confirm'\n")
+    assert p["session_autonomy"] == "confirm", p
+
+    # 6b) ANOTHER LANE'S STATUS (a security reviewer's N1): refused without --for-other, and
+    #     recorded on the bus with identifiers only when allowed
+    bus2 = os.path.join(home2, "events.jsonl")
+    nb = len(open(bus2).read().splitlines()) if os.path.exists(bus2) else 0
+    before = body()
+    r = subprocess.run([sys.executable, me, "set", "--session", "lane", "--live", "hidden"],
+                       env=dict(env, KATRA_AUTHOR="other-lane"), capture_output=True, text=True)
+    assert r.returncode != 0 and "--for-other" in r.stderr and body() == before, r.stderr
+    r = subprocess.run([sys.executable, me, "set", "--session", "lane", "--for-other", "--live", "fixed"],
+                       env=dict(env, KATRA_AUTHOR="other-lane"), capture_output=True, text=True)
+    assert r.returncode == 0 and plan_now()["live"] == ["fixed"], r.stderr
+    evs = [json.loads(x) for x in open(bus2).read().splitlines()[nb:]]
+    assert len(evs) == 1 and evs[0]["state"] == "status-set-other", evs
+    assert evs[0]["status"] == {"target": "lane", "by": "other-lane"} and "fixed" not in json.dumps(evs[0])
+    assert C.event_noise(evs[0]) is None, "a cross-lane status write must be visible"
+    # the Conductor may, and is recorded too; your own session records nothing
+    r = subprocess.run([sys.executable, me, "set", "--session", "lane", "--live", "by conductor"],
+                       env=dict(env, KATRA_AUTHOR="conductor"), capture_output=True, text=True)
+    assert r.returncode == 0 and len(open(bus2).read().splitlines()) == nb + 2, r.stderr
+    r = subprocess.run([sys.executable, me, "set", "--live", "own"],
+                       env=dict(env, KATRA_AUTHOR="lane"), capture_output=True, text=True)
+    assert r.returncode == 0 and len(open(bus2).read().splitlines()) == nb + 2
+
+    # 7) a reader-side value that is not the shape reads as absent
+    for bad in ('live: ["ok", 3]', 'in_progress: [{"text": "x", "progress": {"done": 9, "total": 2}}]',
+                'status_updated: "yesterday"'):
+        with open(os.path.join(pdir, "odd.yml"), "w") as fh:
+            fh.write(bad + "\n")
+        os.environ["CC_COCKPIT_STATE"] = home2
+        try:
+            o = C.read_plan("odd")
+        finally:
+            if old is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = old
+        key = bad.split(":")[0]
+        assert o[key] in ([], ""), (bad, o[key])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

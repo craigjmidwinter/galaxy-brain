@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""fabricd — the runner daemon's entry point.
+
+Four flags, and each one exists for a measured reason rather than for symmetry:
+
+  --bind <addr>   The address to serve on, passed straight to `transport.resolve_bind`,
+                  which raises `BindRefused` for `0.0.0.0`, `::` and every globally-routable
+                  address with **no override anywhere** (CONTRACT §5.1). There is
+                  deliberately no `--allow-public`: host-a's primary address is a
+                  public IP, and a daemon that bound it would put a job-execution surface on the
+                  open internet. Without the flag it binds loopback (the SSH-carrier default); on a
+                  machine that cannot bind loopback that is a refusal that names what is missing, not a
+                  silent fallback to loopback (a daemon quietly bound to loopback looks
+                  healthy while being invisible to every peer — the failure that takes a day
+                  to find).
+                  `--bind lan` serves loopback plus EVERY LAN address the guard admits, one
+                  socket each, and re-binds as they change (a dock, a Wi-Fi join, a DHCP
+                  renewal). It is still never `0.0.0.0`: each address passes the same guard.
+                  This is what a fleet runner should run — host-b went dark on 2026-10-07
+                  because its one fixed `--bind` address left with the Wi-Fi lease.
+  --selftest      Runs the fast assertions, including D-18's route-method enumeration
+                  against a LIVE process on 127.0.0.1:0. Exits non-zero on any failure. Uses
+                  a throwaway state dir and bus, so running it on the operator's laptop
+                  cannot touch `~/.cockpit/events.jsonl` or `~/.fabric` (CONTRACT §0.2).
+  --once          Reconcile, then one tail-and-decide pass, then exit. This is the shape a
+                  cron or a manual poke wants, and it is also the shape that makes the
+                  cursor discipline observable: run it twice and the second run does nothing.
+  --foreground    Accepted and honoured, and it is what happens anyway: this daemon NEVER
+                  forks or detaches. launchd and systemd --user both want a foreground
+                  process, and a double-fork would take the child-reaping story with it.
+  --no-mirror     Turn off read federation on a machine that would otherwise mirror. For
+                  diagnosis only; see the mirror section below for why the normal answer is
+                  decided by a file rather than by a flag.
+
+THE DAEMON IS ALSO WHERE READ FEDERATION IS CALLED FROM (CONTRACT §16.28). `federation.py`
+was complete, tested and wired to nothing, which is why a remote job's events never reached
+the conductor. `fabricd` now starts the mirror — but only on the conductor, and the gate is
+the convention `preflight` already reads rather than a new flag: **a machine with no
+`conductor.json` IS the conductor.** A runner mirrors nothing. Everything the mirror says
+goes to stderr, never to the bus, because the bus's federation vocabulary is one state and
+inventing more would put a fault-shaped line on it every time a laptop lid closes.
+
+`sys.path` gets the repo root inserted the way `cockpitd` does it, so the package is
+importable from a checkout, a symlink in `~/.local/bin`, or an installed copy under
+`~/.local/lib/galaxybrain` without a `PYTHONPATH` anybody has to remember.
+
+Standard library only, Python 3.8 compatible (the oldest runner measured runs 3.8.10).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import socket
+import sys
+import tempfile
+
+# The repo root is the parent of bin/, resolved through symlinks so a `~/.local/bin/fabricd`
+# symlink finds the package it was installed beside rather than whatever is next to the link.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+from galaxybrain import __version__, redirect_state, restore_env             # noqa: E402
+from galaxybrain import api, bus, federation, runner as runner_mod, transport  # noqa: E402
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="gbd",
+        description="Galaxy Brain's runner daemon: pulls jobs, serves a GET-only surface.")
+    parser.add_argument("--bind", default=None,
+                        help="address to serve on (loopback or a declared trusted network only; no "
+                             "override exists for a public address), or `lan` for loopback "
+                             "plus every trusted LAN address, re-bound as they change. "
+                             "Default: 127.0.0.1.")
+    parser.add_argument("--port", type=int, default=transport.DEFAULT_PORT,
+                        help="port to serve on (default %d; 0 asks the kernel)"
+                             % transport.DEFAULT_PORT)
+    parser.add_argument("--name", default=None,
+                        help="this runner's name. Default: the name the authoritative "
+                             "`runners` inventory gives this fingerprint (D-20).")
+    parser.add_argument("--selftest", action="store_true",
+                        help="run the fast assertions, including the live route-method "
+                             "enumeration, then exit")
+    parser.add_argument("--once", action="store_true",
+                        help="reconcile, tail once, decide, exit")
+    parser.add_argument("--foreground", action="store_true",
+                        help="stay in the foreground (this daemon never detaches anyway)")
+    parser.add_argument("--no-http", action="store_true",
+                        help="do not serve the HTTP surface (tailing and jobs only)")
+    parser.add_argument("--no-mirror", action="store_true",
+                        help="do not mirror any peer's bus, even on the conductor (§16.28). "
+                             "For diagnosis: the mirror only ever runs on a machine with no "
+                             "conductor.json, and this turns that machine into an observer "
+                             "of its own bus alone.")
+    parser.add_argument("--version", action="version", version="gbd " + __version__)
+    return parser
+
+
+# ----- selftest --------------------------------------------------------------
+
+
+class SelfTest(object):
+    """A pass/fail line per check, and a non-zero exit if any of them fails.
+
+    The route-method enumeration is done twice on purpose, because the two halves prove
+    different things and neither implies the other: `route_table_problems()` proves the
+    *table* says GET-only, and the live probe proves the *server* agrees with the table. A
+    unit stub cannot establish the second — PLAN D-18 says "observed against the live daemon,
+    not a unit stub" — and a live probe alone cannot establish that the enumeration is
+    complete.
+    """
+
+    def __init__(self, out=None):
+        self.out = out or sys.stdout
+        self.failures = []
+        self.checks = 0
+
+    def check(self, label, problems):
+        self.checks += 1
+        if problems:
+            self.failures.append(label)
+            self.out.write("FAIL  %s\n" % label)
+            for problem in problems:
+                self.out.write("        %s\n" % problem)
+        else:
+            self.out.write("ok    %s\n" % label)
+
+    def run(self):
+        state = tempfile.mkdtemp(prefix="fabricd-selftest-")
+        # Both spellings, via the shared helper: setting only `FABRIC_*` here left the
+        # sandbox at the mercy of whatever `GB_STATE`/`GB_BUS` the caller had exported.
+        # These checks read no state, so it never surfaced as a failure the way the CLI's
+        # did — a latent false isolation promise is still a false one.
+        saved = redirect_state(state)
+        try:
+            self.check("routing table is exactly CONTRACT §10.1, every route GET-only",
+                       api.route_table_problems())
+            self.check("the table's method set is exactly {GET}",
+                       [] if api.method_set() == set(("GET",))
+                       else ["method set is %s" % sorted(api.method_set())])
+            self.check("the bind guard refuses public and unspecified addresses",
+                       self._bind_problems())
+            self.check("live process: every route x every non-GET method -> 405",
+                       self._live_problems())
+            self.check("the suite's fast route and auth assertions",
+                       self._suite_problems())
+        finally:
+            restore_env(saved)
+            shutil.rmtree(state, True)
+        self.out.write("%s: %d check(s), %d failure(s)\n"
+                       % ("FAILED" if self.failures else "PASSED",
+                          self.checks, len(self.failures)))
+        return 1 if self.failures else 0
+
+    def _suite_problems(self):
+        """Run the repo's own fast route/auth cases when `tests/` is present.
+
+        An installed copy under `~/.local/lib/galaxybrain` need not ship tests, so their
+        absence is not a failure — the checks above stand on their own. When they ARE present
+        this is the same code the suite runs, which is what keeps `--selftest` from drifting
+        into a second, weaker definition of the invariant.
+        """
+        try:
+            import unittest
+            from tests import test_api
+        except Exception:
+            self.out.write("      (tests/ not importable; the built-in checks stand alone)\n")
+            return []
+        loader = unittest.TestLoader()
+        suite = unittest.TestSuite()
+        for name in ("GetOnlyInvariant", "AuthGuard"):
+            case = getattr(test_api, name, None)
+            if case is not None:
+                suite.addTests(loader.loadTestsFromTestCase(case))
+        sink = open(os.devnull, "w")
+        try:
+            result = unittest.TextTestRunner(stream=sink, verbosity=0).run(suite)
+        finally:
+            sink.close()
+        problems = []
+        for test, trace in list(result.failures) + list(result.errors):
+            last = [l for l in str(trace).strip().splitlines() if l.strip()]
+            problems.append("%s: %s" % (test, last[-1] if last else "failed"))
+        return problems
+
+    def _bind_problems(self):
+        problems = []
+        # 198.18.0.77 (RFC 2544 benchmarking space): an address no machine here owns and no LAN uses, so the
+        # refusal cannot flip on a host that happens to hold a private address of its own.
+        for addr in ("0.0.0.0", "::", "8.8.8.8", "9.9.9.9", "198.18.0.77"):
+            try:
+                transport.resolve_bind(addr)
+                problems.append("resolve_bind(%r) returned instead of raising BindRefused"
+                                % addr)
+            except transport.BindRefused:
+                pass
+        # Loopback only — the SSH-carrier default (CONTRACT §16.1). The tailnet address that
+        # used to be here (100.83.14.7) is now correctly REFUSED, since tailscale is out and
+        # every fabricd binds loopback behind an SSH tunnel; testing it as "allowed" would
+        # assert the opposite of the ruling.
+        for addr in ("127.0.0.1", "::1"):
+            try:
+                transport.resolve_bind(addr)
+            except transport.BindRefused as exc:
+                problems.append("resolve_bind(%r) refused an allowed address: %s"
+                                % (addr, exc))
+        return problems
+
+    def _live_problems(self):
+        """Probe the real server, over a real socket, with real verbs.
+
+        `http.client` refuses a few of the exotic verbs, so the request is written by hand.
+        That is deliberate: a probe that can only send verbs a client library approves of
+        cannot prove anything about the ones an attacker would send.
+        """
+        problems = []
+        ctx = api.Context(name="selftest", bind="127.0.0.1", port=0)
+        try:
+            httpd, _thread = api.serve(ctx, bind="127.0.0.1", port=0)
+        except Exception as exc:                                      # noqa: BLE001
+            return ["could not start the live server: %r" % (exc,)]
+        host, port = httpd.server_address[0], httpd.server_address[1]
+        try:
+            for route in api.ROUTES:
+                path = _concrete(route.path)
+                for method in api.PROBE_METHODS:
+                    code, headers, _body = raw_request(host, port, method, path)
+                    if code != 405:
+                        problems.append("%s %s -> %s, expected 405" % (method, path, code))
+                    elif "GET" not in (headers.get("allow") or ""):
+                        problems.append("%s %s -> 405 without `Allow: GET`" % (method, path))
+            code, _headers, body = raw_request(host, port, "GET", "/api/health")
+            if code != 200:
+                problems.append("GET /api/health -> %s with no bus file, expected 200" % code)
+            else:
+                try:
+                    payload = json.loads(body)
+                except ValueError:
+                    payload = {}
+                if payload.get("methods") != ["GET"]:
+                    problems.append("/api/health reports methods=%r"
+                                    % (payload.get("methods"),))
+                if len(payload.get("routes") or []) != len(api.ROUTES):
+                    problems.append("/api/health publishes %d routes, the table has %d"
+                                    % (len(payload.get("routes") or []), len(api.ROUTES)))
+        finally:
+            ctx.stop.set()
+            try:
+                httpd.shutdown()
+                httpd.server_close()
+            except Exception:
+                pass
+        return problems
+
+
+def _concrete(template):
+    """A probe-able path for a route template. The id need not exist: 405 precedes routing."""
+    return (template
+            .replace("<job_id>", "20260817-120000-aaaaaa")
+            .replace("<name>", "selftest"))
+
+
+def raw_request(host, port, method, path, headers=None, timeout=5.0):
+    """`(status, {lowercased header: value}, body_text)` over a hand-written HTTP/1.1 request.
+
+    Hand-written because `http.client` validates the method against its own ideas, and the
+    point of the probe is to send verbs nobody approved of.
+    """
+    lines = ["%s %s HTTP/1.1" % (method, path), "Host: %s:%d" % (host, port),
+             "Connection: close"]
+    for key, value in (headers or {}).items():
+        lines.append("%s: %s" % (key, value))
+    request = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+    sock = socket.create_connection((host, port), timeout=timeout)
+    try:
+        sock.sendall(request)
+        chunks = []
+        while True:
+            try:
+                block = sock.recv(65536)
+            except socket.timeout:
+                break
+            if not block:
+                break
+            chunks.append(block)
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    raw = b"".join(chunks)
+    head, _, body = raw.partition(b"\r\n\r\n")
+    text = head.decode("utf-8", "replace").splitlines()
+    status = 0
+    if text:
+        parts = text[0].split()
+        if len(parts) > 1:
+            try:
+                status = int(parts[1])
+            except ValueError:
+                status = 0
+    parsed = {}
+    for line in text[1:]:
+        key, _, value = line.partition(":")
+        parsed[key.strip().lower()] = value.strip()
+    return status, parsed, body.decode("utf-8", "replace")
+
+
+# ----- the mirror (CONTRACT §16.28) ------------------------------------------
+#
+# Read federation was built, tested and wired to nothing: no conductor mirrored any runner's
+# bus, so a remote job's events never reached the conductor and the first proof could not
+# report a result. This is the missing caller.
+#
+# The gate is the convention preflight already uses rather than a new flag: **a machine with
+# no `conductor.json` IS the conductor, and only a conductor mirrors** — every machine in the
+# `runners` inventory except itself, excluded by fingerprint. A runner mirrors nothing.
+#
+# Everything the daemon says about the mirror goes to **stderr**, never to the bus. The bus
+# vocabulary for federation is exactly one state (`federation-reset`, appended by
+# `federation._reset` itself); a daemon that invented a line for "peer asleep" would put a
+# fault-shaped event on an append-only, forever-replayed log every time the operator shut their laptop.
+
+
+#: What each condition means and what the human does about it. The three abnormal conditions
+#: are kept apart here for the same reason `federation`'s summary keeps them apart: `refused`
+#: and `not_replicable` need OPPOSITE actions, and a line that merged them would send the operator to
+#: check a token that is fine.
+MIRROR_ADVICE = {
+    federation.CONDITION_RESET:
+        ("MIRROR STOPPED", "the origin's bus shrank; `federation-reset` is on the bus with the "
+                           "numbers. It will NOT resume by itself — after a rotation "
+                           "(origin, origin_offset) collides with lines already mirrored, so a "
+                           "human decides. Clear it by removing that peer's cursor under "
+                           "federation/ once you have."),
+    federation.CONDITION_NOT_REPLICABLE:
+        ("MIRROR REFUSED", "we are declining to replicate this peer: its /api/bus did not send "
+                           "%s, so a far-end truncation would be invisible. Upgrade fabricd "
+                           "THERE. Nothing was mirrored and the cursor is untouched; it "
+                           "resumes on its own once the header appears."
+                           % (transport.OFFSET_HEADER,)),
+    # The two 401 conditions are separate rows because they ask for OPPOSITE things from the
+    # reader: the first asks for nothing at all, the second asks for hands. Merging them is
+    # what produced the 2026-09-26 false alarm — a single crossed read during a token rotation
+    # printed advice that said retrying would not help, which sent a human to check a
+    # credential that was already correct.
+    federation.CONDITION_REFUSING:
+        ("mirror refused once", "the far end refused our token (401) and we are RETRYING with "
+                                "backoff — a credential being rotated on either machine looks "
+                                "exactly like this for a few seconds. Nothing to do yet: if it "
+                                "was a rotation window it clears itself and says `mirror "
+                                "recovered`, and if it was not you will get MIRROR "
+                                "UNAUTHORIZED below within about a minute."),
+    federation.CONDITION_REFUSED:
+        ("MIRROR UNAUTHORIZED", "the far end refused our token %d times in a row, so this is "
+                                "not a rotation window and retrying is not going to fix it. "
+                                "This is the opposite problem to MIRROR REFUSED above: check "
+                                "that peer's `admitted-peers` and that both machines hold the "
+                                "same token (`gb token` on each; `gb token --rotate --confirm` "
+                                "if you are re-keying, which prints who to copy it to)."
+                                % (federation.REFUSED_RETRY_LIMIT,)),
+    federation.CONDITION_ERROR:
+        ("mirror error", "transport or configuration; backing off and retrying."),
+    federation.CONDITION_RECOVERED:
+        ("mirror recovered", ""),
+}
+
+
+def mirror_report(condition, peer, message, out=None):
+    """One stderr line when a peer ENTERS a condition, and one when it leaves. Never per poll.
+
+    An unreachable peer is not a condition and never reaches this function: the laptop sleeps
+    and roams by design, and a line per closed lid is how a daemon's log stops being read.
+    """
+    stream = out or sys.stderr
+    label, advice = MIRROR_ADVICE.get(condition, (condition, ""))
+    stream.write("fabricd: %s %s: %s\n" % (label, peer or "?", message))
+    if advice:
+        stream.write("fabricd:   -> %s\n" % advice)
+    try:
+        stream.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def announce_mirror(plan, out=None):
+    """Say which machine this is and what it will mirror, once, at startup.
+
+    "Not mirroring" is printed as loudly as "mirroring": a mirror that quietly did not start is
+    precisely the defect §16.28 records, and it survived a whole wave because nothing ever said
+    so out loud.
+    """
+    stream = out or sys.stderr
+    stream.write("fabricd: %s\n" % plan.get("reason", ""))
+    for problem in plan.get("problems") or []:
+        stream.write("fabricd:   ! %s\n" % problem)
+    try:
+        stream.flush()
+    except (OSError, ValueError):
+        pass
+
+
+# ----- main ------------------------------------------------------------------
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+
+    if args.selftest:
+        return SelfTest().run()
+
+    # F6 on 4e97f82: before anything authenticates, a node upgrading from pre-M1 code switches
+    # the legacy shared token on exactly once (the one-shot marker), so the upgrade itself
+    # never cuts the fleet off. Not on every request: once, here.
+    try:
+        transport.ensure_legacy_upgrade()
+    except Exception:                                      # noqa: BLE001
+        pass
+
+    # The bind guard is consulted when there is going to be a socket, or when the operator
+    # named an address — and not otherwise. `--once` and `--no-http` bind nothing at all, so
+    # there is no address to guard, and refusing to tail the bus on a machine that cannot bind
+    # would be the guard blocking something it is not about. Passing `--bind` still gets
+    # checked in every mode: an explicitly named public address is refused whether or not the
+    # run would have used it.
+    serving = not (args.once or args.no_http)
+    bind = ""
+    if args.bind is not None and args.bind.strip().lower() == runner_mod.LAN_BIND:
+        # Every address is guarded one at a time as it is bound (Runner.rebind -> api.serve
+        # -> resolve_bind), so there is no single address to check here.
+        bind = runner_mod.LAN_BIND
+    elif args.bind is not None or serving:
+        try:
+            bind = transport.resolve_bind(args.bind)
+        except transport.BindRefused as exc:
+            # The message names the reason and the human action. Printing it and exiting
+            # non-zero is the whole behaviour: there is no flag to try next.
+            sys.stderr.write("fabricd: %s\n" % exc)
+            return 2
+
+    daemon = runner_mod.Runner(name=args.name, bind=bind, port=args.port)
+
+    # Decided BEFORE anything runs, so the startup line says which machine this is even when
+    # the answer is "a runner, mirroring nothing". `--no-mirror` empties the peer list and
+    # says so, but it does NOT rewrite `conductor`: a flag that turns replication off must not
+    # also make the daemon misreport which machine it is on, which is the field somebody will
+    # read while working out why nothing replicated.
+    plan = federation.mirror_plan()
+    if args.no_mirror:
+        plan = dict(plan, peers=[],
+                    reason="--no-mirror: mirroring nothing on operator instruction. The plan "
+                           "it overrode was: %s" % (plan["reason"],))
+    announce_mirror(plan)
+
+    if args.once:
+        report = daemon.run_once()
+        # One mirror pass in the same run, for the same reason `--once` reconciles: this is the
+        # shape a cron or a manual poke wants, and running it twice against a quiet runner
+        # mirroring nothing the second time is how the cursor discipline is observed from a
+        # shell rather than inferred from a test.
+        mirrored = federation.mirror_all(plan.get("peers") or [], report=mirror_report)
+        sys.stdout.write(json.dumps({
+            "runner": daemon.name,
+            "bind": daemon.bind,
+            "handled": report.get("handled"),
+            "finished": report.get("finished"),
+            "reconciled": [dict(o) for o in report.get("reconciled") or []],
+            "fetch_error": report.get("fetch_error"),
+            "bus": bus.bus_path(),
+            "conductor": bool(plan.get("conductor")),
+            "mirror": mirrored,
+        }, indent=2, sort_keys=True) + "\n")
+        return 0
+
+    def _stop(signum, frame):
+        # A signal handler that only sets an event: the shutdown path emits a bus event and
+        # closes a socket, and doing either from inside a handler is how a daemon deadlocks
+        # on its own logging.
+        daemon.stop.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, _stop)
+        except (OSError, ValueError):
+            pass
+
+    # The mirror shares the daemon's stop event, so one SIGTERM stops both and neither can
+    # outlive the other. `mirror_loop` waits ON that event rather than sleeping, so shutdown
+    # does not sit out a poll interval — and the thread is a daemon thread besides, so it can
+    # never be the reason `fabricd` will not exit.
+    mirror = federation.start_mirror(stop=daemon.stop, report=mirror_report, plan=plan)
+    try:
+        daemon.run_forever(serve_http=not args.no_http)
+    finally:
+        if mirror is not None:
+            mirror.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

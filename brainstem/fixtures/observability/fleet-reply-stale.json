@@ -1,0 +1,10 @@
+{
+  "agents": [
+    {
+      "pane": "working",
+      "session": "alpha"
+    }
+  ],
+  "stale": 120.0,
+  "surveys": 7
+}

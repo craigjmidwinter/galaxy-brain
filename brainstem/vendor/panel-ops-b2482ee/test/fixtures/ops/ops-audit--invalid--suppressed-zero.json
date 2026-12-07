@@ -1,0 +1,21 @@
+{
+  "schema": "ops-audit/1",
+  "panel": "pac",
+  "since": "2026-10-20T12:30:00Z",
+  "until": "2026-10-21T12:30:00Z",
+  "truncated": false,
+  "rows": [
+    {
+      "seq": 1,
+      "at": "2026-10-21T11:00:00Z",
+      "request_id": null,
+      "capability": null,
+      "actor": null,
+      "status": "refused",
+      "bytes": 0,
+      "body_sha256": null,
+      "reason": "unauthorized_scope",
+      "suppressed": 0
+    }
+  ]
+}

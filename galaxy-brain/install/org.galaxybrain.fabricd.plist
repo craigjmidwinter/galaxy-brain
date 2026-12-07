@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  agent fabric runner daemon — launchd user agent.
+
+  Installed by install/install.sh to ~/Library/LaunchAgents/org.galaxybrain.fabricd.plist
+  with the @PLACEHOLDERS@ substituted. The installer writes it and stops: it does not
+  bootstrap, load, or start it. Load it yourself once `gb preflight` is clean:
+
+      launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.galaxybrain.fabricd.plist
+      launchctl print     gui/$(id -u)/org.galaxybrain.fabricd
+      launchctl bootout   gui/$(id -u)/org.galaxybrain.fabricd
+
+  REPLACING a loaded agent is bootout THEN bootstrap, and the two do not chain. `bootout`
+  returns 0 as soon as it has SIGTERMed the job, not when the job is gone, so a bootstrap
+  issued immediately after fails with
+
+      Bootstrap failed: 5: Input/output error
+      Try re-running the command as root for richer errors.
+
+  which is not a permissions problem and root does not help. The label is still occupied by
+  a dying job. Measured 2026-08-28 while replacing this very unit: the failed bootstrap left
+  the daemon DOWN for about thirty seconds, because the old process had been terminated and
+  the new one had never started. Wait for the label to clear, then bootstrap again:
+
+      launchctl bootout gui/$(id -u)/org.galaxybrain.fabricd
+      until ! launchctl print gui/$(id -u)/org.galaxybrain.fabricd >/dev/null 2>&1; do sleep 1; done
+      launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.galaxybrain.fabricd.plist
+
+  The second attempt succeeds on its own; nothing needs repairing in between. But a fleet
+  member is unreachable for the gap, so do this when nothing is in flight (`jobs_running: 0`
+  on `/api/health`) rather than mid-job.
+
+  A LaunchAgent, not a LaunchDaemon, for the same reason the systemd unit is user-scoped: the
+  runner runs as the operator's own user because that is the user whose ~/.claude credentials the
+  `claude` CLI reads (PROPOSALS §2.1 — the fabric never distributes agent auth).
+
+  KeepAlive / restart reasoning, matching install/fabricd.service:
+
+    SuccessfulExit=false means "restart only when it exits nonzero" — a clean exit is
+    taken at its word and launchd leaves it alone. A crash comes back.
+
+    ThrottleInterval=60 rather than the default 10. Two failure modes have to be told
+    apart: a crash (come back) and a refusal (the machine legitimately cannot run a
+    runner — no tailnet, so transport.resolve_bind raises BindRefused and the daemon
+    exits nonzero every time; measured today, `tailscale` is installed on NEITHER
+    machine, so refusal is the DEFAULT state).
+
+    THE ASYMMETRY, STATED RATHER THAN PAPERED OVER: launchd has no equivalent of
+    systemd's StartLimitBurst. There is no "give up after five attempts and stay in
+    failed". A refusing daemon here retries once a minute forever, and the only evidence
+    is the repeated refusal in @STATE@/fabricd.log — where the systemd side would show a
+    red `failed` in `systemctl status` at user scope. So on darwin the log is the status, and
+    the honest operational rule is: after loading, read the log once. The 60-second
+    throttle at least makes the log readable and keeps the retry off the CPU.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.galaxybrain.fabricd</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>@BINDIR@/gbd</string>
+        <!-- The bind and port are written EXPLICITLY, even for the loopback default, so
+             the address this daemon listens on is visible in the unit rather than implied by
+             an absent flag. Before 2026-08-25 this array held only the binary, so the unit
+             could not carry a bind at all: a fleet member started by launchd reverted to
+             loopback on every restart while README.md's fleet instructions said otherwise.
+             Change the values here, then unload and load the agent. -->
+        <string>--bind</string>
+        <string>@BIND@</string>
+        <string>--port</string>
+        <string>@PORT@</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>@STATE@</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>GB_STATE</key>
+        <string>@STATE@</string>
+        <!-- launchd gives an agent a minimal PATH, not a login shell's. @BINDIR@ comes
+             first so `claude` and `gb` are found where the installer put them. -->
+        <key>PATH</key>
+        <string>@BINDIR@:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>ThrottleInterval</key>
+    <integer>60</integer>
+
+    <!-- Both streams to one file under GB_STATE (set above; the legacy FABRIC_STATE remains a
+         fallback in the code, but this plist sets the current name), 0700, the same path
+         the systemd unit
+         uses so the docs name one location for both platforms. This is the DAEMON's log; a
+         job's stdout goes to jobs/<job_id>.log and never through here (CONTRACT §4.3). -->
+    <key>StandardOutPath</key>
+    <string>@STATE@/fabricd.log</string>
+    <key>StandardErrorPath</key>
+    <string>@STATE@/fabricd.log</string>
+
+    <!-- Background: the daemon is not interactive and should not be given foreground
+         scheduling priority on a laptop that is also the operator's workstation. -->
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <!-- No LimitLoadToSessionType, no MachServices, no Sockets: nothing may launch this
+         daemon on demand. It is started by a human after preflight, or not at all. -->
+</dict>
+</plist>

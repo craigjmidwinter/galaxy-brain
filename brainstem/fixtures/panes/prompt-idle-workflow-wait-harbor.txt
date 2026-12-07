@@ -1,0 +1,14 @@
+  The docs index now handles duplicate rows in the demo project. That matches the spec. The
+  alpha build orders the first page in the nightly run.
+
+  The retry queue logs stale entries under load.
+
+✻ Waiting for 1 dynamic workflow to finish
+                       new task? /clear to save 753k tokens · ✔ Update installed · /restart to apply
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  ⏵⏵ auto mode on (shift+tab to cycle) · 2 shells · ← 1 agent
+
+  ◯ demo-batch-1  ▰▰▰▰▰▰▰▰▱▱▱▱▱  8/13 · 3h52m · ↓ 1.3m tokens

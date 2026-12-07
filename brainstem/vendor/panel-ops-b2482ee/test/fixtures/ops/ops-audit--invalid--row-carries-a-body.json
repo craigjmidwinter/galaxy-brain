@@ -1,0 +1,23 @@
+{
+  "schema": "ops-audit/1",
+  "panel": "pac",
+  "since": "2026-10-20T12:30:00Z",
+  "until": "2026-10-21T12:30:00Z",
+  "truncated": false,
+  "rows": [
+    {
+      "seq": 1,
+      "at": "2026-10-21T12:00:00Z",
+      "request_id": "pac-dash:20261021-0001",
+      "capability": "shopping.add",
+      "actor": "pac-dashboard",
+      "status": "ok",
+      "ids": [
+        "item-41"
+      ],
+      "bytes": 112,
+      "body_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "body": "{}"
+    }
+  ]
+}

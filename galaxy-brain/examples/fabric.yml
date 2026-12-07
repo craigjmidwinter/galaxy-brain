@@ -1,0 +1,8 @@
+# Example project file for `gb up` / `gb down` (see docs/CLI.md).
+# Copy to your repository as .fabric.yml.
+version: 1
+project: demo-proj
+sessions:
+  - name: manager
+    kind: pinned
+    command: ["sleep", "300"]

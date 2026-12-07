@@ -1,0 +1,20 @@
+{
+  "about": "The seven value states of steward-observability/v1 (contract section 9, check 3), one measurement each, composed. `stem-steward --selftest` validates every `states` entry against the schema's measurement definition, asserts no two share a (status, value-is-null, value) reading, and asserts every `must_reject` entry is refused: a zero that is not a measurement, a reading with no value, and a null with no reason.",
+  "states": {
+    "fresh": {"metric_id": "ask.open_count", "scope": "fleet", "value": 3, "unit": "count", "status": "fresh", "missing": null},
+    "stale": {"metric_id": "ask.open_count", "scope": "fleet", "value": 3, "unit": "count", "status": "stale", "missing": null},
+    "measured_zero": {"metric_id": "ask.open_count", "scope": "fleet", "value": 0, "unit": "count", "status": "fresh", "missing": null},
+    "unknown": {"metric_id": "ask.open_count", "scope": "fleet", "value": null, "unit": "count", "status": "unknown", "missing": {"reason": "clock_skew", "explanation": "the source's clock is ahead of the collector's"}},
+    "unavailable": {"metric_id": "ask.open_count", "scope": "fleet", "value": null, "unit": "count", "status": "unavailable", "missing": {"reason": "read_error", "explanation": "events.jsonl could not be read (IsADirectoryError)"}},
+    "unauthorised": {"metric_id": "ask.open_count", "scope": "fleet", "value": null, "unit": "count", "status": "unauthorised", "missing": {"reason": "permission_denied", "explanation": "the collector may not read events.jsonl"}},
+    "invalid": {"metric_id": "ask.open_count", "scope": "fleet", "value": null, "unit": "count", "status": "invalid", "missing": {"reason": "not_jsonl", "explanation": "the bus holds no JSON records"}}
+  },
+  "must_reject": {
+    "zero_when_unavailable": {"metric_id": "ask.open_count", "scope": "fleet", "value": 0, "unit": "count", "status": "unavailable", "missing": {"reason": "read_error", "explanation": "a zero standing in for a failure"}},
+    "fresh_without_value": {"metric_id": "ask.open_count", "scope": "fleet", "value": null, "unit": "count", "status": "fresh", "missing": null},
+    "null_without_reason": {"metric_id": "ask.open_count", "scope": "fleet", "value": null, "unit": "count", "status": "unauthorised", "missing": null},
+    "fresh_with_reason": {"metric_id": "ask.open_count", "scope": "fleet", "value": 2, "unit": "count", "status": "fresh", "missing": {"reason": "read_error", "explanation": "a reading and a failure at once"}},
+    "path_as_scope": {"metric_id": "ask.open_count", "scope": "project:/home/you/repo", "value": 1, "unit": "count", "status": "fresh", "missing": null},
+    "status_outside_contract": {"metric_id": "ask.open_count", "scope": "fleet", "value": 1, "unit": "count", "status": "ok", "missing": null}
+  }
+}

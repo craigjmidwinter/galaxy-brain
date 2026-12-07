@@ -1,0 +1,6 @@
+{"id": "20260921-p00001", "kind": "alert", "op": "pin", "priority": 0, "text": "composed fixture alert", "ts": 1789996000}
+{"id": "20260921-p00002", "kind": "todo", "op": "pin", "priority": 0, "text": "composed fixture todo", "ts": 1789996100}
+{"id": "20260921-p00002", "op": "dismiss", "ts": 1789996200}
+{"id": "20260921-d00001", "kind": "decision", "op": "decide", "options": ["one", "two"], "priority": 0, "text": "composed fixture decision", "ts": 1789997000}
+{"id": "20260921-d00002", "kind": "decision", "op": "decide", "options": ["one", "two"], "priority": 0, "text": "composed fixture decision, answered long ago", "ts": 1789980000}
+{"choice": 0, "id": "20260921-d00002", "op": "answer", "ts": 1789980100}

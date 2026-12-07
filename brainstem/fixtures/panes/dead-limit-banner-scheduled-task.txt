@@ -1,0 +1,24 @@
+❯ The test matrix orders zero-length files on host-a. The release notes renders unicode titles
+  before the export.
+  ⎿  You've hit your 5-hour limit · resets 5:50am (America/Chicago)
+     /upgrade or /usage-credits to finish what you’re working on.
+
+❯ The queue reader no longer drops zero-length files with the new flag. I left the old path in
+  place. The settings page rewrites a trailing comma with the new flag.
+  ⎿  You've hit your 5-hour limit · resets 5:50am (America/Chicago)
+     /upgrade or /usage-credits to finish what you’re working on.
+
+❯ The schema check validates nested lists in the nightly run. The fix is behind a flag for now.
+  The schema check validates unicode titles at the end of the batch.
+  ⎿  You've hit your 5-hour limit · resets 5:50am (America/Chicago)
+     /upgrade or /usage-credits to finish what you’re working on.
+
+✻ Running scheduled task (Nov 29 4:34am)
+  ⎿  You've hit your 5-hour limit · resets 5:50am (America/Chicago)
+     /upgrade or /usage-credits to finish what you’re working on.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.galaxybrain.stem-sweep</string>
+
+  <!-- THE ONLY THING THAT LOOKS FOR A DEAD SESSION.
+       Every other event on the bus is pushed by a hook, which works for every
+       state a session can reach and for none of the states it can stop in. A
+       session that lost the API, wedged mid-turn, or crashed out to a shell
+       runs no more hooks: it emits nothing, so nothing reaches the bus, so it
+       is invisible until a human happens to ask. On 2026-08-15 that cost 2h40m.
+
+       __HOME__ / __BIN__ / __STATE__ are substituted by install.sh; the file
+       is kept in the repo because the schedule is part of the design, not a
+       local machine detail.
+
+       Install:  ./install.sh   (or, by hand:)
+                 sed -e 's|__BIN__|'"$HOME"'/.local/bin|g' \
+                     -e 's|__STATE__|'"$HOME"'/.cockpit|g' \
+                     services/org.galaxybrain.stem-sweep.plist \
+                   > ~/Library/LaunchAgents/org.galaxybrain.stem-sweep.plist
+                 launchctl bootstrap gui/$(id -u) \
+                   ~/Library/LaunchAgents/org.galaxybrain.stem-sweep.plist -->
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__BIN__/stem-sweep</string>
+  </array>
+
+  <!-- launchd starts with a minimal PATH. Two things need it: the `#!/usr/bin/env
+       python3` shebang, and tmux, which every capture goes through. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+  <!-- FIVE MINUTES.
+
+       The interval is not what keeps this quiet — the sweep records only on a
+       *transition* into a silent class, so how often anything downstream is
+       disturbed is set by how often sessions die, not by how often this runs.
+       That frees the interval to be chosen on latency alone. It applies to the
+       one alert this fires too (D-21, a `stalled`/`dead` CONDUCTOR): worst case
+       the operator learns their judge is wedged five minutes after it wedged.
+
+       Worst case a death now goes unseen for 5 minutes instead of 160. Each
+       pass costs ~0.1s of CPU and ~1.6s of wall clock (the freeze probe is
+       1.5s of deliberate sleep), so 288 passes a day is roughly 30 seconds of
+       CPU. Going to 1 minute would buy 4 minutes of latency nobody can act on
+       — nothing downstream of this moves faster than "notice, read the pane,
+       decide, restart" — while giving up the property that most sweeps happen
+       while the operator is not at the keyboard. Going to 15 would put it back in the
+       range where a death outlives a coffee break. -->
+  <key>StartInterval</key>
+  <integer>300</integer>
+
+  <!-- Sweep once as soon as it is loaded, so installing it proves it works
+       rather than promising it will in five minutes. -->
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!-- A heartbeat line every pass, on purpose. Silence from a monitor is
+       indistinguishable from a monitor that died, and that is the exact bug
+       class this exists to close — it would be absurd for the watcher to fail
+       the same way. ~25 KB a day; `tail` it, and truncate it whenever. -->
+  <key>StandardOutPath</key>
+  <string>__STATE__/sweep.log</string>
+  <key>StandardErrorPath</key>
+  <string>__STATE__/sweep.log</string>
+</dict>
+</plist>

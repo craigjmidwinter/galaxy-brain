@@ -1,0 +1,1082 @@
+#!/usr/bin/env python3
+"""stem-ask — mint, list and close the things waiting on the operator (D-4).
+
+THE ONE MINT PATH. Every actionable ask is created here and nowhere else, and
+the reply that surfaces it to the operator is composed only AFTER the mint returns,
+referencing it as `[ask:<id>]`. That ordering is what makes a crash lose the
+chat mention and never the ask. Direct ledger prose-surgery for NEW asks stops.
+
+  stem-ask <session> "<the specific question>"   # mint; prints [ask:<id>]
+  stem-ask <session> --for NAME "Q" --option A --option B [--image URL]
+           [--option-image URL|- ...]            # a DECISION CARD on Overview
+  stem-ask <session> --for NAME "Q" --free-text   # an open question, still a card
+  stem-ask <session> --for NAME "Q" --no-card "<why>"    # outage escape; flagged
+  stem-ask --list                                # what is open, oldest first
+  stem-ask --list --all                          # resolved ones too
+  stem-ask --json                                # the same, machine-readable
+  stem-ask --show <id> [--json]                  # one ask, any state; read-only
+  stem-ask --ack <id>                            # seen, not yet answered
+  stem-ask --resolve <id> [--why "..."]          # closed
+  stem-ask --audit "<turn text>"                 # would this have needed one?
+  stem-ask --selftest
+
+WHAT COUNTS AS AN ASK: something only the operator's hands can do — a decision, a
+credential, a physical act, a dialog. If you cannot quote the actual question,
+you do not have an ask, and minting one anyway is the crying-wolf disease with
+an id attached.
+
+NAME is the operator's `name` in $CC_COCKPIT_STATE/operator.json ("operator"
+when that file is absent or unsafe): the only value --for takes.
+
+AN OPERATOR-FACING ASK IS A CARD (2026-11-10, plan E2). `--for NAME` makes it one:
+with `--option` (2-6) it is a `choose` request Overview renders with its images
+and answers in one click (the click resolves this ask and feeds the Wire); with
+`--free-text` it is an open question, still a card. Without either it is
+REFUSED, unless `--no-card "<why>"` — the escape for a lane fixing an outage —
+which mints it anyway and appends `ask-no-card` (identifiers only) so the gap is
+flagged. Images: https on Overview's media allowlist, no query or fragment. A
+plain `stem-ask` with no `--for` still mints as before and prints a reminder
+(v1: a warning, not a refusal).
+
+A CARD ANSWER IS INPUT, AS STRONG AS THE BUS (review N2). Gated items — access,
+credentials, new agents, crons, spend, anything with its own approval rule —
+still go through their gate's own rule, never a bus line alone.
+
+THE STATE IS A FOLD OVER THE BUS, never a mutable field — see `_stem`'s asks
+section for why, and for what that buys. Nothing here edits `ledger.md`; the
+legacy prose in it is left exactly as it stands.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-ask"
+
+
+def age(secs):
+    d = max(0, int(time.time() - (secs or 0)))
+    if d < 3600:
+        return "%dm" % (d // 60)
+    if d < 86400:
+        return "%dh" % (d // 3600)
+    return "%dd" % (d // 86400)
+
+
+def snooze_time(ts, tz=None):
+    """`2026-11-13 06:00 CST`: the time in the zone of the person reading it. `tz` is an IANA zone name (a caller or
+    test may pin one); otherwise the machine's own local zone, whatever the operator's is (nothing here knows where
+    anyone lives). The zone's abbreviation says which. UTC if the zone is not known."""
+    import datetime as _dt
+    try:
+        if tz:
+            from zoneinfo import ZoneInfo
+            when = _dt.datetime.fromtimestamp(ts, ZoneInfo(tz))
+        else:
+            when = _dt.datetime.fromtimestamp(ts).astimezone()
+        return when.strftime("%Y-%m-%d %H:%M %Z")
+    except Exception:
+        return time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(ts))
+
+
+#: One ask id as someone might paste it: bare, `ask:ID` or `[ask:ID]`.
+_ID_TOKEN = re.compile(r"\[?(?:ask:)?([0-9]{8}-[0-9a-f]{6})\]?")
+
+
+def ids_only(text):
+    """The ids, when `text` is NOTHING BUT ask ids (commas and spaces between),
+    else []. PURE. A question that merely mentions an id is not this."""
+    toks = [t for t in re.split(r"[\s,]+", text or "") if t]
+    m = [_ID_TOKEN.fullmatch(t) for t in toks]
+    return [x.group(1) for x in m] if m and all(m) else []
+
+
+def show(rec):
+    """One ask, every field the operator or a lane needs to act on it."""
+    state = {C.ASK_OPEN: "open", C.ASK_ACK: "acked",
+             C.ASK_RESOLVED: "resolved"}.get(rec.get("state"), str(rec.get("state")))
+    woke = C.ask_snoozed(rec)
+    lines = ["%s  %s  %s, opened %s ago" % (rec["id"], rec.get("project") or "-", state,
+                                           age(rec.get("opened")))]
+    if rec.get("by") and rec.get("by") != rec.get("project"):
+        lines.append("asked by: %s" % rec["by"])
+    if woke:
+        lines.append("snoozed until %s" % snooze_time(woke))
+    lines.append(rec.get("text") or "(no text — opened before this reader)")
+    return "\n".join(lines)
+
+
+def render(recs, show_all=False):
+    if not recs:
+        return "nothing waiting on you"
+    out = []
+    for r in recs:
+        flag = " (acked)" if r["state"] == C.ASK_ACK else ""
+        if show_all and r["state"] == C.ASK_RESOLVED:
+            flag = " (resolved)"
+        woke = C.ask_snoozed(r)
+        if woke:
+            # STILL LISTED (CONTRACT-ask-snooze.md): a snoozed ask is waiting,
+            # only not now. Shown in the operator's own zone, converted, never by hand.
+            flag += " (snoozed until %s)" % snooze_time(woke)
+        out.append("%-16s %-18s %4s%s\n    %s"
+                   % (r["id"], r["project"] or "-", age(r.get("opened")), flag,
+                      r["text"] or "(no text — opened before this reader)"))
+    return "\n".join(out)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="the durable ask inbox")
+    ap.add_argument("session", nargs="?", help="the project the ask came from")
+    ap.add_argument("text", nargs="*", help="the actual question, quoted")
+    # ONE ACTION AT A TIME (review L-1 on 1c9af73): `--show ID --ack ID`
+    # used to print and exit 0 with the ack never written.
+    act = ap.add_mutually_exclusive_group()
+    # Declared together: Python 3.12 brackets a group in the usage line only
+    # when its options are adjacent, and docs/CLI.md must agree on 3.12 and 3.14.
+    act.add_argument("--list", action="store_true", help="show the inbox")
+    act.add_argument("--show", metavar="ID", help="print one ask, in any state (read-only)")
+    act.add_argument("--verify", metavar="ID",
+                     help="exit 0 only if the operator's signed board answer to ID verifies (N5)")
+    act.add_argument("--ack", metavar="ID", help="mark seen, not yet answered")
+    act.add_argument("--resolve", metavar="ID", help="close it")
+    act.add_argument("--audit", metavar="TEXT",
+                     help="report whether this turn needed an ask it does not cite")
+    ap.add_argument("--all", action="store_true", help="include resolved asks")
+    ap.add_argument("--json", action="store_true", help="machine-readable")
+    ap.add_argument("--why", default="", help="what changed, one line: required with --resolve")
+    ap.add_argument("--src-offset", type=int, default=None,
+                    help="byte offset of the bus line this ask came from")
+    import _stem_operator as O
+    me_name = O.display_name()
+    ap.add_argument("--for", dest="for_", choices=(me_name,), metavar="NAME",
+                    help="an operator-facing ask, NAME being operator.json's name: it must be a "
+                         "card (--option, or --free-text). "
+                         "A card answer is input, as strong as the bus; gated items still go "
+                         "through their gate's own rule, never a bus line alone")
+    ap.add_argument("--option", action="append", metavar="TEXT",
+                    help="with --for: one choice (2-6); makes a decision card")
+    ap.add_argument("--image", metavar="URL", help="with --for: the card's header image")
+    ap.add_argument("--option-image", action="append", metavar="URL|-",
+                    help="with --option: that option's image, in order ('-' for none)")
+    ap.add_argument("--free-text", action="store_true",
+                    help="with --for: an open question (no options), still a card")
+    ap.add_argument("--project", metavar="ID",
+                    help="file the ask under this PROJECT (a supervising session minting for a project); "
+                         "the positional session is recorded as who minted it")
+    ap.add_argument("--no-card", metavar="WHY",
+                    help="with --for: mint without a card (outage); flagged as ask-no-card")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    # INTERMIXED, not parse_args: an optional positional followed by a `*`
+    # one cannot take an option between them on Python 3.12 — the documented
+    # `stem-ask SESSION --flag X "TEXT"` died with "unrecognized arguments".
+    a = ap.parse_intermixed_args(argv)
+    if a.selftest:
+        return _selftest()
+
+    if a.audit is not None:
+        ev = C.audit_turn(a.audit)
+        if ev is None:
+            print("clean")
+            return 0
+        # THE BUS FIRST, always — the finding is durable before it is printed.
+        C.append_event(ev)
+        print(ev["msg"])
+        return 1
+
+    if a.show is not None:
+        ids = ids_only(a.show)
+        if len(ids) > 1:
+            C.die(PROG, "--show takes one id at a time (%d given)" % len(ids))
+        rec = C.fold_asks(_bus_lines()).get(ids[0]) if ids else None
+        if rec is None:
+            C.die(PROG, "no such ask: %s (see `stem-ask --list --all`)" % a.show)
+        print(json.dumps(rec, ensure_ascii=False, indent=1) if a.json else show(rec))
+        return 0
+
+    if a.verify is not None:
+        # N5, review step 6: what a lane runs before it acts on a board answer.
+        # Read-only. Exit 0 only for a valid, first, unexpired answer from the
+        # operator's resolver (operator.json), checked against answer-keys.json
+        # as it stands now; 1 otherwise.
+        import _stem_request as R
+        ids = ids_only(a.verify)
+        if len(ids) != 1:
+            C.die(PROG, "--verify takes one ask id")
+        ok, line, notes = R.verify_resolved(ids[0], _bus_lines())
+        if a.json:
+            print(json.dumps({"id": ids[0], "verified": ok, "result": line, "notes": notes}))
+        else:
+            for n in notes:
+                sys.stderr.write("%s: %s\n" % (PROG, n))
+            print(line if ok else "NOT VERIFIED: " + line)
+        return 0 if ok else 1
+
+    if a.ack or a.resolve:
+        aid = a.ack or a.resolve
+        state = C.ASK_ACK if a.ack else C.ASK_RESOLVED
+        # A CLOSE SAYS WHY. Two thirds of a month's closes carried no reason, so a
+        # closed ask could not be told apart from a dropped one. Refused before
+        # anything is read or written.
+        if a.resolve and not (a.why or "").strip():
+            C.die(PROG, "--resolve needs --why \"what changed\": the condition that is gone, "
+                        "or that it was answered or ruled moot", 2)
+        known = C.fold_asks(_bus_lines())
+        if aid not in known:
+            # NOT a hard error. An id this reader never saw the opening of is
+            # a truncated log, not a bad id, and refusing would leave an ask
+            # nobody can close. It is recorded and said out loud.
+            sys.stderr.write("%s: %s is not an ask I have seen opened — "
+                             "recording the transition anyway\n" % (PROG, aid))
+        elif known[aid]["state"] == C.ASK_RESOLVED:
+            print("%s was already resolved" % aid)
+            return 0
+        rec = known.get(aid) or {}
+        if not C.append_event(C.ask_event(aid, state, rec.get("project", ""), a.why,
+                                          by=(C.actor() or None) if a.resolve else None)):
+            C.die(PROG, "could not write the bus")
+        print("%s %s" % (aid, "acknowledged" if a.ack else "resolved"))
+        return 0
+
+    if a.list or (not a.session and not a.json):
+        recs = (list(C.fold_asks(_bus_lines()).values()) if a.all
+                else C.open_asks(_bus_lines()))
+        recs.sort(key=lambda r: (r.get("opened") or 0, r["id"]))
+        if a.json:
+            print(json.dumps(recs, ensure_ascii=False, indent=1))
+        else:
+            print(render(recs, a.all))
+        return 0
+    if a.json and not a.session:
+        print(json.dumps(C.open_asks(_bus_lines()), ensure_ascii=False, indent=1))
+        return 0
+
+    text = " ".join(a.text).strip()
+    if not text:
+        C.die(PROG, "an ask needs the actual question — if you cannot quote it, "
+                    "you do not have an ask")
+    ids = ids_only(text)
+    if ids:
+        # The Conductor, 2026-11-26: `stem-ask show <id>` minted a junk ask,
+        # project "show", text the other ask's id. An id is not a question.
+        sys.stderr.write("%s: refused: %r is an ask id, not a question — nothing minted. "
+                         "To view it: stem-ask --show %s\n" % (PROG, text[:80], ids[0]))
+        return 2
+    card = (a.option, a.image, a.option_image, a.free_text, a.no_card)
+    if a.project is not None:
+        import _stem_request as R
+        try:
+            R.check_project(a.project)
+        except ValueError as e:
+            C.die(PROG, str(e))
+    if a.for_ is not None:                  # argparse took only operator.json's name
+        return _mint_card(a, text)
+    if any(card):
+        C.die(PROG, "--option/--image/--option-image/--free-text/--no-card go with --for %s" % me_name)
+    sys.stderr.write("%s: note: a question for the operator should be a card: --for %s with "
+                     "--option ... (a decision) or --free-text (plan E2)\n" % (PROG, me_name))
+    aid = C.new_ask_id()
+    ev = _open_event(a, aid, text)
+    # ONE WRITE, and it is the mint. D-4 says "atomic ledger append + bus
+    # event"; with the bus as the store those are one append, which is strictly
+    # more atomic than the two-file version it replaces — there is no window
+    # where one landed and the other did not.
+    if not C.append_event(ev):
+        C.die(PROG, "could not write the bus — the ask was NOT minted")
+    print("[ask:%s]" % aid)
+    return 0
+
+
+NO_CARD = "ask-no-card"
+
+
+def _open_event(a, aid, text):
+    """The plain ask-opened line, filed under --project when given, with the
+    minting session recorded as `by`."""
+    ev = C.ask_event(aid, C.ASK_OPEN, a.project or a.session, text, a.src_offset)
+    if a.project and a.project != a.session:
+        ev["ask"]["by"] = a.session
+    return ev
+
+
+def _mint_card(a, text):
+    """--for NAME: exactly one of options / --free-text / --no-card."""
+    import _stem_request as R
+    modes = [m for m, on in (("options", bool(a.option)), ("free-text", a.free_text),
+                             ("no-card", a.no_card is not None)) if on]
+    if len(modes) != 1:
+        C.die(PROG, "--for needs exactly one of: --option (2-6, a decision card), "
+                    "--free-text (an open question), --no-card \"<why>\" (outage escape)")
+    if a.no_card is not None and not a.no_card.strip():
+        C.die(PROG, "--no-card needs the reason, even in an outage")
+    if a.option_image and not a.option:
+        C.die(PROG, "--option-image needs --option")
+    if a.no_card is not None and (a.image or a.option_image):
+        C.die(PROG, "--no-card mints no card, so it takes no image")
+    try:
+        project = a.project or a.session
+        if a.option:
+            spec, warns = R.card_spec(a.option, a.image, a.option_image)
+            aid = R.raise_ask_request("choose", project, text, spec, by=a.session)
+        elif a.free_text:
+            spec, warns = R.card_spec(image=a.image)
+            aid = R.raise_ask_request("answer", project, text, spec, by=a.session)
+        else:
+            warns = []
+            aid = C.new_ask_id()
+            if not C.append_event(_open_event(a, aid, text)):
+                raise OSError("could not write the bus")
+    except ValueError as e:
+        C.die(PROG, str(e))
+    except OSError:
+        C.die(PROG, "could not write the bus — the ask was NOT minted")
+    for w in warns:
+        sys.stderr.write("%s: warning: %s\n" % (PROG, w))
+    if a.no_card is not None:
+        # The gap is FLAGGED, with identifiers only: never the reason text,
+        # which is the lane's prose (the rule for tool-authored events).
+        ev = {"ts": int(time.time()), "session": a.project or a.session, "window": "", "state": NO_CARD,
+              "msg": "ask %s minted without a card" % aid, "cwd": "", "ntype": "",
+              "source": PROG, "last_msg": "", "ask": {"id": aid}}
+        if not C.append_event(ev):
+            sys.stderr.write("%s: minted, but could not flag it as %s\n" % (PROG, NO_CARD))
+    print("[ask:%s]" % aid)
+    return 0
+
+
+def _opn():
+    """The selftests' operator name: the shared N5 testkit's (ada), never a real person."""
+    import _stem_answersig_testkit as TK
+    return TK.OPERATOR["name"]
+
+
+_OPN = None
+
+
+def _write_config(home, keys=None):
+    """operator.json (the vectors' operator) and, given `keys`, answer-keys.json
+    in a selftest's OWN temp state home, for its subprocesses."""
+    import _stem_answersig_testkit as TK
+    os.makedirs(home, exist_ok=True)
+    docs = [("operator.json", dict(TK.OPERATOR, version=1))]
+    if keys is not None:
+        docs.append(("answer-keys.json", {"version": 1, "keys": keys}))
+    for name, doc in docs:
+        path = os.path.join(home, name)
+        with open(path + ".new", "w") as f:
+            json.dump(doc, f)
+        os.chmod(path + ".new", 0o600)
+        os.replace(path + ".new", path)
+
+
+def _test_seed():
+    """The public RFC 8032 TEST 1 seed from the shared N5 vectors, and a pin
+    trusting it, for in-process checks only (no operator's file holds it)."""
+    import _stem_answersig as A
+    import _stem_answersig_testkit as TK
+    here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    with open(os.path.join(here, "fixtures", "n5", "answer-signing-vectors.json"),
+              encoding="utf-8") as f:
+        seed = bytes.fromhex(json.load(f)["key"]["seed_hex"])
+    return seed, TK.test_pin(seed)
+
+
+def _selftest_verify(tmp, me):
+    """N5, review step 8: --verify takes the first answer line that verifies
+    and refuses forged, replayed, tampered, unknown-key and lapsed ones."""
+    import hashlib
+    import _stem_request as R
+    import _stem_answersig as A
+    import _stem_answersig_testkit as TK
+    home = os.path.join(tmp, "verify")
+    os.makedirs(home)
+    _write_config(home)
+    env = dict(os.environ, CC_COCKPIT_STATE=home)
+    env.pop("COCKPIT_TMUX", None)
+    bus = os.path.join(home, "events.jsonl")
+    seed, TP = _test_seed()
+    T = int(time.time())
+
+    def lines():
+        return open(bus).read().splitlines() if os.path.exists(bus) else []
+
+    def run(*args):
+        return C.run_tool(me, list(args), env)
+
+    def append(ev):                      # the temp bus, written directly
+        with open(bus, "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(ev) + "\n")
+
+    def item(rid):
+        return {i["id"]: R.public_item(i) for i in R.collect(lines=lines(), board=[])}[rid]
+
+    def resolved(rid, it, at=None, seq=1, s=seed, **ans):
+        """An ask-resolved line as respond() writes one for a signed answer."""
+        at = int(time.time()) if at is None else at
+        ev = C.ask_event(rid, C.ASK_RESOLVED, it["project"], "x", now=at)
+        f = TK.test_signed_fields(s, it, answered_at=at, seq=seq, **ans)
+        f.pop("option_key", None)
+        ev["ask"].update(f, resolver=TK.RESOLVER, outcome="answered")
+        if "choice" in ans:
+            ev["ask"]["choice"], ev["ask"]["option_key"] = ans["choice"], it["options"][ans["choice"]]
+        if "decision" in ans:
+            ev["ask"]["verb"] = ans["decision"]
+        if "text" in ans:
+            ev["ask"]["answer_text"] = ans["text"]
+        return ev
+
+    def mint(*args):
+        rc, out, err = run("harbor", "--for", TK.FOR, *args)
+        assert rc == 0 and out.startswith("[ask:"), (rc, out, err)
+        return out.strip()[5:-1]
+
+    # a) through the route: verifies in-process; the CLI with no answer-keys.json refuses it
+    cid = mint("ship it?", "--option", "now", "--option", "later")
+    it = item(cid)
+    body = {"kind": "choose", "choice": 1, "version": it["version"], "resolver": TK.RESOLVER}
+    T = int(time.time())
+    body.update(TK.test_signed_fields(seed, it, answered_at=T, seq=1, choice=1))
+    os.environ["CC_COCKPIT_STATE"], old = home, os.environ.get("CC_COCKPIT_STATE")
+    try:
+        unsigned = {k: v for k, v in body.items() if k not in ("attest", "answered_at", "seq")}
+        assert R.respond_http(cid, unsigned, lines=lines(), board=[], keys=TP)[1].get("code") \
+            == "bad_attest", "an unsigned board answer is refused"
+        assert R.respond_http(cid, body, lines=lines(), board=[], keys=TP) == \
+            (200, {"ok": True, "id": cid})
+    finally:
+        if old is None:
+            os.environ.pop("CC_COCKPIT_STATE", None)
+        else:
+            os.environ["CC_COCKPIT_STATE"] = old
+    ok, line, notes = R.verify_resolved(cid, lines(), keys=TP, now=T)
+    assert ok and "choice 1" in line and "kid " + sorted(TP)[0] in line and not notes, (line, notes)
+    rc, out, err = run("--verify", cid)
+    assert rc == 1 and out.startswith("NOT VERIFIED") and "no answer line verifies" in out, (rc, out)
+    rc, out, err = run("--verify", cid, "--json")
+    assert rc == 1 and json.loads(out)["verified"] is False, out
+    assert run("--verify", "not-an-id")[0] != 0
+    # the pin is the operator's file: written, the same CLI verifies; revoked, it
+    # refuses again, with no restart of anything (C3); no operator.json, nothing
+    _write_config(home, TP)
+    rc, out, err = run("--verify", cid)
+    assert rc == 0 and "verified" in out and TK.RESOLVER in out, (rc, out, err)
+    _write_config(home, {k: dict(e, status="revoked") for k, e in TP.items()})
+    assert run("--verify", cid)[0] == 1, "a revoked kid fails --verify"
+    _write_config(home, TP)
+    os.unlink(os.path.join(home, "operator.json"))
+    rc, out, err = run("--verify", cid)
+    assert rc == 1 and "the operator is not configured" in out, (rc, out)
+    _write_config(home)
+    os.unlink(os.path.join(home, "answer-keys.json"))
+
+    # b) a later line, even one that verifies, is ignored (F5)
+    append(resolved(cid, it, at=T + 5, seq=2, choice=0))
+    ok, line, notes = R.verify_resolved(cid, lines(), keys=TP, now=T)
+    assert ok and "choice 1" in line and notes == ["ignored 1 later answer line(s)"], (line, notes)
+
+    # c) FORGED: an unsigned board:<login> line is not evidence; the operator's real
+    #    answer after it is (E7-1), and the forged line is counted
+    fid = mint("which colour?", "--free-text")
+    fit = item(fid)
+    forged = C.ask_event(fid, C.ASK_RESOLVED, "harbor", "red")
+    forged["ask"]["resolver"] = TK.RESOLVER
+    append(forged)
+    assert not R.verify_resolved(fid, lines(), keys=TP, now=T)[0], "a forged line alone"
+    rc, out, err = run("--verify", fid)
+    assert rc == 1 and "NOT VERIFIED" in out
+    append(resolved(fid, fit, text="blue,\n then green"))
+    ok, line, notes = R.verify_resolved(fid, lines(), keys=TP, now=T)
+    assert ok and notes == ["ignored 1 earlier answer line(s) that do not verify"], (line, notes)
+
+    # d) TAMPERED, one field at a time, each on its own copy of the bus
+    tid = mint("deploy?", "--free-text")
+    tit = item(tid)
+    base = lines()
+    good = resolved(tid, tit, text="yes, deploy")
+    assert R.verify_resolved(tid, base + [json.dumps(good)], keys=TP, now=T)[0]
+    other = hashlib.sha256(b"not the pinned key").digest()
+    swapped = {k: dict(v, pub=TK.test_pin(other)[sorted(TK.test_pin(other))[0]]["pub"])
+               for k, v in TP.items()}
+    for what, ask, keys in (
+            ("text, one space", dict(good["ask"], answer_text="yes,  deploy"), TP),
+            ("seq", dict(good["ask"], seq=2), TP),
+            # relative to good's own stamp: resolved() reads the clock again, so on a slow box good's answered_at
+            # is already T + 1 and "T + 1" was no tamper at all (a fresh 2-vCPU cloud box at 7413c809, 3/3)
+            ("answered_at", dict(good["ask"], answered_at=good["ask"]["answered_at"] + 1), TP),
+            ("ask_sha256", dict(good["ask"], ask_sha256="0" * 64), TP),
+            ("resolver", dict(good["ask"], resolver="board:ada-overview"), TP),
+            ("no resolver", {k: v for k, v in good["ask"].items() if k != "resolver"}, TP),
+            ("a choice on a text ask", dict(good["ask"], choice=0), TP),
+            ("alg none", dict(good["ask"], attest=dict(good["ask"]["attest"], alg="none")), TP),
+            ("alg EdDSA", dict(good["ask"], attest=dict(good["ask"]["attest"], alg="EdDSA")), TP),
+            ("S + L", dict(good["ask"], attest=dict(good["ask"]["attest"], sig=A._b64url(
+                (lambda r: r[:32] + (int.from_bytes(r[32:], "little") + A._L).to_bytes(32, "little"))(
+                    A.b64url_decode(good["ask"]["attest"]["sig"]))))), TP),
+            ("no pin (this state home's, which is not the TEST key)", good["ask"], None),
+            ("a pinned kid with another key", good["ask"], swapped)):
+        line = json.dumps(dict(good, ask=ask))
+        assert not R.verify_resolved(tid, base + [line], keys=keys, now=T)[0], what
+    # an unknown key: a valid signature from a key that is not pinned
+    stranger = resolved(tid, tit, s=other, text="yes, deploy")
+    assert not R.verify_resolved(tid, base + [json.dumps(stranger)], keys=TP, now=T)[0]
+    assert R.verify_resolved(tid, base + [json.dumps(stranger)], keys=TK.test_pin(other), now=T)[0]
+
+    # e) REPLAYED onto another ask: the id is inside the signature
+    rid = mint("other ask?", "--free-text")
+    copy = dict(good, ask=dict(good["ask"], id=rid))
+    assert not R.verify_resolved(rid, lines() + [json.dumps(copy)], keys=TP, now=T)[0]
+
+    # f) LAPSED after VALID_S, and an answer older than its ask, refused
+    cur, g_at = base + [json.dumps(good)], good["ask"]["answered_at"]
+    assert R.verify_resolved(tid, cur, keys=TP, now=g_at + R.VALID_S)[0]
+    ok, line, _ = R.verify_resolved(tid, cur, keys=TP, now=g_at + R.VALID_S + 1)
+    assert not ok and "lapsed" in line, line
+    # past Overview's skew before the ask opened: recent, so only the opened rule
+    # refuses it; within the skew it is taken (review P2-1)
+    t_open = C.fold_asks(base)[tid]["opened"]
+    early = resolved(tid, tit, at=t_open - R.ANSWER_SKEW_S - 1, text="yes, deploy")
+    assert not R.verify_resolved(tid, base + [json.dumps(early)], keys=TP, now=T)[0]
+    skewed = resolved(tid, tit, at=t_open - 100, text="yes, deploy")
+    assert R.verify_resolved(tid, base + [json.dumps(skewed)], keys=TP, now=T)[0]
+
+    # g) no answer at all, and nothing written by any of it
+    n = len(lines())
+    assert R.verify_resolved("20991231-ffffff", lines(), keys=TP)[0] is False
+    assert run("--verify", tid)[0] == 1 and len(lines()) == n, "--verify is read-only"
+
+
+def _selftest_cards(tmp, me):
+    import _stem_request as R
+    home = os.path.join(tmp, "cards")
+    os.makedirs(home)
+    _write_config(home)
+    env = dict(os.environ, CC_COCKPIT_STATE=home, STEM_MEDIA_HOSTS="img.example.test")
+    env.pop("COCKPIT_TMUX", None)
+    bus = os.path.join(home, "events.jsonl")
+    IMG = "https://img.example.test/header.png"
+    OIMG = "https://img.example.test/a.png"
+
+    def lines():
+        return open(bus).read().splitlines() if os.path.exists(bus) else []
+
+    def mint(*args):
+        return C.run_tool(me, list(args), env)
+
+    def inproc(fn):
+        old = {k: os.environ.get(k) for k in ("CC_COCKPIT_STATE", "STEM_MEDIA_HOSTS")}
+        os.environ.update(CC_COCKPIT_STATE=home, STEM_MEDIA_HOSTS="img.example.test")
+        try:
+            return fn()
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    # THE DEFAULT ALLOWLIST (no STEM_MEDIA_HOSTS) is EMPTY: every host warns, and
+    # the warning names the variable to set.
+    denv = dict(env)
+    denv.pop("STEM_MEDIA_HOSTS", None)
+    rc, out, err = C.run_tool(me, ["harbor", "--for", _OPN, "other host?",
+                                   "--option", "a", "--option", "b",
+                                   "--image", "https://media.example.test/x.png"], denv)
+    assert rc == 0 and "media.example.test is not on Overview's media allowlist" in err \
+        and "STEM_MEDIA_HOSTS" in err, (rc, err)
+
+    # a plain ask still mints, with a reminder
+    rc, out, err = mint("getvect", "plain question?")
+    assert rc == 0 and out.startswith("[ask:") and ("--for " + _OPN) in err, (rc, err)
+    # a snoozed ask is STILL LISTED, marked, in the reader's local time (CONTRACT-ask-snooze.md)
+    _r = {"id": "20991111-eeeeee", "project": "p", "state": C.ASK_OPEN, "text": "q",
+          "opened": int(time.time()), "snoozed_until": 1794567600}   # 2026-11-13 11:00Z
+    _real, _orig_st = time.time, snooze_time
+    try:
+        time.time = lambda: 1794500000
+        globals()["snooze_time"] = lambda ts, tz=None: _orig_st(ts, tz or "America/Chicago")   # pin the zone for the test
+        _txt = render([_r])
+    finally:
+        time.time = _real
+        globals()["snooze_time"] = _orig_st
+    assert "(snoozed until 2026-11-13 05:00 CST)" in _txt and "q" in _txt, _txt
+    # with no zone given, the READER's own local zone (this machine's), never a hardcoded one
+    import datetime as _dtm
+    assert snooze_time(1794567600) == _dtm.datetime.fromtimestamp(1794567600).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    assert snooze_time(1794567600, "America/Chicago") == "2026-11-13 05:00 CST"
+    assert snooze_time(1794567600, "Not/AZone") == "2026-11-13 11:00Z", "an unknown zone falls back to UTC"
+    assert "snoozed" not in render([dict(_r, snoozed_until=1)]), "past: not snoozed"
+
+    # 1) A DECISION CARD: a choose request on the ask, with its project and media
+    n = len(lines())
+    rc, out, err = mint("harbor", "--for", _OPN, "ship the beta tonight?",
+                        "--option", "tonight", "--option", "hold",
+                        "--image", IMG, "--option-image", OIMG, "--option-image", "-")
+    assert rc == 0 and out.startswith("[ask:") and not err.strip(), (rc, out, err)
+    cid = out.strip()[5:-1]
+    new = [json.loads(x) for x in lines()[n:]]
+    assert len(new) == 1 and new[0]["state"] == C.ASK_OPEN, new
+    assert new[0]["ask"]["kind"] == "choose" and new[0]["ask"]["project"] == "harbor"
+    assert new[0]["ask"]["spec"] == {"options": ["tonight", "hold"], "image": IMG,
+                                     "option_images": [OIMG, None]}, new[0]["ask"]
+    items = {i["id"]: i for i in R.collect(lines=lines(), board=[])}
+    it = items[cid]
+    assert it["kind"] == "choose" and it["store"] == "ask" and it["project"] == "harbor"
+    assert it["options"] == ["tonight", "hold"] and it["image"] == IMG
+    assert it["option_images"] == [OIMG, None] and "spec" not in it, it
+    pub = R.public_item(it)
+    assert pub["options"] == ["tonight", "hold"] and pub["image"] == IMG
+    assert pub["option_images"] == [OIMG, None] and "spec" not in pub, pub
+    bare = dict(it)
+    bare.pop("image")
+    bare.pop("option_images")
+    assert R.item_version(bare) != R.item_version(it), "the pictures are part of the version"
+
+    # 2) ANSWERED ON OVERVIEW: the click resolves THIS ask and feeds the Wire
+    #    (signed, as Overview sends it: N5, under the public TEST key)
+    import _stem_answersig as A
+    import _stem_answersig_testkit as TK
+    seed, TP = _test_seed()
+    body = {"kind": "choose", "choice": 1, "version": pub["version"], "login": TK.OPERATOR["board_login"]}
+    body.update(TK.test_signed_fields(seed, pub, answered_at=int(time.time()), seq=1, choice=1))
+    assert inproc(lambda: R.respond_http(cid, body, lines=lines(), board=[]))[1]["code"] \
+        == "answering_not_configured", "no answer-keys.json in this home: closed"
+    assert inproc(lambda: R.respond_http(cid, dict(body, choice=2), lines=lines(), board=[],
+                                         keys=TP))[0] == 422
+    assert inproc(lambda: R.respond_http(cid, dict(body, kind="answer"), lines=lines(), board=[],
+                                         keys=TP))[0] == 422
+    st, res = inproc(lambda: R.respond_http(cid, body, lines=lines(), board=[], keys=TP))
+    assert st == 200, (st, res)
+    assert C.fold_asks(lines())[cid]["state"] == C.ASK_RESOLVED
+    rr = [json.loads(x) for x in lines() if '"request-responded"' in x]
+    assert rr[-1]["request"]["id"] == cid and rr[-1]["request"]["response"]["label"] == "hold", rr[-1]
+    assert cid not in {i["id"] for i in R.collect(lines=lines(), board=[])}
+
+    # 3) AN OPEN QUESTION is still a card (kind answer), and may carry an image
+    rc, out, err = mint("harbor", "--for", _OPN, "what should the trial length be?",
+                        "--free-text", "--image", IMG)
+    fid = out.strip()[5:-1]
+    it = {i["id"]: i for i in R.collect(lines=lines(), board=[])}[fid]
+    assert rc == 0 and it["kind"] == "answer" and it["image"] == IMG and "options" not in it, it
+
+    # 4) --for NAME WITHOUT A CARD IS REFUSED, and writes nothing
+    n = len(lines())
+    for args in ([],                                              # no mode
+                 ["--option", "a", "--option", "b", "--free-text"],  # two modes
+                 ["--option", "only one"],
+                 ["--option", "a", "--option", "a"],                # duplicates
+                 ["--option"] + ["x"] + sum([["--option", str(i)] for i in range(6)], []),
+                 ["--no-card", "  "],
+                 ["--no-card", "outage", "--image", IMG],
+                 ["--free-text", "--option-image", OIMG],
+                 ["--option", "a", "--option", "b", "--option-image", OIMG,
+                  "--option-image", OIMG, "--option-image", OIMG],
+                 ["--option", "a", "--option", "b", "--image", "http://img.example.test/x.png"],
+                 ["--option", "a", "--option", "b", "--image", IMG + "?x=1"],
+                 ["--option", "a", "--option", "b", "--image", IMG + "#f"],
+                 ["--option", "a", "--option", "b", "--image", "https://u:p@img.example.test/x.png"],
+                 ["--option", "a", "--option", "b", "--image", "https://img.example.test/a b.png"]):
+        rc, out, err = mint("harbor", "--for", _OPN, "q?", *args)
+        assert rc != 0 and not out, (args, rc, out)
+    rc, out, err = mint("harbor", "q?", "--option", "a", "--option", "b")
+    assert rc != 0 and ("--for " + _OPN) in err, "card flags without --for (the name from operator.json)"
+    # --for takes ONLY operator.json's name; without the file, only the neutral default
+    rc, out, err = mint("harbor", "--for", "not-the-operator", "q?", "--free-text")
+    assert rc == 2 and not out and "invalid choice" in err, (rc, err)
+    bare = dict(env, CC_COCKPIT_STATE=os.path.join(tmp, "cards-noop"))
+    os.makedirs(bare["CC_COCKPIT_STATE"])
+    rc, out, err = C.run_tool(me, ["harbor", "--for", _OPN, "q?", "--free-text"], bare)
+    assert rc == 2 and not out, "no operator.json: the testkit name is not a name here"
+    rc, out, err = C.run_tool(me, ["harbor", "--for", "operator", "q?", "--free-text"], bare)
+    assert rc == 0 and out.startswith("[ask:"), ("the display default still mints a card", rc, err)
+    rc, out, err = C.run_tool(me, ["harbor", "plain?"], bare)
+    assert rc == 0 and "--for operator" in err, err
+    assert len(lines()) == n, "a refused card wrote the bus"
+
+    # 5) A HOST OFF THE ALLOWLIST mints, with a warning (Overview shows no image)
+    rc, out, err = mint("harbor", "--for", _OPN, "pick?", "--option", "a", "--option", "b",
+                        "--image", "https://elsewhere.test/x.png")
+    assert rc == 0 and "not on Overview's media allowlist" in err, err
+
+    # 6) THE OUTAGE ESCAPE mints the ask and flags it, identifiers only
+    n = len(lines())
+    rc, out, err = mint("harbor", "--for", _OPN, "restart prod?", "--no-card",
+                        "SECRET-ish reason text")
+    assert rc == 0 and out.startswith("[ask:"), (rc, err)
+    nid = out.strip()[5:-1]
+    new = [json.loads(x) for x in lines()[n:]]
+    assert [e["state"] for e in new] == [C.ASK_OPEN, NO_CARD], new
+    flag = new[1]
+    assert flag["ask"] == {"id": nid} and flag["session"] == "harbor", flag
+    assert set(flag) == {"ts", "session", "window", "state", "msg", "cwd", "ntype",
+                         "source", "last_msg", "ask", "schema"}, sorted(flag)
+    assert "SECRET-ish" not in "".join(lines()[n:]), "the reason reached the bus"
+    assert C.event_noise(flag) is None, "a no-card ask must wake the Conductor"
+
+    # 6b) --project FILES IT UNDER THE PROJECT, recording who minted it
+    rc, out, err = mint("conductor", "--project", "timesheets", "month-end sheets: which template?")
+    pid = out.strip()[5:-1]
+    ev = [json.loads(x) for x in lines() if pid in x][0]
+    assert rc == 0 and ev["ask"]["project"] == "timesheets" and ev["ask"]["by"] == "conductor", ev
+    assert ev["session"] == "timesheets" and C.fold_asks(lines())[pid]["project"] == "timesheets"
+    rc, out, err = mint("conductor", "--project", "jobs", "--for", _OPN, "apply?",
+                        "--option", "yes", "--option", "no")
+    jid = out.strip()[5:-1]
+    it = {i["id"]: i for i in R.collect(lines=lines(), board=[])}[jid]
+    assert rc == 0 and it["project"] == "jobs" and it["kind"] == "choose", it
+    assert [json.loads(x) for x in lines() if jid in x][0]["ask"]["by"] == "conductor"
+    n = len(lines())
+    for bad in ("Jobs", "a b", "../x", "", "a.b"):
+        rc, out, err = mint("conductor", "--project", bad, "q?")
+        assert rc != 0 and not out, (bad, rc)
+    assert len(lines()) == n
+    # the same session as project records no `by`
+    rc, out, err = mint("harbor", "--project", "harbor", "q?")
+    assert "by" not in [json.loads(x) for x in lines() if out.strip()[5:-1] in x][0]["ask"]
+
+    # 6c) THE [project:<id>] TAG files the ask under that project, as Overview
+    #     does (one rule, two readers); a resolve by another session keeps it
+    rc, out, err = mint("conductor", "[project:homelab] M200 drive nearly full: clear it?")
+    tid = out.strip()[5:-1]
+    rec = C.fold_asks(lines())[tid]
+    assert rc == 0 and rec["project"] == "homelab" and rec.get("tagged") is True, rec
+    rc, out, err = mint("--ack", tid)
+    assert C.fold_asks(lines())[tid]["project"] == "homelab", "an ack undid the tag"
+    # a later line carrying ANOTHER session's project (a resolve from elsewhere)
+    later = C.ask_event(tid, C.ASK_ACK, "conductor", "")
+    assert C.fold_asks(lines() + [json.dumps(later)])[tid]["project"] == "homelab", \
+        "a later line from another session undid the tag"
+    for text in ("see [project:homelab] later", "[project:] x", "[project:home lab] x"):
+        rc, out, err = mint("conductor", text)
+        assert C.fold_asks(lines())[out.strip()[5:-1]]["project"] == "conductor", text
+    # Overview's pattern: case ignored and the id lowercased; leading space allowed
+    for text in ("[Project:HomeLab] x", "[PROJECT:homelab]x"):
+        rc, out, err = mint("conductor", text)
+        assert C.fold_asks(lines())[out.strip()[5:-1]]["project"] == "homelab", text
+    raw = C.ask_event("20990101-aaaaaa", C.ASK_OPEN, "conductor", "  [project:homelab] spaced")
+    assert C.fold_asks([json.dumps(raw)])["20990101-aaaaaa"]["project"] == "homelab"
+    it = {i["id"]: i for i in R.collect(lines=lines(), board=[])}[tid]
+    assert it["project"] == "homelab", it
+    plain = C.fold_asks(lines())[pid]
+    assert "tagged" not in plain, "an untagged record grew a key"
+
+    # 6d) THE FEED CARRIES THE WHOLE STORED TEXT (review, Lap 2): no cut at 400
+    long_q = "Supabase log check: " + " ".join("word%d" % i for i in range(230)) + " signed-in end?"
+    assert 1500 < len(long_q) < 2000
+    rc, out, err = mint("harbor", "--for", _OPN, long_q, "--free-text")
+    lid = out.strip()[5:-1]
+    it = {i["id"]: i for i in R.collect(lines=lines(), board=[])}[lid]
+    assert it["text"] == long_q and R.public_item(it)["text"] == long_q, len(it["text"])
+
+    # 6e) THE FEED SAYS WHO ASKED when the filed project is someone else (review,
+    #     ask 20261111-ad47bb: a tagged Conductor ask's answer went to the tag's
+    #     project). Overview sends answers to `by`, else the project.
+    feed = {i["id"]: R.public_item(i) for i in R.collect(lines=lines(), board=[])}
+    assert feed[tid]["project"] == "homelab" and feed[tid]["by"] == "conductor", feed[tid]
+    assert feed[jid]["project"] == "jobs" and feed[jid]["by"] == "conductor", feed[jid]
+    assert feed[pid]["project"] == "timesheets" and feed[pid]["by"] == "conductor", feed[pid]
+    assert "by" not in feed[lid], "by repeats the project"
+    # the version is what the operator reads, so adding `by` re-versions nothing
+    assert feed[tid]["version"] == R.item_version(
+        {i["id"]: i for i in R.collect(lines=lines(), board=[])}[tid])
+    probe = dict({i["id"]: i for i in R.collect(lines=lines(), board=[])}[tid])
+    probe.pop("by")
+    assert R.item_version(probe) == feed[tid]["version"], "by changed the version"
+    # the FIRST opening line decides; a later line from another session does not
+    reopen = C.ask_event(tid, C.ASK_OPEN, "harbor", "[project:homelab] again")
+    reopen["session"] = "harbor"
+    it = {i["id"]: i for i in R.collect(lines=lines() + [json.dumps(reopen)], board=[])}[tid]
+    assert it["by"] == "conductor", it
+    # only an OPENING line names the asker: an ack seen first (a late reader)
+    # carries the acker's session and must not become `by`
+    early = C.ask_event("20990101-dddddd", C.ASK_ACK, "harbor", "")
+    first = C.ask_event("20990101-dddddd", C.ASK_OPEN, "conductor", "[project:homelab] q")
+    rec = C.fold_asks([json.dumps(early), json.dumps(first)])["20990101-dddddd"]
+    assert rec["by"] == "conductor", rec
+    # anything Overview's pattern refuses is left out, never published
+    for who in ("a b", ".x", "x" * 65, "café", "x\n"):
+        ev = C.ask_event("20990101-bbbbbb", C.ASK_OPEN, "homelab", "q")
+        ev["ask"]["by"] = who
+        it = {i["id"]: i for i in R.collect(lines=[json.dumps(ev)], board=[])}["20990101-bbbbbb"]
+        assert "by" not in it and "by" not in R.public_item(it), who
+    ok = C.ask_event("20990101-cccccc", C.ASK_OPEN, "homelab", "q")
+    ok["ask"]["by"] = "Author.v2_x-1"
+    it = {i["id"]: i for i in R.collect(lines=[json.dumps(ok)], board=[])}["20990101-cccccc"]
+    assert R.public_item(it)["by"] == "Author.v2_x-1", it
+
+    # 7) A MALFORMED choose on the bus is still an open question, never a dead card
+    bad = json.dumps({"ts": 1, "session": "x", "state": C.ASK_OPEN,
+                      "ask": {"id": "20990101-zzzzzz", "project": "x", "text": "q",
+                              "kind": "choose", "spec": {"options": ["one"]}}})
+    it = {i["id"]: i for i in R.collect(lines=[bad], board=[])}["20990101-zzzzzz"]
+    assert it["kind"] == "answer" and "options" not in it, it
+
+
+def _bus_lines():
+    # Only the ask lines (C.ask_lines), never the whole bus: `stem-ask --list`
+    # took over two minutes at load 18 on 2026-11-04, reading 358 MB as text.
+    return C.ask_lines()
+
+
+# ----- selftest --------------------------------------------------------------
+
+
+def _selftest():
+    global _OPN
+    _OPN = _opn()
+    tmp = tempfile.mkdtemp(prefix="stem-ask-selftest-")
+    me = os.path.realpath(__file__)
+    try:
+        home = os.path.join(tmp, "cockpit")
+        env = dict(os.environ)
+        env["CC_COCKPIT_STATE"] = home
+        env.pop("COCKPIT_TMUX", None)
+        os.makedirs(home, exist_ok=True)
+        bus = os.path.join(home, "events.jsonl")
+
+        # 1) MINT. One bus line, and the id comes back in the exact token the
+        #    reply must carry. Nothing else on disk changes — in particular no
+        #    ledger.md is created, because the legacy prose file is not this
+        #    command's business.
+        rc, out, err = C.run_tool(me, ["getvect", "force-push over main?"], env)
+        assert rc == 0 and out.startswith("[ask:") and out.strip().endswith("]"), (rc, out, err)
+        aid = out.strip()[5:-1]
+        assert len(aid) == 15 and aid[8] == "-", aid
+        assert len(open(bus).read().splitlines()) == 1
+        assert not os.path.exists(os.path.join(home, "ledger.md")), \
+            "minting must not touch the legacy ledger"
+        ev = json.loads(open(bus).read().splitlines()[0])
+        assert ev["state"] == "ask-opened" and ev["ask"]["id"] == aid, ev
+        assert ev["ask"]["project"] == "getvect", ev
+        assert "force-push" in ev["ask"]["text"], ev
+
+        # 2) IT IS IN THE INBOX, and the inbox is a FOLD — no field was set.
+        rc, out, err = C.run_tool(me, ["--list"], env)
+        assert rc == 0 and aid in out and "getvect" in out, out
+        rc, out, err = C.run_tool(me, ["--json"], env)
+        recs = json.loads(out)
+        assert len(recs) == 1 and recs[0]["state"] == "ask-opened", recs
+
+        # 3) ACK then RESOLVE. Each is one appended line; the fold is what
+        #    moves, and the file only ever grows.
+        rc, out, err = C.run_tool(me, ["--ack", aid], env)
+        assert rc == 0 and "acknowledged" in out, out
+        rc, out, err = C.run_tool(me, ["--json"], env)
+        assert json.loads(out)[0]["state"] == "ask-acked", out
+        # A CLOSE WITHOUT A REASON IS REFUSED (exit 2) and writes nothing; a blank one too.
+        _n = len(open(bus).read().splitlines())
+        for _argv in (["--resolve", aid], ["--resolve", aid, "--why", "   "]):
+            rc, out, err = C.run_tool(me, _argv, env)
+            assert rc == 2 and "--why" in err and not out, (_argv, rc, out, err)
+        assert len(open(bus).read().splitlines()) == _n, "a refused close wrote the bus"
+        rc, out, err = C.run_tool(me, ["--resolve", aid, "--why", "he said yes"],
+                                  dict(env, **{C.AUTHOR_ENV: "lane-x"}))
+        assert rc == 0 and "resolved" in out, out
+        _last = json.loads(open(bus).read().splitlines()[-1])
+        assert _last["ask"].get("by") == "lane-x", _last
+        _rec = C.fold_asks(open(bus).read().splitlines())[aid]
+        assert _rec.get("resolved_by") == "lane-x", _rec
+        assert _rec.get("by") != "lane-x", "the closer must never become the asker"
+        rc, out, err = C.run_tool(me, ["--list"], env)
+        assert "nothing waiting on you" in out, out
+        assert len(open(bus).read().splitlines()) == 3, "append-only, three lines"
+
+        # 4) RESOLVED IS ABSORBING. A late `ack` arriving after a resolve is an
+        #    echo of something already finished, never a reopening — an ask
+        #    that could come back would make "what is waiting on the operator" depend
+        #    on arrival order rather than on what happened.
+        rc, out, err = C.run_tool(me, ["--ack", aid], env)
+        assert rc == 0 and "already resolved" in out, out
+        rc, out, err = C.run_tool(me, ["--list"], env)
+        assert "nothing waiting on you" in out, out
+
+        # 5) AN UNKNOWN ID IS RECORDED, NOT REFUSED. A dismissal for an ask
+        #    whose opening this reader never saw means a truncated log, not a
+        #    bad id; refusing would leave something nobody can ever close.
+        rc, out, err = C.run_tool(me, ["--resolve", "20260101-aaaaaa", "--why", "gone"], env)
+        assert rc == 0 and "not an ask I have seen opened" in err, (out, err)
+
+        # 6) AN ASK NEEDS THE QUESTION. "If you cannot quote it, you do not
+        #    have an ask" is the rule that kept the old notifications honest,
+        #    and it is enforced here rather than left to discipline.
+        rc, out, err = C.run_tool(me, ["getvect"], env)
+        assert rc != 0 and "cannot quote it" in err, (rc, out, err)
+
+        # 7) THE AUDITOR. Ask-shaped prose with no `[ask:` reference is the
+        #    exact failure D-4 exists to make impossible, so it lands on the
+        #    bus rather than being merely reported.
+        before = len(open(bus).read().splitlines())
+        rc, out, err = C.run_tool(me, ["--audit", "orchard is asking whether "
+                                       "to delete the old renders"], env)
+        assert rc == 1 and "ask-shaped" in out, (rc, out)
+        after = open(bus).read().splitlines()
+        assert len(after) == before + 1
+        assert json.loads(after[-1])["state"] == "ask-audit-fail", after[-1]
+        # ...and the same sentence CITING an ask is clean, which is the whole
+        #    point: the auditor polices the protocol, not the vocabulary.
+        rc, out, err = C.run_tool(me, ["--audit", "orchard is asking whether "
+                                       "to delete the old renders [ask:20260817-abc123]"], env)
+        assert rc == 0 and out.strip() == "clean", (rc, out)
+        # a turn with no ask in it at all is clean and writes nothing
+        n = len(open(bus).read().splitlines())
+        rc, out, err = C.run_tool(me, ["--audit", "tests pass, pushed"], env)
+        assert rc == 0 and len(open(bus).read().splitlines()) == n, out
+
+        # 8) THE FILTER MUST NEVER HIDE AN ASK. These four kinds are the whole
+        #    reason the inbox exists; if the deterministic filter ever learned
+        #    to suppress one, the inbox would be silent and correct-looking.
+        for state in (C.ASK_OPEN, C.ASK_ACK, C.ASK_RESOLVED, C.ASK_AUDIT_FAIL):
+            assert C.event_noise({"state": state, "source": "stem-ask"}) is None, state
+
+        # 9) THE FOLD SURVIVES A TRUNCATED LOG AND GARBAGE. A reader that dies
+        #    on one bad byte takes the inbox with it.
+        with open(bus, "a", encoding="utf-8", newline="") as f:
+            f.write("not json at all\n")
+            f.write('{"state": "ask-opened"}\n')            # no ask payload
+            f.write('{"state": "ask-opened", "ask": {}}\n')  # no id
+        rc, out, err = C.run_tool(me, ["--list"], env)
+        assert rc == 0, (rc, err)
+
+        # 10) `resolved` IS ABSORBING — asserted on the fold rather than on the
+        #     CLI, because the CLI refuses a second resolve and would pass this
+        #     for the wrong reason. docs/ENFORCEMENT.md lists it as code-
+        #     enforced ("rank-monotone fold; an ask cannot reopen"), and a
+        #     mutation campaign on 2026-08-25 replaced the rank comparison with
+        #     an unconditional assignment while every suite stayed green.
+        #
+        #     An ask that reopens is the resurrection the whole append-only
+        #     design exists to prevent: the operator answered it, the record says so,
+        #     and a later stray line puts it back in front of them.
+        def _line(aid, state, ts):
+            return json.dumps(C.ask_event(aid, state, "fitness", "quoted?",
+                                          now=ts))
+
+        _absorb = [_line("a1", C.ASK_OPEN, 100),
+                   _line("a1", C.ASK_RESOLVED, 200),
+                   _line("a1", C.ASK_ACK, 300),
+                   _line("a1", C.ASK_OPEN, 400)]
+        _folded = C.fold_asks(_absorb)
+        assert _folded["a1"]["state"] == C.ASK_RESOLVED, \
+            "a resolved ask reopened: %r" % _folded["a1"]
+        assert _folded["a1"]["changed"] == 200, \
+            "and the transition time is the resolve, not the stray line"
+        #     ...while every rise below it still lands.
+        assert C.fold_asks([_line("a2", C.ASK_OPEN, 1),
+                            _line("a2", C.ASK_ACK, 2)])["a2"]["state"] \
+            == C.ASK_ACK
+
+        # 11) AN UNKNOWN ID ON A CLOSE IS KEPT, NOT DROPPED. The fold's own
+        #     docstring calls this "the one direction that must not happen":
+        #     a resolve for an ask this reader never saw opened means the log
+        #     was truncated or the reader started late, and dropping it would
+        #     resurrect an ask somebody already closed. Also untested until now.
+        _orphan = C.fold_asks([_line("gone", C.ASK_RESOLVED, 500)])
+        assert "gone" in _orphan, "a close for an unseen ask was dropped"
+        assert _orphan["gone"]["state"] == C.ASK_RESOLVED, _orphan
+        assert _orphan["gone"]["text"] == "quoted?", _orphan
+        assert "gone" not in {r["id"] for r in C.open_asks(
+            [_line("gone", C.ASK_RESOLVED, 500)])}, \
+            "kept in the fold, but not OPEN — those are different questions"
+
+        # 12) A LATER EVENT MAY NOT BLANK THE QUOTE. `stem-ask` refuses to mint
+        #     an ask without a question, so the text IS the ask; a close or an
+        #     ack carrying no text must leave the opening's words alone. The
+        #     mutant that assigns unconditionally survived, and its effect is
+        #     an inbox of ids with nothing to read — which is the ledger bug
+        #     the ask machinery replaced, rebuilt inside the replacement.
+        _kept = C.fold_asks([
+            _line("a3", C.ASK_OPEN, 1),
+            json.dumps({"ts": 2, "state": C.ASK_ACK,
+                        "ask": {"id": "a3"}}),
+        ])
+        assert _kept["a3"]["text"] == "quoted?", \
+            "an ack with no text blanked the question: %r" % _kept["a3"]
+        assert _kept["a3"]["state"] == C.ASK_ACK, _kept["a3"]
+        assert _kept["a3"]["project"] == "fitness", \
+            "and the same for the session it belongs to"
+
+        # 13) A NON-DICT PAYLOAD IS SKIPPED, not coerced. Test 9 proves the CLI
+        #     survives one; this proves the FOLD ignores it rather than folding
+        #     a record with no id under some default.
+        for _junk in ("a string", [], 7, None, [{"id": "x"}]):
+            assert C.fold_asks([json.dumps({"ts": 1, "state": C.ASK_OPEN,
+                                            "ask": _junk})]) == {}, \
+                "a %r payload produced a record" % (_junk,)
+
+        # 13) AN ASK ID IS NOT A QUESTION (the Conductor, 2026-11-26): someone
+        #     typed `stem-ask show 20261126-a892ed` to VIEW an ask and minted a
+        #     junk one, project "show", text the other ask's id. Refused, with
+        #     the bus untouched, in every spelling of "only ids".
+        home13 = os.path.join(tmp, "h13")
+        os.makedirs(home13)
+        _write_config(home13)
+        env13 = dict(env, CC_COCKPIT_STATE=home13)
+        bus13 = os.path.join(home13, "events.jsonl")
+        rc, out, err = C.run_tool(me, ["getvect", "ship the 2.0 tag?"], env13)
+        assert rc == 0, (rc, out, err)
+        real = out.strip()[5:-1]
+        n13 = len(open(bus13).read().splitlines())
+        for junk in (["show", real], ["show", "[ask:%s]" % real], ["resolve", real],
+                     ["getvect", real, "20261126-1e2ef7"], ["show", " %s, " % real],
+                     ["getvect", "ask:%s" % real]):
+            rc, out, err = C.run_tool(me, junk, env13)
+            assert rc == 2 and "not a question" in err and "--show" in err, (junk, rc, out, err)
+            assert len(open(bus13).read().splitlines()) == n13, "%r minted" % (junk,)
+        rc, out, err = C.run_tool(me, ["show", real, "--for", _OPN, "--free-text"], env13)
+        assert rc == 2 and "not a question" in err, (rc, out, err)
+        assert len(open(bus13).read().splitlines()) == n13, "a card minted an id"
+        # A real question that MENTIONS an id still mints: only an id alone is junk.
+        rc, out, err = C.run_tool(me, ["getvect", "is %s still needed?" % real], env13)
+        assert rc == 0 and out.startswith("[ask:"), (rc, out, err)
+        n13 += 1
+
+        # 14) --show ID: one ask, read-only, any state. Unknown is exit 1.
+        rc, out, err = C.run_tool(me, ["--show", real], env13)
+        assert rc == 0 and real in out and "getvect" in out and "ship the 2.0 tag?" in out \
+            and "open" in out, (rc, out, err)
+        rc, out, err = C.run_tool(me, ["--show", "[ask:%s]" % real], env13)
+        assert rc == 0 and real in out, (rc, out, err)
+        rc, out, err = C.run_tool(me, ["--show", real, "--json"], env13)
+        js = json.loads(out)
+        assert rc == 0 and js["id"] == real and js["state"] == C.ASK_OPEN, (rc, out)
+        C.run_tool(me, ["--resolve", real, "--why", "done"], env13)
+        n13 += 1
+        rc, out, err = C.run_tool(me, ["--show", real], env13)
+        assert rc == 0 and "resolved" in out, (rc, out, err)
+        rc, out, err = C.run_tool(me, ["--show", "20991231-000000"], env13)
+        assert rc == 1 and "no such ask" in err, (rc, out, err)
+        # L-1 (review on 1c9af73): --show with a write is refused, not a silent
+        # read; so is any pair of the five actions. N-2: two ids say so.
+        for pair in (["--show", real, "--ack", real], ["--show", real, "--resolve", real],
+                     ["--ack", real, "--resolve", real], ["--list", "--show", real],
+                     ["--audit", "x", "--ack", real]):
+            rc, out, err = C.run_tool(me, pair, env13)
+            assert rc == 2 and "not allowed with" in err, (pair, rc, out, err)
+        rc, out, err = C.run_tool(me, ["--show", "%s %s" % (real, real)], env13)
+        assert rc == 1 and "one id at a time" in err, (rc, out, err)
+        assert len(open(bus13).read().splitlines()) == n13, "--show wrote the bus"
+
+        # CARDS (plan E2): --for NAME is a decision card, an open-question
+        # card, or a flagged no-card. Fresh home so counts are exact.
+        import _stem_operator as O
+        import _stem_answersig_testkit as TK
+        O.OVERRIDE_OPERATOR = TK.OPERATOR        # in process only; subprocesses read files
+        try:
+            _selftest_cards(tmp, me)
+            _selftest_verify(tmp, me)
+        finally:
+            O.OVERRIDE_OPERATOR = None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

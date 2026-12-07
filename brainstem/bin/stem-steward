@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""stem-steward — the steward observability projection, read-only.
+
+    stem-steward view [--json]      every native adapter's snapshot, now
+    stem-steward schema             the exact v1 JSON Schema
+
+The plan is docs/history/2026-09-26-observability-v1.md; the contract is the
+schema plus the rules in bin/_stem_observe.py's docstring. The code is
+bin/_stem_observe.py; this file is its CLI and its test.
+
+EXAMPLE TOOLING, NOT A ROLE THE STACK REQUIRES. "Steward" is the name one
+fleet gives a session that supervises others. The view works the same for any
+supervising role you declare, and nothing else in the stack reads it.
+
+A VIEW IS A RECOMPUTE, NEVER A READ OF A COPY. Nothing here writes a file:
+each `view` folds the bus, the board log, the plan files and katra afresh and
+asks stemd for its fleet. Stop every adapter and the envelope is still valid,
+with each failure named in `missing_sources` rather than rendered as an empty
+fleet.
+
+SEVEN STATES, ONE FIELD. A measurement's `status` is fresh, stale, unknown,
+unavailable, unauthorised or invalid; a value appears only under fresh or
+stale, and every null says why. Measured zero is fresh-and-0, which is how it
+stays apart from "could not look".
+
+    0  the envelope was produced and every adapter gave a full reading
+    4  the envelope was produced and at least one source is missing
+    1  usage
+
+Steps 1 and 2 of the plan only: no grants, no tokens, no submissions and no
+HTTP routes yet. The subject is always the operator on the CLI.
+"""
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_observe as O  # noqa: E402
+
+PROG = "stem-steward"
+EXIT_OK, EXIT_USAGE, EXIT_MISSING = 0, 1, 4
+
+
+def render(env):
+    """Text for a human. Source time, collection time, age, state and the
+    missing reason sit beside every value — the contract's section 3 asks the
+    UI for exactly those, and a bare number would be the dashboard it warns
+    against."""
+    svc = env["service"]
+    out = ["%s view — %s  revision %s" % (PROG, env["schema_version"], env["revision"][:12]),
+           "service  %s build %s%s  %s" % (svc["process"], svc["build"],
+                                           (" commit " + svc["commit"]) if svc["commit"] else "",
+                                           "healthy" if svc["healthy"] else "UNHEALTHY"),
+           ""]
+    for s in env["snapshots"]:
+        fr = s["freshness"]
+        head = "%-18s %-12s" % (s["adapter_id"], fr["state"])
+        if fr["age_seconds"] is not None:
+            head += " age %.1fs/%ss" % (fr["age_seconds"], fr["stale_after_seconds"])
+        if s["missing"]:
+            head += "  %s — %s" % (s["missing"]["reason"], s["missing"]["explanation"])
+        out.append(head)
+        out.append("    observed %s  collected %s%s" % (
+            s["source_observed_at"] or "—", s["collected_at"],
+            ("  skew +%.3fs" % s["clock_skew_seconds"]) if s["clock_skew_seconds"] else ""))
+        for m in s["measurements"]:
+            if m["status"] in O.VALUED:
+                val = json.dumps(m["value"], sort_keys=True)
+            else:
+                val = "— %s (%s)" % (m["status"], m["missing"]["reason"])
+            out.append("    %-30s %-22s %s" % (m["metric_id"], m["scope"], val))
+    if env["missing_sources"]:
+        out.append("")
+        out.append("missing: " + ", ".join("%s (%s: %s)" % (m["adapter_id"], m["status"], m["reason"])
+                                         for m in env["missing_sources"]))
+    return "\n".join(out)
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(
+        prog=PROG, description="steward observability — the read projection "
+                               "over fleet, work, plan, ask and board",
+        epilog="Steward identity is SELF-ATTESTED on loopback and the CLI (ruled for v1, [ask:20260926-02b187]): on a single-user host it decides what a caller is SHOWN, and is not a security boundary. Over the LAN, a per-steward token is real authentication. grants.json is edited by the operator's hand only; there is no grant command ([ask:20260926-4a19b2]).")
+    ap.add_argument("verb", nargs="?", help="view | schema")
+    ap.add_argument("--json", action="store_true",
+                    help="view: the steward-observability/v1 envelope")
+    # The collector clock, pinned. For the selftest's two-process revision
+    # check and for replay; every timestamp in the output still says what it
+    # was, so nothing is hidden by setting it.
+    ap.add_argument("--at", type=float, default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_intermixed_args(argv)
+    if a.selftest:
+        return _selftest()
+    if a.verb == "schema":
+        print(json.dumps(O.load_schema(), indent=2))
+        return EXIT_OK
+    if a.verb == "view":
+        env = O.view(O.Ctx(at=a.at))
+        print(json.dumps(env, indent=2, sort_keys=True) if a.json else render(env))
+        return EXIT_MISSING if env["missing_sources"] else EXIT_OK
+    ap.print_help()
+    return EXIT_USAGE if a.verb else EXIT_OK
+
+
+# ----- selftest -------------------------------------------------------------------
+
+def _selftest():
+    import shutil
+    import socket
+    import stat
+    import subprocess
+    import tempfile
+    import threading
+
+    ok = True
+
+    def check(label, cond):
+        nonlocal ok
+        print("%s %s" % ("ok  " if cond else "FAIL", label))
+        ok = ok and bool(cond)
+
+    here = os.path.dirname(os.path.realpath(__file__))
+    root = os.path.dirname(here)
+    fix = os.path.join(root, "fixtures", "observability")
+    me = os.path.realpath(__file__)
+    as_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    tmp = tempfile.mkdtemp(prefix="stem-steward-")
+    saved = {k: os.environ.get(k) for k in ("CC_COCKPIT_STATE", "COCKPIT_NO_DAEMON")}
+    os.environ.pop("COCKPIT_NO_DAEMON", None)
+    locked = []
+
+    def unlock():
+        for p in locked:
+            try:
+                os.chmod(p, 0o700)
+            except OSError:
+                pass
+        del locked[:]
+
+    try:
+        # ---- 1) the schema, and a validator that implements all of it --------
+        schema = O.load_schema()
+        check("schema parses and names steward-observability/v1",
+              schema.get("$id") == O.SCHEMA_VERSION)
+        unsupported = sorted(O.keywords_used(schema) - O.SUPPORTED)
+        check("the schema uses only keywords validate() implements %s" % (unsupported or ""),
+              not unsupported)
+        v = O.validate
+        check("keywords_used sees a keyword it would otherwise ignore, not a property name",
+              "format" in O.keywords_used({"properties": {"x": {"format": "date"}}})
+              and "x" not in O.keywords_used({"properties": {"x": {"type": "string"}}}))
+        check("validate: type, required, closed objects",
+              v({"a": 1}, {"type": "object", "required": ["a"],
+                           "properties": {"a": {"type": "integer"}},
+                           "additionalProperties": False}) == []
+              and v({"a": 1, "b": 2}, {"type": "object", "additionalProperties": False}) != []
+              and v({}, {"required": ["a"]}) != [] and v(True, {"type": "integer"}) != [])
+        check("validate: enum, const, pattern, bounds",
+              v("x", {"enum": ["y"]}) != [] and v(2, {"const": 3}) != []
+              and v("ab", {"pattern": "^a$"}) != [] and v(-1, {"minimum": 0}) != []
+              and v("abc", {"maxLength": 2}) != [] and v([], {"minItems": 1}) != [])
+        check("validate: if/then/else, anyOf, not, $ref",
+              v({"s": "a", "v": None}, {"if": {"properties": {"s": {"const": "a"}}},
+                                        "then": {"properties": {"v": {"not": {"type": "null"}}}}}) != []
+              and v(1, {"anyOf": [{"type": "string"}, {"type": "null"}]}) != []
+              and v("x", {"$ref": "#/$defs/t", "$defs": {"t": {"type": "integer"}}}) != [])
+
+        # ---- 2) seven distinguishable value states -----------------------------
+        with open(os.path.join(fix, "value-states.json"), encoding="utf-8") as f:
+            vs = json.load(f)
+        states = vs["states"]
+        check("seven value states in the fixture", len(states) == 7)
+        bad = [k for k, m in states.items() if O.validate_def(m, "measurement")]
+        check("every value state validates %s" % (bad or ""), not bad)
+        readings = set((m["status"], m["value"] is None, json.dumps(m["value"]))
+                       for m in states.values())
+        check("no two value states read the same", len(readings) == 7)
+        check("measured zero is fresh-and-0 with no missing reason",
+              states["measured_zero"]["status"] == O.FRESH
+              and states["measured_zero"]["value"] == 0
+              and states["measured_zero"]["missing"] is None)
+        leaked = [k for k, m in vs["must_reject"].items() if not O.validate_def(m, "measurement")]
+        check("zero-for-failure, value-less readings, reasonless nulls, paths and "
+              "foreign statuses are all refused %s" % (leaked or ""), not leaked)
+
+        # ---- 3) freshness and clock skew ---------------------------------------
+        fr, skew, _ = O.freshness(990.0, 1000.0, 60)
+        check("within budget is fresh", fr["state"] == O.FRESH and fr["age_seconds"] == 10.0 and skew is None)
+        fr, _, _ = O.freshness(900.0, 1000.0, 60)
+        check("over budget is stale, age kept", fr["state"] == O.STALE and fr["age_seconds"] == 100.0)
+        fr, skew, why = O.freshness(1030.5, 1000.0, 60)
+        check("a FUTURE source time is unknown/clock_skew, not fresh",
+              fr["state"] == O.UNKNOWN and fr["reason"] == "clock_skew" and fr["age_seconds"] is None)
+        check("the skew is kept as a positive fact, unclamped", skew == 30.5 and "ahead" in why)
+        fr, _, _ = O.freshness(None, 1000.0, 60)
+        check("no source time is unknown/no_source_time", fr["state"] == O.UNKNOWN
+              and fr["reason"] == "no_source_time")
+        man = O.MANIFESTS[3]
+        snap = O.snapshot(man, "bus:events.jsonl@1", 1030.5, 1000.0,
+                          [O.reading("ask.open_count", "fleet", "count", 4)])
+        m0 = snap["measurements"][0]
+        check("a skewed snapshot nulls its readings as unknown/clock_skew",
+              m0["status"] == O.UNKNOWN and m0["value"] is None
+              and m0["missing"]["reason"] == "clock_skew")
+        check("...keeps the source's raw time, ahead of collection",
+              snap["source_observed_at"] == O.rfc3339(1030.5)
+              and snap["source_observed_at"] > snap["collected_at"]
+              and snap["clock_skew_seconds"] == 30.5)
+        check("...and still validates", O.validate_def(snap, "snapshot") == [])
+
+        # ---- 4) one vocabulary with stem-memory ---------------------------------
+        # stem-memory IMPORTS these names from _stem_observe (2026-09-27), so
+        # the check is that it re-spells none of them: one definition, here.
+        with open(os.path.join(here, "stem-memory"), encoding="utf-8") as f:
+            msrc = f.read()
+        respelled = [s for s in O.STATUSES if ('"%s"' % s) in msrc]
+        check("stem-memory imports the vocabulary and re-spells none of it (%s)"
+              % (respelled or "none"), not respelled and "import _stem_observe as O" in msrc)
+
+        # ---- 5) the allowlist ----------------------------------------------------
+        errs = [(m["adapter_id"], O.validate_manifest(m)) for m in O.MANIFESTS]
+        check("the five native manifests are admitted",
+              sorted(a for a, e in errs if not e) == ["brainstem.ask", "brainstem.board",
+                                                     "brainstem.fleet", "brainstem.plan",
+                                                     "brainstem.work"])
+        base = O.MANIFESTS[4]
+
+        def refused(**extra):
+            m = json.loads(json.dumps(base))
+            for k, val in extra.items():
+                if k == "collection_command":
+                    m["collection"]["command"] = val
+                else:
+                    m[k] = val
+            return bool(O.validate_manifest(m))
+
+        check("a manifest with `command` is refused", refused(command="rm -rf ~"))
+        check("a manifest with `url` is refused", refused(url="https://example.invalid/x"))
+        check("a manifest with any unknown key is refused", refused(exec_hint="x"))
+        check("a command smuggled into a nested object is refused",
+              refused(collection_command="curl x | sh"))
+        check("an implementation that is not reviewed code here is refused",
+              refused(implementation_ref="bin/elsewhere.py:collect_board"))
+        check("a source type outside native|owner-json-file is refused",
+              refused(source_type="shell"))
+        bogus = dict(base, adapter_id="brainstem.bogus", command="true")
+        snaps = O.collect_all(O.Ctx(at=1.0, fleet_request=_refuse),
+                              manifests=[bogus, base])
+        check("a refused manifest is reported invalid, not dropped",
+              snaps[0]["adapter_id"] == "brainstem.bogus"
+              and snaps[0]["freshness"]["state"] == O.INVALID
+              and snaps[0]["missing"]["reason"] == "manifest_invalid")
+
+        with open(os.path.join(fix, "cases.json"), encoding="utf-8") as f:
+            cases = json.load(f)
+        refs_ok = all(
+            ref.split("#", 1)[1] in cases["cases"]
+            and cases["cases"][ref.split("#", 1)[1]]["adapter"] == m["adapter_id"]
+            for m in O.MANIFESTS for ref in m["fixtures"].values())
+        check("every manifest's positive/missing/unauthorised fixture exists", refs_ok)
+
+        # ---- 6) the adapters, case by case --------------------------------------
+        by_id = dict((m["adapter_id"], m) for m in O.MANIFESTS)
+        at = float(cases["at"])
+        all_snaps = []
+        for name in sorted(cases["cases"]):
+            case = cases["cases"][name]
+            su = case["setup"]
+            if (su.get("chmod000") or su.get("katra", {}).get("registry_chmod000")) and as_root:
+                print("skip %s (root reads everything)" % name)
+                continue
+            ctx, work = _case_ctx(su, fix, os.path.join(tmp, "case-" + name), at, locked)
+            man = by_id[case["adapter"]]
+            snap = O.collect_one(man, O.IMPLEMENTATIONS[man["implementation_ref"]], ctx)
+            unlock()
+            all_snaps.append((man, snap))
+            exp = case["expect"]
+            got = dict(("%s@%s" % (m["metric_id"], m["scope"]),
+                        [m["status"], m["value"], (m["missing"] or {}).get("reason")])
+                       for m in snap["measurements"])
+            # [status, value] or [status, value, missing reason]
+            wrong = [k for k, want in exp.get("measurements", {}).items()
+                     if (got.get(k) or [])[:len(want)] != want]
+            good = (snap["freshness"]["state"] == exp["snapshot"] and not wrong
+                    and (exp.get("missing_reason") is None
+                         or (snap["missing"] or {}).get("reason") == exp["missing_reason"])
+                    and O.validate_def(snap, "snapshot") == [])
+            check("case %s: %s%s" % (name, exp["snapshot"],
+                                     (" — got %s, wrong %s" % (snap["freshness"]["state"],
+                                                               [(k, got.get(k)) for k in wrong])
+                                      if not good else "")), good)
+
+        # COUNTS AND ENUMS ONLY: every value an adapter produced is a number, a
+        # boolean, a declared enum member, or a count per declared member.
+        def countish(man, m):
+            decl = dict((d["metric_id"], d) for d in man["metrics"]).get(m["metric_id"])
+            val = m["value"]
+            if decl is None:
+                return False
+            if val is None or isinstance(val, bool):
+                return True
+            if isinstance(val, (int, float)):
+                return val >= 0
+            allowed = set(decl.get("values") or ())
+            if isinstance(val, str):
+                return val in allowed
+            return (isinstance(val, dict) and set(val) <= allowed
+                    and all(isinstance(n, int) for n in val.values()))
+        check("every adapter value is a count, a boolean or a declared enum",
+              all(countish(man, m) for man, s in all_snaps for m in s["measurements"]))
+
+        # ---- 7) the real stemd client, over a real socket -----------------------
+        home = os.path.join(tmp, "sock-home")
+        os.makedirs(home)
+        os.environ["CC_COCKPIT_STATE"] = home
+        with open(os.path.join(fix, "fleet-reply.json"), "rb") as f:
+            reply = json.load(f)
+        # On this platform's transport (unix socket, or keyed tcp on Windows).
+        undo = C.serve_fake_daemon(home, reply, threading.Event())
+        # What "the collector may not open it" means per transport: the socket
+        # file under unix, the key file under tcp.
+        path = C.daemon_sock() if C.control_transport() == "unix" else C.control_files()[1]
+        try:
+            got = O.request_fleet(timeout=2.0)
+            check("request_fleet reads stemd's reply over %s" % C.control_transport(),
+                  got.get("surveys") == 420)
+            s = O.collect_one(by_id["brainstem.fleet"], O.collect_fleet, O.Ctx(at=at))
+            check("...and the fleet adapter reads it fresh", s["freshness"]["state"] == O.FRESH)
+            if not as_root:
+                os.chmod(path, 0)
+                s = O.collect_one(by_id["brainstem.fleet"], O.collect_fleet, O.Ctx(at=at))
+                os.chmod(path, stat.S_IRWXU)
+                check("a socket the collector may not open is unauthorised, not down",
+                      s["freshness"]["state"] == O.UNAUTHORISED)
+        finally:
+            undo()
+        s = O.collect_one(by_id["brainstem.fleet"], O.collect_fleet, O.Ctx(at=at))
+        check("no daemon is unavailable — never an empty fleet",
+              s["freshness"]["state"] == O.UNAVAILABLE
+              and all(m["value"] is None for m in s["measurements"]))
+        had = getattr(socket, "AF_UNIX", None)   # absent on Windows itself
+        try:
+            if had is not None:
+                del socket.AF_UNIX
+            s = O.collect_one(by_id["brainstem.fleet"], O.collect_fleet, O.Ctx(at=at))
+        finally:
+            if had is not None:
+                socket.AF_UNIX = had
+        # No AF_UNIX now means the keyed TCP transport (2026-09-27), so with
+        # no daemon running the answer is unreachable — not "cannot ask".
+        check("a platform with no AF_UNIX (Windows) asks over tcp: no daemon is "
+              "unavailable/daemon_unreachable, not a crash",
+              s["freshness"]["state"] == O.UNAVAILABLE
+              and s["missing"]["reason"] == "daemon_unreachable")
+
+        # ---- 8) one adapter raising leaves the rest valid ----------------------
+        home = os.path.join(tmp, "view-home")
+        shutil.copytree(os.path.join(fix, "state-home"), home)
+        os.environ["CC_COCKPIT_STATE"] = home
+        with open(os.path.join(home, "events.cursor"), "w") as f:
+            f.write("123\n")
+        secret = os.path.join(home, "secret-path-in-a-message")
+
+        def boom(ctx, at):
+            raise RuntimeError(secret)
+        impls = dict(O.IMPLEMENTATIONS)
+        impls["bin/_stem_observe.py:collect_board"] = boom
+
+        def listing():
+            out = {}
+            for dp, dns, fns in os.walk(home):
+                for n in dns + fns:
+                    p = os.path.join(dp, n)
+                    st = os.lstat(p)
+                    out[os.path.relpath(p, home)] = (st.st_size, st.st_mtime_ns, st.st_mode)
+            return out
+        before = listing()
+        with open(os.path.join(home, "events.cursor"), "rb") as f:
+            cursor_before = f.read()
+        ctx = O.Ctx(at=at, fleet_request=_refuse, katra_registry=os.path.join(tmp, "none.yml"),
+                    katra_exe="", implementations=impls)
+        env = O.view(ctx)
+        text = json.dumps(env)
+        by = dict((s["adapter_id"], s) for s in env["snapshots"])
+        check("the raising adapter reads unavailable/adapter_error",
+              by["brainstem.board"]["missing"]["reason"] == "adapter_error")
+        check("...and names itself in missing_sources",
+              "brainstem.board" in [m["adapter_id"] for m in env["missing_sources"]])
+        check("...while the others still read fresh",
+              by["brainstem.ask"]["freshness"]["state"] == O.FRESH
+              and by["brainstem.plan"]["freshness"]["state"] == O.FRESH)
+        check("...and the exception's message (a path) is not copied out", secret not in text)
+        check("the whole envelope validates", O.validate(env) == [])
+        check("the state home's file listing is unchanged by a collection", listing() == before)
+        with open(os.path.join(home, "events.cursor"), "rb") as f:
+            check("events.cursor is untouched", f.read() == cursor_before)
+        check("a revision is the sha256 of the envelope without its WHEN fields",
+              env["revision"] == O.revision(env))
+        moved = json.loads(json.dumps(env))
+        moved["generated_at"] = O.rfc3339(at + 5)
+        for sn in moved["snapshots"]:
+            sn["collected_at"] = O.rfc3339(at + 5)
+            if sn["freshness"]["age_seconds"] is not None:
+                sn["freshness"]["age_seconds"] += 5
+        check("moving only the WHEN fields keeps the revision",
+              O.revision(moved) == env["revision"])
+        moved["snapshots"][-1]["measurements"][0]["value"] = 99
+        check("moving a fact moves the revision", O.revision(moved) != env["revision"])
+
+        # ---- 9) the CLI, in two processes ---------------------------------------
+        cli_env = dict(os.environ, CC_COCKPIT_STATE=home, COCKPIT_NO_DAEMON="1",
+                       **C.scratch_home(os.path.join(tmp, "empty-home")))
+        outs = []
+        for seed in ("1", "2"):
+            e = dict(cli_env, PYTHONHASHSEED=seed)
+            rc, out, err = C.run_tool(me, ["view", "--json", "--at", str(at)], e)
+            outs.append((rc, out))
+        revs = []
+        for rc, out in outs:
+            try:
+                revs.append(json.loads(out)["revision"])
+            except (ValueError, KeyError):
+                revs.append(None)
+        check("view --json exits 4 with a missing source, and parses",
+              all(rc == EXIT_MISSING for rc, _ in outs) and None not in revs)
+        check("the same revision from two processes with different hash seeds",
+              revs[0] == revs[1])
+        check("CLI output validates against the schema", O.validate(json.loads(outs[0][1])) == [])
+        check("no /home/ and no state-home path anywhere in the output",
+              all("/home/" not in out and home not in out and tmp not in out
+                  for _, out in outs))
+        rc, out, _ = C.run_tool(me, ["view"], cli_env)
+        check("the text view names each adapter and what is missing",
+              rc == EXIT_MISSING and "brainstem.fleet" in out and "missing:" in out)
+        rc, out, _ = C.run_tool(me, ["schema"], cli_env)
+        check("schema prints the exact schema", rc == 0 and json.loads(out) == schema)
+
+        # ---- 10) Mind's Eye is not a dependency ----------------------------------
+        import re as _re
+        srcs = [me, os.path.join(here, "_stem_observe.py")]
+        imports = []
+        for p in srcs:
+            with open(p, encoding="utf-8") as f:
+                imports += [l for l in f if _re.match(r"^\s*(import|from)\s", l)]
+        check("no Mind's Eye import", not any(_re.search(r"mind", l, _re.I) for l in imports)
+              and not any("mind" in n.lower() for n in sys.modules))
+        banned = [l for l in imports if _re.search(r"\b(urllib|http|requests)\b", l)]
+        check("no network client imported (the only socket is stemd's AF_UNIX)", not banned)
+    finally:
+        unlock()
+        for k, val in saved.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("%s: %s" % (PROG, "ok" if ok else "FAILED"))
+    return 0 if ok else 1
+
+
+def _refuse():
+    raise ConnectionRefusedError("selftest: no daemon")
+
+
+_RAISES = {"ConnectionRefusedError": ConnectionRefusedError,
+           "PermissionError": PermissionError, "ValueError": ValueError}
+
+
+def _case_ctx(su, fix, tmp, at, locked):
+    """Build one case's state home, katra and daemon stand-in. Nothing live."""
+    import shutil
+    os.makedirs(tmp)
+    home = os.path.join(tmp, "home")
+    sh = su.get("state_home", "absent")
+    if sh == "empty":
+        os.makedirs(home)
+    elif sh != "absent":
+        shutil.copytree(os.path.join(fix, sh), home)
+    for p in su.get("dir_at", ()):
+        os.makedirs(os.path.join(home, p))
+    for p in su.get("chmod000", ()):
+        os.chmod(os.path.join(home, p), 0)
+        locked.append(os.path.join(home, p))
+    os.environ["CC_COCKPIT_STATE"] = home
+
+    fl = su.get("fleet") or {"raise": "ConnectionRefusedError"}
+    if "reply" in fl:
+        with open(os.path.join(fix, fl["reply"]), encoding="utf-8") as f:
+            reply = json.load(f)
+        fleet = lambda: reply  # noqa: E731
+    else:
+        exc = _RAISES[fl["raise"]]
+
+        def fleet():
+            raise exc("selftest")
+
+    k = su.get("katra") or {"registry": "absent", "installed": False}
+    reg = os.path.join(tmp, "katra-registry.yml")
+    if k.get("registry") != "absent":
+        lines = []
+        for name in k.get("projects", ()):
+            src = os.path.join(fix, "katra", name)
+            dst = os.path.join(tmp, "katra", name)
+            if os.path.isdir(src):
+                shutil.copytree(src, dst)
+            lines.append("- %s\n" % os.path.join(dst, "katra"))
+        with open(reg, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+        if k.get("registry_chmod000"):
+            os.chmod(reg, 0)
+            locked.append(reg)
+    gate = k.get("gate", "unknown")
+    ctx = O.Ctx(at=at, fleet_request=fleet, katra_registry=reg,
+                katra_check=lambda repo: (gate, ""),
+                katra_exe="katra" if k.get("installed") else "")
+    return ctx, tmp
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

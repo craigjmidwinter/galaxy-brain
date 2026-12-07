@@ -1,0 +1,28 @@
+
+❯ run the alpha checks in the background and report back
+
+⏺ The settings page retries the first page on host-b. That matches the spec. The beta build
+  orders nested lists after a restart. The export step batches the first page with the new flag.
+
+⏺ Task(Run the alpha checks)
+  ⎿  Running in the background (2 agents)
+
+⏺ The release notes counts the last record with the new flag. The bench script reports a missing
+  header at the end of the batch. I added a regression test. The release notes counts late
+  updates in both modes. The lint pass rewrites a slow disk without a lock. The docs say the
+  same now.
+
+  The bench script orders empty lines at the end of the batch. The watcher logs the last record
+  when the input is empty. The release notes renders duplicate rows in the demo project. The
+  bench moved by about four percent.
+
+✻ Waiting for 2 background agents to finish
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ also check the beta queue when they finish
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · 2 agents · ← 1 agent · ↓ to manage
+
+  ⏺ main
+  ◯ alpha-checks   Checking the alpha queue     8m 57s · ↓ 143.8k tokens
+  ◯ beta-checks    Checking the beta queue      4m 10s · ↓ 98.5k tokens

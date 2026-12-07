@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:panel-ops:contract:1:ops-audit",
+  "title": "ops audit (panel ops, ops-audit/1)",
+  "description": "What a panel's guard answers to the read capability ops.audit (GET /api/ops/audit?since&until&limit&after_seq): its own audit rows whose at is in a window of at most 48 hours (a filter only), with seq above after_seq (default 0), in ascending seq order (never ordered by at: a coalesced row carries an earlier at than rows written before it), DERIVED FIELDS ONLY (never a body, a token or params). The broker reconciles its rows with these (A6, F6), paging by seq. A gate refusal has no request_id, capability or actor (null); gate refusals are coalesced to one row per reason per minute, and rate_limited and disabled answers to one row per (actor, capability, status) per minute, the repeats counted in suppressed. Each row is closed (additionalProperties false).",
+  "type": "object",
+  "required": ["schema", "panel", "since", "until", "truncated", "rows"],
+  "properties": {
+    "schema": { "const": "ops-audit/1" },
+    "panel": { "type": "string", "maxLength": 31, "pattern": "^[a-z][a-z0-9-]{0,30}$" },
+    "since": { "type": "string", "format": "date-time" },
+    "until": { "type": "string", "format": "date-time" },
+    "truncated": {
+      "type": "boolean",
+      "description": "true: more rows with a seq above the last row's seq fell in the window than the limit; ask again with the same since and until and after_seq = the last row's seq"
+    },
+    "rows": {
+      "type": "array",
+      "maxItems": 5000,
+      "items": {
+        "type": "object",
+        "required": ["seq", "at", "request_id", "capability", "actor", "status", "bytes", "body_sha256"],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991,
+            "description": "The row's place in the panel's audit, from 1, only growing (added 2026-10-21): the paging cursor (after_seq) and the de-duplication key for rows without a request_id"
+          },
+          "at": { "type": "string", "format": "date-time" },
+          "request_id": {
+            "anyOf": [
+              { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[A-Za-z0-9._:-]{8,64}$" },
+              { "type": "null" }
+            ]
+          },
+          "capability": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64,
+                "pattern": "^[a-z][a-z0-9_-]{0,31}(\\.[a-z][a-z0-9_-]{0,31}){0,3}$"
+              },
+              { "type": "null" }
+            ]
+          },
+          "actor": {
+            "anyOf": [
+              { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$" },
+              { "type": "null" }
+            ]
+          },
+          "status": { "enum": ["ok", "dry_run", "refused", "unknown", "rate_limited", "disabled"] },
+          "reason": {
+            "enum": [
+              "id_reuse",
+              "bad_body",
+              "bad_params",
+              "no_such_capability",
+              "too_large",
+              "bad_content_type",
+              "secret_in_body",
+              "bad_characters",
+              "rate_limited",
+              "disabled",
+              "unauthorized_scope",
+              "internal"
+            ]
+          },
+          "ids": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+            }
+          },
+          "bytes": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+          "body_sha256": { "anyOf": [{ "type": "string", "pattern": "^[0-9a-f]{64}$" }, { "type": "null" }] },
+          "suppressed": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991,
+            "description": "A coalesced row (a gate failure; or rate_limited or disabled): how many more answers with the same key (the gate reason; or actor, capability and status) in the same minute were not written as rows of their own (absent on an ordinary row)"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": true
+}

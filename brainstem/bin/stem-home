@@ -1,0 +1,918 @@
+#!/usr/bin/env python3
+"""stem-home — the Conductor's home layout: chat on the left, project on the right.
+
+The operator attaches to the `conductor` session and lives there. Its agent window
+holds two panes:
+
+  LEFT  (~30%, collapsible)  the Conductor's own claude — the chat
+  RIGHT (main)               a NESTED `tmux attach` to whatever ~/.cockpit/focus
+                             names, fully interactive: they type into the project
+                             directly, it is not a mirror
+
+The ~30% is a preference, not a promise. Both panes host a claude, and claude
+needs 60 columns before its own footer stops eliding, so the split obeys
+minimums first and the ratio second — and in a window that cannot give both
+panes 60, it does not split at all and says why. That guard is the whole
+reason prefix+g stopped being a `display-popup`: the popup is an 85%-of-85%
+container, and 30% of it was the 19-column chat the operator kept screenshotting.
+The layout was never wrong; it was being rendered into the wrong box.
+
+  stem-home                 build (or refresh) the layout, then go there
+  stem-home --build         build/refresh only — never moves a client
+  stem-home --repoint       re-aim the main pane at the current focus
+  stem-home --toggle        collapse/expand the LEFT pane (one key, both ways)
+  stem-home --status        what it sees right now (debugging)
+  stem-home --pane          the supervisor that RUNS INSIDE the main pane
+  stem-home --selftest
+
+Idempotent: the two panes are labelled with a pane option (`@cc_role` =
+`conductor` / `main`), never guessed from pane order or pane_current_command.
+Re-running --build finds the existing main pane and repoints it instead of
+stacking a second split. That label is also what keeps the doorbell honest —
+cc-flag.sh resolves the Conductor's pane by @cc_role first, so a collapsed
+layout can never deliver a `stem-event:` line into the project pane.
+
+Collapse breaks the left pane into its own DETACHED window (`conductor-chat`)
+in the same session: the chat keeps running, keeps its scrollback, and joins
+straight back. Nothing is killed either way.
+
+Empty state: when focus is unset or names a dead session the main pane runs
+stem-mirror, the read-only renderer, until focus names something live —
+that is the only job the mirror still has.
+
+Note on keys: the OUTER client owns the prefix. From the main pane, `C-a x` is
+a cockpit key; the project's own tmux needs `C-a C-a x`.
+
+Exit codes: 0 ok · 1 no tmux server / no conductor session / no layout to act on.
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-home"
+SESSION = "conductor"
+ROLE = "@cc_role"           # pane option: 'conductor' (the chat) | 'main' (project)
+LABEL = "@cc_label"         # pane option the pane-border-format prints
+CHAT_WINDOW = "conductor-chat"   # where the chat parks while collapsed
+LEFT_RATIO = 0.30           # what the chat gets when there is room to spare
+# Measured, not guessed (2026-08-11), against the footer the Conductor actually
+# renders — it runs --dangerously-skip-permissions, and that footer is longer
+# than the manual-mode one:
+#   50 "⏵⏵ bypass permissions on (shift+tab to       ·"
+#   54 "…(shift+tab to cycle) · ← …"
+#   58 "…· ← 1 ag…"
+#   60 "⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent"   <- whole
+# Both panes host a claude, so both carry the same floor. For scale: the chat
+# the operator kept screenshotting was 19 columns.
+MIN_CHAT_COLS = 60
+MIN_MAIN_COLS = 60
+DIVIDER_COLS = 1            # the border between two horizontal panes
+MIN_SPLIT_COLS = MIN_CHAT_COLS + MIN_MAIN_COLS + DIVIDER_COLS
+POLL = 1.0                  # supervisor: how often it re-reads focus
+MIN_CYCLE = 0.4             # ...and the floor on a retry loop, so a session
+                            # that dies on attach can never spin hot
+
+PANE_FMT = "#{pane_id}|#{window_id}|#{window_name}|#{@cc_role}|#{pane_current_command}"
+
+
+# ----- reading the world -----------------------------------------------------
+
+
+def window_cols(win=None):
+    """How wide the agent window actually is, right now. None if tmux won't say.
+
+    This is the number the layout lives or dies by, and it is a property of the
+    CLIENT, not of the layout: the same stem-home renders fine in an
+    attached terminal and unusably inside a `display-popup`, because the popup
+    is a smaller container. Read it, never assume it.
+
+    Via list-windows, NOT `display-message -p`: display-message resolves its
+    target against the *current client*, so from run-shell or a plain script it
+    answers with an empty string and every caller silently reads "unknown".
+    Measured 2026-08-11 — it is why the first cut of this guard refused to
+    split a 140-column window."""
+    rc, out = C.tmux(["list-windows", "-t", "=" + SESSION,
+                      "-F", "#{window_id} #{window_width}"])
+    if rc != 0:
+        return None
+    want = win or C.agent_window(SESSION)
+    first = None
+    for line in out.splitlines():
+        bits = line.split()
+        if len(bits) != 2:
+            continue
+        try:
+            cols = int(bits[1])
+        except ValueError:
+            continue
+        if first is None:
+            first = cols
+        if bits[0] == want:
+            return cols
+    return first
+
+
+def plan_split(cols):
+    """(chat_cols, main_cols) for a window this wide, or None if it cannot hold
+    both. The ratio is a preference; the minimums are not."""
+    if not cols or cols < MIN_SPLIT_COLS:
+        return None
+    chat = max(MIN_CHAT_COLS, int(round(cols * LEFT_RATIO)))
+    main = cols - chat - DIVIDER_COLS
+    if main < MIN_MAIN_COLS:                 # give the overflow back to main
+        main = MIN_MAIN_COLS
+        chat = cols - main - DIVIDER_COLS
+    return (chat, main)
+
+
+def too_narrow_note(cols):
+    """Why we did not split, in the terms the operator sees it in. Two lengths: the
+    short one goes to the status line (one line, or tmux truncates it), the long
+    one to stdout for when they run stem-home by hand."""
+    would = int(round((cols or 0) * LEFT_RATIO))
+    short = ("%s: %s cols too narrow to split (need %d) — chat left full-width"
+             % (PROG, cols if cols else "?", MIN_SPLIT_COLS))
+    long = ("%s: %s columns is too narrow to split — the chat would get %d, and "
+            "claude's footer starts eliding below %d. Left the chat full-width. "
+            "Widen to %d+ columns and re-run `stem-home`, or reach the "
+            "project with prefix+j."
+            % (PROG, cols if cols else "?", would, MIN_CHAT_COLS, MIN_SPLIT_COLS))
+    return short, long
+
+
+def focus_path():
+    return os.path.join(C.state_home(), "focus")
+
+
+def read_focus():
+    try:
+        with open(focus_path(), "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def live(name):
+    """Is `name` a session we can actually attach to? agent_window() answers
+    'does this session exist' and 'where does it keep its agent' at once."""
+    return bool(name) and C.agent_window(name) is not None
+
+
+def panes(session=SESSION):
+    """Every pane in the session (`-s`), so a collapsed chat in its own window
+    is still found. [] when there is no server or no such session."""
+    rc, out = C.tmux(["list-panes", "-s", "-t", "=" + session, "-F", PANE_FMT])
+    if rc != 0:
+        return []
+    rows = []
+    for line in out.splitlines():
+        parts = line.split("|")
+        if len(parts) < 5 or not parts[0]:
+            continue
+        rows.append({"id": parts[0], "window": parts[1], "window_name": parts[2],
+                     "role": parts[3], "command": parts[4]})
+    return rows
+
+
+def by_role(rows, role):
+    for p in rows:
+        if p["role"] == role:
+            return p
+    return None
+
+
+def is_nested(pane):
+    """A pane running a nested tmux client. Never a chat pane, and never a safe
+    place to type: keys sent here go to ANOTHER session."""
+    return pane["command"] == "tmux"
+
+
+def guess_chat(rows, window):
+    """The chat pane in an unlabelled window — for adopting a layout built
+    before this tool, or a plain cccond session.
+
+    claude reports its version as pane_current_command ("2.1.222"), so the
+    claude|node|<digit> shape is the same one cc-flag.sh matches. Falling back
+    to the first pane is safe here in a way it is NOT for the doorbell: a
+    nested-tmux pane is excluded outright."""
+    mine = [p for p in rows if p["window"] == window and not is_nested(p)]
+    for p in mine:
+        cmd = p["command"]
+        if cmd.startswith("claude") or cmd.startswith("node") or cmd[:1].isdigit():
+            return p
+    return mine[0] if mine else None
+
+
+def set_pane_opt(pane_id, opt, value):
+    C.tmux(["set", "-p", "-t", pane_id, opt, value])
+
+
+def supervisor_cmd():
+    """What the main pane runs. An absolute path, not a PATH lookup: the pane
+    is respawned by tmux with a bare environment and ~/.local/bin may not be on
+    it."""
+    return "exec %s --pane" % _sh_quote(os.path.realpath(__file__))
+
+
+def _sh_quote(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+# ----- building --------------------------------------------------------------
+
+
+def cmd_build(attach=False):
+    rows = panes()
+    if not rows:
+        C.die(PROG, "no `%s` session (or no tmux server) — run cccond first" % SESSION)
+    win = C.agent_window(SESSION)
+    if win is None:
+        C.die(PROG, "no agent window in the %s session" % SESSION)
+
+    main = by_role(rows, "main")
+    chat = by_role(rows, "conductor") or guess_chat(rows, win)
+
+    if main is None:
+        if chat is None:
+            C.die(PROG, "no pane to split — the %s agent window looks empty" % SESSION)
+        set_pane_opt(chat["id"], ROLE, "conductor")
+        set_pane_opt(chat["id"], LABEL, "conductor · chat")
+        # Label first, split second: the role is what keeps the doorbell out of
+        # the project pane, and it has to be right even when we decline to split.
+        cols = window_cols(win)
+        sizes = plan_split(cols)
+        if sizes is None:
+            short, long = too_narrow_note(cols)
+            say(short)
+            print(long)
+            return 0
+        rc, out = C.tmux(["split-window", "-h", "-d", "-t", chat["id"],
+                          "-l", str(sizes[1]), "-P", "-F", "#{pane_id}",
+                          supervisor_cmd()])
+        if rc != 0:
+            C.die(PROG, "split-window failed")
+        main_id = out.strip().splitlines()[0] if out.strip() else ""
+        if not main_id:
+            C.die(PROG, "split-window gave no pane id")
+        set_pane_opt(main_id, ROLE, "main")
+        print("built: chat %s (%d cols) | main %s (%d cols)"
+              % (chat["id"], sizes[0], main_id, sizes[1]))
+    else:
+        # Already built. Refresh rather than stack a second pane — this is the
+        # whole point of the role labels.
+        # ...but never onto the project pane itself. When the window has
+        # collapsed to a single pane, `guess_chat` has nothing to guess from and
+        # hands back the very pane already labelled `main`. Relabelling it
+        # `conductor` makes one pane both the project mirror and the chat, and
+        # the doorbell then types into whatever session that mirror is showing —
+        # observed 2026-08-19, when 347 drains aimed at the Conductor landed in
+        # the willow-toolbox composer via a nested `tmux attach`. The role is
+        # what keeps the doorbell out of the project pane (see line 248); a pane
+        # cannot hold both roles, so the main label wins and the doorbell stays
+        # silent until a real chat pane exists.
+        if (chat is not None and chat["id"] != main["id"]
+                and chat["role"] != "conductor"):
+            set_pane_opt(chat["id"], ROLE, "conductor")
+            set_pane_opt(chat["id"], LABEL, "conductor · chat")
+        # An existing split gets re-measured, not grandfathered. A layout built
+        # in a 67-column popup outlives the popup: without this, the first
+        # prefix+g after the fix would repoint the project pane and leave the
+        # 19-column chat exactly where it was.
+        if chat is not None and chat["window"] == main["window"]:
+            cols = window_cols(win)
+            sizes = plan_split(cols)
+            if sizes is None:
+                # Too narrow to hold both. The chat is the one the operator talks to,
+                # so the project pane goes and the chat gets the whole window.
+                if ids_ambiguous("kill the main pane"):
+                    return 2
+                C.tmux(["kill-pane", "-t", main["id"]])
+                short, long = too_narrow_note(cols)
+                say(short)
+                print(long)
+                return 0
+            C.tmux(["resize-pane", "-t", chat["id"], "-x", str(sizes[0])])
+        repoint(main)
+        print("refreshed: main %s" % main["id"])
+
+    if attach:
+        go()
+    return 0
+
+
+REFUSED = []
+
+
+def ids_ambiguous(action):
+    """True (and the refusal said, once, on stderr) when window or pane ids REPEAT across sessions on this server.
+
+    stem-home DESTROYS: `kill-pane` and `respawn-pane -k` (which kills whatever client is in the pane) on a pane id it
+    read from the conductor's own window. On a server like psmux, where every session numbers its windows and panes
+    from the start, a bare `%N` names a different pane in every session and resolves in only one, so a wrong
+    resolution would kill ANOTHER session's process. Nothing is killed, and there is no override: the target is
+    ambiguous, not the pane. katra: option C."""
+    if not C.ids_collide(C.list_windows(), C.list_panes()):
+        return False
+    REFUSED.append(action)
+    sys.stderr.write(
+        "%s: refusing to %s: window or pane ids repeat across sessions on this server (psmux), so the id could be a "
+        "different session's pane. Nothing was killed.\n" % (PROG, action))
+    return True
+
+
+def repoint(main=None):
+    """Re-aim the main pane. respawn-pane -k kills whatever client is in there
+    and starts the supervisor again, which reads focus fresh."""
+    if main is None:
+        main = by_role(panes(), "main")
+    if main is None:
+        return False
+    if ids_ambiguous("respawn the main pane"):
+        return False
+    C.tmux(["respawn-pane", "-k", "-t", main["id"], supervisor_cmd()])
+    return True
+
+
+def cmd_repoint():
+    if not repoint():
+        if REFUSED:
+            return 2                    # the reason is already on stderr; "no main pane" would be a lie
+        C.die(PROG, "no main pane — run stem-home first")
+    name = read_focus()
+    print("main pane -> %s" % (name if live(name) else "(empty — mirror)"))
+    return 0
+
+
+def go():
+    """Put a client on the conductor session — switch if we are already inside
+    tmux, attach if we are not."""
+    if os.environ.get("TMUX"):
+        C.tmux(["switch-client", "-t", "=" + SESSION])
+    else:
+        os.execvp(C.tmux_bin(), [C.tmux_bin(), "attach", "-t", "=" + SESSION])
+
+
+# ----- collapse / expand -----------------------------------------------------
+
+
+def cmd_toggle():
+    rows = panes()
+    if not rows:
+        C.die(PROG, "no `%s` session (or no tmux server)" % SESSION)
+    main = by_role(rows, "main")
+    chat = by_role(rows, "conductor")
+    if main is None or chat is None:
+        C.die(PROG, "no home layout — run stem-home first")
+
+    if chat["window"] == main["window"]:
+        # collapse: the chat goes to its own window, DETACHED (-d), so claude
+        # keeps running with its scrollback and the operator's view does not move.
+        #
+        # `-t conductor:` is not decoration. Without an explicit destination
+        # break-pane uses the CURRENT session, which — with no client attached,
+        # or a client sitting on a project — is some other session entirely:
+        # measured 2026-08-11, the chat landed in `orchard`. It then leaves the
+        # conductor session, the doorbell's @cc_role lookup finds nothing there,
+        # and the fallback types `stem-event:` lines into the project pane.
+        rc, _ = C.tmux(["break-pane", "-d", "-t", SESSION + ":",
+                        "-n", CHAT_WINDOW, "-s", chat["id"]])
+        if rc != 0:
+            C.die(PROG, "break-pane failed")
+        say("conductor chat collapsed")
+        print("collapsed")
+    else:
+        # Expanding is a split too, so it answers to the same minimums — coming
+        # back from collapsed must not re-create the 19-column chat.
+        cols = window_cols(main["window"])
+        sizes = plan_split(cols)
+        if sizes is None:
+            short, long = too_narrow_note(cols)
+            say(short)
+            print(long)
+            return 0
+        rc, _ = C.tmux(["join-pane", "-hb", "-l", str(sizes[0]),
+                        "-s", chat["id"], "-t", main["id"]])
+        if rc != 0:
+            C.die(PROG, "join-pane failed")
+        say("conductor chat back")
+        print("expanded")
+    return 0
+
+
+def say(msg):
+    """Feedback for a keybind press — the toggle is invoked from run-shell,
+    where stdout goes nowhere the operator can see."""
+    C.tmux(["display-message", msg])
+
+
+# ----- status ----------------------------------------------------------------
+
+
+def cmd_status():
+    rows = panes()
+    if not rows:
+        print("%s: no `%s` session" % (PROG, SESSION))
+        return 1
+    name = read_focus()
+    print("focus:  %s%s" % (name or "(unset)",
+                            "" if live(name) else "  [not running]" if name else ""))
+    main = by_role(rows, "main")
+    chat = by_role(rows, "conductor")
+    cols = window_cols()
+    sizes = plan_split(cols)
+    print("width:  %s cols — %s" % (
+        cols if cols else "?",
+        "splits %d | %d" % sizes if sizes
+        else "too narrow to split (need %d)" % MIN_SPLIT_COLS))
+    print("layout: %s" % ("built" if main else "not built"))
+    if main and chat:
+        print("chat:   %s (%s)" % ("collapsed" if chat["window"] != main["window"]
+                                   else "expanded", chat["window_name"]))
+    for p in rows:
+        print("  %-6s %-16s %-10s %s" % (p["id"], p["window_name"],
+                                         p["role"] or "-", p["command"]))
+    return 0
+
+
+# ----- the supervisor that lives in the main pane ----------------------------
+
+
+def attach_env():
+    """tmux refuses to nest without this: TMUX names the outer server/pane, and
+    a client that sees it thinks it is being asked to attach to itself.
+
+    Stripping it also removes tmux's OWN guard against attaching a session to
+    itself, which is why refuse_reason() below has to re-impose that check by
+    hand. Never call this without consulting refuse_reason() first."""
+    env = dict(os.environ)
+    env.pop("TMUX", None)
+    return env
+
+
+def own_pane():
+    """(session_name, width) of the pane this process runs in, or ("", 0).
+
+    Via list-panes, not `display-message -p`: display-message resolves against
+    the current client and answers empty from a pane that has none."""
+    pid = os.environ.get("TMUX_PANE")
+    if not pid:
+        return ("", 0)
+    rc, out = C.tmux(["list-panes", "-a", "-F",
+                      "#{pane_id}|#{session_name}|#{pane_width}"])
+    if rc != 0:
+        return ("", 0)
+    for line in out.splitlines():
+        bits = line.split("|")
+        if len(bits) == 3 and bits[0] == pid:
+            return (bits[1], int(bits[2]) if bits[2].isdigit() else 0)
+    return ("", 0)
+
+
+def refuse_reason(name, mine, width):
+    """Why this focus value must not be attached here, or "" if it is fine.
+
+    2026-08-13, the incident this exists for: focus was set to `conductor`, so
+    the main pane ran `tmux attach -t =conductor` from inside conductor. tmux
+    would normally refuse that, but attach_env() strips TMUX to allow nesting
+    at all, so nothing stopped it. tmux then sized the session to its newest
+    client — the nested one, 1x1 — and every pane in the Conductor collapsed to
+    a single character. The operator pressed prefix+g, landed in a 1x1 session, and
+    typed instructions that went nowhere.
+
+    The width rule is the quieter version of the same bug pointing outward: an
+    attach is a CLIENT on the project, and a client narrower than the project
+    needs drags that session down to its size. A main pane too small to host a
+    project is a mirror's job, not an attach's."""
+    if not name:
+        return ""
+    if name == SESSION or (mine and name == mine):
+        return ("refusing to attach %s to itself — a nested client inside the "
+                "session it is showing collapses that session to the inner "
+                "client's size. Pick a project with prefix+f." % name)
+    if width and width < MIN_MAIN_COLS:
+        return ("main pane is %d columns; attaching would clamp %s to that. "
+                "Widen the window (or collapse the chat with prefix+x) and "
+                "focus again." % (width, name))
+    return ""
+
+
+def hold(msg, name):
+    """Park the pane on a message until focus moves off `name`.
+
+    Not an error exit: the pane is the operator's window onto a project and must stay
+    up, and not a hot loop either — it polls focus exactly like the attach and
+    the mirror do."""
+    label("main · refused")
+    sys.stdout.write("\n  stem-home: " + msg + "\n\n  (waiting for a new focus)\n")
+    sys.stdout.flush()
+    while read_focus() == name:
+        time.sleep(POLL)
+
+
+def label(text):
+    """Name the pane on its own border. pane_current_command reads `tmux` for
+    every project, which tells the operator nothing about WHICH one."""
+    pane = os.environ.get("TMUX_PANE")
+    if pane:
+        C.tmux(["set", "-p", "-t", pane, LABEL, text])
+
+
+def mirror_bin():
+    return os.path.join(os.path.dirname(os.path.realpath(__file__)), "stem-mirror")
+
+
+def run_mirror():
+    """The empty state, and the mirror's only remaining job. It is read-only and
+    polls focus itself, but it cannot attach — so we watch focus too and kill it
+    the moment there is something live to attach to."""
+    label("cockpit · no focus")
+    try:
+        p = subprocess.Popen([sys.executable, mirror_bin()])
+    except OSError:
+        time.sleep(POLL)
+        return
+    try:
+        while p.poll() is None:
+            if live(read_focus()):
+                p.terminate()
+                break
+            time.sleep(POLL)
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+    except KeyboardInterrupt:
+        p.terminate()
+        raise
+
+
+def borrow_window_size(name):
+    """Set `name` to window-size=largest for the duration of a mirror attach,
+    and return what it was so it can be put back.
+
+    The same rule that collapsed the Conductor points outward here, quietly: an
+    attach is a CLIENT, and under tmux's default (`latest`) the newest client
+    sets the size — so mirroring a project from a 130-column pane resizes that
+    project to 130 and the operator's own 200-column terminal on it inherits the
+    shrunk window. Measured 2026-08-13: 200x48 -> 130x47.
+
+    `largest` is the right rule for a secondary view and costs nothing in the
+    common case: when the mirror is the only client, largest IS its size, so
+    behaviour is unchanged. When it is not, the terminal the operator actually works in
+    keeps its geometry and the mirror shows what fits."""
+    rc, out = C.tmux(["show-options", "-t", "=" + name, "-v", "window-size"])
+    was = out.strip() if rc == 0 else ""
+    C.tmux(["set-option", "-t", "=" + name, "window-size", "largest"])
+    return was
+
+
+def return_window_size(name, was):
+    """Put back exactly what borrow_window_size() found — including 'nothing
+    set', which is not the same as any particular value."""
+    if was:
+        C.tmux(["set-option", "-t", "=" + name, "window-size", was])
+    else:
+        C.tmux(["set-option", "-t", "=" + name, "-u", "window-size"])
+
+
+def attach_until_focus_moves(name):
+    """Attach the pane to `name` and come back when focus moves off it.
+
+    This used to be a bare subprocess.call, which blocks for the whole life of
+    the attach — so a focus change could not take effect. On 2026-08-13 that
+    turned a bad focus value into a wedge: the operator re-focused 26 seconds later and
+    the pane stayed on the old session until the pane was killed by hand. A
+    stale focus must not be able to hold the pane indefinitely.
+
+    Terminating the client only DETACHES it. The project session, and
+    everything running in it, are untouched — this is strictly gentler than the
+    respawn-pane -k that --repoint already does."""
+    was = borrow_window_size(name)
+    try:
+        p = subprocess.Popen([C.tmux_bin(), "attach", "-t", "=" + name],
+                             env=attach_env())
+    except OSError:
+        return_window_size(name, was)
+        return
+    try:
+        while p.poll() is None:
+            if read_focus() != name:
+                p.terminate()
+                break
+            time.sleep(POLL)
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+    except KeyboardInterrupt:
+        p.terminate()
+        raise
+    finally:
+        return_window_size(name, was)
+
+
+def cmd_pane():
+    """The main pane's whole life. Attach while focus names something live and
+    safe; show the mirror when it does not; survive the inner client detaching
+    or the project session dying without ever taking the pane down with it.
+
+    Every branch re-reads focus and comes back here, so no single value can own
+    the pane for longer than it is the current one."""
+    try:
+        while True:
+            started = time.time()
+            name = read_focus()
+            mine, width = own_pane()
+            refusal = refuse_reason(name, mine, width)
+            if refusal:
+                hold(refusal, name)
+            elif live(name):
+                label("main · %s" % name)
+                attach_until_focus_moves(name)
+            else:
+                run_mirror()
+            # A failed or instantly-dropped attach must not become a hot loop.
+            spent = time.time() - started
+            if spent < MIN_CYCLE:
+                time.sleep(MIN_CYCLE - spent)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+# ----- main ------------------------------------------------------------------
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG,
+                                 description="the Conductor's home layout: chat left, live project right")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--build", action="store_true", help="build/refresh the layout, don't move any client")
+    g.add_argument("--repoint", action="store_true", help="re-aim the main pane at the current focus")
+    g.add_argument("--toggle", action="store_true", help="collapse/expand the left chat pane")
+    g.add_argument("--status", action="store_true", help="report what the layout looks like")
+    g.add_argument("--pane", action="store_true", help=argparse.SUPPRESS)
+    g.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+
+    if a.selftest:
+        return _selftest()
+    if a.pane:
+        return cmd_pane()
+    if a.toggle:
+        return cmd_toggle()
+    if a.repoint:
+        return cmd_repoint()
+    if a.status:
+        return cmd_status()
+    return cmd_build(attach=not a.build)
+
+
+# ----- selftest --------------------------------------------------------------
+
+
+def _selftest():
+    """Fake tmux, no live server. The properties that matter: build splits
+    exactly once and labels both panes, a second build repoints instead of
+    stacking, toggle goes both ways off the labels (never pane order), repoint
+    respawns, and a nested-tmux pane is never adopted as the chat."""
+    tmp = tempfile.mkdtemp(prefix="stem-home-selftest-")
+    me = os.path.realpath(__file__)
+
+    wins = [("conductor", 1, "@1", "agent", "", 1700000000),
+            ("fitness", 1, "@4", "agent", "idle", 1700000000)]
+
+    def fake(pane_rows=(), focus=None, windows=wins, fail=False, cols=140):
+        d = os.path.join(tmp, "fake-%d" % fake.n)
+        fake.n += 1
+        env = C.fake_tmux(d, windows, fail=fail, pane_rows=pane_rows,
+                          widths=("@1 %s" % cols) if cols != "" else "@1 ")
+        home = os.path.join(d, "cockpit")
+        env["CC_COCKPIT_STATE"] = home
+        if focus is not None:
+            os.makedirs(home, exist_ok=True)
+            with open(os.path.join(home, "focus"), "w") as f:
+                f.write(focus + "\n")
+        return d, env
+    fake.n = 0
+
+    def calls(d, name):
+        return [c for c in C.fake_log(d) if c and c[0] == name]
+
+    CHAT = "%1|@1|agent|conductor|claude"
+    MAIN = "%2|@1|agent|main|tmux"
+    RAW = "%1|@1|agent||2.1.222"          # unlabelled, claude-by-version
+    NESTED = "%9|@1|agent||tmux"
+
+    try:
+        # 1) first build: labels the chat, splits ONCE, labels the new pane.
+        d, env = fake([RAW], focus="fitness")
+        rc, out, err = C.run_tool(me, ["--build"], env)
+        assert rc == 0 and "built:" in out, (rc, out, err)
+        sp = calls(d, "split-window")
+        assert len(sp) == 1, sp
+        # 140 cols -> chat max(60, 42) = 60, main 140 - 60 - 1 = 79
+        assert "-h" in sp[0] and "-l" in sp[0] and "79" in sp[0], sp[0]
+        assert sp[0][sp[0].index("-t") + 1] == "%1", sp[0]
+        roles = [c for c in calls(d, "set") if ROLE in c]
+        assert ["set", "-p", "-t", "%1", ROLE, "conductor"] in roles, roles
+        assert any(c[3] == "%99" and c[5] == "main" for c in roles), roles
+        assert calls(d, "respawn-pane") == [], "first build must not respawn"
+
+        # 2) second build with the layout already there: NO new split, repoint.
+        d, env = fake([CHAT, MAIN], focus="fitness")
+        rc, out, err = C.run_tool(me, ["--build"], env)
+        assert rc == 0 and "refreshed:" in out, (rc, out, err)
+        assert calls(d, "split-window") == [], "idempotence: no second split"
+        rs = calls(d, "respawn-pane")
+        assert len(rs) == 1 and "-k" in rs[0] and rs[0][rs[0].index("-t") + 1] == "%2", rs
+
+        # 3) a nested-tmux pane is never adopted as the chat (it would put the
+        #    supervisor's split — and later the doorbell — on the wrong pane).
+        d, env = fake([NESTED])
+        rc, out, err = C.run_tool(me, ["--build"], env)
+        assert rc == 1 and "no pane to split" in err, (rc, out, err)
+        assert calls(d, "split-window") == [], calls(d, "split-window")
+
+        # 4) toggle collapses by BREAKING the labelled chat pane, detached.
+        d, env = fake([CHAT, MAIN])
+        rc, out, err = C.run_tool(me, ["--toggle"], env)
+        assert rc == 0 and "collapsed" in out, (rc, out, err)
+        bp = calls(d, "break-pane")
+        assert len(bp) == 1 and "-d" in bp[0] and bp[0][-1] == "%1", bp
+        # the destination session must be explicit — see cmd_toggle
+        assert bp[0][bp[0].index("-t") + 1] == SESSION + ":", bp
+        assert calls(d, "join-pane") == [], "collapse must not join"
+
+        # 5) ...and expands from wherever the chat parked — a DIFFERENT window
+        #    is the only signal, never pane order.
+        d, env = fake(["%1|@7|conductor-chat|conductor|claude", MAIN])
+        rc, out, err = C.run_tool(me, ["--toggle"], env)
+        assert rc == 0 and "expanded" in out, (rc, out, err)
+        jp = calls(d, "join-pane")
+        assert len(jp) == 1 and "-hb" in jp[0] and "60" in jp[0], jp
+        assert jp[0][jp[0].index("-s") + 1] == "%1", jp
+        assert jp[0][jp[0].index("-t") + 1] == "%2", jp
+        assert calls(d, "break-pane") == [], "expand must not break"
+
+        # 6) --repoint with no layout is a clean refusal, not a traceback.
+        d, env = fake([RAW])
+        rc, out, err = C.run_tool(me, ["--repoint"], env)
+        assert rc == 1 and "no main pane" in err, (rc, out, err)
+
+        # 7) --repoint reports the empty state when focus names nothing live.
+        d, env = fake([CHAT, MAIN], focus="ghost")
+        rc, out, err = C.run_tool(me, ["--repoint"], env)
+        assert rc == 0 and "mirror" in out, (rc, out, err)
+
+        # 8) no conductor session at all: refuse, touch nothing.
+        d, env = fake([], windows=[("fitness", 1, "@4", "agent", "", 1700000000)])
+        rc, out, err = C.run_tool(me, ["--build"], env)
+        assert rc == 1 and "no `conductor` session" in err, (rc, out, err)
+        assert calls(d, "split-window") == [], calls(d, "split-window")
+
+        # 10) THE BUG THIS GUARD EXISTS FOR. A 67-column popup (85% of an 82-col
+        #     terminal) must not be split: 30% of it is the 19-column chat the operator
+        #     screenshotted three days running. Refuse, label the chat anyway so
+        #     the doorbell still resolves, and say what to do about it.
+        d, env = fake([RAW], focus="fitness", cols=67)
+        rc, out, err = C.run_tool(me, ["--build"], env)
+        assert rc == 0, (rc, out, err)
+        assert "too narrow" in out and "121" in out, out
+        assert calls(d, "split-window") == [], "must not split a 67-col window"
+        roles = [c for c in calls(d, "set") if ROLE in c]
+        assert ["set", "-p", "-t", "%1", ROLE, "conductor"] in roles, roles
+
+        # 11) The operator's real terminal is 82 columns — also too narrow. The front
+        #     door being switch-client instead of a popup is necessary, not
+        #     sufficient; 30% of 82 is still only 24.
+        d, env = fake([RAW], focus="fitness", cols=82)
+        rc, out, err = C.run_tool(me, ["--build"], env)
+        assert rc == 0 and "too narrow" in out, (rc, out, err)
+        assert calls(d, "split-window") == [], "must not split an 82-col window"
+
+        # 12) exactly at the threshold it splits, both panes at their minimum.
+        d, env = fake([RAW], focus="fitness", cols=MIN_SPLIT_COLS)
+        rc, out, err = C.run_tool(me, ["--build"], env)
+        assert rc == 0 and "built:" in out, (rc, out, err)
+        sp = calls(d, "split-window")
+        assert len(sp) == 1 and str(MIN_MAIN_COLS) in sp[0], sp
+
+        # 13) expanding obeys the same floor — coming back from collapsed in a
+        #     narrow window must not re-create the cramped chat.
+        d, env = fake(["%1|@7|conductor-chat|conductor|claude", MAIN], cols=67)
+        rc, out, err = C.run_tool(me, ["--toggle"], env)
+        assert rc == 0 and "too narrow" in out, (rc, out, err)
+        assert calls(d, "join-pane") == [], "must not join into a 67-col window"
+
+        # 14) a width tmux will not report is not a reason to guess wide.
+        d, env = fake([RAW], focus="fitness", cols="")
+        rc, out, err = C.run_tool(me, ["--build"], env)
+        assert rc == 0 and "too narrow" in out, (rc, out, err)
+        assert calls(d, "split-window") == [], "unknown width must not split"
+
+        # 15) the ratio still applies once there is room for it to matter.
+        assert plan_split(300) == (90, 209), plan_split(300)
+        assert plan_split(140) == (60, 79), plan_split(140)
+        assert plan_split(121) == (60, 60), plan_split(121)
+        assert plan_split(120) is None, plan_split(120)
+
+        # 16) an EXISTING split in a window too narrow for it is torn down, not
+        #     grandfathered — the layout the operator has right now was built in a
+        #     67-column popup and has to be re-measured once, not inherited.
+        d, env = fake([CHAT, MAIN], focus="fitness", cols=82)
+        rc, out, err = C.run_tool(me, ["--build"], env)
+        assert rc == 0 and "too narrow" in out, (rc, out, err)
+        kp = calls(d, "kill-pane")
+        assert len(kp) == 1 and kp[0][-1] == "%2", kp
+        assert calls(d, "respawn-pane") == [], "no repoint into a killed pane"
+
+        # 17) ...and a split that is merely the wrong SIZE is resized, not rebuilt.
+        d, env = fake([CHAT, MAIN], focus="fitness", cols=200)
+        rc, out, err = C.run_tool(me, ["--build"], env)
+        assert rc == 0 and "refreshed:" in out, (rc, out, err)
+        rp = [c for c in C.fake_log(d) if c and c[0] == "resize-pane"]
+        assert len(rp) == 1 and rp[0][-1] == "60" and rp[0][2] == "%1", rp
+        assert calls(d, "kill-pane") == [], "a wide window keeps both panes"
+
+        # 17b) IDS THAT REPEAT ACROSS SESSIONS (psmux): two sessions (the conductor and another) that both have @1. stem-home would kill or
+        #      respawn a pane it found by a bare id, which could be another session's. Nothing is killed or respawned,
+        #      by --build (the too-narrow teardown, which kills) or --repoint (which respawns), exit 2, the reason
+        #      said, and no override.
+        _cw = [("conductor", 1, "@1", "agent", "", 1700000000), ("beta", 1, "@1", "agent", "", 1700000000)]
+        d, env = fake([CHAT, MAIN], focus="fitness", cols=82, windows=_cw)
+        rc, out, err = C.run_tool(me, ["--build"], env)
+        assert rc == 2 and "ids repeat across sessions" in err and "Nothing was killed" in err, (rc, out, err)
+        assert calls(d, "kill-pane") == [] and calls(d, "respawn-pane") == [], \
+            "nothing may be killed or respawned: %r %r" % (calls(d, "kill-pane"), calls(d, "respawn-pane"))
+        d, env = fake([CHAT, MAIN], focus="fitness", cols=200, windows=_cw)
+        rc, out, err = C.run_tool(me, ["--repoint"], env)
+        assert rc == 2 and "ids repeat across sessions" in err, (rc, out, err)
+        assert calls(d, "respawn-pane") == [] and calls(d, "kill-pane") == [], "--repoint respawned a pane"
+        assert "no main pane" not in err, "a refusal is not 'no main pane'"
+
+        # 18) THE 1x1 INCIDENT. focus=conductor made the main pane attach the
+        #     Conductor from inside itself; tmux sized the session to that
+        #     nested client and every pane collapsed to one character. tmux's
+        #     own self-attach guard cannot help — attach_env() strips TMUX to
+        #     permit nesting at all — so the refusal is ours to make.
+        assert refuse_reason("conductor", "conductor", 120), "self by SESSION"
+        assert refuse_reason("conductor", "", 120), "self by name, unknown pane"
+        #     ...and by the pane's actual session, so a renamed Conductor is
+        #     caught too rather than only the hardcoded name.
+        assert refuse_reason("mission-control", "mission-control", 120), "self by pane"
+        #     the quiet outward version: a client narrower than the project
+        #     drags THAT session down to its size, so a cramped pane mirrors
+        #     instead of attaching.
+        assert refuse_reason("fitness", "conductor", 19), "narrow pane"
+        assert refuse_reason("fitness", "conductor", MIN_MAIN_COLS - 1), "just under"
+        #     and the cases that must still work
+        assert refuse_reason("fitness", "conductor", MIN_MAIN_COLS) == "", "at floor"
+        assert refuse_reason("fitness", "conductor", 120) == "", "normal"
+        assert refuse_reason("", "conductor", 120) == "", "empty focus is the mirror's job"
+        assert refuse_reason("fitness", "conductor", 0) == "", "unknown width must not block"
+
+        # 19) the mirror borrows window-size=largest and puts back exactly what
+        #     it found, including "nothing was set" — a project must not be left
+        #     carrying an option the Conductor set on it. COCKPIT_TMUX is
+        #     redirected at a fake for this: these two call tmux directly, and
+        #     in-process they would otherwise hit the REAL server and resize
+        #     the operator's live sessions.
+        d, env = fake([], windows=wins)
+        keys = ("COCKPIT_TMUX", "COCKPIT_FAKE_DIR", "COCKPIT_FAKE_FAIL")
+        prev = {k: os.environ.get(k) for k in keys}
+        os.environ.update({k: env[k] for k in keys})
+        try:
+            was = borrow_window_size("fitness")
+            return_window_size("fitness", was)
+        finally:
+            for k, v in prev.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        opts = [c for c in C.fake_log(d) if c and c[0] == "set-option"]
+        assert len(opts) == 2, opts
+        assert opts[0][-2:] == ["window-size", "largest"], opts[0]
+        assert "-u" in opts[1] and opts[1][-1] == "window-size", opts[1]
+
+        # 9) NOTHING in this tool ever types into a pane. That is the doorbell's
+        #    job, guarded; a layout tool with a send-keys is a bug.
+        for i in range(fake.n):
+            log = C.fake_log(os.path.join(tmp, "fake-%d" % i))
+            assert not [c for c in log if c and c[0] == "send-keys"], ("send-keys!", i)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

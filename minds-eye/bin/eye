@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""`eye` — compose the tmux workspace you sit in front of.
+
+An eye is the vantage point you watch from. This binary arranges one: a tmux layout of SLOTS —
+a navigator running skein's `fab`, a pinned panel you always want visible, a hop panel that
+cycles, and any number of panels running whatever command you like.
+
+WHY THIS IS NOT `fab work`. The operator, ruling the boundary: "i don't think that should be a function
+of fab? fab is fabric related." `fab` is skein's GENERIC client — it lists resources, folds the
+bus, enters a session. An opinionated multi-pane arrangement is not a fabric operation, and
+putting it behind a `fab` verb would have meant a permanent extension point in skein serving
+exactly one consumer. So the composer is its own binary with its own grammar, and `fab` knows
+nothing about it.
+
+THE ONE THING EYE DOES THAT IS DANGEROUS, stated at the top because it is the thing to know:
+a local session's pane is MOVED into the workspace, not copied or re-attached. While it is
+borrowed, that pane IS the conversation. `eye release` puts every borrowed pane back; eye
+does this itself before any teardown it performs, but it cannot intercept a `tmux kill-session`
+you type yourself. See docs/CONTRACT.md.
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+# skein is a SIBLING install, not a vendored copy. Its library directory is added to the path so
+# `mindseye.skein` can find it; when it is absent eye still runs, with session-aware slots
+# quiet (see mindseye/skein.py). `realpath`, not `abspath`, for the same reason skein's own bins
+# use it: the installer symlinks this file onto the PATH and abspath would resolve the root
+# through the link to the wrong place.
+for _candidate in (os.environ.get("GALAXY_BRAIN_LIB"),
+                   os.environ.get("SKEIN_LIB"),
+                   os.path.join(os.path.dirname(REPO_ROOT), "galaxy-brain"),
+                   os.path.expanduser("~/.local/lib/galaxybrain"),
+                   os.path.join(os.path.dirname(REPO_ROOT), "agentfabric"),
+                   os.path.expanduser("~/.local/lib/agentfabric")):
+    if _candidate and os.path.isdir(_candidate) and _candidate not in sys.path:
+        sys.path.append(_candidate)
+
+from mindseye import cli  # noqa: E402
+
+USAGE = """\
+eye — compose the tmux workspace you sit in front of
+
+usage:
+  eye                      open (or re-enter) the workspace
+  eye --browser            Windows only: open the Brainstem web client instead
+  eye --reset              rebuild it from the layout
+  eye slots                show the layout
+  eye pin <session>        point the pinned panel at a session
+  eye hop [--prev]         move the hop panel along its cycle
+  eye hop --set <session>  send the hop panel somewhere specific
+  eye pick [<id>]          pick what a panel shows, from every session on the
+                           fabric — local and remote. <prefix> j inside eye
+  eye cycle a,b,c          set what the hop panel cycles through
+  eye focus <id>           focus one panel (what the focus chords run)
+  eye slot <id> ...        the general form (see docs/LAYOUT.md)
+  eye add <id> / eye rm <id>
+  eye release              park every borrowed conversation back home
+  eye fill <slot>          what an empty panel runs: pick a session for it
+
+A slot shows a SESSION or runs a COMMAND. A notes file in an editor, a log tail, a
+shell — eye does not know what a note is; it knows a slot hosts a command.
+
+eye runs INSIDE tmux and DRIVES it. A local session is not re-attached in the panel,
+it is MOVED there by tmux: one layer, your own prefix, no second client, full parity
+with attaching to it directly.
+
+WARNING: a borrowed panel IS the conversation. `tmux kill-session` on the workspace
+while it holds one kills that agent. `eye --reset` releases them first; if you tear
+the workspace down by hand, run `eye release` before you do.\
+"""
+
+#: `eye <verb>` spellings mapped onto the composer's internal verbs. The grammar is shaped for
+#: one job now that it does not share a namespace with `fab`'s resources: `eye pin X` rather
+#: than `fab slot pinned X`.
+ALIASES = {
+    "pin": ("slot", "pinned"),
+    "cycle": ("slot", "hop", "--cycle"),
+    "add": ("slot", "--add"),
+    "rm": ("slot", "--remove"),
+}
+
+#: Verbs handed straight to the composer. Named rather than inlined so a test can assert the one
+#: property that matters about it: EVERY verb eye binds a key to has to be in here. A verb that
+#: exists in `cli` and is absent here is a command that works when typed through `cli` and fails
+#: when typed through `eye` — which is how `focus` stayed broken.
+PASSTHROUGH_VERBS = ("work", "slots", "slot", "hop", "pick", "focus", "release", "fill",
+                     "repoint")
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    if os.name == "nt":
+        from mindseye import windows
+        result = windows.main(argv)
+        if result is not None:
+            return result
+
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+
+    # Bare `eye` opens the workspace, because that is the thing done most often. Flags with no
+    # verb belong to it too, so `eye --reset` reads the way it should.
+    if not argv or argv[0].startswith("-"):
+        return cli.main(["work"] + argv)
+
+    verb, rest = argv[0], argv[1:]
+    if verb in ALIASES:
+        mapped = list(ALIASES[verb])
+        # `eye add <id>` -> `slot --add <id>`: the flag takes the id, so order matters.
+        if verb in ("add", "rm"):
+            return cli.main([mapped[0], mapped[1]] + rest)
+        return cli.main(mapped + rest)
+    # `focus` is here because it was MISSING here, and that is the whole story of two dead
+    # chords. `cli.cmd_focus` has existed and been dispatched by `cli.main` all along, and
+    # `cli.USAGE` advertises it — but this tuple is the actual front door, so `eye focus pinned`
+    # exited 2 with a usage dump. `workspace.build_commands` binds precisely that string, via
+    # `run-shell`, which discards stderr: the key fired, eye refused the verb, and nothing
+    # appeared. It failed identically on tmux and psmux; the Windows hunt found it only because
+    # the keys were already under suspicion. `PASSTHROUGH_VERBS` is now asserted against what
+    # the workspace actually binds — see `tests/test_cli.py`.
+    if verb in PASSTHROUGH_VERBS:
+        return cli.main([verb] + rest)
+
+    sys.stderr.write("eye: unknown command %r\n\n" % (verb,))
+    print(USAGE)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

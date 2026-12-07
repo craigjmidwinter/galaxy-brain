@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Galaxy Brain — run headless agent jobs on whichever machine actually fits the work</title>
+<meta name="description" content="Galaxy Brain places headless agent and command jobs on whichever of your machines actually fits the work, then tells you the plain truth about what ran. One attempt per job, no retries, no reconciliation loop.">
+
+<link rel="canonical" href="https://midwinter.io/galaxy-brain/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Galaxy Brain — run headless agent jobs on whichever machine actually fits the work">
+<meta property="og:description" content="A job names what it needs from a machine — os=windows, docker=true — and Galaxy Brain places it on a machine that has it, then reports back the plain truth over an append-only bus.">
+<meta property="og:url" content="https://midwinter.io/galaxy-brain/">
+<meta property="og:image" content="https://midwinter.io/galaxy-brain/assets/brand/og-card.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Galaxy Brain — run headless agent jobs on whichever machine actually fits the work">
+<meta name="twitter:description" content="Placement by capability label, once, at dispatch. One attempt per job, no retries, no reconciliation loop deciding things behind your back.">
+<meta name="twitter:image" content="https://midwinter.io/galaxy-brain/assets/brand/og-card.png">
+<meta name="theme-color" content="#0B0E1A">
+
+<link rel="icon" href="assets/brand/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="assets/brand/favicon-32.png">
+<link rel="icon" type="image/png" sizes="16x16" href="assets/brand/favicon-16.png">
+<link rel="apple-touch-icon" sizes="180x180" href="assets/brand/apple-touch-icon.png">
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&display=swap" rel="stylesheet">
+
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip-link" href="#content">Skip to content</a>
+
+<nav class="site-nav" aria-label="Primary">
+  <div class="wrap">
+    <a class="brand-mark" href="#content" aria-label="Galaxy Brain — home">
+      <picture>
+        <source srcset="assets/brand/wordmark-dark.png" media="(prefers-color-scheme: dark)">
+        <img src="assets/brand/wordmark-light.png" width="1026" height="192"
+             alt="Galaxy Brain">
+      </picture>
+    </a>
+    <ul>
+      <li><a href="https://github.com/craigjmidwinter/galaxy-brain/blob/main/docs/README.md">Docs</a></li>
+      <li><a href="https://github.com/craigjmidwinter/galaxy-brain">GitHub</a></li>
+    </ul>
+  </div>
+</nav>
+
+<main id="content">
+  <header class="hero">
+    <div class="wrap">
+      <h1 class="value-prop">Run headless agent and command jobs on whichever of your machines
+        actually fits the work — then get the plain truth about what ran.</h1>
+      <p class="lede">A job names what it needs from a machine — <code class="inline-code">os=windows</code>,
+        <code class="inline-code">docker=true</code>, a probe that must exit 0 — and Galaxy Brain
+        places it on a machine that has it, runs it in an isolated git worktree, and reports back
+        over an append-only event bus. One attempt per job. No retries, no live migration, no
+        reconciliation loop deciding things behind your back.</p>
+
+      <ul class="who-for">
+        <li>You run Claude Code (or Codex) jobs across machines that don't share a runtime — a
+          MacBook, a Windows box, a Linux server that's on all night — and want work to land on
+          the one that fits, not whichever has its lid open.</li>
+        <li>You're testing cross-platform software that needs a native OS, not a container —
+          Windows and macOS both need the real thing, not a Docker Desktop VM papering over the
+          differences that matter.</li>
+        <li>You want a durable, queryable record of what ran where, without adopting a message
+          broker, a database, or a hosted CI product for work that isn't CI.</li>
+      </ul>
+
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/craigjmidwinter/galaxy-brain#install">Install</a>
+        <a class="btn btn-secondary" href="https://github.com/craigjmidwinter/galaxy-brain/blob/main/docs/README.md">Read the docs</a>
+        <a class="btn btn-secondary" href="https://github.com/craigjmidwinter/galaxy-brain">Source on GitHub</a>
+      </div>
+      <p class="section-lede" style="margin-top:1rem; font-size:0.85rem;">No package is published
+        yet (pre-1.0) — Install links straight to the clone-and-shell-script instructions, the
+        only path that exists today. That's the whole honest claim a link can make right now.</p>
+    </div>
+  </header>
+
+  <section aria-labelledby="demo-heading">
+    <div class="wrap">
+      <p class="section-kicker">Placement</p>
+      <h2 id="demo-heading">One job, several machines, one that fits</h2>
+      <p class="section-lede">Placement happens once, at dispatch: a job's selectors are matched
+        against every runner's advertised labels, and the machine that satisfies all of them wins
+        the claim. Nothing re-places a job afterward.</p>
+
+      <div class="demo-grid">
+        <figure class="demo-figure">
+          <svg id="placement-demo" viewBox="0 0 420 320" role="img"
+               aria-label="Illustration of a job's selector matching exactly one runner out of five, which lights up">
+            <g class="demo-center">
+              <circle cx="210" cy="168" r="34"/>
+              <text id="demo-job-selector" x="210" y="172" text-anchor="middle">os=windows</text>
+            </g>
+            <!-- lines: center -> each node -->
+            <line id="line-macbook" class="demo-line" x1="210" y1="168" x2="90" y2="60"/>
+            <line id="line-winbox" class="demo-line" x1="210" y1="168" x2="330" y2="60"/>
+            <line id="line-linux-vm" class="demo-line" x1="210" y1="168" x2="360" y2="250"/>
+            <line id="line-proxmox" class="demo-line" x1="210" y1="168" x2="210" y2="290"/>
+            <line id="line-pi" class="demo-line" x1="210" y1="168" x2="60" y2="250"/>
+            <!-- nodes -->
+            <g id="node-macbook" class="demo-node">
+              <circle class="demo-node-dot" cx="90" cy="60" r="7"/>
+              <text x="90" y="42" text-anchor="middle">macbook</text>
+              <text x="90" y="86" text-anchor="middle" style="font-size:9px">os=darwin</text>
+            </g>
+            <g id="node-winbox" class="demo-node">
+              <circle class="demo-node-dot" cx="330" cy="60" r="7"/>
+              <text x="330" y="42" text-anchor="middle">winbox</text>
+              <text x="330" y="86" text-anchor="middle" style="font-size:9px">os=windows</text>
+            </g>
+            <g id="node-linux-vm" class="demo-node">
+              <circle class="demo-node-dot" cx="360" cy="250" r="7"/>
+              <text x="360" y="232" text-anchor="middle">linux-vm</text>
+              <text x="360" y="272" text-anchor="middle" style="font-size:9px">os=linux,docker</text>
+            </g>
+            <g id="node-proxmox" class="demo-node">
+              <circle class="demo-node-dot" cx="210" cy="290" r="7"/>
+              <text x="210" y="312" text-anchor="middle">proxmox</text>
+              <text x="210" y="272" text-anchor="middle" style="font-size:9px">os=linux</text>
+            </g>
+            <g id="node-pi" class="demo-node">
+              <circle class="demo-node-dot" cx="60" cy="250" r="7"/>
+              <text x="60" y="232" text-anchor="middle">pi</text>
+              <text x="60" y="272" text-anchor="middle" style="font-size:9px">os=linux,arm</text>
+            </g>
+          </svg>
+          <figcaption><strong>Illustration</strong>, not live telemetry: it cycles through example
+            selectors to show that a job's requirements narrow the runner pool to the one machine
+            that satisfies all of them. Real placement logic is
+            <a href="https://github.com/craigjmidwinter/galaxy-brain/blob/main/docs/CONCEPTS.md">docs/CONCEPTS.md</a>.
+            Paused automatically if your system prefers reduced motion.</figcaption>
+        </figure>
+
+        <figure class="terminal">
+          <pre><code>$ gb preflight
+gb preflight — 2026-08-21 (state ~/.fabric)
+PASS python           3.14.7 at /opt/homebrew/opt/python@3.14/bin/python3.14 (&gt;= 3.8)
+PASS git              /opt/homebrew/bin/git
+NOTE transport        loopback-only (no trusted-networks declared)
+PASS bind             127.0.0.1 (loopback default)
+PASS claude           /Users/you/.local/bin/claude (not executed here)
+NOTE agent-auth       logged in via the macOS Keychain
+FAIL admitted-peers   missing: admit peers with `gb admit &lt;fingerprint&gt; &lt;name&gt;`
+FAIL runners          missing: add one line per verified machine
+PASS token            &lt;state&gt;/token present, mode 0600 (value not read)
+PASS tmux             /opt/homebrew/bin/tmux — attachable sessions available
+
+2 finding(s) to fix: admitted-peers, runners</code></pre>
+          <figcaption>Real terminal output, trimmed for length — the honest complement to the
+            illustration on the left. Captured 2026-08-21; full transcript and a live cross-machine run in the
+            <a href="https://github.com/craigjmidwinter/galaxy-brain#see-it-running">README</a>.</figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <section class="section-alt" aria-labelledby="what-heading">
+    <div class="wrap">
+      <p class="section-kicker">What it does</p>
+      <h2 id="what-heading">Kubernetes' vocabulary, none of its assumptions</h2>
+      <p class="section-lede">No container runtime underneath, because the whole point is running
+        work on machines that cannot be pods.</p>
+      <ul class="feature-list">
+        <li>
+          <h3>A job queue that is a text file</h3>
+          <p>The bus is <code>events.jsonl</code>, appended forever, read by byte offset. Not a
+            broker, not a database — a file you can <code>grep</code>.</p>
+        </li>
+        <li>
+          <h3>Placement by capability label, once</h3>
+          <p>Runners advertise labels; a job's selectors must all match, plus an optional probe
+            command. One machine wins the claim. Nothing re-places a job afterward.</p>
+        </li>
+        <li>
+          <h3>LAN-primary, inbound-inert</h3>
+          <p>Peers read each other's bus over a plain LAN, gated by a shared bearer token. No
+            tailnet, no SSH tunnel, no public port. Every HTTP route is GET-only — a pull model,
+            so no inbound request can cause execution.</p>
+        </li>
+        <li>
+          <h3>Agent-agnostic by construction</h3>
+          <p>A prompt job names its agent — <code>claude</code> by default, <code>codex</code>, or
+            the next kind — and placement refuses a runner where that agent is absent or
+            unauthenticated, naming the reason.</p>
+        </li>
+      </ul>
+    </div>
+  </section>
+
+  <section aria-labelledby="status-heading">
+    <div class="wrap">
+      <p class="section-kicker">Status</p>
+      <h2 id="status-heading">Pre-1.0, and honest about it</h2>
+      <p class="section-lede"><span style="color:var(--signal); font-family:var(--font-mono)">2882
+        tests</span> pass on a clean checkout (400 s on a 6-core VM under Python 3.12.3 on 2026-12-06, 6 skips). The first cross-machine proof went green with a job
+        posted on a laptop, claimed and run on a separate Proxmox VM, artifact hash verified
+        independently. A third live runner — a real Windows 10 desktop — ran a 77-test suite end
+        to end. No package is published anywhere yet: install is clone + shell script only, and
+        the Status section in the README leads with what's <em>not</em> built, on purpose. Read it
+        before you adopt this.</p>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <div class="footer-links">
+      <a href="https://github.com/craigjmidwinter/galaxy-brain">Source</a>
+      <a href="https://github.com/craigjmidwinter/galaxy-brain/blob/main/docs/README.md">Docs</a>
+      <a href="https://github.com/craigjmidwinter/galaxy-brain#status">Status</a>
+      <a href="https://github.com/craigjmidwinter/galaxy-brain/blob/main/branding/BRAND.md">Brand</a>
+      <a href="https://github.com/craigjmidwinter/galaxy-brain/blob/main/LICENSE">License</a>
+    </div>
+    <p>© 2026 Craig Midwinter · <a href="https://github.com/craigjmidwinter/galaxy-brain/blob/main/LICENSE">MIT-licensed</a>. Mark, wordmark and this site's rasters are generated by
+      <code>branding/build.py</code> from the SVG masters in <code>branding/</code> — never
+      hand-exported.</p>
+  </div>
+</footer>
+
+<script>
+(function () {
+  "use strict";
+  var reduceMotion = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var nodes = [
+    { id: "macbook", labels: { os: "darwin" } },
+    { id: "winbox", labels: { os: "windows" } },
+    { id: "linux-vm", labels: { os: "linux", docker: "true" } },
+    { id: "proxmox", labels: { os: "linux" } },
+    { id: "pi", labels: { os: "linux", arm: "true" } }
+  ];
+  var jobs = [
+    { os: "windows" },
+    { os: "linux", docker: "true" },
+    { os: "darwin" },
+    { os: "linux", arm: "true" }
+  ];
+  var jobText = document.getElementById("demo-job-selector");
+  var step = 0;
+
+  function matchesAll(node, selector) {
+    return Object.keys(selector).every(function (k) { return node.labels[k] === selector[k]; });
+  }
+
+  function render() {
+    var selector = jobs[step % jobs.length];
+    var winner = nodes.filter(function (n) { return matchesAll(n, selector); })[0];
+    if (jobText) {
+      jobText.textContent = Object.keys(selector).map(function (k) {
+        return k + "=" + selector[k];
+      }).join(",");
+    }
+    nodes.forEach(function (n) {
+      var lit = n === winner;
+      var nodeEl = document.getElementById("node-" + n.id);
+      var lineEl = document.getElementById("line-" + n.id);
+      if (nodeEl) nodeEl.setAttribute("class", "demo-node" + (lit ? " demo-node-lit" : ""));
+      if (lineEl) lineEl.setAttribute("class", "demo-line" + (lit ? " demo-line-lit" : ""));
+    });
+    step += 1;
+  }
+
+  render();
+  if (!reduceMotion && document.getElementById("placement-demo")) {
+    setInterval(render, 2800);
+  }
+})();
+</script>
+</body>
+</html>

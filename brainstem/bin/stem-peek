@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""stem-peek — read a session's agent pane. The Conductor's eyes.
+
+capture-pane on the session's agent window, resolved by window NAME then index
+1 (never `-t <session>:agent` — name targeting is unreliable live). Prints the
+last N lines, verbatim, nothing else, so the output can be read as-is.
+
+  stem-peek fitness            # last 60 lines
+  stem-peek fitness -n 200     # go further back
+  stem-peek fitness --footer   # just the classification, one line
+  stem-peek --selftest
+
+--footer prints `<session> <TAB> <class> <TAB> <the line that decided it>`, in
+the same seven-value vocabulary stem-status uses: dead, dialog, stalled,
+never-started, prompt-idle, unknown, working. `dead` carries the actual error
+text as its evidence — that string is what the Conductor quotes when it decides
+whether this was a network blip to restart or an ask to put in the ledger.
+`stalled` costs a few seconds, because it is a measurement: the pane is re-read
+to see whether a `working` footer is still repainting. --no-probe skips it.
+
+Exit 0 with the pane on stdout; exit 1 (message on stderr) when the session or
+its agent window is gone — the Conductor treats that as "session died", not as
+an error to retry.
+"""
+import argparse
+import os
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-peek"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="capture a session's agent pane")
+    ap.add_argument("session", nargs="?", help="tmux session name")
+    ap.add_argument("-n", "--lines", type=int, default=C.CAPTURE_DEFAULT,
+                    help="lines to capture (default %d)" % C.CAPTURE_DEFAULT)
+    ap.add_argument("--footer", action="store_true",
+                    help="print the footer classification instead of the pane")
+    ap.add_argument("--no-probe", dest="probe", action="store_false",
+                    help="--footer: skip the freeze probe on a `working` pane")
+    ap.add_argument("--stall-gap", type=float, default=C.STALL_GAP,
+                    help=argparse.SUPPRESS)
+    ap.add_argument("--stall-rounds", type=int, default=C.STALL_ROUNDS,
+                    help=argparse.SUPPRESS)
+    ap.add_argument("--no-daemon", dest="daemon", action="store_false",
+                    help="capture the pane directly instead of asking stemd")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    if not a.session:
+        C.die(PROG, "usage: stem-peek <session> [-n N] [--footer]")
+
+    # stemd owns tmux when it is up, so ask it first; fall back to reading
+    # the pane directly when it is not. Same capture either way — the daemon
+    # runs the same C.capture() this would.
+    lines = wid = None
+    harness = "claude"
+    if a.daemon:
+        reply, _ = C.daemon({"op": "pane", "session": a.session,
+                             "lines": max(1, a.lines)})
+        if reply and reply.get("error") == "no such session":
+            C.die(PROG, "no session %r (sessions: %s)"
+                  % (a.session, ", ".join(reply.get("sessions") or []) or "none"))
+        if reply and isinstance(reply.get("lines"), list):
+            lines, wid = reply["lines"], reply.get("target") or reply.get("window")
+            harness = reply.get("harness") or "claude"
+
+    if lines is None:
+        wins = C.list_windows()
+        if not wins:
+            C.die(PROG, "no tmux server (or tmux not on PATH)")
+        panes = C.list_panes()
+        # ONE RESOLVER (katra: option C): read through `tgt`, report `wid`. The same string on tmux; where ids repeat
+        # across sessions (psmux) `tgt` is =SESSION:INDEX.PANE, so a peek reads THIS session's pane and no other.
+        tgt, wid = C.session_target(a.session, wins, panes)
+        if wid is None:
+            C.die(PROG, "no session %r (sessions: %s)"
+                  % (a.session, ", ".join(C.sessions(wins)) or "none"))
+        lines = C.capture(tgt, max(1, a.lines))
+        harness = C.target_harness(wid, C.session_scope(a.session, wins, panes)[1])
+        wid = tgt                  # what frozen_batch below re-reads by
+    if a.footer:
+        f = C.classify(lines, harness)
+        state, why = f.state, f.why
+        if state == "working" and a.probe:
+            gap, rounds = max(0.0, a.stall_gap), max(1, a.stall_rounds)
+            if C.frozen_batch({wid: lines}, gap, rounds, lines=max(1, a.lines)):
+                state = "stalled"
+                why = "no repaint in %s — turn never ended · was: %s" \
+                    % (C.fmt_secs(gap * rounds), why)
+        print("%s\t%s\t%s" % (a.session, state,
+                              ("nudge=%s tokens  " % f.nudge if f.nudge else "") + why))
+        return 0
+    sys.stdout.write("\n".join(lines) + ("\n" if lines else ""))
+    return 0
+
+
+# ----- selftest --------------------------------------------------------------
+
+
+def _selftest():
+    """Fake tmux, no live server: window resolution (name wins over index),
+    the -n passthrough, --footer (including `dead` and the freeze probe), and
+    the missing-session exit path."""
+    tmp = tempfile.mkdtemp(prefix="stem-peek-selftest-")
+    me = os.path.realpath(__file__)
+    RULE = "─" * 20
+    try:
+        body = "\n".join("line %d" % i for i in range(1, 21))
+        panes = {
+            "@7": body + "\n" + RULE + "\n❯ \n" + RULE
+                  + "\n  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+            "@8": "WRONG WINDOW",
+            "@9": "fallback window at index 1",
+        }
+        wins = [
+            ("proj", 3, "@8", "server", "", 1700000000),
+            ("proj", 4, "@7", "agent", "idle", 1700000000),      # name wins
+            ("noname", 1, "@9", "shell", "", 1700000000),        # index-1 fallback
+        ]
+        env = C.fake_tmux(os.path.join(tmp, "fake"), wins, panes)
+        env["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit")
+
+        # 1) the agent window is chosen by NAME even when another window sorts first.
+        rc, out, err = C.run_tool(me, ["proj"], env)
+        assert rc == 0, (rc, err)
+        assert "line 20" in out and "WRONG WINDOW" not in out, out
+
+        # 1b) IDS THAT REPEAT ACROSS SESSIONS (psmux): two sessions that both have @1, each with its own text. A peek
+        #     reads THE NAMED session's pane (through =SESSION:INDEX), never the other's, and the capture is asked of
+        #     the qualified target, not of the bare @1 (which psmux resolves in one session only). A reader needs no
+        #     refusal: it types nothing.
+        dc = os.path.join(tmp, "fake-collide")
+        envc = C.fake_tmux(dc, [("alpha", 1, "@1", "agent", "", 1700000000),
+                                ("beta", 1, "@1", "agent", "", 1700000000)],
+                           {"=alpha:1": "ALPHA TEXT", "=beta:1": "BETA TEXT"})
+        envc["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit")
+        for who, want, other in (("alpha", "ALPHA TEXT", "BETA TEXT"), ("beta", "BETA TEXT", "ALPHA TEXT")):
+            rc, out, err = C.run_tool(me, [who], envc)
+            assert rc == 0 and want in out and other not in out, (who, rc, out, err)
+        asked = [c[c.index("-t") + 1] for c in C.fake_log(dc) if c and c[0] == "capture-pane"]
+        assert asked == ["=alpha:1", "=beta:1"], "each capture is of the qualified target: %r" % asked
+
+        # 2) -n is passed to capture-pane as -S -<n>, and the tail is applied here.
+        rc, out, err = C.run_tool(me, ["proj", "-n", "5"], env)
+        assert rc == 0 and len(out.rstrip("\n").split("\n")) == 5, out
+        calls = C.fake_log(os.path.join(tmp, "fake"))
+        assert ["capture-pane", "-p", "-S", "-5", "-t", "@7"] in calls, calls
+
+        # 3) no window named 'agent' -> index 1.
+        rc, out, err = C.run_tool(me, ["noname"], env)
+        assert rc == 0 and "fallback window at index 1" in out, (rc, out, err)
+
+        # 4) --footer classifies instead of dumping.
+        rc, out, err = C.run_tool(me, ["proj", "--footer"], env)
+        assert rc == 0 and "prompt-idle" in out and "line 20" not in out, out
+
+        # 5) unknown session -> exit 1 with the live session list on stderr.
+        rc, out, err = C.run_tool(me, ["ghost"], env)
+        assert rc == 1 and "no session 'ghost'" in err and "proj" in err, (rc, err)
+
+        # 5b) --footer on a pane that DIED reports `dead` and carries the error
+        #     text as its evidence — that string is the whole reason the class
+        #     exists, since it is what tells a network blip from a login expiry.
+        died = C.fake_tmux(
+            os.path.join(tmp, "fake-died"),
+            [("lost", 1, "@1", "agent", "idle", 1700000000)],
+            {"@1": "⏺ API Error: Can't reach the API server — check your "
+                   "internet or DNS (ENOTFOUND)\n\n✻ Crunched for 2m 59s\n\n"
+                   + RULE + "\n❯\xa0\n" + RULE
+                   + "\n  ⏵⏵ bypass permissions on (shift+tab to cycle)"})
+        died["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit")
+        rc, out, err = C.run_tool(me, ["lost", "--footer"], died)
+        assert rc == 0, (rc, err)
+        assert out.split("\t")[1] == "dead", out
+        assert "ENOTFOUND" in out, out
+
+        # 5c) the freeze probe: a `working` footer that never repaints is a
+        #     turn with no ending. Same verdict stem-status gives, so the
+        #     Conductor never has to reconcile two vocabularies.
+        wedged = C.fake_tmux(
+            os.path.join(tmp, "fake-wedged"),
+            [("hung", 1, "@1", "agent", "working", 1700000000)],
+            {"@1": "  ✻ Cooking… (34s · esc to interrupt)"})
+        wedged["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit")
+        rc, out, err = C.run_tool(me, ["hung", "--footer", "--stall-gap", "0"], wedged)
+        assert rc == 0 and out.split("\t")[1] == "stalled", out
+        rc, out, err = C.run_tool(me, ["hung", "--footer", "--no-probe"], wedged)
+        assert rc == 0 and out.split("\t")[1] == "working", out
+
+        # 6) no server -> exit 1, no traceback.
+        dead = dict(env)
+        dead["COCKPIT_FAKE_FAIL"] = "1"
+        rc, out, err = C.run_tool(me, ["proj"], dead)
+        assert rc == 1 and "no tmux server" in err and "Traceback" not in err, (rc, err)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,26 @@
+# A Linux box that really runs systemd, for exercising install/install.sh and
+# install/fabricd.service end to end. Not a test rig for the suite — the suite runs
+# fine anywhere. This exists because the systemd unit had only ever been RENDERED,
+# never ACTIVATED, and those are different claims.
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        systemd systemd-sysv dbus dbus-user-session \
+        python3 python3-venv git curl ca-certificates sudo iproute2 procps \
+    && rm -rf /var/lib/apt/lists/*
+
+# A non-root user, `you`, because the unit is a `systemd --user` unit and installing it
+# as root would exercise a path the docs do not describe.
+RUN id -u you >/dev/null 2>&1 || useradd -m -s /bin/bash -u 1001 you
+RUN echo "you ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
+
+# systemd in a container: drop the units that cannot work and would just fail noisily.
+RUN rm -f /lib/systemd/system/multi-user.target.wants/* \
+          /etc/systemd/system/*.wants/* \
+          /lib/systemd/system/local-fs.target.wants/* \
+          /lib/systemd/system/sockets.target.wants/*udev* \
+          /lib/systemd/system/basic.target.wants/*
+
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

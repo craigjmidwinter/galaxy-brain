@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:panel-ops:contract:1:ops-result",
+  "title": "ops result (panel ops, ops-result/1)",
+  "description": "The panel's answer to one ops-request, and what GET /api/ops/requests/<request_id> returns (A1: not_seen when the request never arrived). Additive envelope. `reason` is a code from a closed list, never free text. `capability` is required except with status not_seen (the panel never saw the call, so it cannot name one).",
+  "type": "object",
+  "required": ["schema", "request_id", "panel", "status", "at"],
+  "properties": {
+    "schema": { "const": "ops-result/1" },
+    "request_id": { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[A-Za-z0-9._:-]{8,64}$" },
+    "panel": { "type": "string", "maxLength": 31, "pattern": "^[a-z][a-z0-9-]{0,30}$" },
+    "capability": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9_-]{0,31}(\\.[a-z][a-z0-9_-]{0,31}){0,3}$"
+    },
+    "status": {
+      "enum": ["ok", "dry_run", "refused", "unknown", "rate_limited", "disabled", "not_seen"],
+      "description": "unknown: the outcome is not known (a timeout); resolved by the GET, never by a blind retry (P2, A1). not_seen: the GET's answer for a request that never arrived (A1)"
+    },
+    "ids": {
+      "type": "array",
+      "maxItems": 100,
+      "items": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$" },
+      "description": "the ids of what was created or changed; only with status ok"
+    },
+    "reason": {
+      "enum": [
+        "id_reuse",
+        "bad_body",
+        "bad_params",
+        "no_such_capability",
+        "too_large",
+        "bad_content_type",
+        "secret_in_body",
+        "bad_characters",
+        "rate_limited",
+        "disabled",
+        "unauthorized_scope",
+        "internal"
+      ],
+      "description": "required with refused; optional with unknown; with rate_limited or disabled only the matching code; never with ok, dry_run or not_seen"
+    },
+    "replayed": {
+      "type": "boolean",
+      "description": "true: the stored first result for this request_id, not a new execution"
+    },
+    "at": { "type": "string", "format": "date-time" }
+  },
+  "additionalProperties": true
+}

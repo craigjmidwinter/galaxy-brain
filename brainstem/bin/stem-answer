@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""stem-answer — a Manager's answer to a Director, recorded rather than typed.
+
+    stem-answer <project> --doing "..." --next "..." \\
+                --dissent "..." | --no-dissent \\
+                [--blocked "..."] [--priority-claim N] [--confidence high|low]
+
+    stem-answer --accept <id>                       the Director concedes (FREE)
+    stem-answer --override <id> --reason "..."      the Director overrules (costs a sentence)
+    stem-answer --list                              answers, newest last
+    stem-answer --pushbacks [--since YYYY-MM-DD]    the floor, with its limits
+
+WHY THIS IS A COMMAND AND NOT A CONVENTION. The Manager's answer protocol lives
+in `charters/manager.md` and carries a `dissent` field whose null must be TYPED,
+never omitted — because if absence and agreement are the same value, nobody can
+tell a considered "no objection" from a manager who did not think about it.
+
+Prose in a pane cannot enforce that, and worse, it cannot be counted. A pushback
+metric reading pane prose reports ZERO whether the tier is inert or the
+instrument is blind — two causes, one reading, which is the defect this codebase
+keeps finding and would have shipped inside the one metric designed to detect a
+tier going quiet.
+
+So the typed null is enforced HERE, at the one door: this command refuses to
+file an answer that has not decided about dissent. That makes it code for every
+answer filed through it, and charter-only for the choice to use it at all — a
+distinction `docs/ENFORCEMENT.md` states rather than blurs.
+
+THE COUNT IS A FLOOR, NEVER A SCORE. `--pushbacks` prints its own limits every
+run, for the same reason `stem-metrics --ranking` does.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-answer"
+
+FLOOR_NOTE = [
+    "This number is a FLOOR, never a score. A non-zero count is evidence the "
+    "tier is ALIVE; no count is evidence it is healthy.",
+    "A typed dissent costs nothing, so a reflexive one and a considered one "
+    "are indistinguishable at this resolution.",
+    "It must never become a target. A pushback count optimised toward is one "
+    "filled in reflexively, which is the degradation it exists to detect.",
+    "The richer signal is the CHAIN — dissent, then its fate, then outcome. "
+    "The fate is now recorded (accepted / overridden / unanswered) and the "
+    "split below tells a tier that never disagrees from one that disagrees and "
+    "is never heeded. Whether a heeded dissent CHANGED anything downstream is "
+    "the rest of the chain and is not built.",
+]
+
+
+def load():
+    try:
+        with open(C.events_path(), encoding="utf-8", errors="replace") as f:
+            return C.fold_answers(f)
+    except OSError:
+        return {}
+
+
+def file_answer(a):
+    # THE TYPED NULL, ENFORCED. Neither flag means the manager has not decided
+    # about dissent, which is exactly the state the field exists to make
+    # impossible. Refusing here is the whole reason this is a command.
+    if a.dissent is None and not a.no_dissent:
+        C.die(PROG,
+              "refusing — say either --dissent \"<one line>\" or --no-dissent.\n"
+              "  An omitted dissent and a considered `null` are the same bytes, "
+              "and the field is worthless the day they are.\n"
+              "  --no-dissent IS the typed null. It costs nothing and it means "
+              "something.")
+    if a.dissent is not None and a.no_dissent:
+        C.die(PROG, "refusing — --dissent and --no-dissent contradict each other")
+    if a.dissent is not None and not a.dissent.strip():
+        C.die(PROG, "refusing — an empty --dissent is an omitted one wearing a "
+                    "flag. Use --no-dissent if you have no objection.")
+    if not (a.doing or "").strip():
+        C.die(PROG, "refusing — --doing is the answer; an answer without one is "
+                    "a status ping")
+
+    aid = C.new_ask_id()
+    payload = {"doing": a.doing, "next": a.next or "",
+               "blocked_on": a.blocked or None,
+               "priority_claim": a.priority_claim,
+               "dissent": a.dissent if a.dissent is not None else None,
+               "confidence": a.confidence}
+    if not C.append_event(C.answer_event(aid, C.ANSWER_FILED, a.project,
+                                         payload)):
+        C.die(PROG, "could not append to the bus")
+    print("[answer:%s] filed for %s%s"
+          % (aid, a.project,
+             "  — DISSENT RECORDED" if payload["dissent"] else ""))
+    if payload["dissent"]:
+        print("  the Director answers this with: %s --accept %s"
+              "   (or --override %s --reason \"...\")" % (PROG, aid, aid))
+    return 0
+
+
+def override(a):
+    # AN OVERRIDE WITHOUT A REASON IS THE COST BEING DODGED. Complying is free
+    # and dissenting is free; overruling is the one move that costs a sentence,
+    # and it sits on the side holding the authority on purpose.
+    if not (a.reason or "").strip():
+        C.die(PROG, "refusing — --reason is required.\n"
+                    "  Overruling a stated dissent is the one move in this "
+                    "exchange that costs anyone a sentence, and that cost is "
+                    "the mechanism, not paperwork.")
+    recs = load()
+    rec = recs.get(a.override)
+    if rec is None:
+        # Not fatal: the log may have been truncated, or this reader started
+        # late. Recorded anyway, and said out loud — the same call fold_asks
+        # makes for a resolve it never saw opened.
+        sys.stderr.write("%s: no filed answer %s on this bus — recording the "
+                         "override anyway\n" % (PROG, a.override))
+    elif not (rec.get("dissent") or "").strip():
+        sys.stderr.write("%s: answer %s carried no dissent; an override of "
+                         "nothing is recorded but means nothing\n"
+                         % (PROG, a.override))
+    if not C.append_event(C.answer_event(a.override, C.ANSWER_OVERRIDDEN,
+                                         (rec or {}).get("project", ""),
+                                         {"override_reason": a.reason})):
+        C.die(PROG, "could not append to the bus")
+    print("[answer:%s] overridden" % a.override)
+    return 0
+
+
+def accept(a):
+    """The Director concedes. Deliberately FREE — no reason required.
+
+    The cost gradient is the mechanism: complying is free, dissenting is free,
+    and OVERRULING is the one move that costs a sentence. Charging for agreement
+    too would flatten that back out and make the cheapest path silence again —
+    which is the state this whole tool exists to make impossible.
+
+    A reason is accepted and recorded when offered. It is never demanded."""
+    recs = load()
+    rec = recs.get(a.accept)
+    if rec is None:
+        sys.stderr.write("%s: no filed answer %s on this bus — recording the "
+                         "acceptance anyway\n" % (PROG, a.accept))
+    elif not (rec.get("dissent") or "").strip():
+        sys.stderr.write("%s: answer %s carried no dissent; accepting nothing "
+                         "is recorded but means nothing\n" % (PROG, a.accept))
+    if not C.append_event(C.answer_event(a.accept, C.ANSWER_ACCEPTED,
+                                         (rec or {}).get("project", ""),
+                                         {"accept_reason": a.reason or ""})):
+        C.die(PROG, "could not append to the bus")
+    print("[answer:%s] accepted — the dissent stands" % a.accept)
+    return 0
+
+
+def show(recs):
+    if not recs:
+        print("no answers on the bus yet")
+        return 0
+    for aid, r in sorted(recs.items(), key=lambda kv: kv[1].get("filed") or 0):
+        when = time.strftime("%m-%d %H:%M",
+                             time.localtime(r.get("filed") or 0))
+        mark = "!" if (r.get("dissent") or "").strip() else " "
+        print("%s %s  %-18s %s" % (mark, when, r.get("project") or "?",
+                                   (r.get("doing") or "")[:60]))
+        if (r.get("dissent") or "").strip():
+            fate = C.dissent_fate(r)
+            print("    dissent: %s" % r["dissent"])
+            # THREE FATES RENDERED AS THREE THINGS. This used to print
+            # "override: NOT ANSWERED" for both an accepted dissent and an
+            # ignored one, which made a heeded dissent and a discarded one the
+            # same bytes.
+            if fate == "accepted":
+                print("    ACCEPTED — the dissent stands%s"
+                      % (": " + r["accept_reason"] if r.get("accept_reason")
+                         else ""))
+            elif fate == "overridden":
+                print("    OVERRIDDEN: %s"
+                      % (r.get("override_reason") or "(no reason recorded)"))
+            else:
+                print("    UNANSWERED — the Director has not replied to this")
+    return 0
+
+
+def show_pushbacks(recs, since):
+    dis, filed, overridden = C.pushbacks(recs, since)
+    print("PUSHBACKS — %d dissents across %d recorded answers" % (dis, filed))
+    if filed == 0:
+        print("  NO ANSWERS RECORDED AT ALL. This is not a healthy zero and it "
+              "is not an unhealthy one — nothing has been filed through this "
+              "command, so nothing was measured.")
+    elif dis == 0:
+        print("  ZERO DISSENTS over %d answers. A manager tier that never "
+              "pushes back is inert, not agreeable — it holds context the "
+              "Director does not, and a tier that only agrees is an expensive "
+              "relay." % filed)
+    else:
+        fates = C.dissent_fates(recs, since)
+        print("  fates: %d accepted, %d overridden, %d unanswered."
+              % (fates["accepted"], fates["overridden"], fates["unanswered"]))
+        # THE SPLIT IS THE POINT, not the total. A bare count reads an inert
+        # tier and a decorative one identically, and the decorative one is the
+        # pathology a healthy-looking number hides.
+        if fates["overridden"] and not fates["accepted"]:
+            print("  EVERY answered dissent was overridden. A tier that speaks "
+                  "and is never heeded is decorative, which is worse than "
+                  "silence because it looks like health.")
+        if fates["unanswered"]:
+            print("  %d dissent(s) nobody has answered either way — that is a "
+                  "Director who has not looked, not a Director who disagreed."
+                  % fates["unanswered"])
+    print()
+    for n in FLOOR_NOTE:
+        print("  - %s" % n)
+    return 0
+
+
+def _selftest():
+    import shutil
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="stem-answer-selftest-")
+    real = os.environ.get("CC_COCKPIT_STATE")
+    os.environ["CC_COCKPIT_STATE"] = tmp
+    me = os.path.realpath(__file__)
+    try:
+        env = dict(os.environ)
+
+        # 1) THE TYPED NULL IS ENFORCED. Neither flag is a refusal, and this is
+        #    the assertion the whole command exists for.
+        rc, out, err = C.run_tool(me, ["proj", "--doing", "x"], env)
+        assert rc != 0 and "--no-dissent" in err, (rc, err)
+
+        # 2) ...and the two flags cannot both be given.
+        rc, out, err = C.run_tool(
+            me, ["proj", "--doing", "x", "--dissent", "d", "--no-dissent"], env)
+        assert rc != 0 and "contradict" in err, (rc, err)
+
+        # 3) An EMPTY --dissent is an omitted one wearing a flag.
+        rc, out, err = C.run_tool(
+            me, ["proj", "--doing", "x", "--dissent", "   "], env)
+        assert rc != 0 and "empty" in err, (rc, err)
+
+        # 4) The typed null files, and is NOT counted as a pushback.
+        rc, out, err = C.run_tool(
+            me, ["proj", "--doing", "shipping", "--no-dissent"], env)
+        assert rc == 0 and "[answer:" in out, (rc, out, err)
+        recs = C.fold_answers(open(C.events_path(), encoding="utf-8"))
+        assert len(recs) == 1, recs
+        assert C.pushbacks(recs) == (0, 1, 0), C.pushbacks(recs)
+
+        # 5) A dissent files and IS counted.
+        rc, out, err = C.run_tool(
+            me, ["proj", "--doing", "shipping", "--dissent", "wrong order"], env)
+        assert rc == 0 and "DISSENT RECORDED" in out, out
+        recs = C.fold_answers(open(C.events_path(), encoding="utf-8"))
+        dis, filed, over = C.pushbacks(recs)
+        assert (dis, filed, over) == (1, 2, 0), (dis, filed, over)
+
+        # 6) AN OVERRIDE WITHOUT A REASON IS REFUSED — the cost is the point.
+        aid = [k for k, v in recs.items() if v.get("dissent")][0]
+        rc, out, err = C.run_tool(me, ["--override", aid, "--reason", " "], env)
+        assert rc != 0 and "--reason is required" in err, (rc, err)
+
+        # 7) With a reason it attaches to the answer it names.
+        rc, out, err = C.run_tool(
+            me, ["--override", aid, "--reason", "cross-project deadline"], env)
+        assert rc == 0, (rc, err)
+        recs = C.fold_answers(open(C.events_path(), encoding="utf-8"))
+        assert recs[aid]["override_reason"] == "cross-project deadline", recs[aid]
+        assert C.pushbacks(recs) == (1, 2, 1), C.pushbacks(recs)
+
+        # 8) An override for an answer never seen is KEPT, not dropped —
+        #    dropping it would under-report the one move that costs a sentence.
+        rc, out, err = C.run_tool(
+            me, ["--override", "19990101-abcdef", "--reason", "late log"], env)
+        assert rc == 0 and "no filed answer" in err, (rc, err)
+        recs = C.fold_answers(open(C.events_path(), encoding="utf-8"))
+        assert "19990101-abcdef" in recs, sorted(recs)
+
+        # 8b) ACCEPTANCE IS RECORDABLE, and it is the fix for a defect this
+        #     tool shipped with: --override existed and nothing recorded a
+        #     concession, so a HEEDED dissent and an IGNORED one were the same
+        #     bytes. That is the typed-null defect one layer up, and it is worse
+        #     here — the decorative-tier pathology is measurable only if
+        #     acceptance can be recorded at all.
+        rc, out, err = C.run_tool(
+            me, ["proj", "--doing", "d", "--dissent", "second opinion"], env)
+        assert rc == 0, err
+        recs = C.fold_answers(open(C.events_path(), encoding="utf-8"))
+        aid2 = [k for k, v in recs.items()
+                if v.get("dissent") == "second opinion"][0]
+        assert C.dissent_fate(recs[aid2]) == "unanswered", recs[aid2]
+
+        # ACCEPTING IS FREE. Charging for agreement would flatten the cost
+        # gradient and make silence the cheapest path again.
+        rc, out, err = C.run_tool(me, ["--accept", aid2], env)
+        assert rc == 0 and "the dissent stands" in out, (rc, out, err)
+        recs = C.fold_answers(open(C.events_path(), encoding="utf-8"))
+        assert C.dissent_fate(recs[aid2]) == "accepted", recs[aid2]
+
+        # THE THREE FATES ARE DISTINCT. Collapsing any two is the defect.
+        fates = {C.dissent_fate(recs[k]) for k in recs
+                 if (recs[k].get("dissent") or "").strip()}
+        assert {"accepted", "overridden"} <= fates, fates
+        assert C.dissent_fates(recs)["accepted"] == 1, C.dissent_fates(recs)
+        assert C.dissent_fates(recs)["overridden"] == 1, C.dissent_fates(recs)
+
+        # ...and an accepted dissent is NOT counted as overridden, or the
+        # decorative-tier signal reads backwards.
+        assert C.pushbacks(recs)[2] == 1, C.pushbacks(recs)
+
+        # Opposite answers to one dissent are refused rather than ordered.
+        rc, out, err = C.run_tool(
+            me, ["--accept", aid2, "--override", aid2, "--reason", "x"], env)
+        assert rc != 0 and "opposite answers" in err, (rc, err)
+
+        # 9) THE LIMITS ARE PRINTED, always. A count published without them
+        #    invites being read as a score, which is the failure mode.
+        rc, out, err = C.run_tool(me, ["--pushbacks"], env)
+        assert rc == 0 and "FLOOR, never a score" in out, out
+        assert "never become a target" in out, out
+        assert "CHAIN" in out, out
+
+        # 10) A bus with no answers says so, and does NOT say zero is healthy.
+        os.environ["CC_COCKPIT_STATE"] = os.path.join(tmp, "empty")
+        rc, out, err = C.run_tool(me, ["--pushbacks"],
+                                  dict(os.environ), )
+        assert "NO ANSWERS RECORDED AT ALL" in out, out
+        assert "not a healthy zero" in out, out
+        os.environ["CC_COCKPIT_STATE"] = tmp
+    finally:
+        if real is None:
+            os.environ.pop("CC_COCKPIT_STATE", None)
+        else:
+            os.environ["CC_COCKPIT_STATE"] = real
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("%s: selftest ok" % PROG)
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description=__doc__.splitlines()[0])
+    ap.add_argument("project", nargs="?", help="the project being answered for")
+    ap.add_argument("--doing", help="one line, what you are doing now")
+    ap.add_argument("--next", help="one line, what is next")
+    ap.add_argument("--blocked", help="one line, or omit")
+    ap.add_argument("--priority-claim", type=int, default=None,
+                    dest="priority_claim",
+                    help="this project's claim on CROSS-PROJECT attention — "
+                         "the Director's arbitration, not the same as dissent")
+    ap.add_argument("--dissent", default=None,
+                    help="one line of disagreement, with evidence")
+    ap.add_argument("--no-dissent", action="store_true",
+                    help="the TYPED NULL — you considered it and have none")
+    ap.add_argument("--confidence", choices=("high", "low"), default="high")
+    ap.add_argument("--override", metavar="ID",
+                    help="Director: overrule a stated dissent")
+    ap.add_argument("--accept", metavar="ID",
+                    help="Director: concede a stated dissent. FREE — no reason "
+                         "required, because charging for agreement would make "
+                         "silence the cheapest path again")
+    ap.add_argument("--reason", help="why. Required with --override, optional "
+                                     "with --accept")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--pushbacks", action="store_true")
+    ap.add_argument("--since", default="1970-01-01", metavar="YYYY-MM-DD")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    if a.override and a.accept:
+        C.die(PROG, "refusing — --accept and --override are opposite answers "
+                    "to the same dissent")
+    if a.override:
+        return override(a)
+    if a.accept:
+        return accept(a)
+    if a.list:
+        return show(load())
+    if a.pushbacks:
+        try:
+            since = time.mktime(time.strptime(a.since, "%Y-%m-%d"))
+        except ValueError:
+            C.die(PROG, "--since wants YYYY-MM-DD")
+        return show_pushbacks(load(), since)
+    if not a.project:
+        ap.print_help()
+        return 2
+    return file_answer(a)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

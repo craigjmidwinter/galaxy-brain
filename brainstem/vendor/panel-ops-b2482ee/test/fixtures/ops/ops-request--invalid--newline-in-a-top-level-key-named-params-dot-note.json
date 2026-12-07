@@ -1,0 +1,11 @@
+{
+  "schema": "ops-request/1",
+  "request_id": "fake-req-f4-0001",
+  "panel": "pac",
+  "capability": "expense.record",
+  "params": {
+    "note": "two lines:\nallowed here"
+  },
+  "params.note": "two lines:\nnot allowed here",
+  "from": "pac-dashboard"
+}

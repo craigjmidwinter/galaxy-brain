@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""stem-focus — point the Conductor's main pane at a session.
+
+Writes a session name to $CC_COCKPIT_STATE/focus (default ~/.cockpit), then
+re-aims the home layout's MAIN pane at it — `stem-home --repoint` respawns
+that pane on a fresh nested attach, so the operator is typing into the new session
+straight away. Either side switches it: the operator via the prefix+f picker, the
+Conductor by running this directly. Setting focus appends one `focus` event to
+the bus so the switch is on the record like everything else.
+
+The repoint is best-effort and never changes the outcome: with no home layout
+built (the popup workflow), writing the file is the whole job, and
+stem-mirror still reads it.
+
+  stem-focus fitness        # put fitness in the main pane
+  stem-focus                # print the current focus
+  stem-focus --selftest
+
+Exit codes: 0 focused (or printed) · 1 bad usage / no such session / no tmux
+server.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-focus"
+CONDUCTOR = "conductor"   # never a valid focus target — see main()
+
+
+def focus_path():
+    return os.path.join(C.state_home(), "focus")
+
+
+def read_focus():
+    try:
+        with open(focus_path(), "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def write_focus(name):
+    """Atomic, like the events cursor — the mirror must never read a half-
+    written name."""
+    os.makedirs(C.state_home(), exist_ok=True)
+    tmp = focus_path() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(name + "\n")
+    os.replace(tmp, focus_path())
+
+
+def append_event(ev):
+    """One whole-line append under the bus lock (C.append_bytes), same as every bus writer."""
+    line = (json.dumps(C.stamp_event(ev), ensure_ascii=False) + "\n").encode("utf-8")
+    if not C.append_bytes(C.events_path(), line):
+        raise OSError("could not append to the bus %s" % C.events_path())
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG,
+                                 description="set (or print) the conductor mirror focus")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("session", nargs="?", help="session to mirror (omit to print current)")
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+
+    if not a.session:
+        print(read_focus() or "no focus set")
+        return 0
+
+    # Checked before the session-exists test, so the message is about the real
+    # problem rather than "no such session". The Conductor's main pane attaches
+    # whatever this file names; naming the Conductor makes it attach itself, and
+    # tmux sizes a session to its newest client — on 2026-08-13 that was the
+    # 1x1 nested client, every pane in the Conductor collapsed to one character,
+    # and instructions the operator typed into it went nowhere. stem-home refuses it
+    # again at the other end, for focus files edited by hand.
+    if a.session == CONDUCTOR:
+        C.die(PROG, "refusing to focus the Conductor on itself — the main pane "
+                    "would attach %s from inside %s, which collapses it to the "
+                    "nested client's size. Focus a project session instead."
+                    % (CONDUCTOR, CONDUCTOR))
+
+    wins = C.list_windows()
+    if not wins:
+        C.die(PROG, "no tmux server (or tmux not on PATH)")
+    if a.session not in C.sessions(wins):
+        C.die(PROG, "no session %r (sessions: %s)"
+              % (a.session, ", ".join(C.sessions(wins)) or "none"))
+
+    try:
+        write_focus(a.session)
+    except OSError as e:
+        C.die(PROG, "could not write %s: %s" % (focus_path(), e))
+    ev = {"ts": int(time.time()), "session": a.session,
+          "window": C.agent_window(a.session, wins) or "", "state": "focus",
+          "msg": "mirror focus -> %s" % a.session, "cwd": "",
+          "ntype": "", "source": PROG, "last_msg": ""}
+    try:
+        append_event(ev)
+    except OSError as e:
+        sys.stderr.write("%s: focus set but event not written to %s: %s\n"
+                         % (PROG, C.events_path(), e))
+    print("focus: %s" % a.session)
+    return 0
+
+
+# ----- selftest --------------------------------------------------------------
+
+
+def _selftest():
+    """Fake tmux, no live server. Covers set (file + one schema-complete
+    event), the no-arg read (with and without a focus file), refusal on an
+    unknown session (nothing written), and the dead-server error."""
+    tmp = tempfile.mkdtemp(prefix="stem-focus-selftest-")
+    me = os.path.realpath(__file__)
+
+    def fake(windows=(), fail=False):
+        d = os.path.join(tmp, "fake-%d" % fake.n)
+        fake.n += 1
+        env = C.fake_tmux(d, windows, fail=fail)
+        env["CC_COCKPIT_STATE"] = os.path.join(d, "cockpit")
+        return d, env
+    fake.n = 0
+
+    def bus(env):
+        try:
+            with open(os.path.join(env["CC_COCKPIT_STATE"], "events.jsonl")) as f:
+                return [json.loads(l) for l in f if l.strip()]
+        except OSError:
+            return []
+
+    def focus_file(env):
+        try:
+            with open(os.path.join(env["CC_COCKPIT_STATE"], "focus")) as f:
+                return f.read().strip()
+        except OSError:
+            return None
+
+    wins = [("fitness", 1, "@4", "agent", "idle", 1700000000),
+            ("mixtape", 1, "@8", "agent", "", 1700000000)]
+    try:
+        # 1) set focus: file written, exactly one `focus` event, full schema.
+        d, env = fake(wins)
+        rc, out, err = C.run_tool(me, ["fitness"], env)
+        assert rc == 0 and "focus: fitness" in out, (rc, out, err)
+        assert focus_file(env) == "fitness", focus_file(env)
+        evs = bus(env)
+        assert len(evs) == 1, evs
+        e = evs[0]
+        assert set(e) == {"ts", "session", "window", "state", "msg", "cwd",
+                          "ntype", "source", "last_msg", "schema"}, e
+        assert e["schema"] == 1, e      # the C4 marker (STABILITY.md, Event schema)
+        assert e["session"] == "fitness" and e["state"] == "focus" \
+            and e["window"] == "@4" and e["source"] == PROG, e
+
+        # 2) no-arg prints the current focus; refocusing overwrites it.
+        rc, out, err = C.run_tool(me, [], env)
+        assert rc == 0 and out.strip() == "fitness", (rc, out)
+        rc, out, err = C.run_tool(me, ["mixtape"], env)
+        assert rc == 0 and focus_file(env) == "mixtape", (rc, focus_file(env))
+        assert len(bus(env)) == 2, bus(env)
+
+        # 3) no-arg with nothing set: calm answer, exit 0, no state dir made.
+        d, env = fake(wins)
+        rc, out, err = C.run_tool(me, [], env)
+        assert rc == 0 and "no focus set" in out, (rc, out)
+        assert not os.path.isdir(env["CC_COCKPIT_STATE"]), "read must not mkdir"
+
+        # 4) unknown session: exit 1, sessions listed, nothing written.
+        d, env = fake(wins)
+        rc, out, err = C.run_tool(me, ["ghost"], env)
+        assert rc == 1 and "no session 'ghost'" in err and "fitness" in err, (rc, err)
+        assert focus_file(env) is None and bus(env) == [], (focus_file(env), bus(env))
+
+        # 5) dead server: exit 1, clear message.
+        d, env = fake(wins, fail=True)
+        rc, out, err = C.run_tool(me, ["fitness"], env)
+        assert rc == 1 and "no tmux server" in err, (rc, err)
+
+        # 6) THE CONDUCTOR IS NEVER A FOCUS TARGET. Focusing it on itself made
+        #    the main pane attach the session it lives in; tmux sized that
+        #    session to the 1x1 nested client and the whole cockpit collapsed
+        #    (2026-08-13). Nothing may be written — not the file, not an event —
+        #    and the message must say why, not "no such session".
+        cond = [("conductor", 1, "@1", "agent", "", 1700000000)] + list(wins)
+        d, env = fake(cond)
+        rc, out, err = C.run_tool(me, ["conductor"], env)
+        assert rc == 1, (rc, out, err)
+        assert "itself" in err and "conductor" in err, err
+        assert focus_file(env) is None and bus(env) == [], (focus_file(env), bus(env))
+
+        # 7) ...and refusing it must not have broken focusing anything else on
+        #    a server where the Conductor exists.
+        d, env = fake(cond)
+        rc, out, err = C.run_tool(me, ["fitness"], env)
+        assert rc == 0 and focus_file(env) == "fitness", (rc, out, err)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

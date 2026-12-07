@@ -1,0 +1,48 @@
+{
+  "schema": "ops-manifest/1",
+  "panel": "pac",
+  "capabilities": [
+    {
+      "id": "shopping.add",
+      "effect": "write",
+      "params": {
+        "type": "object",
+        "required": [
+          "item"
+        ],
+        "properties": {
+          "item": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "additionalProperties": false
+      },
+      "dry_run": true,
+      "summary": "Add an item to the shared shopping list",
+      "max_bytes": 1
+    },
+    {
+      "id": "file.upload",
+      "effect": "write",
+      "params": {
+        "type": "object",
+        "required": [
+          "item"
+        ],
+        "properties": {
+          "item": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "additionalProperties": false
+      },
+      "dry_run": true,
+      "summary": "Attach a receipt file to an expense",
+      "max_bytes": 16777216
+    }
+  ]
+}

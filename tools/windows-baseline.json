@@ -1,0 +1,23 @@
+{
+  "_note": "Windows CI ratchet baseline (Daisy's ruling 2026-10-23), from run 39997382739 (main 0010c88). Shrink it as suites are fixed; the suite-windows flag comes off when brainstem.failing_suites is empty (katra: windows-portability-of-brainstem). Never ADD to it to make CI green.",
+  "brainstem": {
+    "failing_suites": [
+      "boundaries",
+      "capture",
+      "check_manifest",
+      "fixtures",
+      "gen-cli",
+      "stem-steward"
+    ]
+  },
+  "galaxy-brain": {
+    "max_failures": 0
+  },
+  "minds-eye": {
+    "max_failures": 0
+  },
+  "boundary": {
+    "may_fail": true,
+    "_why": "the selftest's child runs fail on Windows (encoding), run 39997382739"
+  }
+}

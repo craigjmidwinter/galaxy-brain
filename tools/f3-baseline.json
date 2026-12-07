@@ -1,0 +1,53 @@
+{
+ ".github/ISSUE_TEMPLATE/config.yml": {
+  "handle": 1
+ },
+ "README.md": {
+  "handle": 3
+ },
+ "brainstem/READINESS-REPORT.md": {
+  "handle": 1
+ },
+ "brainstem/README.md": {
+  "handle": 3
+ },
+ "brainstem/bin/_stem_scope.py": {
+  "handle": 2
+ },
+ "brainstem/bin/stem-skill": {
+  "handle": 2
+ },
+ "galaxy-brain/CONTRIBUTING.md": {
+  "handle": 1
+ },
+ "galaxy-brain/READINESS-REPORT.md": {
+  "handle": 7
+ },
+ "galaxy-brain/README.md": {
+  "handle": 5
+ },
+ "galaxy-brain/ROADMAP.md": {
+  "handle": 1
+ },
+ "galaxy-brain/docs/QUICKSTART.md": {
+  "handle": 1
+ },
+ "galaxy-brain/docs/notes/PLAN-RENAME-GALAXY-BRAIN.md": {
+  "handle": 4
+ },
+ "galaxy-brain/site/README.md": {
+  "handle": 2
+ },
+ "galaxy-brain/site/index.html": {
+  "handle": 13
+ },
+ "galaxy-brain/tests/test_published_claims.py": {
+  "handle": 4
+ },
+ "minds-eye/READINESS-REPORT.md": {
+  "handle": 2
+ },
+ "minds-eye/README.md": {
+  "handle": 2
+ }
+}

@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""stem-metrics — the tier-behaviour instruments, and what they cannot see.
+
+    stem-metrics                 both reports, since the default window
+    stem-metrics --availability  metric 1 only
+    stem-metrics --ranking       metric 4 only
+    stem-metrics --since DATE    window start (default 2026-08-17)
+    stem-metrics --json          machine-readable
+
+TWO METRICS, DIFFERENT EVIDENTIAL WEIGHT, AND THE DIFFERENCE IS THE POINT.
+
+  * `availability` reads the event bus, which records every send attempt and
+    every one that got stuck. It is a measurement.
+  * `ranking` reads file mtimes, because nothing else exists to read. It is a
+    LOWER BOUND, and it says so in its own output rather than in a docstring
+    nobody opens.
+
+An instrument that reports a number without its blind spots invites the reader
+to treat coverage it does not have as coverage it does. Both reports print what
+they cannot see, every run, unconditionally — not behind a verbose flag, because
+the reader who most needs the caveat is the one who will not pass one.
+
+WHY THESE TWO. A pattern that says "Managers stay available" and "Directors do
+not do project management" is charter-only until something can fail. These are
+the two whose data exists today; metrics 2 and 3 need the katra half of the seam
+and are not stubbed here, because a stub that always passes is worse than an
+absent instrument.
+"""
+import argparse
+import collections
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-metrics"
+
+# The seam collision was measured over 2026-08-17..27 and the ranking blind spot
+# is exactly that an instrument starting on its ship date has never been
+# faulted. So the window starts where the evidence starts, not today.
+DEFAULT_SINCE = "2026-08-17"
+
+
+def epoch(datestr):
+    """Local midnight on that date.
+
+    Was `timegm(...) - time.timezone`, which is wrong twice: timegm treats the
+    struct as UTC and `time.timezone` is the STANDARD-time offset, so under DST
+    the window opened a day early. `--since 2026-08-17` printed "since
+    2026-08-16", which is the kind of error that makes every count in the report
+    quietly wrong rather than obviously broken. mktime reads the struct as local
+    and handles DST itself."""
+    return time.mktime(time.strptime(datestr, "%Y-%m-%d"))
+
+
+def fmt_day(ts):
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+# ----- metric 1: are managers reachable when the Director sends? -------------
+
+
+def availability(since, path=None):
+    """Per session: sends attempted, delivered, stuck, lost, and worst wait.
+
+    THE DATA IS REAL HERE. Every enqueue appends `queued`, every delivery
+    appends `sent`, a message held past STUCK_AFTER appends `send-stuck`, and a
+    daemon restart that loses a queued message appends `send-lost`. Pairing
+    them by `mid` gives the wait actually experienced, which is the thing
+    "available" means operationally: not "was the pane alive" but "did what the
+    Director sent arrive, and how long did it sit".
+
+    A session with no sends is reported as `no traffic` rather than 100%
+    available. Nobody tried to reach it, so nothing was measured, and scoring it
+    perfect would flatter every session nobody uses."""
+    path = path or C.events_path()
+    q, sent, stuck, lost, reasons = {}, {}, {}, {}, {}
+    try:
+        fh = open(path, encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    with fh:
+        for line in fh:
+            try:
+                e = json.loads(line)
+            except Exception:
+                continue
+            ts = e.get("ts") or 0
+            if ts < since:
+                continue
+            mid, sess, st = e.get("mid"), e.get("session") or "?", e.get("state")
+            if not mid:
+                continue
+            if st == "queued":
+                q[mid] = (ts, sess)
+            elif st == "sent":
+                sent[mid] = ts
+            elif st == "send-stuck":
+                stuck[mid] = sess
+                # WHY it stuck, not just that it did. A hold that will clear and
+                # one that may never are the same number and opposite urgency,
+                # and a single "unreachable" figure averaging them reports the
+                # dangerous one as mild.
+                m = (e.get("msg") or "")
+                if "Held because:" in m:
+                    reasons.setdefault(sess, []).append(
+                        m.split("Held because:", 1)[1].strip()[:60])
+            elif st == "send-lost":
+                lost[mid] = sess
+
+    by = {}
+    for mid, (ts, sess) in q.items():
+        r = by.setdefault(sess, {"queued": 0, "delivered": 0, "stuck": 0,
+                                 "lost": 0, "worst_wait": 0.0, "waits": []})
+        r["queued"] += 1
+        if mid in sent:
+            r["delivered"] += 1
+            w = max(0.0, sent[mid] - ts)
+            r["waits"].append(w)
+            r["worst_wait"] = max(r["worst_wait"], w)
+        if mid in stuck:
+            r["stuck"] += 1
+        if mid in lost:
+            r["lost"] += 1
+    # A stuck or lost message whose `queued` fell outside the window still
+    # counts against the session it was aimed at — dropping it would make a
+    # narrow window look healthier than a wide one.
+    for mid, sess in stuck.items():
+        by.setdefault(sess, {"queued": 0, "delivered": 0, "stuck": 0, "lost": 0,
+                             "worst_wait": 0.0, "waits": []})
+        if mid not in q:
+            by[sess]["stuck"] += 1
+    for mid, sess in lost.items():
+        by.setdefault(sess, {"queued": 0, "delivered": 0, "stuck": 0, "lost": 0,
+                             "worst_wait": 0.0, "waits": []})
+        if mid not in q:
+            by[sess]["lost"] += 1
+    for sess, rs in reasons.items():
+        if sess in by:
+            top = collections.Counter(rs).most_common(1)[0]
+            by[sess]["stuck_because"] = "%s (x%d)" % (top[0], top[1])
+    for r in by.values():
+        w = sorted(r.pop("waits"))
+        r["median_wait"] = round(w[len(w) // 2], 1) if w else None
+        r["worst_wait"] = round(r["worst_wait"], 1)
+    return by
+
+
+# ----- metric 4: is a Director ranking a project's work inside stem? ---------
+
+
+def ranking(since, plans_dir=None):
+    """Plan files carrying `on_deck`, and when each was last written.
+
+    `plans_dir` is for tests only, and read_plan() reads the state home
+    regardless — a caller wanting a different tree sets CC_COCKPIT_STATE rather
+    than passing a path only half this function would honour.
+
+    UNDER THE PATTERN THIS FIELD SHOULD NOT EXIST. While it does, a write to it
+    is a Director ranking a project's work, whatever it is called — so the
+    presence of the field and the date of the write are the measurement.
+
+    This is a LOWER BOUND and the reasons are structural, not incidental:
+
+      * mtime is ONE timestamp. A file ranked twenty times shows one write.
+      * mtime is not attributable to a FIELD. A file whose `autonomy` changed
+        looks identical to one whose `on_deck` was re-ordered.
+      * mtime is not attributable to an AUTHOR. Nothing in bin/ writes these
+        files — they are hand-edited YAML — so there is no write path to
+        instrument and no author to record.
+
+    The third is why this cannot be improved without a decision: routing plan
+    writes through a command that emits an event would make the real measurement
+    possible, and that is a change to the seam, not a change to this tool."""
+    plans_dir = plans_dir or os.path.join(C.state_home(), "plans")
+    out = []
+    try:
+        names = sorted(os.listdir(plans_dir))
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".yml"):
+            continue
+        p = os.path.join(plans_dir, name)
+        try:
+            mt = os.path.getmtime(p)
+            with open(p, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        # COUNT WITH THE PARSER THE DAEMON DISPATCHES FROM, not a line count.
+        # A crude `startswith("  - ")` counted every list item in the file
+        # whatever key it sat under: it reported getvect with ELEVEN on_deck
+        # items where read_plan() finds three. The daemon sends the head of
+        # read_plan()'s on_deck, so that function is what the field means
+        # operationally, and a second implementation here would be measuring a
+        # thing nothing acts on.
+        plan = C.read_plan(name[:-4])
+        items = plan.get("on_deck") or []
+        has = "on_deck:" in text
+        out.append({"plan": name[:-4], "has_on_deck": has,
+                    "items": len(items),
+                    "bytes": len(text), "last_write": mt,
+                    "in_window": mt >= since})
+    return out
+
+
+BLIND_SPOTS = [
+    "RANKED PROSE IN A DIRECTOR'S OWN TREE IS NOT DETECTABLE HERE. A ranking "
+    "written as a routed markdown file, a chat message or a note creates no "
+    "task and touches no plan, and scores clean. That is not a hypothetical: "
+    "it is what happened on 2026-08-27 and what director.md instructs.",
+    "mtime is one timestamp per file — a plan ranked twenty times reports one "
+    "write, so every count here is a LOWER BOUND.",
+    "mtime cannot say WHICH field changed. An `autonomy` edit is "
+    "indistinguishable from an `on_deck` re-ordering.",
+    "Nothing in bin/ writes these files, so there is no author and no write "
+    "path to instrument. Fixing that is a seam decision, not a tool change.",
+]
+
+
+def report(since, want_avail, want_rank, as_json=False):
+    data = {"since": fmt_day(since), "generated": fmt_day(time.time())}
+    if want_avail:
+        data["availability"] = availability(since)
+    if want_rank:
+        data["ranking"] = ranking(since)
+        data["ranking_blind_spots"] = BLIND_SPOTS
+    if as_json:
+        print(json.dumps(data, indent=1, sort_keys=True))
+        return 0
+
+    if want_avail:
+        by = data["availability"]
+        print("METRIC 1 — manager availability, since %s" % fmt_day(since))
+        print("  Did what the Director sent arrive, and how long did it sit?")
+        if not by:
+            print("    no send traffic in the window — nothing measured")
+        for sess in sorted(by, key=lambda s: (-by[s]["stuck"], s)):
+            r = by[sess]
+            print("    %-26s queued %-4d delivered %-4d stuck %-3d lost %-3d "
+                  "median %-7s worst %s"
+                  % (sess, r["queued"], r["delivered"], r["stuck"], r["lost"],
+                     ("%.1fs" % r["median_wait"]) if r["median_wait"] is not None
+                     else "-",
+                     ("%.1fs" % r["worst_wait"]) if r["worst_wait"] else "-"))
+            if r.get("stuck_because"):
+                print("      held because: %s" % r["stuck_because"])
+        print("    A session with no sends is absent here rather than 100%: "
+              "nobody tried to reach it, so nothing was measured.")
+        print()
+
+    if want_rank:
+        rows = data["ranking"]
+        ranked = [r for r in rows if r["has_on_deck"]]
+        inwin = [r for r in ranked if r["in_window"]]
+        print("METRIC 4 — a Director ranking a project's work inside stem, "
+              "since %s" % fmt_day(since))
+        print("  %d plan files, %d carry on_deck, %d of those written in the "
+              "window." % (len(rows), len(ranked), len(inwin)))
+        for r in sorted(rows, key=lambda r: r["last_write"]):
+            print("    %-30s %-11s %s%s"
+                  % (r["plan"], fmt_day(r["last_write"]),
+                     ("on_deck x%d" % r["items"]) if r["has_on_deck"]
+                     else "no on_deck",
+                     "" if r["in_window"] else "   (before the window)"))
+        print()
+        print("  WHAT THIS CANNOT SEE:")
+        for b in BLIND_SPOTS:
+            print("    - %s" % b)
+    return 0
+
+
+def _selftest():
+    import shutil
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="stem-metrics-selftest-")
+    try:
+        # --- metric 1, against a synthetic bus -----------------------------
+        bus = os.path.join(tmp, "events.jsonl")
+        rows = [
+            {"ts": 2000, "session": "alpha", "mid": "a1", "state": "queued"},
+            {"ts": 2005, "session": "alpha", "mid": "a1", "state": "sent"},
+            {"ts": 2000, "session": "beta", "mid": "b1", "state": "queued"},
+            {"ts": 4000, "session": "beta", "mid": "b1", "state": "send-stuck"},
+            {"ts": 2000, "session": "gamma", "mid": "g1", "state": "queued"},
+            {"ts": 2001, "session": "gamma", "mid": "g1", "state": "send-lost"},
+            {"ts": 900, "session": "old", "mid": "o1", "state": "queued"},
+        ]
+        with open(bus, "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+        by = availability(1000, bus)
+        assert by["alpha"]["delivered"] == 1 and by["alpha"]["worst_wait"] == 5.0, by
+        assert by["beta"]["stuck"] == 1 and by["beta"]["delivered"] == 0, by
+        assert by["gamma"]["lost"] == 1, by
+        # A session whose only traffic predates the window is not reported at
+        # all. Reporting it as clean would be the flattering direction.
+        assert "old" not in by, by
+        # ...and a session nobody sent to is absent rather than perfect.
+        assert "never-touched" not in by, by
+
+        # --- metric 4, against a synthetic plans dir ------------------------
+        pd = os.path.join(tmp, "plans")
+        os.makedirs(pd)
+        _home = os.environ.get("CC_COCKPIT_STATE")
+        os.environ["CC_COCKPIT_STATE"] = tmp
+        with open(os.path.join(pd, "ranked.yml"), "w") as f:
+            f.write("goal: g\nautonomy: dispatch\non_deck:\n  - one\n  - two\n")
+        with open(os.path.join(pd, "bare.yml"), "w") as f:
+            f.write("goal: g\nautonomy: watch\n")
+        os.utime(os.path.join(pd, "ranked.yml"), (5000, 5000))
+        os.utime(os.path.join(pd, "bare.yml"), (500, 500))
+        rows = {r["plan"]: r for r in ranking(1000, pd)}
+        assert rows["ranked"]["has_on_deck"] and rows["ranked"]["items"] == 2, rows
+        assert rows["ranked"]["in_window"] is True, rows
+        assert rows["bare"]["has_on_deck"] is False, rows
+        assert rows["bare"]["in_window"] is False, rows
+
+        # --- THE BLIND SPOTS ARE PART OF THE OUTPUT, not documentation ------
+        # An instrument that reports a number without them invites the reader to
+        # treat coverage it does not have as coverage it does, and this one's
+        # gap is the exact behaviour it is aimed at.
+        assert BLIND_SPOTS, "no blind spots stated at all"
+        assert any("PROSE" in b.upper() for b in BLIND_SPOTS), \
+            "the prose blind spot is the one that matters and it is unstated"
+        assert any("LOWER BOUND" in b.upper() for b in BLIND_SPOTS), BLIND_SPOTS
+
+        # ...and the window arithmetic, because getting it wrong makes every
+        # count in the report quietly wrong instead of obviously broken.
+        assert fmt_day(epoch("2026-08-17")) == "2026-08-17", \
+            "--since is off by a day: %s" % fmt_day(epoch("2026-08-17"))
+    finally:
+        if _home is None:
+            os.environ.pop("CC_COCKPIT_STATE", None)
+        else:
+            os.environ["CC_COCKPIT_STATE"] = _home
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("%s: selftest ok" % PROG)
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description=__doc__.splitlines()[0])
+    ap.add_argument("--availability", action="store_true",
+                    help="metric 1 only — manager reachability, from the bus")
+    ap.add_argument("--ranking", action="store_true",
+                    help="metric 4 only — Director ranking inside stem")
+    ap.add_argument("--since", default=DEFAULT_SINCE, metavar="YYYY-MM-DD",
+                    help="window start (default %s)" % DEFAULT_SINCE)
+    ap.add_argument("--json", action="store_true", help="machine-readable")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    try:
+        since = epoch(a.since)
+    except ValueError:
+        C.die(PROG, "--since wants YYYY-MM-DD, got %r" % a.since)
+    both = not (a.availability or a.ranking)
+    return report(since, a.availability or both, a.ranking or both, a.json)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

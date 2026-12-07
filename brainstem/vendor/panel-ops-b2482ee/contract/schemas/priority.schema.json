@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:panel-ops:contract:1:priority",
+  "title": "priority",
+  "description": "A panel ASSERTS a priority; only the home resolves it into a score.",
+  "type": "object",
+  "required": ["level", "basis"],
+  "properties": {
+    "level": { "enum": ["critical", "high", "normal", "low"] },
+    "basis": { "enum": ["external-deadline", "blocked-on-human", "failure", "advisory"] },
+    "due": {
+      "type": ["string", "null"],
+      "format": "date-time",
+      "description": "Only meaningful for basis=external-deadline."
+    },
+    "waiting_on": {
+      "type": ["string", "null"],
+      "maxLength": 80,
+      "description": "the operator's name (operator.json) or a session name; null = nobody."
+    },
+    "asserted_by": { "type": "string", "maxLength": 40, "description": "The source id that set it." }
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,26 @@
+{
+  "agents": [
+    {
+      "pane": "working",
+      "session": "alpha"
+    },
+    {
+      "pane": "prompt-idle",
+      "session": "beta"
+    },
+    {
+      "pane": "dialog",
+      "session": "gamma"
+    },
+    {
+      "pane": "dead",
+      "session": "delta"
+    },
+    {
+      "pane": "a-class-nobody-classified",
+      "session": "epsilon"
+    }
+  ],
+  "stale": 1.5,
+  "surveys": 420
+}

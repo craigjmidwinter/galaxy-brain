@@ -1,0 +1,19 @@
+# TEMPLATE ONLY — NOT INSTALLED. The operator-side half of the one-way spool
+# (spec section 11A). A user unit + timer under the operator's account; it reads the stemops-owned
+# spool (0644) and appends to the operator's bus. It never writes to the spool and the
+# broker never reads anything the operator writes.
+#
+# ~/.config/systemd/user/stem-ops-ingest.service
+[Unit]
+Description=copy stem-ops spool lines onto the Brainstem bus
+
+[Service]
+Type=oneshot
+ExecStart=%h/workspace/brainstem/bin/stem-ops ingest
+
+# ~/.config/systemd/user/stem-ops-ingest.timer
+# [Timer]
+# OnBootSec=1min
+# OnUnitActiveSec=30s
+# [Install]
+# WantedBy=timers.target

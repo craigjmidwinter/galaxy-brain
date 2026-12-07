@@ -1,0 +1,6 @@
+{"cwd": "", "last_msg": "", "msg": "turn ended", "ntype": "", "session": "alpha", "source": "hook", "state": "done", "ts": 1789990000, "window": ""}
+{"ask": {"id": "20260921-aaaaaa", "project": "alpha", "text": "composed fixture ask one"}, "cwd": "", "last_msg": "", "msg": "composed fixture ask one", "ntype": "", "session": "alpha", "source": "stem-ask", "state": "ask-opened", "ts": 1789995000, "window": ""}
+{"ask": {"id": "20260921-bbbbbb", "project": "beta", "text": "composed fixture ask two"}, "cwd": "", "last_msg": "", "msg": "composed fixture ask two", "ntype": "", "session": "beta", "source": "stem-ask", "state": "ask-opened", "ts": 1789999000, "window": ""}
+{"ask": {"id": "20260921-bbbbbb", "project": "beta"}, "cwd": "", "last_msg": "", "msg": "", "ntype": "", "session": "beta", "source": "stem-ask", "state": "ask-resolved", "ts": 1790000000, "window": ""}
+{"ask": {"id": "20260921-aaaaaa", "project": "alpha"}, "cwd": "", "last_msg": "", "msg": "", "ntype": "", "session": "alpha", "source": "stem-ask", "state": "ask-acked", "ts": 1790000100, "window": ""}
+{"ts": 1790000200, "session": "alpha", "state": "wor

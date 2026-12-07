@@ -1,0 +1,46 @@
+{
+  "schema": "ops-manifest/1",
+  "panel": "pac",
+  "capabilities": [
+    {
+      "id": "shopping.add",
+      "effect": "write",
+      "params": {
+        "type": "object",
+        "required": [
+          "item"
+        ],
+        "properties": {
+          "item": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "additionalProperties": false
+      },
+      "dry_run": true,
+      "summary": "Add an item to the shared shopping list"
+    },
+    {
+      "id": "shopping.list",
+      "effect": "read",
+      "params": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "additionalProperties": false
+      },
+      "dry_run": true,
+      "summary": "List the open shopping items",
+      "needs": [
+        "shopping.add"
+      ]
+    }
+  ]
+}

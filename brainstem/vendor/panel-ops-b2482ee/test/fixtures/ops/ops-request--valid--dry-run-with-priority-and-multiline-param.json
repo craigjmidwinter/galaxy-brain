@@ -1,0 +1,18 @@
+{
+  "schema": "ops-request/1",
+  "request_id": "a1B2.c3_d4:e5-f6",
+  "panel": "pac",
+  "capability": "expense.record",
+  "params": {
+    "event_id": "ev-42",
+    "amount": 12.5,
+    "note": "two lines:\nparking and tolls",
+    "receipt": "pending"
+  },
+  "from": "pac-dashboard",
+  "dry_run": true,
+  "priority": {
+    "level": "normal",
+    "basis": "advisory"
+  }
+}

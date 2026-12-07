@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""stem-usage-capture — the statusline command that records each lane's usage.
+
+Multi-account U1 (brainstem/plan-multi-account-auto-2026-11-10.md). Claude
+Code hands the statusline command a JSON object on stdin; for a claude.ai
+login it carries `rate_limits` (five_hour / seven_day used_percentage and
+resets_at). That is the only usage signal there is without credentials, and
+it is PER ACCOUNT because each lane's claude reports its own login's windows.
+
+  settings.json: "statusLine": {"type": "command",
+                                "command": "stem-usage-capture"}
+
+What it writes, and nothing else:
+  $CC_COCKPIT_STATE/usage/<pane>.json   {"ts", "pane", "pid", "session_id",
+                                         "rate_limits"}  (one per tmux pane)
+  ~/.fabric/statusline-last.json        the whole JSON, as the script it
+                                         replaces did (the Conductor's usage
+                                         watcher reads it), only if ~/.fabric
+                                         exists
+
+`pid` is the claude that ran the statusline: the nearest ancestor whose comm
+is claude (a shell may sit between), else the parent. The
+account join (stem-accounts usage) believes a sample only while that pid is
+the one the pane's account stamp names (G2), so a sample cannot outlive the
+claude it came from or cross to another account.
+
+KEPT OUT on purpose: cost, cwd, paths, model, prompt ids. The per-pane file
+holds usage and identity only. It reads stdin and no file, no environment
+beyond $TMUX_PANE and the state home, and no credential. It prints nothing
+and always exits 0: a statusline that fails is a lane with a broken footer.
+"""
+import json
+import math
+import os
+import re
+import sys
+import time
+
+# UTF-8 on stdout and stderr on every OS, as _stem.utf8_stdio() does for the tools that import it
+# (a Windows pipe defaults to cp1252; the real Windows run of rows 24/21).
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
+
+PROG = "stem-usage-capture"
+PANE_RE = re.compile(r"^%([0-9]{1,6})$")
+WINDOWS = ("five_hour", "seven_day")
+CLAUDE_COMMS = ("claude",)
+
+
+def state_home():
+    return os.environ.get("CC_COCKPIT_STATE") or os.path.expanduser("~/.cockpit")
+
+
+def usage_dir(home=None):
+    return os.path.join(home or state_home(), "usage")
+
+
+def clean_limits(rl):
+    """Only the two windows, only number fields. Anything else is dropped."""
+    out = {}
+    if not isinstance(rl, dict):
+        return out
+    for w in WINDOWS:
+        v = rl.get(w)
+        if not isinstance(v, dict):
+            continue
+        pct, at = v.get("used_percentage"), v.get("resets_at")
+        if isinstance(pct, (int, float)) and not isinstance(pct, bool) \
+                and isinstance(at, (int, float)) and not isinstance(at, bool) \
+                and math.isfinite(pct) and math.isfinite(at):
+            out[w] = {"used_percentage": float(pct), "resets_at": int(at)}
+    return out
+
+
+def sample(raw, pane, pid, now):
+    """The per-pane record, or None when there is nothing to record."""
+    m = PANE_RE.fullmatch(pane or "")
+    if not m or not isinstance(raw, dict):
+        return None
+    sid = raw.get("session_id")
+    return {"ts": int(now), "pane": pane, "pid": int(pid),
+            "session_id": sid if isinstance(sid, str) and len(sid) <= 64 else "",
+            "rate_limits": clean_limits(raw.get("rate_limits"))}
+
+
+def _stat(pid):
+    """(comm, ppid) from /proc/<pid>/stat, or (None, None). Not cmdline, not
+    environ."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            st = f.read()
+        comm = st[st.index("(") + 1:st.rindex(")")]
+        return comm, int(st[st.rindex(")") + 2:].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None, None
+
+
+def claude_pid(start, stat=_stat, depth=4):
+    """The nearest ancestor (START included) whose comm is claude: the
+    process the account stamp names. Claude Code may run the statusline
+    through a shell, so the parent is not always claude itself. Falls back to
+    START when none is found within DEPTH, which the join then fails to
+    match: an unmatched sample is dropped, never credited."""
+    pid = start
+    for _ in range(depth):
+        comm, ppid = stat(pid)
+        if comm is None:
+            break
+        # _stem.tree_agent_pid's rule: claude, or the native binary, whose
+        # comm is its version ("2.1.319")
+        if comm in CLAUDE_COMMS or comm[:1].isdigit():
+            return pid
+        if not ppid or ppid <= 1:
+            break
+        pid = ppid
+    return start
+
+
+def write_atomic(path, text, mode=0o600):
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def capture(data, pane, pid, now, home=None, fabric=None):
+    fabric = fabric if fabric is not None else os.path.expanduser("~/.fabric")
+    if os.path.isdir(fabric):
+        try:
+            write_atomic(os.path.join(fabric, "statusline-last.json"), data, 0o644)
+        except OSError:
+            pass
+    try:
+        raw = json.loads(data)
+    except ValueError:
+        return None
+    rec = sample(raw, pane, pid, now)
+    if rec is None:
+        return None
+    d = usage_dir(home)
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        write_atomic(os.path.join(d, PANE_RE.fullmatch(pane).group(1) + ".json"),
+                     json.dumps(rec, sort_keys=True))
+    except OSError:
+        return None
+    return rec
+
+
+def main(argv):
+    if argv[1:2] == ["--selftest"]:
+        return selftest()
+    if argv[1:2] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    try:
+        data = sys.stdin.read()
+        capture(data, os.environ.get("TMUX_PANE", ""), claude_pid(os.getppid()),
+                time.time())
+    except Exception:  # noqa: BLE001 -- never break a lane's footer
+        pass
+    return 0
+
+
+def selftest():
+    import shutil
+    import subprocess
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="stem-usage-capture-")
+    try:
+        home, fab = os.path.join(tmp, "cockpit"), os.path.join(tmp, "fabric")
+        full = {"session_id": "abc", "cwd": "/secret/path", "cost": {"total_cost_usd": 3},
+                "transcript_path": "/x.jsonl", "model": {"id": "m"},
+                "rate_limits": {"five_hour": {"used_percentage": 19, "resets_at": 1794334800},
+                                "seven_day": {"used_percentage": 85.5, "resets_at": 1794567600},
+                                "spend_limit": {"used_usd": 9, "limit_usd": 10},
+                                "weird": {"used_percentage": 1, "resets_at": 2}}}
+        data = json.dumps(full)
+        rec = capture(data, "%12", 4242, 1000.7, home, fab)
+        p = os.path.join(home, "usage", "12.json")
+        with open(p) as f:
+            on_disk = json.load(f)
+        assert on_disk == rec, (on_disk, rec)
+        assert set(rec) == {"ts", "pane", "pid", "session_id", "rate_limits"}, rec
+        assert rec["ts"] == 1000 and rec["pid"] == 4242 and rec["pane"] == "%12"
+        assert rec["rate_limits"] == {
+            "five_hour": {"used_percentage": 19.0, "resets_at": 1794334800},
+            "seven_day": {"used_percentage": 85.5, "resets_at": 1794567600}}, rec
+        text = open(p).read()
+        for leak in ("secret", "cost", "transcript", "spend", "weird", "model"):
+            assert leak not in text, (leak, text)
+        assert oct(os.stat(p).st_mode & 0o777) == "0o600"
+        assert oct(os.stat(os.path.join(home, "usage")).st_mode & 0o777) == "0o700"
+        # the global file is the whole JSON, as before (no fabric dir: skipped)
+        assert not os.path.exists(os.path.join(fab, "statusline-last.json"))
+        os.makedirs(fab)
+        capture(data, "%12", 4242, 1001, home, fab)
+        assert open(os.path.join(fab, "statusline-last.json")).read() == data
+        # no pane, a bad pane, non-JSON, a non-dict: nothing per pane
+        for pane, d in (("", data), ("12", data), ("%1;rm", data), ("%../x", data),
+                        ("%12\n", data),
+                        ("%3", "not json"), ("%3", "[1]")):
+            assert capture(d, pane, 1, 1, home, fab) is None, (pane, d)
+        assert sorted(os.listdir(os.path.join(home, "usage"))) == ["12.json"]
+        # no rate_limits (an API-key or token login): recorded empty, not absent
+        r = capture(json.dumps({"session_id": "s"}), "%5", 7, 1, home, fab)
+        assert r["rate_limits"] == {}, r
+        # bad numbers dropped window by window
+        r = capture(json.dumps({"rate_limits": {
+            "five_hour": {"used_percentage": "19", "resets_at": 5},
+            "seven_day": {"used_percentage": True, "resets_at": 5}}}), "%6", 7, 1, home, fab)
+        assert r["rate_limits"] == {}, r
+        # non-finite numbers (json reads NaN/Infinity) are dropped
+        r = capture('{"rate_limits": {"five_hour": {"used_percentage": NaN, "resets_at": 5},'
+                    ' "seven_day": {"used_percentage": 3, "resets_at": Infinity}}}', "%6", 7, 1, home, fab)
+        assert r["rate_limits"] == {}, r
+        # a long session_id is not carried
+        assert capture(json.dumps({"session_id": "x" * 65}), "%7", 7, 1, home, fab)["session_id"] == ""
+        # as a process: silent, exit 0, even on garbage and with no state dir
+        env = dict(os.environ, CC_COCKPIT_STATE=os.path.join(tmp, "c2"),
+                   TMUX_PANE="%9", HOME=tmp, USERPROFILE=tmp)   # both: Windows' ~ is USERPROFILE
+        for stdin in (data, "garbage", ""):
+            r = subprocess.run([sys.executable, os.path.realpath(__file__)],
+                               input=stdin, capture_output=True, text=True, env=env, timeout=30)
+            assert r.returncode == 0 and r.stdout == "" and r.stderr == "", r
+        with open(os.path.join(tmp, "c2", "usage", "9.json")) as f:
+            assert json.load(f)["pid"] > 1
+        # the claude ancestor, through a shell; none found -> the start pid
+        tab = {10: ("sh", 9), 9: ("claude", 1), 20: ("sh", 19), 19: ("bash", 1)}
+        st = lambda p: tab.get(p, (None, None))  # noqa: E731
+        assert claude_pid(10, st) == 9 and claude_pid(9, st) == 9
+        assert claude_pid(20, st) == 20 and claude_pid(99, st) == 99
+        tab[30], tab[29] = ("sh", 29), ("2.1.319", 1)     # the native binary
+        assert claude_pid(30, st) == 29
+        comm, ppid = _stat(os.getpid())
+        if os.path.exists("/proc/self/stat"):
+            assert comm and ppid == os.getppid(), (comm, ppid)
+        else:   # macOS has no /proc: no ancestor is found, the sample is unmatched and dropped
+            assert (comm, ppid) == (None, None), (comm, ppid)
+        # a read-only state home: still exit 0, still silent
+        ro = os.path.join(tmp, "ro")
+        os.makedirs(ro)
+        os.chmod(ro, 0o500)
+        env["CC_COCKPIT_STATE"] = ro
+        r = subprocess.run([sys.executable, os.path.realpath(__file__)], input=data,
+                           capture_output=True, text=True, env=env, timeout=30)
+        assert r.returncode == 0 and r.stdout == "" and r.stderr == "", r
+        os.chmod(ro, 0o700)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

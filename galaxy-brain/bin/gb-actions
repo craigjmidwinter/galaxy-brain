@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""`gb-actions`: GitHub Actions jobs for PRIVATE repos on our own machines. Default OFF.
+
+Nothing here acts without a config file (default /etc/gb-actions/config.json, or $GB_ACTIONS_CONFIG, or
+--config) whose `enabled` is true. docs/ACTIONS-RUNNERS.md is the operator's guide; galaxybrain/actions_runners.py
+holds the logic. A code (a registration token or a one-job runner config) is only ever read from stdin, passed
+on over ssh stdin, and handed to the runner through its environment: never argv, never printed, never logged.
+Output is a repo, a host and an outcome word.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import sys
+
+HERE = os.path.dirname(os.path.realpath(os.path.abspath(__file__)))
+REPO_ROOT = os.path.dirname(HERE)
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from galaxybrain import actions_runners as ar  # noqa: E402
+
+LAPTOP_HELP = """Option B: register a runner on a host, once per repo, with YOUR OWN GitHub login.
+
+For each OWNER/NAME given, this:
+  1. reads your login with `gh auth token` (never echoed, never written to a file);
+  2. refuses the repo unless GitHub says it is private and not a fork, and refuses galaxy-brain and katra by name;
+  3. skips it if the host already has its runner (idempotent; --force re-registers);
+  4. mints a repo registration token (valid about one hour) and pipes it over ssh STDIN to the host's
+     `gb-actions helper register`; the token is never in any argv.
+It prints only `<repo> <outcome>`.
+
+Under this path the runner registers ONCE per repo (not one-job: it uses --replace on a re-run), because a
+registration token expires within the hour and nothing on the host can mint another. A job-completed hook
+(ACTIONS_RUNNER_HOOK_JOB_COMPLETED) wipes the work directory and the runner user's home after every job, so the
+next job still starts clean. Run this again only for a new repo or a rebuilt host. Each repo's runner gets its
+own slot on the host (its own account, runner directory and home; up to the host's helper.max_slots, and a repo
+the host marks docker is its only slot); --remove deregisters it (a removal token, the same way). Under the
+minter path (the PAT on one machine) every job gets its own one-job runner instead.
+"""
+
+
+def _cfg(args):
+    return ar.load_config(args.config)
+
+
+def cmd_helper_install(args):
+    s = ar.helper_settings(_cfg(args))
+    steps = ar.install_plan(s)
+    if not args.yes:
+        print(ar.render_plan(steps))
+        print("(a plan only: nothing was changed; --yes runs it, as root)")
+        return ar.OK
+    ar.Executor().execute(steps)
+    print("%s installed" % s["host"])
+    return ar.OK
+
+
+def cmd_helper_check(args):
+    if args.jit_idle:
+        # the pre-mint question: no scan, no probes, just busy or not (and an idle one-job runner reaped)
+        return ar.TEMPFAIL if ar.jit_idle_state(_cfg(args)) else ar.OK
+    state = ar.helper_check(_cfg(args), repo=args.repo, scan=args.scan)
+    if args.quiet:
+        if not args.repo:
+            return ar.OK
+        return ar.OK if state["registered"].get(args.repo) in ("active", "configured") and (
+            state["os"] != "linux" or state["registered"].get(args.repo) == "active") else ar.NOT_REGISTERED
+    print(json.dumps(state, indent=2, sort_keys=True))
+    return ar.OK
+
+
+def cmd_helper_scan(args):
+    result = ar.helper_scan(_cfg(args))
+    print(json.dumps(result, indent=2, sort_keys=True))
+    ok = (result.get("status") == "complete" and not result.get("count")
+          and (result.get("uid_census") or {}).get("status", "complete") in ("complete", "disabled"))
+    return ar.OK if ok else ar.REFUSED
+
+
+def cmd_helper_register(args):
+    word = ar.helper_register(_cfg(args), args.repo, args.kind, sys.stdin.buffer)
+    print("%s %s" % (args.repo, word))
+    return ar.OK
+
+
+def cmd_helper_remove(args):
+    word = ar.helper_remove(_cfg(args), args.repo, sys.stdin.buffer)
+    print("%s %s" % (args.repo, word))
+    return ar.OK if word == "removed" else ar.NOT_REGISTERED
+
+
+def cmd_mint(args):
+    if args.stdout:
+        ar.mint_stdout(_cfg(args), args.repo, args.host, sys.stdout.buffer)
+        return ar.OK                     # nothing but the code on stdout
+    word, rc = ar.mint(_cfg(args), args.repo, args.host)
+    print("%s %s %s" % (args.repo, args.host, word))
+    return rc
+
+
+def cmd_queue(args):
+    try:
+        data = ar.queue(_cfg(args))
+    except ar.ApiError as exc:
+        print(json.dumps({"error": "api", "status": exc.status, "retry_after": exc.retry_after}))
+        return ar.TEMPFAIL
+    print(json.dumps(data, sort_keys=True))
+    return ar.OK
+
+
+def cmd_recheck(args):
+    return ar.recheck(_cfg(args), sys.stdout)
+
+
+def cmd_holder_check(args):
+    print(json.dumps(ar.holder_check(_cfg(args)), indent=2, sort_keys=True))
+    return ar.OK
+
+
+def cmd_deregister(args):
+    n = ar.deregister(_cfg(args), args.repo)
+    print("%s deregistered %d" % (args.repo, n))
+    return ar.OK
+
+
+def cmd_unblock(args):
+    ps = ar.poller_settings(_cfg(args))
+    if not ps["state_file"]:
+        print("%s not-blocked" % args.repo)
+        return ar.NOT_REGISTERED
+    state = ar.load_state(ps["state_file"])
+    was = ar.unblock(state, args.repo)
+    ar.save_state(ps["state_file"], state)
+    print("%s %s" % (args.repo, "unblocked" if was else "not-blocked"))
+    return ar.OK if was else ar.NOT_REGISTERED
+
+
+def poll_minter(cfg):
+    """On fabric (a `holder` section: the PAT is elsewhere), the relay over ssh; in process when this poller is the
+    PAT's holder (`poller.minter` "local", the default for a Windows holder); else two root commands through sudo."""
+    if isinstance(cfg.get("holder"), dict):
+        return ar.RelayMinter(cfg)
+    p = cfg.get("poller") or {}
+    holder = (cfg.get("minter") or {}).get("holder", "posix-root")
+    m = p.get("minter") or ("local" if holder == "windows-user" else ["sudo", "-n", "/usr/local/bin/gb-actions"])
+    return ar.LocalMinter(cfg) if m == "local" else ar.SudoMinter(m)
+
+
+def cmd_poll(args):
+    import time
+    cfg = _cfg(args)
+    ps = ar.poller_settings(cfg)
+
+    def log(line):
+        sys.stderr.write("%s gb-actions poll: %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), line))
+        sys.stderr.flush()
+    if args.once and not ps["state_file"]:
+        raise ar.Refused("bad-config", "poll --once needs poller.state_file, or it remembers nothing between runs")
+    state = ar.load_state(ps["state_file"]) if ps["state_file"] else None
+    save = (lambda st: ar.save_state(ps["state_file"], st)) if ps["state_file"] else None
+    ar.run_poller(cfg, poll_minter(cfg), log, cycles=1 if args.once else None, state=state, on_cycle=save)
+    return ar.OK
+
+
+def cmd_laptop(args):
+    allow, owner = None, args.owner
+    if args.config:
+        cfg = ar.load_config(args.config)
+        allow = cfg.get("allow_repos", [])
+        owner = owner or cfg.get("personal_owner")
+    prefix = ar.ssh_prefix_for(args.ssh)
+    if args.remove:
+        return ar.laptop_remove(args.repos, prefix, shlex.split(args.helper), dry_run=args.dry_run)
+    return ar.laptop_register(args.repos, prefix, shlex.split(args.helper), dry_run=args.dry_run,
+                              force=args.force, allow=allow, personal_owner=owner)
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="gb-actions", description=__doc__.split("\n\n")[0])
+    p.add_argument("--config", help="the config file (default /etc/gb-actions/config.json or $GB_ACTIONS_CONFIG)")
+    sub = p.add_subparsers(dest="cmd")
+
+    h = sub.add_parser("helper", help="on a runner host: install, check, register")
+    hs = h.add_subparsers(dest="helper_cmd")
+    hi = hs.add_parser("install", help="the one-time setup, printed as a plan; --yes runs it (root)")
+    hi.add_argument("--yes", action="store_true")
+    hi.set_defaults(func=cmd_helper_install)
+    hc = hs.add_parser("check", help="the runner state, without secrets")
+    hc.add_argument("--repo")
+    hc.add_argument("--quiet", action="store_true", help="exit 0 when --repo has its runner, 3 when not")
+    hc.add_argument("--jit-idle", action="store_true", help="exit 0 when the one-job runner is idle, 75 when busy")
+    hc.add_argument("--scan", action="store_true",
+                    help="also scan the system trees for files a non-root account owns (slow; cached for check)")
+    hc.set_defaults(func=cmd_helper_check)
+    hn = hs.add_parser("scan", help="only the system-file ownership scan; writes the cache check reports (root)")
+    hn.set_defaults(func=cmd_helper_scan)
+    hr = hs.add_parser("register", help="configure and start a runner from the code on stdin (root)")
+    hr.add_argument("--repo", required=True)
+    hr.add_argument("--kind", choices=ar.KINDS, required=True)
+    hr.set_defaults(func=cmd_helper_register)
+    hx = hs.add_parser("remove", help="deregister a repo's runner with the removal token on stdin (root)")
+    hx.add_argument("--repo", required=True)
+    hx.set_defaults(func=cmd_helper_remove)
+
+    mp = sub.add_parser("mint", help="path A, on the PAT's holder: a one-job runner for a repo on a Linux host")
+    mp.add_argument("--repo", required=True)
+    mp.add_argument("--host", required=True)
+    mp.add_argument("--stdout", action="store_true",
+                    help="on the holder: write ONLY the one-job config to stdout (piped by the fabric poller)")
+    mp.set_defaults(func=cmd_mint)
+    rc = sub.add_parser("recheck", help="on the PAT's holder: the gate for every repo; deregister on an ALERT")
+    rc.set_defaults(func=cmd_recheck)
+    hk = sub.add_parser("holder-check", help="on the PAT's holder: who holds it and whether its file passes")
+    hk.set_defaults(func=cmd_holder_check)
+    qp = sub.add_parser("queue", help="on the PAT's holder: queued jobs per allowlisted repo (JSON, no secrets)")
+    qp.set_defaults(func=cmd_queue)
+    dp = sub.add_parser("deregister", help="on the PAT's holder: delete every runner registered to a repo (API)")
+    dp.add_argument("--repo", required=True)
+    dp.set_defaults(func=cmd_deregister)
+    up = sub.add_parser("unblock", help="re-enable minting for a repo the poller blocked after an ALERT")
+    up.add_argument("--repo", required=True)
+    up.set_defaults(func=cmd_unblock)
+    pp = sub.add_parser("poll", help="the poller (needs poller.enabled): one-job runners for queued jobs")
+    pp.add_argument("--once", action="store_true", help="one cycle, then exit (for a scheduled task)")
+    pp.set_defaults(func=cmd_poll)
+
+    lp = sub.add_parser("laptop", help="option B: register runners with your own GitHub login",
+                        description=LAPTOP_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
+    lp.add_argument("repos", nargs="+", metavar="OWNER/NAME")
+    lp.add_argument("--ssh", required=True, metavar="USER@HOST", help="the runner host's admin login")
+    lp.add_argument("--helper", default="sudo -n /usr/local/bin/gb-actions helper",
+                    help="the helper command on the host (default: %(default)s)")
+    lp.add_argument("--owner", metavar="LOGIN",
+                    help="the account a personal (user-owned) repo must belong to (default: your own login)")
+    lp.add_argument("--dry-run", action="store_true", help="check and report; mint and register nothing")
+    lp.add_argument("--force", action="store_true", help="re-register a repo the host already has")
+    lp.add_argument("--remove", action="store_true",
+                    help="deregister instead: mint a removal token per repo and run the host's `helper remove`")
+    lp.set_defaults(func=cmd_laptop)
+    return p
+
+
+def main(argv=None):
+    p = build_parser()
+    args = p.parse_args(argv)
+    func = getattr(args, "func", None)
+    if func is None:
+        p.print_help()
+        return ar.REFUSED
+    if args.cmd == "helper":
+        # what root creates is exactly the modes the plan names, whatever umask sudo handed down (0755 dirs stay
+        # readable by the slot accounts; 077 would hide their own hooks from them)
+        os.umask(0o022)
+    try:
+        return func(args)
+    except ar.Refused as exc:
+        sys.stderr.write("gb-actions: refused: %s\n" % exc)
+        # under `mint --stdout`, stdout is the secret pipe: words go to stderr only
+        say = sys.stderr if getattr(args, "stdout", False) else sys.stdout
+        if getattr(exc, "alert", False) and getattr(args, "repo", None):
+            say.write(ar.alert_line(args.repo, exc.word) + "\n")
+        say.write("refused-%s\n" % exc.word)
+        return exc.code
+    except ar.ApiError as exc:
+        sys.stderr.write("gb-actions: GitHub API status %s\n" % exc.status)
+        print("api-error-%s" % exc.status)
+        return ar.TEMPFAIL if exc.transient else ar.FAILED
+
+
+if __name__ == "__main__":
+    sys.exit(main())

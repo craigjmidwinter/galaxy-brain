@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:panel-ops:contract:1:ops-request",
+  "title": "ops request (panel ops, ops-request/1)",
+  "description": "One call of one declared capability on one panel (CONTRACT.md §15, PANEL-OPS.md B1). Additive envelope: consumers ignore unknown fields. Every string is capped; control and invisible characters and any string matching a secret pattern are refused by conformance (and by the panel's guard). `from` is a LABEL, never an identity: the broker or the panel's guard OVERWRITES it from the token row (A3) and ignores whatever the body says.",
+  "type": "object",
+  "required": ["schema", "request_id", "panel", "capability", "params", "from"],
+  "properties": {
+    "schema": { "const": "ops-request/1" },
+    "request_id": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9._:-]{8,64}$",
+      "description": "chosen by the caller; scoped per token (A2); the same id with the same body replays the first result, with a different body it is refused (id_reuse)"
+    },
+    "panel": {
+      "type": "string",
+      "maxLength": 31,
+      "pattern": "^[a-z][a-z0-9-]{0,30}$",
+      "description": "the panel's id in config/panels.json"
+    },
+    "capability": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9_-]{0,31}(\\.[a-z][a-z0-9_-]{0,31}){0,3}$",
+      "description": "a capability id from the panel's ops manifest (e.g. expense.record)"
+    },
+    "params": {
+      "type": "object",
+      "description": "validated by the panel against the capability's own params schema (additionalProperties false there); every string here is secret-scanned and may carry no control or invisible character other than newline and tab, except a string under a bounded `x-encoding: base64` node of that schema (a file: checked by alphabet, length and magic bytes instead; K3)"
+    },
+    "dry_run": { "type": "boolean", "description": "true: validate and report, write nothing but the audit row (P5)" },
+    "priority": { "$ref": "urn:panel-ops:contract:1:priority", "description": "asserted, advisory (CONTRACT.md §4)" },
+    "from": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+      "description": "a LABEL (stewards: their name) that the broker or guard writes from the token row; a guard IGNORES the value a caller sent (A3)"
+    }
+  },
+  "additionalProperties": true
+}

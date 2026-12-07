@@ -1,0 +1,1339 @@
+#!/usr/bin/env python3
+"""stem-watch-job: Brainstem's watcher job on a Windows runner (fleet RFC S7).
+
+Runs ON the runner, as a gbd COMMAND job that fleet-bridge posts at a pinned monorepo sha:
+
+    python -I -X utf8 brainstem/bin/stem-watch-job --loop 21600 --interval 60 --expect-classifier SHA256
+
+Each pass it reads every psmux pane read-only, walks the process tree under each pane for an
+agent (claude.exe / codex.exe), classifies the agent panes with brainstem's ONE classifier
+(_stem_classify.py, loaded from beside this file by path) and prints one line:
+
+    WATCH {"v":1,"at":T,"classifier_sha":"<64 hex>","tmux":"psmux 3.3.8","complete":bool,"panes":[...]}
+
+ids, enums and times only; never pane text (design 7). It emits classes, not session-state:
+fleet-bridge reads the job log, and stem-sweep's fold on fabric makes session-state.
+
+READ-ONLY BY CONSTRUCTION (design 4): one wrapper builds every tmux argv, from five verbs
+(list-sessions, list-clients, list-panes, capture-pane, show-window-options) plus `-V`, with
+explicit `-t =session` / `-t =session:window.pane` targets only. An attached session is never
+captured (psmux misroutes captures to the attached client's pane): its panes are reported
+`unknown`, why `attached`. Exceptions are printed as their class name only.
+
+DESIGN: ~/shared-agent-docs/brainstem/DESIGN-rfc-s7-windows-watcher-2026-11-27.md (sections 4,
+5, 6, 7, 9.3). It imports only the standard library and _stem_classify, so it runs from the
+monorepo checkout with nothing installed. The ctypes Toolhelp32 snapshot is used only on
+os.name == "nt"; anywhere else `--backend fake=FILE` supplies tmux answers and a process table,
+which is how it is tested on Linux and how a recorded psmux fixture is replayed.
+
+Exit codes: 0 the loop ended or one pass finished; 2 usage; 3 refused (classifier sha, or the
+tmux version with --expect-tmux); 4 no tmux.exe; 5 not Windows and no --backend fake.
+"""
+import argparse
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+
+# UTF-8 on stdout and stderr on every OS, as _stem.utf8_stdio() does for the tools that import it
+# (a Windows pipe defaults to cp1252; the real Windows run of rows 24/21).
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+VERBS = ("list-sessions", "list-clients", "list-panes", "capture-pane", "show-window-options")
+NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
+PANE_ID_RE = re.compile(r"%[0-9]{1,6}\Z")
+SHA_RE = re.compile(r"[0-9a-f]{64}\Z")      # the FULL classifier sha (SPEC-RFC-S7 Delta 3, probe 1)
+VERSION_RE = re.compile(r"[A-Za-z0-9 ._-]{1,40}\Z")
+PANE_TARGET_RE = re.compile(r"=[A-Za-z0-9._-]{1,64}:\d{1,4}\.\d{1,4}\Z")     # =session:window.pane
+SESSION_TARGET_RE = re.compile(r"=[A-Za-z0-9._-]{1,64}\Z")                  # =session
+SKIP_SESSIONS = ("__warm__",)            # psmux's spare server (design 4)
+PANE_FORMAT = ("#{window_index}|#{pane_index}|#{pane_id}|#{pane_pid}|#{pane_dead}"
+               "|#{session_created}|#{window_activity}")
+CAPTURE_ROWS = "-30"                     # stemd's classification capture
+AGENTS = {"claude.exe": "claude", "codex.exe": "codex", "claude": "claude", "codex": "codex"}
+TMUX_SERVERS = ("tmux.exe", "psmux.exe", "pmux.exe", "tmux")
+DESKTOP_MARK = "\\anthropicclaude\\"     # the Claude Desktop app is also claude.exe
+MAX_DEPTH = 3
+CLASSES = ("dialog", "working", "dead", "never-started", "prompt-idle", "unknown")
+PANE_KEYS = ("session", "session_created", "window", "pane_id", "pane_pid", "dead", "agent",
+             "agent_depth", "agent_scope", "harness", "cls", "why", "activity_ts")
+WATCH_KEYS = ("v", "at", "classifier_sha", "tmux", "complete", "panes")
+CREATE_NO_WINDOW = 0x08000000
+# Every flag each verb may carry (review C1): (flags alone, flags taking a value, required).
+# capture-pane without -p would write a paste buffer, -b names one, and -f is a filter that
+# psmux evaluates: none can be built. A `#(` in any argument is refused too, since a tmux
+# format runs `#(command)` in a shell. show-window-options takes one option name.
+ARGSPEC = {
+    "-V": ((), (), ()),
+    "list-sessions": ((), ("-F",), ()),
+    "list-clients": ((), ("-t", "-F"), ("-t",)),
+    "list-panes": (("-s",), ("-t", "-F"), ("-t",)),
+    "capture-pane": (("-p",), ("-S", "-t"), ("-p", "-t")),
+    "show-window-options": (("-v",), ("-t",), ("-t",)),
+}
+# WATCH-REFUSED (review C4): one of these reasons, plus shas, and nothing else
+REFUSE_WHY = ("classifier-sha", "classifier-unloadable", "tmux-version")
+REFUSED_KEYS = ("v", "at", "why", "have", "want")
+ARTIFACT_NOTES = ("watch", "watch done", "watch refused")
+# the psmux fixture (review C3 / Q8): canonical in the PUBLIC monorepo tree, read by path,
+# never copied; the env var or --fixtures moves it
+FIXTURES_ENV = "STEM_PSMUX_FIXTURES"
+
+
+class Refused(Exception):
+    """An argv the wrapper will not build: a verb off the list, or a target that is not explicit."""
+
+
+class TmuxFailed(Exception):
+    pass
+
+
+class Attached(Exception):
+    """A client attached between the session's list-clients and a capture."""
+
+
+# ----- the classifier, by path ------------------------------------------------
+
+
+# `C:\Users\`, built at run time for the selftest's Windows paths, so the source never carries a
+# profile path (rc_check's winhome class reads source text; the ruling: build such strings at run
+# time, as tools/f3_gate.py's fault plants are).
+_WIN_USERS = "C:" + "\\" + "Users" + "\\"
+
+def load_classifier(path=None):
+    path = path or os.path.join(HERE, "_stem_classify.py")
+    spec = importlib.util.spec_from_file_location("_stem_classify", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ----- tmux: one wrapper, five verbs -------------------------------------------
+
+class Tmux(object):
+    """Every tmux argv is built here. `run(argv) -> (rc, stdout bytes)` is the backend:
+    the real psmux binary on Windows, a recorded answer table anywhere else."""
+
+    def __init__(self, run):
+        self._run = run
+
+    def call(self, verb, *args):
+        """Build one argv from ARGSPEC and run it; anything else raises Refused BEFORE the
+        backend is touched, so a refused argv never spawns a process (C1)."""
+        spec = ARGSPEC.get(verb) if isinstance(verb, str) else None
+        if spec is None:
+            raise Refused("verb")
+        bools, valued, required = spec
+        args, seen, positional, i = list(args), set(), 0, 0
+
+        def clean(a):
+            if not isinstance(a, str) or ";" in a or "\n" in a or "\r" in a or "#(" in a:
+                raise Refused("argument")        # one verb per call; no shell in a format
+            return a
+        while i < len(args):
+            a = clean(args[i])
+            if a in bools:
+                seen.add(a)
+                i += 1
+                continue
+            if a in valued:
+                if i + 1 >= len(args):
+                    raise Refused("argument")
+                v = clean(args[i + 1])
+                if a == "-t":
+                    ok = PANE_TARGET_RE.match(v) if verb == "capture-pane" else SESSION_TARGET_RE.match(v)
+                    if not ok:
+                        raise Refused("target")  # never "the current pane / client's session"
+                if a == "-S" and not (v.startswith("-") and v[1:].isdigit() and len(v) <= 6):
+                    raise Refused("argument")
+                seen.add(a)
+                i += 2
+                continue
+            if verb == "show-window-options" and positional == 0 and a and len(a) <= 40 \
+                    and all(c.isalnum() or c == "-" for c in a) and not a.startswith("-"):
+                positional += 1
+                i += 1
+                continue
+            raise Refused("argument")
+        for r in required:
+            if r not in seen:
+                raise Refused("target" if r == "-t" else "argument")
+        rc, out = self._run([verb] + args)
+        if rc != 0:
+            raise TmuxFailed(verb)
+        return (out or b"").decode("utf-8", "replace")
+
+    def version(self):
+        try:
+            v = self.call("-V").strip()
+        except Exception:                        # noqa: BLE001
+            return "unknown"
+        # Real psmux prints "tmux 3.3.8 psmux 3.3.8 (66cf613 2026-08-18)": parentheses and over 40
+        # characters, so the whole-output rule below made it "unknown" on EVERY real psmux and no
+        # --expect-tmux pin could ever match (the live Windows watcher refused itself, 2026-11-29).
+        # The "psmux X.Y.Z" token is the version; any other output keeps the whole-output rule.
+        m = re.search(r"\bpsmux [0-9][0-9.]*[0-9]\b", v)
+        if m:
+            return m.group(0)
+        return v if VERSION_RE.match(v) else "unknown"
+
+    def sessions(self):
+        return [s for s in self.call("list-sessions", "-F", "#{session_name}").splitlines() if s]
+
+    def attached(self, session):
+        return bool(self.call("list-clients", "-t", "=" + session, "-F", "#{session_name}").strip())
+
+    def panes(self, session):
+        return self.call("list-panes", "-s", "-t", "=" + session, "-F", PANE_FORMAT).splitlines()
+
+    def capture(self, session, window, pane):
+        return self.call("capture-pane", "-p", "-S", CAPTURE_ROWS,
+                         "-t", "=%s:%d.%d" % (session, window, pane)).split("\n")
+
+
+def _intfield(s):
+    """A psmux format field: an empty one is MISSING (None), never 0 or false (design 4)."""
+    s = (s or "").strip()
+    return int(s) if s.isdigit() else None
+
+
+def parse_pane(line):
+    """One list-panes row as a dict, or None (dropped and counted by the caller)."""
+    f = line.split("|")
+    if len(f) != 7:
+        return None
+    w, p, pid = _intfield(f[0]), _intfield(f[1]), _intfield(f[3])
+    if w is None or p is None or pid is None or not PANE_ID_RE.match(f[2].strip()):
+        return None
+    dead = f[4].strip()
+    act = _intfield(f[6])
+    return {"window": w, "pane": p, "pane_id": f[2].strip(), "pane_pid": pid,
+            "dead": True if dead == "1" else False if dead == "0" else None,
+            "session_created": _intfield(f[5]) or None, "activity_ts": act or None}
+
+
+# ----- processes: one snapshot per pass ----------------------------------------
+
+class Procs(object):
+    """{pid: (ppid, exe basename lowercased)} plus a lazy `details(pid) -> (image path,
+    creation time in epoch seconds)`, from a Toolhelp32 snapshot or a recorded table."""
+
+    def __init__(self, table, details):
+        self.table = table
+        self._details = details
+        self._cache = {}
+        self.children = {}
+        for pid, (ppid, _name) in table.items():
+            if ppid != pid:
+                self.children.setdefault(ppid, []).append(pid)
+
+    def details(self, pid):
+        if pid not in self._cache:
+            try:
+                self._cache[pid] = self._details(pid)
+            except Exception:                    # noqa: BLE001
+                self._cache[pid] = ("", None)
+        return self._cache[pid]
+
+    def name(self, pid):
+        return (self.table.get(pid) or (None, ""))[1]
+
+
+def _agent_at(procs, pid):
+    h = AGENTS.get(procs.name(pid))
+    if h is None:
+        return None
+    path = (procs.details(pid)[0] or "").replace("/", "\\").lower()
+    return None if DESKTOP_MARK in path else h
+
+
+def find_agent(procs, root):
+    """(harness, depth) of the shallowest agent at or under `root`, at most MAX_DEPTH
+    levels down, or (None, None). A child counts only if it was not created before its
+    parent: Windows keeps a dead parent's ParentProcessId, and the pid can be reused."""
+    if root not in procs.table:
+        return None, None
+    h = _agent_at(procs, root)
+    if h:
+        return h, 0
+    level, seen = [root], {root}
+    for depth in range(1, MAX_DEPTH + 1):
+        nxt = []
+        for parent in level:
+            pc = procs.details(parent)[1]
+            for kid in sorted(procs.children.get(parent, ())):
+                if kid in seen:
+                    continue
+                kc = procs.details(kid)[1]
+                if pc is not None and kc is not None and kc < pc:
+                    continue                     # pid reuse: not this parent's child
+                seen.add(kid)
+                h = _agent_at(procs, kid)
+                if h:
+                    return h, depth
+                nxt.append(kid)
+        level = nxt
+    return None, None
+
+
+def server_created(procs, pid):
+    """The creation time of the psmux server at or above `pid`: a psmux session lives exactly
+    as long as its own server process, so it stands in for an empty #{session_created}."""
+    for _ in range(MAX_DEPTH + 1):
+        if pid not in procs.table:
+            return None
+        if procs.name(pid) in TMUX_SERVERS:
+            c = procs.details(pid)[1]
+            return int(c) if c else None
+        ppid = procs.table[pid][0]
+        if ppid == pid:
+            return None
+        pid = ppid
+    return None
+
+
+# ----- one pass ------------------------------------------------------------------
+
+def one_pass(tmux, procs, classify, held, now, tmux_version, sha):
+    """The WATCH v1 object for one pass. `held` is the job's memory of the sessions
+    (name, created) that have held an agent: their panes keep being reported, so an
+    exit shows as agent:false; a shell that never held one is never reported."""
+    complete = True
+    panes = []
+    for s in tmux.sessions():
+        if s in SKIP_SESSIONS or not NAME_RE.match(s):
+            continue
+        try:
+            attached = tmux.attached(s)
+            rows = tmux.panes(s)
+        except Exception as e:                   # noqa: BLE001
+            complete = False
+            sys.stderr.write("%s\n" % type(e).__name__)
+            continue
+        parsed = []
+        for line in rows:
+            p = parse_pane(line)
+            if p is None:
+                complete = False                 # a row we could not read: not a full pass
+                continue
+            if p["session_created"] is None:
+                p["session_created"] = server_created(procs, p["pane_pid"])
+                if p["session_created"] is None:
+                    complete = False
+                    continue
+            parsed.append(p)
+        pids = [p["pane_pid"] for p in parsed]
+        shared = len(set(pids)) < len(pids)      # pane_pid is the server: the walk is per session
+        if shared:
+            h, d = None, None
+            for pid in sorted(set(pids)):
+                h, d = find_agent(procs, pid)
+                if h:
+                    break
+            for p in parsed:
+                p["harness"], p["depth"], p["scope"] = h, d, "session"
+        else:
+            for p in parsed:
+                p["harness"], p["depth"] = find_agent(procs, p["pane_pid"])
+                p["scope"] = "pane"
+        for p in parsed:
+            if p["harness"]:
+                held.add((s, p["session_created"]))
+        for p in parsed:
+            if (s, p["session_created"]) not in held:
+                continue
+            agent = p["harness"] is not None
+            why = None
+            if p["dead"] is True:
+                cls = "dead"
+            elif attached:
+                cls, why = "unknown", "attached"
+            elif not agent:
+                cls, why = "unknown", "no-agent"
+            else:
+                try:
+                    if tmux.attached(s):
+                        # a client attached since this session was listed: psmux would
+                        # misroute the capture to its pane (the recommendation)
+                        raise Attached()
+                    lines = tmux.capture(s, p["window"], p["pane"])
+                    cls = classify(lines, p["harness"]).state
+                    del lines                    # pane text is dropped here and never logged
+                except Attached:
+                    cls, why = "unknown", "attached"
+                except Exception as e:           # noqa: BLE001
+                    sys.stderr.write("%s\n" % type(e).__name__)
+                    cls, why = "unknown", "capture-failed"
+                if cls not in CLASSES:
+                    cls = "unknown"
+            panes.append({"session": s, "session_created": p["session_created"], "window": p["window"],
+                          "pane_id": p["pane_id"], "pane_pid": p["pane_pid"], "dead": p["dead"],
+                          "agent": agent, "agent_depth": p["depth"], "agent_scope": p["scope"],
+                          "harness": p["harness"] or "unknown", "cls": cls, "why": why,
+                          "activity_ts": p["activity_ts"]})
+    return {"v": 1, "at": int(now), "classifier_sha": sha, "tmux": tmux_version,
+            "complete": complete, "panes": panes}
+
+
+def watch_line(obj):
+    """The wire line, rebuilt from the allowlist so nothing else can ride it: a field that
+    is not on WATCH_KEYS / PANE_KEYS is dropped, whatever put it on the pane dict (the
+    probe-7 fix item). stdout and out.txt both carry exactly this string (C2)."""
+    out = {k: obj[k] for k in WATCH_KEYS}
+    out["panes"] = [{k: p[k] for k in PANE_KEYS} for p in obj["panes"]]
+    return "WATCH " + json.dumps(out, separators=(",", ":"), ensure_ascii=True)
+
+
+def _sha_or_none(v):
+    return v if isinstance(v, str) and SHA_RE.match(v) else None
+
+
+def refused_line(at, why, have=None, want=None):
+    """The WATCH-REFUSED line (C4): a REFUSE_WHY reason and two shas (or null), nothing else;
+    never a path, a version string or an exception's text."""
+    if why not in REFUSE_WHY:
+        raise ValueError("why")
+    out = {"v": 1, "at": int(at), "why": why, "have": _sha_or_none(have), "want": _sha_or_none(want)}
+    return "WATCH-REFUSED " + json.dumps(out, separators=(",", ":"), ensure_ascii=True)
+
+
+def _text_sha(s):
+    import hashlib
+    return hashlib.sha256((s or "").encode("utf-8", "replace")).hexdigest()
+
+
+# ----- the psmux fixture (C3) ------------------------------------------------------
+
+def fixture_dir(arg=None, env=None):
+    """--fixtures, else $STEM_PSMUX_FIXTURES, else the monorepo layout: this file is
+    <monorepo>/brainstem/bin/stem-watch-job, so <monorepo>/minds-eye/tests/fixtures/psmux."""
+    env = os.environ if env is None else env
+    if arg:
+        return os.path.abspath(arg)
+    if env.get(FIXTURES_ENV):
+        return os.path.abspath(env[FIXTURES_ENV])
+    return os.path.normpath(os.path.join(HERE, os.pardir, os.pardir, "minds-eye", "tests", "fixtures", "psmux"))
+
+
+def load_scrub(path=None):
+    """The fixture scrubber, by path; fixture tooling only, never loaded by a pass."""
+    path = path or os.path.join(HERE, "_stem_scrub.py")
+    spec = importlib.util.spec_from_file_location("_stem_scrub_fixture", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def check_fixtures(path, K, scrub):
+    """Problems with the fixture set at `path` ([] is clean), naming files and fields, never
+    the text found: every file must pass scrub.leaks() (it sits in a public tree), and every
+    *.json case in --backend fake format replays through one_pass to wire-valid panes and,
+    where it carries "expect" {"<session> <pane_id>": cls}, to those classes."""
+    problems = []
+    for name in sorted(os.listdir(path)):
+        f = os.path.join(path, name)
+        if not os.path.isfile(f):
+            continue
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        if scrub.leaks(text) or scrub.leaks(name):
+            problems.append("%s: not scrubbed" % name)
+            continue
+        if not name.endswith(".json"):
+            continue
+        try:
+            case = json.loads(text)
+        except ValueError:
+            problems.append("%s: not JSON" % name)
+            continue
+        if not (isinstance(case, dict) and "tmux" in case and "procs" in case):
+            continue
+        try:
+            run, snapshot = fake_backend(f)
+            tm = Tmux(run)
+            obj = one_pass(tm, snapshot(), K.classify, set(), int(time.time()), tm.version(),
+                           K.classifier_sha(full=True))
+            w = json.loads(watch_line(obj)[len("WATCH "):])
+        except Exception as e:                   # noqa: BLE001
+            problems.append("%s: replay raised %s" % (name, type(e).__name__))
+            continue
+        bad = [p for p in w["panes"] if not wire_pane_ok(p)]
+        if bad:
+            problems.append("%s: %d pane(s) off the wire grammar" % (name, len(bad)))
+        got = {"%s %s" % (p["session"], p["pane_id"]): p["cls"] for p in w["panes"]}
+        for key, want in sorted((case.get("expect") or {}).items()):
+            if got.get(key) != want:
+                problems.append("%s: %s is %s, labelled %s" % (name, key, got.get(key), want))
+    return problems
+
+
+def wire_pane_ok(p):
+    """One emitted pane against the WATCH v1 grammar: ints, bools, enums and names only."""
+    return (list(p) == list(PANE_KEYS) and isinstance(p["session"], str) and bool(NAME_RE.match(p["session"]))
+            and isinstance(p["pane_id"], str) and bool(PANE_ID_RE.match(p["pane_id"]))
+            and type(p["session_created"]) is int and type(p["window"]) is int
+            and type(p["pane_pid"]) is int and p["dead"] in (True, False, None)
+            and type(p["agent"]) is bool and (p["agent_depth"] is None or type(p["agent_depth"]) is int)
+            and p["agent_scope"] in ("pane", "session") and p["harness"] in ("claude", "codex", "unknown")
+            and p["cls"] in CLASSES and p["why"] in ("attached", "capture-failed", "no-agent", None)
+            and (p["activity_ts"] is None or type(p["activity_ts"]) is int))
+
+
+# ----- backends --------------------------------------------------------------------
+
+def tmux_bin(env=None):
+    """tmux.exe the way minds-eye finds it (windows.py): GB_TMUX, then PATH, then the WinGet
+    package. Never _stem.tmux(), which would pick WezTerm on Windows."""
+    import glob
+    import shutil
+    env = os.environ if env is None else env
+    explicit = env.get("GB_TMUX")
+    if explicit and os.path.isfile(explicit):
+        return os.path.abspath(explicit)
+    for name in ("tmux.exe", "psmux.exe", "pmux.exe"):
+        found = shutil.which(name)
+        if found:
+            return os.path.abspath(found)
+    local = env.get("LOCALAPPDATA") or ""
+    if local:
+        for name in ("tmux.exe", "psmux.exe"):
+            m = sorted(glob.glob(os.path.join(local, "Microsoft", "WinGet", "Packages",
+                                              "marlocarlo.psmux_*", name)))
+            if m:
+                return os.path.abspath(m[-1])
+    return ""
+
+
+#: A private server label (tmux -L), as galaxybrain's sessions honour it: letters, digits, - and _.
+SOCKET_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def real_runner(binary, env=None):
+    """The one spawn of tmux.exe. GB_TMUX_SOCKET, when set, names a PRIVATE server (`-L label`),
+    exactly as galaxybrain's sessions use it: what a scratch job on the real Windows machine
+    needs so it never reads the live psmux server (row 32's live job). The label is checked; a
+    bad one runs nothing (an empty answer), never a different server."""
+    import subprocess
+    env = os.environ if env is None else env
+    label = env.get("GB_TMUX_SOCKET") or env.get("FABRIC_TMUX_SOCKET") or ""
+    prefix = ["-L", label] if label and SOCKET_RE.match(label) else []
+
+    def run(argv):
+        if label and not prefix:
+            return 1, b""
+        p = subprocess.run([binary] + prefix + argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=15,
+                           creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0)
+        return p.returncode, p.stdout
+    return run
+
+
+def toolhelp_snapshot():
+    """Procs from CreateToolhelp32Snapshot, with no child process (design 5). Windows only."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260)]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                               ctypes.POINTER(wintypes.DWORD)]
+    k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)        # TH32CS_SNAPPROCESS
+    if snap in (None, wintypes.HANDLE(-1).value):
+        raise OSError("snapshot")
+    table = {}
+    try:
+        e = PROCESSENTRY32W()
+        e.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = k32.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            table[int(e.th32ProcessID)] = (int(e.th32ParentProcessID), e.szExeFile.lower())
+            ok = k32.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k32.CloseHandle(snap)
+
+    def details(pid):
+        h = k32.OpenProcess(0x1000, False, pid)               # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return "", None
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            n = wintypes.DWORD(1024)
+            path = buf.value if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)) else ""
+            c, x, kt, ut = (wintypes.FILETIME() for _ in range(4))
+            created = None
+            if k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(x), ctypes.byref(kt), ctypes.byref(ut)):
+                ft = (c.dwHighDateTime << 32) | c.dwLowDateTime
+                created = (ft - 116444736000000000) / 1e7
+            return path, created
+        finally:
+            k32.CloseHandle(h)
+    return Procs(table, details)
+
+
+def fake_backend(path):
+    """(tmux runner, snapshot) from a recorded file:
+    {"tmux": {"<argv joined by spaces>": "stdout" | {"rc": N, "out": "..."}},
+     "procs": [{"pid", "ppid", "name", "path", "created"}]}
+    An argv with no answer fails (rc 1), as an unknown psmux command should."""
+    with open(path, encoding="utf-8") as f:
+        rec = json.load(f)
+    answers = rec.get("tmux") or {}
+    calls = rec.setdefault("_calls", [])
+
+    def run(argv):
+        calls.append(list(argv))
+        a = answers.get(" ".join(argv))
+        if a is None:
+            return 1, b""
+        if isinstance(a, dict):
+            return int(a.get("rc", 0)), (a.get("out") or "").encode("utf-8")
+        return 0, a.encode("utf-8")
+    rows = {int(p["pid"]): p for p in rec.get("procs") or []}
+
+    def snapshot():
+        return Procs({pid: (int(p["ppid"]), str(p["name"]).lower()) for pid, p in rows.items()},
+                     lambda pid: (rows[pid].get("path") or "", rows[pid].get("created")))
+    return run, snapshot
+
+
+# ----- main ------------------------------------------------------------------------
+
+def _artifact(path, note, line=None):
+    """out.txt, the artifact gbd hashes; rewritten every pass, since a long job's checkout
+    can be cleaned under it (as lane-watch.py does). A fixed note, then the last line this
+    job printed on stdout, the very string watch_line() / refused_line() built (C2): the
+    artifact has no builder of its own, so it can carry nothing stdout could not."""
+    if not path:
+        return
+    if note not in ARTIFACT_NOTES:
+        raise ValueError("note")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(note + "\n" + (line + "\n" if line else ""))
+    except OSError:
+        pass
+
+
+def main(argv=None, os_name=None, clock=time.time, sleep=time.sleep, env=None, out=None):
+    argv = sys.argv[1:] if argv is None else argv
+    os_name = os_name or os.name
+    out = out or sys.stdout
+    ap = argparse.ArgumentParser(
+        prog="stem-watch-job",
+        description="Brainstem's watcher job on a Windows runner (fleet RFC S7): classify every "
+                    "psmux agent pane read-only and print one WATCH v1 line per pass (ids, enums "
+                    "and times; never pane text). Runs under gbd as "
+                    "`python -I -X utf8 brainstem/bin/stem-watch-job --loop 21600 --interval 60 "
+                    "--expect-classifier SHA256`. Exit 0 done, 2 usage, 3 refused (classifier sha, "
+                    "or tmux version with --expect-tmux), 4 no tmux.exe, 5 not Windows and no "
+                    "--backend fake.")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="one pass, then exit (the default)")
+    mode.add_argument("--loop", type=int, metavar="SECONDS", help="pass every --interval for SECONDS")
+    ap.add_argument("--interval", type=int, default=60, metavar="SECONDS",
+                    help="seconds between passes in --loop (default 60)")
+    ap.add_argument("--expect-classifier", metavar="SHA256",
+                    help="the classifier pin fleet-bridge posted with (WATCH_CLASSIFIER); a "
+                         "mismatch prints WATCH-REFUSED, takes no captures and exits 3")
+    ap.add_argument("--expect-tmux", metavar="VERSION",
+                    help="refuse any other `tmux -V` answer (for example 'psmux 3.3.8'): "
+                         "WATCH-REFUSED, no captures, exit 3")
+    ap.add_argument("--artifact", metavar="FILE",
+                    help="rewrite FILE each pass with `watch` / `watch done` and the last line "
+                         "printed (default out.txt in --loop)")
+    ap.add_argument("--backend", metavar="fake=FILE",
+                    help="recorded tmux answers and process table instead of psmux and Toolhelp32 "
+                         "(tests and fixture replay)")
+    ap.add_argument("--fixtures", metavar="DIR",
+                    help="the psmux fixture set --selftest checks and replays, read in place "
+                         "(default $STEM_PSMUX_FIXTURES, else the monorepo's "
+                         "minds-eye/tests/fixtures/psmux)")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return selftest(a.fixtures)
+    if not a.expect_classifier:
+        ap.print_usage(sys.stderr)
+        sys.stderr.write("stem-watch-job: --expect-classifier is required\n")
+        return 2
+    if a.interval < 1 or (a.loop is not None and a.loop < 0):
+        sys.stderr.write("stem-watch-job: --interval and --loop must be positive\n")
+        return 2
+    if a.backend and not a.backend.startswith("fake="):
+        sys.stderr.write("stem-watch-job: --backend takes fake=FILE\n")
+        return 2
+    if a.expect_tmux is not None and not VERSION_RE.match(a.expect_tmux):
+        sys.stderr.write("stem-watch-job: --expect-tmux is a version string\n")
+        return 2
+    artifact = a.artifact or ("out.txt" if a.loop is not None else None)
+
+    def refuse(why, have, want):
+        line = refused_line(clock(), why, have, want)
+        out.write(line + "\n")
+        out.flush()
+        _artifact(artifact, "watch refused", line)
+        return 3
+    try:
+        K = load_classifier()
+        have = K.classifier_sha(full=True)
+    except Exception as e:                       # noqa: BLE001
+        sys.stderr.write("%s\n" % type(e).__name__)
+        return refuse("classifier-unloadable", None, _sha_or_none(a.expect_classifier))
+    if have != a.expect_classifier:
+        return refuse("classifier-sha", have, _sha_or_none(a.expect_classifier))
+    if a.backend:
+        try:
+            run, snapshot = fake_backend(a.backend[len("fake="):])
+        except (OSError, ValueError) as e:
+            sys.stderr.write("%s\n" % type(e).__name__)
+            return 2
+    elif os_name != "nt":
+        sys.stderr.write("stem-watch-job: not Windows; use --backend fake=FILE\n")
+        return 5
+    else:
+        binary = tmux_bin(env)
+        if not binary:
+            sys.stderr.write("stem-watch-job: no tmux.exe (GB_TMUX, PATH, WinGet psmux)\n")
+            return 4
+        run, snapshot = real_runner(binary), toolhelp_snapshot
+    tmux = Tmux(run)
+    version = tmux.version()
+    if a.expect_tmux is not None and version != a.expect_tmux:
+        return refuse("tmux-version", _text_sha(version), _text_sha(a.expect_tmux))
+    held = set()
+    end = clock() + (a.loop or 0)
+    last = None
+    _artifact(artifact, "watch")
+    try:
+        while True:
+            try:
+                obj = one_pass(tmux, snapshot(), K.classify, held, clock(), version, have)
+                last = watch_line(obj)
+                out.write(last + "\n")
+                out.flush()
+            except Exception as e:               # noqa: BLE001 — a pass that fails prints its class only
+                sys.stderr.write("%s\n" % type(e).__name__)
+            _artifact(artifact, "watch", last)
+            left = end - clock()
+            if a.loop is None or left <= 0:
+                break
+            sleep(max(0, min(a.interval, left)))
+            if clock() >= end:
+                break
+    finally:
+        _artifact(artifact, "watch done", last)
+    return 0
+
+
+# ----- selftest -------------------------------------------------------------------
+
+def selftest(fixtures=None):
+    """Linux-testable: fake tmux and a fake process table, stemd's own pane fixtures; and,
+    when it exists, the psmux fixture set at fixture_dir(fixtures), read in place."""
+    import contextlib
+    import hashlib
+    import io
+    import shutil
+    import tempfile
+    n = [0]
+
+    def check(cond, what):
+        n[0] += 1
+        assert cond, what
+    K = load_classifier()
+    sha = K.classifier_sha(full=True)
+    fx = os.path.join(os.path.dirname(HERE), "fixtures", "panes")
+
+    def pane(name):
+        with open(os.path.join(fx, name), encoding="utf-8") as f:
+            return f.read()
+    IDLE, DIALOG, WORK = (pane("prompt-idle-orchard.txt"), pane("dialog-trust-folder.txt"),
+                          pane("working-tool-call.txt"))
+    CANARY = "CANARY-7d1e-secret-pane-text"
+    tmp = tempfile.mkdtemp(prefix="stem-watch-job-")
+    try:
+        # the module stands alone: only _stem_classify, nothing else from brainstem
+        leaked = sorted(m for m in sys.modules if m.startswith("_stem") and m != "_stem_classify")
+        check(not leaked, "imports brainstem modules: %s" % leaked)
+        # probe 2: no classification regex here; the only compiled patterns are name checks
+        pats = sorted(k for k, v in globals().items() if isinstance(v, re.Pattern))
+        check(pats == ["NAME_RE", "PANE_ID_RE", "PANE_TARGET_RE", "SESSION_TARGET_RE", "SHA_RE",
+                      "SOCKET_RE", "VERSION_RE"], pats)          # SOCKET_RE: the -L label, a name too
+
+        # the verb allowlist and explicit targets (design 4; probes 21)
+        calls = []
+        t = Tmux(lambda argv: calls.append(argv) or (0, b""))
+        for bad in (("send-keys", "-t", "=a:0.0", "x"), ("display-message", "-p", "#S"),
+                    ("set-option", "-g", "x", "y"), ("respawn-pane", "-t", "=a:0.0"),
+                    ("capture-pane", "-p"), ("capture-pane", "-p", "-t", "%3"),
+                    ("capture-pane", "-p", "-t", "=a"), ("capture-pane", "-p", "-t", "a:0.0"),
+                    ("list-panes", "-s", "-F", "x"), ("list-clients", "-F", "#{session_name}"),
+                    ("list-panes", "-t", "=a", ";", "send-keys", "y"), ("list-sessions", "-F", "a\\;b;"),
+                    ("-V", "x")):
+            try:
+                t.call(*bad)
+                raise AssertionError("built: %r" % (bad,))
+            except Refused:
+                pass
+        check(calls == [], "a refused argv never reaches the binary")
+        # C1 (review): every subcommand off the allowlist RAISES before any process is spawned.
+        # Through the REAL runner, with the spawn function (subprocess.run) replaced by a
+        # recorder that must stay empty; one allowed call at the end proves the recorder sees
+        # a spawn when there is one.
+        import subprocess
+        spawned = []
+        real_spawn = subprocess.run
+        subprocess.run = lambda *a, **k: spawned.append(a) or subprocess.CompletedProcess(a, 0, b"", b"")
+        try:
+            rt = Tmux(real_runner(os.path.join(tmp, "no-such-tmux.exe")))
+            FORBIDDEN = ("send-keys", "send", "send-prefix", "set-option", "set", "set-window-option",
+                         "setw", "set-environment", "setenv", "set-hook", "set-buffer", "setb",
+                         "kill-server", "kill-session", "kill-window", "kill-pane", "killp",
+                         "new-session", "new", "new-window", "neww", "split-window", "splitw",
+                         "run-shell", "run", "source-file", "source", "if-shell", "if",
+                         "respawn-pane", "respawn-window", "pipe-pane", "pipep", "display-message",
+                         "display", "display-popup", "load-buffer", "save-buffer", "paste-buffer",
+                         "delete-buffer", "attach-session", "attach", "detach-client", "switch-client",
+                         "rename-session", "rename-window", "select-pane", "resize-pane", "swap-pane",
+                         "move-window", "bind-key", "unbind-key", "command-prompt", "confirm-before",
+                         "wait-for", "start-server", "lock-server", "refresh-client", "clear-history",
+                         "copy-mode", "server-access", "show-options", "show-environment", "lsp",
+                         "Send-Keys", " list-panes", "list-panes ", "", None, 3)
+            for verb in FORBIDDEN:
+                for tail in ((), ("-t", "=a"), ("-t", "=a:0.0"), ("-p",)):
+                    try:
+                        rt.call(verb, *tail)
+                        raise AssertionError("built: %r" % ((verb,) + tail,))
+                    except Refused:
+                        pass
+            # an allowed verb carrying a write, a shell or a filter is refused the same way
+            for bad in (("capture-pane", "-t", "=a:0.0"),                   # no -p: a paste buffer
+                        ("capture-pane", "-p", "-b", "buf", "-t", "=a:0.0"),
+                        ("capture-pane", "-p", "-S", "-30;", "-t", "=a:0.0"),
+                        ("capture-pane", "-p", "-S", "x", "-t", "=a:0.0"),
+                        ("list-sessions", "-F", "#(calc.exe)"),
+                        ("list-panes", "-s", "-t", "=a", "-F", "#{pane_id}#(whoami)"),
+                        ("list-sessions", "-f", "#{session_name}"), ("list-sessions", "extra"),
+                        ("list-panes", "-s", "-t", "=a", "-F"), ("list-clients", "-t", "=a", "-d"),
+                        ("show-window-options", "-t", "=a", "-g", "x"),
+                        ("show-window-options", "-t", "=a", "mode", "keys"),
+                        ("show-window-options", "-t", "=a", "-x"), ("-V", "-t", "=a")):
+                try:
+                    rt.call(*bad)
+                    raise AssertionError("built: %r" % (bad,))
+                except Refused:
+                    pass
+            check(spawned == [], "C1: a refused argv spawned %d process(es)" % len(spawned))
+            # R3 (the pre-review of b66bd54): the verbs C1 names, one check each, each with
+            # an explicit target, each raising Refused before the spawn function is called
+            for verb in ("send-keys", "set-option", "kill-server", "kill-session", "kill-window",
+                         "kill-pane", "new-session", "new-window", "run-shell", "source-file",
+                         "if-shell", "pipe-pane"):
+                raised = False
+                try:
+                    rt.call(verb, "-t", "=a:0.0", "x")
+                except Refused:
+                    raised = True
+                check(raised and spawned == [], "R3: %s was built or spawned" % verb)
+            rt.call("show-window-options", "-v", "-t", "=a", "mode-keys")
+            rt.call("-V")
+            check(len(spawned) == 2 and spawned[1][0][1:] == ["-V"],
+                  "the recorder sees an allowed spawn, and tmux -V stays allowed")
+            # A PRIVATE SERVER (row 32's live job): GB_TMUX_SOCKET puts `-L label` before the verb;
+            # a bad label spawns nothing, never the default (live) server
+            _n = len(spawned)
+            Tmux(real_runner("tmux.exe", env={"GB_TMUX_SOCKET": "w3-watch_1"})).call("-V")
+            check(spawned[-1][0][1:] == ["-L", "w3-watch_1", "-V"], spawned[-1:])
+            _rc = real_runner("tmux.exe", env={"GB_TMUX_SOCKET": "bad label;x"})(["-V"])
+            check(_rc == (1, b"") and len(spawned) == _n + 1, "a bad -L label runs nothing")
+            Tmux(real_runner("tmux.exe", env={})).call("-V")
+            check(spawned[-1][0][1:] == ["-V"], "no label: the default server, as before")
+            # the version a REAL psmux prints (the live watcher's refusal): the psmux token, not "unknown"
+            _real_v = b"tmux 3.3.8 psmux 3.3.8 (66cf613 2026-08-18)\n"
+            check(Tmux(lambda argv, timeout=10: (0, _real_v)).version() == "psmux 3.3.8",
+                  "a real psmux -V gives 'psmux 3.3.8'")
+            check(Tmux(lambda argv, timeout=10: (0, b"tmux 3.4\n")).version() == "tmux 3.4",
+                  "a plain tmux -V keeps the whole-output rule")
+            check(Tmux(lambda argv, timeout=10: (0, b"weird; output (with junk) " + b"x" * 50)).version()
+                  == "unknown", "anything else is still unknown")
+        finally:
+            subprocess.run = real_spawn
+        t.call("capture-pane", "-p", "-S", "-30", "-t", "=s-1:2.1")
+        t.call("list-panes", "-s", "-t", "=s-1", "-F", PANE_FORMAT)
+        check(calls == [["capture-pane", "-p", "-S", "-30", "-t", "=s-1:2.1"],
+                        ["list-panes", "-s", "-t", "=s-1", "-F", PANE_FORMAT]], calls)
+
+        # list-panes parsing: empty psmux fields are missing, never 0 or false
+        check(parse_pane("0|1|%3|4100|0|1795700000|1795700500") == {
+            "window": 0, "pane": 1, "pane_id": "%3", "pane_pid": 4100, "dead": False,
+            "session_created": 1795700000, "activity_ts": 1795700500}, "a full row")
+        r = parse_pane("0|0|%3|4100|||")
+        check(r["dead"] is None and r["session_created"] is None and r["activity_ts"] is None, r)
+        check(parse_pane("0|0|3|4100|0|1|1") is None and parse_pane("x|0|%3|4100|0|1|1") is None
+              and parse_pane("0|0|%3||0|1|1") is None and parse_pane("0|0|%3") is None, "malformed rows")
+
+        # the process walk: depths 0-3, never 4; pid reuse; the Desktop app; codex
+        def P(rows):
+            return Procs({pid: (pp, nm) for pid, pp, nm, _p, _c in rows},
+                         lambda pid: {r[0]: (r[3], r[4]) for r in rows}[pid])
+        base = [(10, 1, "tmux.exe", "C:\\psmux\\tmux.exe", 100.0), (20, 10, "pwsh.exe", "", 110.0)]
+        for depth, chain in ((0, [(20, 10, "claude.exe", "", 110.0)]),
+                             (1, [(30, 20, "claude.exe", "", 120.0)]),
+                             (2, [(30, 20, "node.exe", "", 120.0), (40, 30, "claude.exe", "", 130.0)]),
+                             (3, [(30, 20, "a.exe", "", 120.0), (40, 30, "b.exe", "", 121.0),
+                                  (50, 40, "codex.exe", "", 122.0)])):
+            rows = [r for r in base if r[0] != 20 or depth != 0] + chain
+            got = find_agent(P(rows), 20)
+            check(got == ("codex" if depth == 3 else "claude", depth), (depth, got))
+        deep = base + [(30, 20, "a.exe", "", 120.0), (40, 30, "b.exe", "", 121.0),
+                       (50, 40, "c.exe", "", 122.0), (60, 50, "claude.exe", "", 123.0)]
+        check(find_agent(P(deep), 20) == (None, None), "four levels down is not this pane's")
+        check(find_agent(P(base + [(30, 20, "claude.exe", "", 105.0)]), 20) == (None, None),
+              "a child older than its parent is a reused pid")
+        check(find_agent(P(base + [(30, 20, "claude.exe",
+                                    _WIN_USERS + "scrub-user-1\\AppData\\Local\\AnthropicClaude\\claude.exe", 120.0)]),
+                         20) == (None, None), "the Claude Desktop app is not an agent")
+        check(find_agent(P(base), 999) == (None, None), "an unknown pane_pid")
+        check(server_created(P(base), 20) == 100 and server_created(P(base), 10) == 100,
+              "a session's created time from its own server process")
+
+        # a scene through one_pass: what is captured, what is reported
+        procs = [{"pid": 10, "ppid": 1, "name": "tmux.exe", "created": 1795700000.5},
+                 {"pid": 11, "ppid": 10, "name": "pwsh.exe", "created": 1795700001},
+                 {"pid": 12, "ppid": 11, "name": "claude.exe", "created": 1795700002},
+                 {"pid": 21, "ppid": 1, "name": "pwsh.exe", "created": 1795700010},
+                 {"pid": 22, "ppid": 21, "name": "claude.exe", "created": 1795700011},
+                 {"pid": 31, "ppid": 1, "name": "pwsh.exe", "created": 1795700020},       # eye: no claude
+                 {"pid": 41, "ppid": 1, "name": "pwsh.exe", "created": 1795700030},
+                 {"pid": 42, "ppid": 41, "name": "claude.exe", "created": 1795700031},
+                 {"pid": 51, "ppid": 1, "name": "pwsh.exe", "created": 1795700040},       # a plain shell
+                 {"pid": 61, "ppid": 1, "name": "tmux.exe", "created": 1795700050},       # shared pane_pid
+                 {"pid": 62, "ppid": 61, "name": "pwsh.exe", "created": 1795700051},
+                 {"pid": 63, "ppid": 62, "name": "claude.exe", "created": 1795700052},
+                 {"pid": 71, "ppid": 1, "name": "pwsh.exe", "created": 1795700060},
+                 {"pid": 72, "ppid": 71, "name": "codex.exe", "created": 1795700061}]
+        LP = "list-panes -s -t =%s -F " + PANE_FORMAT
+        LC = "list-clients -t =%s -F #{session_name}"
+        CP = "capture-pane -p -S -30 -t =%s"
+        answers = {
+            "-V": "psmux 3.3.8",
+            "list-sessions -F #{session_name}": "loop-a\nwork-b\neye\nattached-c\nshell-d\nshared-e\n"
+                                                "codex-f\n__warm__\nbad name\n",
+            LC % "loop-a": "", LP % "loop-a": "0|0|%1|11|0||1795700100\n",          # empty created
+            CP % "loop-a:0.0": CANARY + "\n" + IDLE,
+            LC % "work-b": "", LP % "work-b": "0|0|%1|21|0|1795700010|1795700200\n"
+                                              "2|0|%4|21|0|1795700010|\n",
+            CP % "work-b:0.0": WORK, CP % "work-b:2.0": DIALOG,
+            LC % "eye": "", LP % "eye": "0|0|%1|31|0|1795700020|1\n",
+            CP % "eye:0.0": "EYE-CONTENT " + WORK,
+            LC % "attached-c": "attached-c\n", LP % "attached-c": "0|0|%1|41|0|1795700030|1\n",
+            CP % "attached-c:0.0": "ATTACHED-CONTENT " + WORK,
+            LC % "shell-d": "", LP % "shell-d": "0|0|%1|51|0|1795700040|1\n",
+            LC % "shared-e": "", LP % "shared-e": "0|0|%1|61|0|1795700050|1\n0|1|%2|61|0|1795700050|1\n",
+            CP % "shared-e:0.0": IDLE, CP % "shared-e:0.1": "PS C:\\> ",
+            LC % "codex-f": "", LP % "codex-f": "0|0|%1|71|0|1795700060|1\n",
+            CP % "codex-f:0.0": "",
+        }
+        fake = os.path.join(tmp, "fake.json")
+        with open(fake, "w", encoding="utf-8") as f:
+            json.dump({"tmux": answers, "procs": procs}, f)
+        run, snapshot = fake_backend(fake)
+        seen = []
+        tm = Tmux(lambda argv: seen.append(argv) or run(argv))
+        held = set()
+        obj = one_pass(tm, snapshot(), K.classify, held, 1795800000, tm.version(), sha)
+        by = {(p["session"], p["pane_id"]): p for p in obj["panes"]}
+        check(obj["complete"] is True and obj["tmux"] == "psmux 3.3.8" and obj["classifier_sha"] == sha, obj)
+        a1 = by[("loop-a", "%1")]
+        check(a1["cls"] == "prompt-idle" and a1["agent"] and a1["agent_depth"] == 1
+              and a1["session_created"] == 1795700000 and a1["agent_scope"] == "pane", a1)
+        check(by[("work-b", "%1")]["cls"] == "working" and by[("work-b", "%4")]["cls"] == "dialog"
+              and by[("work-b", "%4")]["window"] == 2, "every pane, not just the active one (probe 20)")
+        check(("eye", "%1") not in by, "text that looks like Claude with no claude.exe: not reported")
+        c = by[("attached-c", "%1")]
+        check(c["cls"] == "unknown" and c["why"] == "attached" and c["agent"], c)
+        check(["capture-pane", "-p", "-S", "-30", "-t", "=attached-c:0.0"] not in seen
+              and ["capture-pane", "-p", "-S", "-30", "-t", "=eye:0.0"] not in seen,
+              "an attached session, and a pane with no agent, are never captured")
+        check(("shell-d", "%1") not in by, "a never-agent shell: not reported")
+        check(["list-panes", "-s", "-t", "=__warm__", "-F", PANE_FORMAT] not in seen
+              and not any("bad name" in " ".join(x) for x in seen), "the warm spare and odd names are skipped")
+        e1, e2 = by[("shared-e", "%1")], by[("shared-e", "%2")]
+        check(e1["agent_scope"] == e2["agent_scope"] == "session" and e1["agent"] and e2["agent"]
+              and e2["cls"] == "never-started", (e1, e2))
+        f1 = by[("codex-f", "%1")]
+        check(f1["harness"] == "codex" and f1["cls"] != "working", f1)
+        caps = [x for x in seen if x[0] == "capture-pane"]
+        check(caps and all(PANE_TARGET_RE.match(x[-1]) for x in caps)
+              and all(x[0] in VERBS or x == ["-V"] for x in seen), "explicit targets, five verbs (probe 21)")
+        # the agent exits: the pane stays reported as agent:false, never working (probe 19)
+        procs2 = [p for p in procs if p["pid"] != 22]
+        with open(fake, "w", encoding="utf-8") as f:
+            json.dump({"tmux": answers, "procs": procs2}, f)
+        run, snapshot = fake_backend(fake)
+        obj2 = one_pass(Tmux(run), snapshot(), K.classify, held, 1795800060, "psmux 3.3.8", sha)
+        b1 = [p for p in obj2["panes"] if p["session"] == "work-b"]
+        check(len(b1) == 2 and all(p["agent"] is False and p["cls"] == "unknown" and p["why"] == "no-agent"
+                                   for p in b1), b1)
+        # a client attaches between list-clients and capture-pane: the capture is not taken
+        run, snapshot = fake_backend(fake)
+        lc_seen, late = [], []
+
+        def attaching(argv):
+            late.append(argv)
+            if argv[:3] == ["list-clients", "-t", "=loop-a"]:
+                lc_seen.append(1)
+                if len(lc_seen) > 1:
+                    return 0, b"loop-a\n"
+            return run(argv)
+        obj4 = one_pass(Tmux(attaching), snapshot(), K.classify, set(), 1795800090, "psmux 3.3.8", sha)
+        a4 = [p for p in obj4["panes"] if p["session"] == "loop-a"][0]
+        check(a4["cls"] == "unknown" and a4["why"] == "attached"
+              and not any(x[0] == "capture-pane" and x[-1] == "=loop-a:0.0" for x in late), a4)
+        # a list-panes failure: not complete, and the rest is still read
+        answers2 = dict(answers)
+        answers2[LP % "work-b"] = {"rc": 1}
+        with open(fake, "w", encoding="utf-8") as f:
+            json.dump({"tmux": answers2, "procs": procs}, f)
+        run, snapshot = fake_backend(fake)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            obj3 = one_pass(Tmux(run), snapshot(), K.classify, set(), 1795800120, "psmux 3.3.8", sha)
+        check(obj3["complete"] is False and any(p["session"] == "loop-a" for p in obj3["panes"])
+              and err.getvalue() == "TmuxFailed\n", err.getvalue())
+
+        # the wire: exactly the allowlist, every value an int, bool, enum or name
+        line = watch_line(dict(obj, extra="x"))
+        check(line.startswith("WATCH {\"v\":1,") and "\n" not in line, line[:40])
+        w = json.loads(line[len("WATCH "):])
+        check(list(w) == list(WATCH_KEYS) and all(list(p) == list(PANE_KEYS) for p in w["panes"]), w)
+        for p in w["panes"]:
+            check(wire_pane_ok(p), p)
+        # the probe-7 fix item: a field that reaches a pane dict but is not on the
+        # allowlist is DROPPED by the builder. A pass-through builder fails here.
+        loud = dict(obj, panes=[dict(p, lines=[CANARY], text=CANARY, host="deskpc2", nudge=CANARY,
+                                     footer_why=CANARY) for p in obj["panes"]])
+        line = watch_line(loud)
+        w = json.loads(line[len("WATCH "):])
+        check(obj["panes"] and CANARY not in line and '"lines"' not in line and '"host"' not in line
+              and all(list(p) == list(PANE_KEYS) for p in w["panes"]),
+              "the wire builder passed a field off the allowlist through")
+        check(all(wire_pane_ok(p) for p in w["panes"]) and len(w["panes"]) == len(obj["panes"]),
+              "the allowlisted fields survive the strip")
+
+        # main(): the canary through stdout and stderr, a capture that raises, the artifact
+        class Boom(Exception):
+            pass
+        real_cls = K.classify
+
+        def raising(lines, harness="claude"):
+            if any(CANARY in l for l in lines):
+                raise Boom(CANARY)
+            return real_cls(lines, harness)
+        with open(fake, "w", encoding="utf-8") as f:
+            json.dump({"tmux": answers, "procs": procs}, f)
+        art = os.path.join(tmp, "out.txt")
+        o, e = io.StringIO(), io.StringIO()
+        real_load, real_pass = globals()["load_classifier"], globals()["one_pass"]
+
+        def leaky_pass(*a, **k):
+            # C2's second half: pane text that DID reach a pane dict (a future bug) must
+            # still reach none of the three outputs
+            r = real_pass(*a, **k)
+            r["panes"] = [dict(p, lines=[CANARY], text="ATTACHED-CONTENT") for p in r["panes"]]
+            r["debug"] = CANARY
+            return r
+        K.classify = raising
+        globals()["load_classifier"] = lambda path=None: K
+        globals()["one_pass"] = leaky_pass
+        try:
+            with contextlib.redirect_stderr(e):
+                rc = main(["--once", "--expect-classifier", sha, "--backend", "fake=" + fake,
+                           "--artifact", art], out=o)
+        finally:
+            K.classify = real_cls
+            globals()["load_classifier"] = real_load
+            globals()["one_pass"] = real_pass
+        check(rc == 0 and o.getvalue().count("\n") == 1 and o.getvalue().startswith("WATCH "), o.getvalue())
+        arttext = open(art, encoding="utf-8").read()
+        # C2 / probe 7: 0 hits in stdout, stderr AND out.txt; out.txt carries the stdout line itself
+        for where, blob in (("stdout", o.getvalue()), ("stderr", e.getvalue()), ("out.txt", arttext)):
+            for secret in (CANARY, "EYE-CONTENT", "ATTACHED-CONTENT", "esc to interrupt", "Do you want"):
+                check(secret not in blob, "pane text left the job in %s: %s" % (where, secret))
+        check(arttext == "watch done\n" + o.getvalue(), "out.txt is the note plus the stdout line, verbatim")
+        check(e.getvalue() == "Boom\n", e.getvalue())
+        w = json.loads(o.getvalue()[6:])
+        check([p for p in w["panes"] if p["session"] == "loop-a"][0]["why"] == "capture-failed", w)
+
+        # exit 3: the sha refused: one WATCH-REFUSED line, no tmux call at all (probe 1)
+        o = io.StringIO()
+        rec_path = os.path.join(tmp, "calls.json")
+        with open(rec_path, "w", encoding="utf-8") as f:
+            json.dump({"tmux": answers, "procs": procs}, f)
+        real_fb, fb_calls = globals()["fake_backend"], []
+        globals()["fake_backend"] = lambda p: fb_calls.append(p) or real_fb(p)
+        try:
+            rc = main(["--once", "--expect-classifier", "0" * 64, "--backend", "fake=" + rec_path,
+                       "--artifact", art], out=o)
+            rc2 = main(["--once", "--expect-classifier", "not hex; rm", "--backend", "fake=" + rec_path], out=o)
+            rc12 = main(["--once", "--expect-classifier", sha[:12], "--backend", "fake=" + rec_path], out=o)
+        finally:
+            globals()["fake_backend"] = real_fb
+        lines = o.getvalue().splitlines()
+        r0 = json.loads(lines[0].split(" ", 1)[1])
+        check(rc == 3 and rc2 == 3 and rc12 == 3 and fb_calls == [] and len(lines) == 3
+              and lines[0].startswith("WATCH-REFUSED ") and r0["why"] == "classifier-sha"
+              and r0["have"] == sha and r0["want"] == "0" * 64
+              and json.loads(lines[1].split(" ", 1)[1])["want"] is None
+              and json.loads(lines[2].split(" ", 1)[1])["want"] is None, "a 12-hex prefix is not the pin")
+        check(open(art, encoding="utf-8").read() == "watch refused\n" + lines[0] + "\n", "the artifact says refused")
+
+        # C4: every WATCH-REFUSED line is the enum reason and shas only: no path, no version
+        # string, no exception text, whatever the refusal was about
+        def refused_ok(line):
+            r = json.loads(line[len("WATCH-REFUSED "):])
+            return (line.startswith("WATCH-REFUSED ") and list(r) == list(REFUSED_KEYS) and r["v"] == 1
+                    and type(r["at"]) is int and r["why"] in REFUSE_WHY
+                    and all(r[k] is None or SHA_RE.match(r[k]) for k in ("have", "want")))
+        check(all(refused_ok(x) for x in lines), lines)
+        try:
+            refused_line(1, _WIN_USERS + "someone\\bad")
+            raise AssertionError("a free-text reason was built")
+        except ValueError:
+            pass
+        check(refused_line(1, "classifier-sha", _WIN_USERS + "x", "/home/X/y") ==
+              'WATCH-REFUSED {"v":1,"at":1,"why":"classifier-sha","have":null,"want":null}', "non-shas are null")
+        # the classifier cannot be loaded, raising with a path in its message: the reason, no path
+        PATHY = _WIN_USERS + "someone\\workspace\\galaxy-brain\\brainstem\\bin\\_stem_classify.py"
+
+        def unloadable(path=None):
+            raise OSError(PATHY)
+        o, e = io.StringIO(), io.StringIO()
+        globals()["load_classifier"] = unloadable
+        try:
+            with contextlib.redirect_stderr(e):
+                rc = main(["--once", "--expect-classifier", sha, "--backend", "fake=" + rec_path,
+                           "--artifact", art], out=o)
+        finally:
+            globals()["load_classifier"] = real_load
+        out1 = o.getvalue().strip()
+        check(rc == 3 and refused_ok(out1) and json.loads(out1[14:])["why"] == "classifier-unloadable"
+              and json.loads(out1[14:])["want"] == sha and e.getvalue() == "OSError\n"
+              and "Users" not in o.getvalue() + e.getvalue() + open(art, encoding="utf-8").read(), (out1, e.getvalue()))
+        # tmux -V stays allowlisted; --expect-tmux refuses an unknown psmux version, before any capture
+        o = io.StringIO()
+        seen_fb = []
+        globals()["fake_backend"] = lambda p: (lambda r, sn: (lambda argv: seen_fb.append(argv) or r(argv), sn))(
+            *real_fb(p))
+        try:
+            rc = main(["--once", "--expect-classifier", sha, "--expect-tmux", "psmux 3.4.0",
+                       "--backend", "fake=" + rec_path], out=o)
+            rc_ok = main(["--once", "--expect-classifier", sha, "--expect-tmux", "psmux 3.3.8",
+                          "--backend", "fake=" + rec_path], out=io.StringIO())
+        finally:
+            globals()["fake_backend"] = real_fb
+        out1 = o.getvalue().strip()
+        r1 = json.loads(out1[14:])
+        check(rc == 3 and refused_ok(out1) and r1["why"] == "tmux-version"
+              and r1["have"] == _text_sha("psmux 3.3.8") and r1["want"] == _text_sha("psmux 3.4.0")
+              and "3.3.8" not in out1 and seen_fb[0] == ["-V"]
+              and not any(x[0] == "capture-pane" for x in seen_fb[:1 + seen_fb.index(["-V"])])
+              and rc_ok == 0, (out1, seen_fb[:3]))
+        with contextlib.redirect_stderr(io.StringIO()):
+            check(main(["--once", "--expect-classifier", sha, "--expect-tmux", "x; rm"],
+                       out=io.StringIO()) == 2, "--expect-tmux is a version string")
+        # the pin survives a CRLF checkout (Git for Windows' autocrlf; design 2, lap 1)
+        crlf = os.path.join(tmp, "_stem_classify.py")
+        with open(os.path.join(HERE, "_stem_classify.py"), "rb") as f:
+            body = f.read()
+        with open(crlf, "wb") as f:
+            f.write(body.replace(b"\n", b"\r\n"))
+        check(load_classifier(crlf).classifier_sha(full=True) == sha
+              and hashlib.sha256(body.replace(b"\n", b"\r\n")).hexdigest() != sha,
+              "CRLF bytes differ, the pin does not")
+        # exit 2, 4, 5
+        e = io.StringIO()
+        with contextlib.redirect_stderr(e):
+            check(main(["--once"], out=io.StringIO()) == 2, "no --expect-classifier: usage")
+            check(main(["--once", "--expect-classifier", sha], os_name="posix", out=io.StringIO()) == 5,
+                  "not Windows and no fake backend")
+            check(main(["--once", "--expect-classifier", sha, "--backend", "real"], out=io.StringIO()) == 2,
+                  "--backend takes fake= only")
+            old_which = shutil.which
+            shutil.which = lambda name: None
+            try:
+                check(main(["--once", "--expect-classifier", sha], os_name="nt", env={},
+                           out=io.StringIO()) == 4, "no tmux.exe")
+            finally:
+                shutil.which = old_which
+            try:
+                main(["--once", "--loop", "5", "--expect-classifier", sha], out=io.StringIO())
+                raise AssertionError("--once with --loop")
+            except SystemExit as x:
+                check(x.code == 2, "argparse usage is exit 2")
+        check(CANARY not in e.getvalue(), "no pane text in usage errors")
+        # --loop: a pass every interval until the end, the artifact rewritten, then `watch done`
+        clock = [1795900000.0]
+        slept = []
+
+        mid = []                             # out.txt as it stands between passes
+
+        def tick(s):
+            slept.append(s)
+            mid.append(open(art, encoding="utf-8").read())
+            clock[0] += s
+        o = io.StringIO()
+        globals()["one_pass"] = leaky_pass   # C2 on every pass: a planted field reaches no output
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc = main(["--loop", "150", "--interval", "60", "--expect-classifier", sha,
+                           "--backend", "fake=" + fake, "--artifact", art],
+                          clock=lambda: clock[0], sleep=tick, out=o)
+        finally:
+            globals()["one_pass"] = real_pass
+        outl = o.getvalue().splitlines()
+        ats = [json.loads(x[6:])["at"] for x in outl]
+        check(rc == 0 and ats == [1795900000, 1795900060, 1795900120] and slept == [60, 60, 30]
+              and open(art, encoding="utf-8").read() == "watch done\n" + outl[-1] + "\n", (ats, slept))
+        check(mid == ["watch\n" + x + "\n" for x in outl] and not any(CANARY in x for x in mid + outl),
+              "out.txt after every pass is the note plus that pass's stdout line, verbatim")
+
+        # C3: the scrubber, on synthetic captures (stemd's fixtures with a user, a host and
+        # session names planted): no original token survives, placeholders are stable, and
+        # the scrubbed text classifies exactly as the raw text does
+        S = load_scrub()
+        check("_stem_scrub" not in sys.modules and "_stem_scrub_fixture" not in sys.modules,
+              "the scrubber is loaded by path, for fixture work only")
+        USERS, HOSTS, SESS = ("someone2", "Someone3"), ("WINBOX9", "deskpc2"), ("loop-harbor-L2", "eye")
+        plant = ("PS " + _WIN_USERS + "someone2\\workspace\\galaxy-brain> claude --resume\n"
+                 "  cwd C:\\\\Users\\\\someone2\\\\AppData\\\\Local  on WINBOX9 / winbox9.local\n"
+                 "  \\\\deskpc2\\share\\x  session loop-harbor-L2 via eye  /home/Someone3/x /Users/Someone3/y\n"
+                 "  " + _WIN_USERS + "zed-k\\notes.txt  C:\\Users\\Public\\Desktop\n")
+        caps = [(plant + pane(n), h) for n, h in (
+            ("prompt-idle-orchard.txt", "claude"), ("dialog-trust-folder.txt", "claude"),
+            ("working-tool-call.txt", "claude"), ("dead-composed-orchard-frame.txt", "claude"),
+            ("never-started-shell.txt", "claude"), ("codex-trust-prompt.txt", "codex"),
+            ("codex-working-supervisor.txt", "codex"))]
+        sc = S.Scrubber(USERS, HOSTS, SESS)
+        outs = [sc.scrub(t) for t, _h in caps]
+        for (raw, h), got in zip(caps, outs):
+            low = got.lower()
+            check(not any(t.lower() in low for t in USERS + HOSTS + ("zed-k",))
+                  and "loop-harbor-l2" not in low and " eye " not in low, "a token survived the scrub")
+            check(S.leaks(got, sc) == [] and S.leaks(raw, sc) != [], "leaks(): clean after, dirty before")
+            check(_WIN_USERS + "scrub-user-" in got and "C:\\Users\\Public" in got,
+                  "user paths keep their shape; a shared profile is not a person")
+            check(K.classify(raw.split("\n"), h).state == K.classify(got.split("\n"), h).state,
+                  "the scrub changed the class of a capture")
+        check(len({K.classify(t.split("\n"), h).state for t, h in caps}) >= 4, "the captures span the classes")
+        check(sc.map[("user", "someone2")] == "scrub-user-1" and sc.map[("host", "winbox9")] == "scrub-host-1"
+              and sc.map[("session", "loop-harbor-l2")] == "scrub-session-1"
+              and sc.map[("user", "zed-k")] == "scrub-user-3", sc.map)
+        sc2 = S.Scrubber(USERS, HOSTS, SESS)
+        check([sc2.scrub(t) for t, _h in caps] == outs and sc.scrub(outs[0]) == outs[0],
+              "stable: the same inputs scrub to the same bytes, and a scrub is idempotent")
+        check(S.leaks(_WIN_USERS + "someone2\\x") and not S.leaks(_WIN_USERS + "scrub-user-1\\x")
+              and S.leaks('{"p": "C:\\\\Users\\\\someone2\\\\x"}'),
+              "The rule: any C:\\Users\\ path off the placeholder")
+        js = json.dumps({"tmux": {"list-sessions -F #{session_name}": "loop-harbor-L2\n"},
+                         "procs": [{"pid": 1, "ppid": 0, "name": "claude.exe",
+                                    "path": _WIN_USERS + "someone2\\.local\\bin\\claude.exe"}]})
+        sj = sc.scrub_text("case.json", js)
+        check("someone2" not in sj and "loop-harbor-L2" not in sj and "scrub-session-1" in sj
+              and S.leaks(sj, sc) == [] and json.loads(sj)["procs"][0]["name"] == "claude.exe",
+              "a JSON case: escaped paths, keys and values; process names kept")
+        # its CLI: a scrubbed copy into a NEW directory; never over an existing one
+        src, dst = os.path.join(tmp, "rec"), os.path.join(tmp, "scrubbed")
+        os.makedirs(src)
+        with open(os.path.join(src, "case-loop-harbor-L2.json"), "w", encoding="utf-8") as f:
+            f.write(js)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            check(S.main([src, dst, "--user", "someone2", "--host", "fen-desk",
+                          "--session", "loop-harbor-L2"]) == 0
+                  and os.listdir(dst) == ["case-scrub-session-1.json"], os.listdir(dst))
+            check(S.main([src, dst, "--host", "h", "--session", "s"]) == 2,
+                  "an existing destination is refused")
+            # review R4: FAIL CLOSED: no --host or no --session refuses (it used to write a
+            # session name and the host unscrubbed and exit 0)
+            dst2 = os.path.join(tmp, "scrubbed2")
+            check(S.main([src, dst2]) == 2 and S.main([src, dst2, "--host", "h"]) == 2
+                  and S.main([src, dst2, "--session", "s"]) == 2 and not os.path.exists(dst2),
+                  "the scrub refuses without both a host and a session")
+            # ...and a session the recording LISTS is scrubbed though nobody named it
+            src3, dst3 = os.path.join(tmp, "rec3"), os.path.join(tmp, "scrubbed3")
+            os.makedirs(src3)
+            with open(os.path.join(src3, "ls.txt"), "w", encoding="utf-8") as f:
+                f.write("forgotten-sess: 2 windows (created Thu)\nloop-harbor-L2: 1 windows\n")
+            check(S.main([src3, dst3, "--host", "fen-desk", "--session", "loop-harbor-L2"]) == 0
+                  and "forgotten-sess" not in open(os.path.join(dst3, "ls.txt"), encoding="utf-8").read(),
+                  "list-sessions names are registered automatically")
+            # ...and the LEAK path: if a token survived the scrub, exit 1 and write nothing
+            # (the bad=[] mutant survived before this test)
+            dst4 = os.path.join(tmp, "scrubbed4")
+            real_scrub_text = S.Scrubber.scrub_text
+            S.Scrubber.scrub_text = lambda self, name, raw: raw
+            try:
+                check(S.main([src, dst4, "--user", "someone2", "--host", "fen-desk",
+                              "--session", "loop-harbor-L2"]) == 1 and not os.path.exists(dst4),
+                      "a surviving leak exits 1 and writes nothing")
+            finally:
+                S.Scrubber.scrub_text = real_scrub_text
+
+        # C3 / Q8: the fixture is read IN PLACE, from an argument or the env var, by default from
+        # the monorepo layout (this file is <monorepo>/brainstem/bin/); nothing is copied
+        check(fixture_dir("/x/y", {FIXTURES_ENV: "/a/b"}) == os.path.abspath("/x/y")
+              and fixture_dir(None, {FIXTURES_ENV: "/a/b"}) == os.path.abspath("/a/b")
+              and fixture_dir(None, {}) == os.path.normpath(os.path.join(
+                  HERE, "..", "..", "minds-eye", "tests", "fixtures", "psmux")), "the fixture path")
+        check(fixture_dir(None, {}).replace("\\", "/").endswith("/minds-eye/tests/fixtures/psmux"),
+              "the monorepo's minds-eye owns it")
+        fxd = os.path.join(tmp, "psmux")
+        os.makedirs(fxd)
+        case = json.loads(S.Scrubber().scrub_text("c.json", json.dumps({"tmux": answers, "procs": procs})))
+        case["expect"] = {"loop-a %1": "prompt-idle", "work-b %4": "dialog", "attached-c %1": "unknown"}
+        with open(os.path.join(fxd, "case-scene.json"), "w", encoding="utf-8") as f:
+            json.dump(case, f)
+        check(check_fixtures(fxd, K, S) == [], check_fixtures(fxd, K, S))
+        case["expect"]["work-b %4"] = "working"
+        with open(os.path.join(fxd, "case-scene.json"), "w", encoding="utf-8") as f:
+            json.dump(case, f)
+        with open(os.path.join(fxd, "capture-raw.txt"), "w", encoding="utf-8") as f:
+            f.write("PS " + _WIN_USERS + "someone2> " + CANARY)
+        probs = check_fixtures(fxd, K, S)
+        check(probs == ["capture-raw.txt: not scrubbed", "case-scene.json: work-b %4 is dialog, labelled working"]
+              and not any("someone2" in x or CANARY in x for x in probs), probs)
+        real_fx = fixture_dir(fixtures)
+        if os.path.isdir(real_fx):
+            probs = check_fixtures(real_fx, K, S)
+            check(probs == [], "the psmux fixture set: %s" % "; ".join(probs))
+            fx_note = "psmux fixtures: %d file(s) checked in place" % len(os.listdir(real_fx))
+        else:
+            fx_note = "psmux fixtures: absent (not recorded yet)"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("stem-watch-job: selftest ok (%d checks, classifier %s; %s)" % (n[0], sha, fx_note))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

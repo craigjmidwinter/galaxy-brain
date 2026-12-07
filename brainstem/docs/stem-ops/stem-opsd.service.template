@@ -1,0 +1,47 @@
+# TEMPLATE ONLY — NOT INSTALLED. Installing this is the operator's line 1 of the
+# stem-ops spec section 9 (a new persistent service plus a new uid), and line 4
+# (the operator account's NOPASSWD sudo and lxd membership on the fleet host) has to be decided first.
+# See docs/STEM-OPS.md.
+#
+# Install-time shape (root): /etc/systemd/system/stem-opsd.service
+[Unit]
+Description=stem-ops broker (panel-op token custody)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=stemops
+Group=stemops
+# The socket is 0660 stemops:stemops-door; the broker chowns its group, so it
+# needs membership. The operator's account is NOT in stemops-door (spec section 1, D3).
+SupplementaryGroups=stemops-door
+# -I: no PYTHONPATH, no user site, no script dir from the caller's environment.
+ExecStart=/usr/bin/python3 -I /usr/local/lib/stem-ops/stem-opsd
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+RuntimeDirectory=stem-ops
+RuntimeDirectoryMode=0755
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/stem-ops /var/lib/stem-ops-spool /run/stem-ops
+UMask=0077
+
+# One line per (panel, CALLER, family) token (spec section 12): the credential
+# id is "<panel>.<caller>.<family>", written by
+# `stem-ops rotate <panel> <caller> <family>` (root). The broker presents only
+# the token of the caller the door names.
+# UNVERIFIED on the fleet host: whether its systemd supports LoadCredentialEncrypted=
+# (spec section 10).
+#LoadCredentialEncrypted=pac.pac-dashboard.expense:/etc/credstore.encrypted/pac.pac-dashboard.expense
+#LoadCredentialEncrypted=pac.pac-dashboard.file:/etc/credstore.encrypted/pac.pac-dashboard.file
+#LoadCredentialEncrypted=pac.pac-dashboard.shopping:/etc/credstore.encrypted/pac.pac-dashboard.shopping
+#LoadCredentialEncrypted=pac.pac-dashboard.agent:/etc/credstore.encrypted/pac.pac-dashboard.agent
+
+[Install]
+WantedBy=multi-user.target

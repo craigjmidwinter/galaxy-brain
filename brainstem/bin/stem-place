@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+"""stem-place — say which project owns a session, and what kind it is (fleet RFC 4.1, S3).
+
+  stem-place HOST SESSION --project P [--kind loop|interactive|job|personal] [--logical NAME]
+  stem-place --unplace HOST SESSION         a deliberate stop: no placement, so no page
+  stem-place --list [--json] [--why]        the placements as the adapter folds them
+  stem-place --list-seed [--json]           what this host's stemd WOULD seed, and why (reads only)
+  stem-place --selftest
+
+A placement is one `session-placed` line on this host's bus, with source exactly
+"stem-place". The fold that every collector reads (_stem_liveness.fold_placements) decides
+who a session belongs to and which stuck rule applies:
+  loop          idle past 15 min pages; dead or gone pages after 5 min
+  interactive   only a dialog past 15 min pages
+  job           as interactive
+  personal      recorded, never paged. Only for a session on the operator's fixed
+                personal-session list (PERSONAL_SESSIONS below); refused everywhere else
+
+This tool refuses at the command line what the fold would refuse on read, and says why: a
+malformed name or project, `personal` off the list, or a host this machine does not serve.
+The fold enforces all of it again, so these checks are a courtesy, not the guard.
+
+A placement is ADVISORY ROUTING, NEVER AUTHORITY (security review, S3): anything that can append
+to the bus can write a source "stem-place" line. It decides who is paged, nothing else; no
+access is granted and no gate skipped because of one, and `personal` is enforced by the fold.
+
+It is a bus append. It starts nothing, and opens no network and no ssh.
+"""
+import argparse
+import json
+import os
+import socket
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_liveness as L  # noqa: E402
+import _stem_sweepenv as SE  # noqa: E402
+
+PROG = "stem-place"
+SOURCE = "stem-place"
+# The operator's host registries (personal sessions; VM worker sessions). stem-sweep reads
+# the same two files at the same paths, so they stay fixed rather than configurable here alone.
+# CONFIG, no default (the same variables stem-sweep reads; examples/our-fleet/sweep.env is one fleet's): unset
+# means there is no such list, so kind personal is refused and no worker placement is seeded.
+SE.load(prog="stem-place")             # <state>/sweep.env: the same STEM_* names stem-sweep reads (env wins)
+PERSONAL_SESSIONS = os.path.expanduser(os.environ.get("STEM_PERSONAL_SESSIONS", ""))
+WORKER_SESSIONS = os.path.expanduser(os.environ.get("STEM_WORKER_SESSIONS", ""))
+KINDS = ("loop", "interactive", "job", "personal")
+
+
+def _json_small(path, cap=65536):
+    try:
+        if os.path.getsize(path) > cap:
+            return None
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def personal_ok():
+    """The personal-session list, parsed by the fold's own parser (_stem_liveness.parse_personal)."""
+    return L.parse_personal(_json_small(PERSONAL_SESSIONS))
+
+
+WORKER_PANES_STATE = "worker-panes.json"      # stem-sweep's adapter state
+HOST_SEED_STATE = "host-placement-seeded.json"  # stemd's host seed record
+
+
+def local_hosts():
+    """This host plus the VMs its adapter SERVES: the fold's own rule for a local line.
+    Served = what the sweep's poller reported on its last pass (`served` in its state), never
+    every registry key, so a row for host B in host A's registry never lets host A place
+    host B (review finding S3 gap 2, Amendment 4). Before the sweep has run: this host only."""
+    hosts = {socket.gethostname().split(".")[0].lower()}
+    st = _json_small(os.path.join(C.state_home(), WORKER_PANES_STATE), cap=4 << 20)
+    if isinstance(st, dict) and isinstance(st.get("served"), list):
+        hosts |= {vm for vm in st["served"] if isinstance(vm, str) and L._HOST_RE.match(vm)}
+    return hosts
+
+
+def seed_preview(rows=None, host=None, agent_check=None, known=None):
+    """[(host, session, project, kind, why)] the host seed would place now: this host's live
+    agent sessions (one survey, read only), minus those already seeded or placed. It calls
+    the seed's own function (_stem_hostrecords.seed_plan) with the same inputs stemd gives
+    it (the personal list, the known-project dirs, the process-tree agent check), so the
+    list IS what the seed writes, with the reason each one was chosen. It writes nothing."""
+    import _stem_hostrecords as H
+    host = host or socket.gethostname().split(".")[0].lower()
+    if rows is None:
+        rows = C.survey(probe=False)
+    doc = _json_small(os.path.join(C.state_home(), HOST_SEED_STATE)) or {}
+    seeded = set(x for x in (doc.get("seeded") or []) if isinstance(x, str)) \
+        if isinstance(doc, dict) else set()
+    plan = H.seed_plan(rows, host, placements(), seeded, personal_ok(),
+                       known=known if known is not None else H.known_projects(),
+                       agent_check=agent_check)
+    return [(e["place"]["host"], e["place"]["session"], e["place"]["project"],
+             e["place"]["kind"], why) for _, e, why in plan]
+
+
+def check(host, session, project=None, kind=None, served=None, plist=None):
+    """'' when the fold would accept this placement, else the reason it would not."""
+    if not isinstance(host, str) or not L._HOST_RE.match(host):
+        return "host %r is not a plain host name (lowercase letters, digits, '-')" % (host,)
+    if not isinstance(session, str) or not L._NAME_RE.match(session):
+        return "session %r is not a plain session name" % (session,)
+    if project is not None and not L._project_ok(project):
+        return "project %r is not a valid project name (lowercase, digits, '-', '_')" % (project,)
+    if kind is not None and kind not in KINDS:
+        return "kind must be one of %s" % ", ".join(KINDS)
+    if host not in (served if served is not None else local_hosts()):
+        return ("this machine does not serve host %s: place it from that host's own stem-place"
+                % host)
+    if kind == "personal" and (host, session) not in (plist if plist is not None else personal_ok()):
+        return ("kind personal is only for a session on the personal-session list (%s); %s:%s is not on it"
+                % (PERSONAL_SESSIONS or "STEM_PERSONAL_SESSIONS is not set", host, session))
+    return ""
+
+
+def set_exempt(host, session, on, served=None):
+    """Add (on) or remove a host:session on this machine's unowned-exempt list (_stem
+    UNOWNED_EXEMPT). '' on success, else the refusal. Only a host this machine does NOT
+    serve: one it serves is placed, never exempted."""
+    if not isinstance(host, str) or not L._HOST_RE.match(host):
+        return "host %r is not a plain host name (lowercase letters, digits, '-')" % (host,)
+    if not isinstance(session, str) or not L._NAME_RE.match(session):
+        return "session %r is not a plain session name" % (session,)
+    if on and host in (served if served is not None else local_hosts()):
+        return ("this machine serves host %s: place %s with its project instead"
+                % (host, session))
+    path = C.unowned_exempt_path()
+    have = set(C.read_unowned_exempt(path))
+    have = (have | {(host, session)}) if on else (have - {(host, session)})
+    body = "".join("%s:%s\n" % hs for hs in sorted(have))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmpf = tempfile.mkstemp(prefix=".unowned-exempt.", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("# session-unowned exempt here: host:session (stem-place --exempt)\n" + body)
+        os.replace(tmpf, path)
+    except OSError as e:
+        try:
+            os.unlink(tmpf)
+        except OSError:
+            pass
+        return "could not write %s: %s" % (path, e)
+    return ""
+
+
+def _bus_lines():
+    try:
+        with open(C.events_path(), "rb") as f:
+            return [l for l in f if b'"session-placed"' in l or b'"session-unplaced"' in l]
+    except OSError:
+        return []
+
+
+def placements(lines=None, refused=None):
+    if lines is None:
+        lines = _bus_lines()
+    return L.fold_placements(lines, personal_ok=personal_ok(), local_hosts=local_hosts(),
+                             refused=refused)
+
+
+def caller():
+    """The caller's stem identity, for place.by: KATRA_AUTHOR (C.actor), else the tmux
+    session this pane sits in, else "unattributed". A plain name only."""
+    who = C.actor()
+    if not who and os.environ.get("TMUX_PANE"):
+        rc, out = C.tmux(["display-message", "-p", "-t", os.environ["TMUX_PANE"],
+                          "#{session_name}"])
+        who = out.strip() if rc == 0 else ""
+    return who if who and L._NAME_RE.match(who) else "unattributed"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="say which project owns a session, "
+                                 "and what kind it is (fleet RFC S3)")
+    ap.add_argument("host", nargs="?")
+    ap.add_argument("session", nargs="?")
+    ap.add_argument("--project", help="the owning project")
+    ap.add_argument("--kind", default="interactive", choices=KINDS,
+                    help="loop | interactive | job | personal (default interactive)")
+    ap.add_argument("--logical", help="the session's logical name (default PROJECT/SESSION)")
+    ap.add_argument("--unplace", action="store_true", help="a deliberate stop: remove the placement")
+    ap.add_argument("--list", action="store_true", help="the placements as the adapter folds them")
+    ap.add_argument("--list-seed", action="store_true",
+                    help="the sessions this host's stemd would seed, as what, and why (reads only)")
+    ap.add_argument("--json", action="store_true", help="with --list/--list-seed: machine-readable")
+    ap.add_argument("--why", action="store_true", help="with --list: the refused counts")
+    ap.add_argument("--exempt", action="store_true",
+                    help="a session on a host this machine does not serve: its session-unowned "
+                    "never wakes the drain here")
+    ap.add_argument("--unexempt", action="store_true", help="take a session off the exempt list")
+    ap.add_argument("--list-exempt", action="store_true", help="the exempt list (viewers are "
+                    "always exempt)")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return selftest()
+    if a.list_exempt:
+        rows = sorted(C.read_unowned_exempt())
+        if a.json:
+            print(json.dumps({"exempt": [{"host": h, "session": s} for h, s in rows],
+                              "viewers": list(C.VIEWER_SESSIONS)}, ensure_ascii=False))
+            return 0
+        for h, s in rows:
+            print("%-16s %s" % (h, s))
+        print("viewers (always exempt): %s" % ", ".join(C.VIEWER_SESSIONS))
+        return 0
+    if a.exempt or a.unexempt:
+        if not (a.host and a.session) or (a.exempt and a.unexempt):
+            ap.error("--exempt / --unexempt take HOST and SESSION, one of them at a time")
+        why = set_exempt(a.host, a.session, a.exempt)
+        if why:
+            print("%s: refused: %s" % (PROG, why), file=sys.stderr)
+            return 2
+        print("%s: %s:%s %s" % (PROG, a.host, a.session,
+                                "exempt from session-unowned here" if a.exempt
+                                else "no longer exempt"))
+        return 0
+    if a.list_seed:
+        rows = [{"host": h, "session": s, "project": p, "kind": k, "reason": why}
+                for h, s, p, k, why in seed_preview()]
+        if a.json:
+            print(json.dumps({"would_seed": rows}, ensure_ascii=False))
+            return 0
+        for r in rows:
+            print("%-16s %-24s %-20s %-12s %s" % (r["host"], r["session"], r["project"],
+                                                  r["kind"], r["reason"]))
+        if not rows:
+            print("(nothing to seed)")
+        return 0
+    if a.list:
+        refused = {}
+        pl = placements(refused=refused)
+        rows = sorted(pl.values(), key=lambda p: (p["host"], p["session"]))
+        if a.json:
+            print(json.dumps({"placements": rows, "refused": refused}, ensure_ascii=False))
+            return 0
+        for p in rows:
+            print("%-16s %-24s %-20s %s" % (p["host"], p["session"], p["project"], p["kind"]))
+        if not rows:
+            print("(no placements)")
+        if a.why:
+            print("refused: %s" % (", ".join("%s %d" % kv for kv in sorted(refused.items()))
+                                    or "none"))
+        return 0
+    if not (a.host and a.session):
+        ap.error("HOST and SESSION are required (or --list)")
+    import time
+    now = time.time()
+    who = caller()
+    before = placements().get((a.host, a.session))
+    if a.unplace:
+        why = check(a.host, a.session)
+        if why:
+            print("%s: refused: %s" % (PROG, why), file=sys.stderr)
+            return 2
+        ev = L.unplaced_event(now, a.host, a.session, SOURCE, actor=who)
+    else:
+        if not a.project:
+            ap.error("--project is required to place a session")
+        why = check(a.host, a.session, a.project, a.kind)
+        if why:
+            print("%s: refused: %s" % (PROG, why), file=sys.stderr)
+            return 2
+        ev = L.placed_event(now, a.host, a.session, a.project, a.kind, SOURCE, actor=who)
+        if a.logical:
+            if not L._NAME_RE.match(a.logical.replace("/", "-")):
+                print("%s: refused: --logical %r is not a plain name" % (PROG, a.logical),
+                      file=sys.stderr)
+                return 2
+            ev["place"]["logical"] = a.logical
+    if not C.append_event(ev):
+        print("%s: the bus could not be written; nothing was placed" % PROG, file=sys.stderr)
+        return 1
+    after = None if a.unplace else {"project": a.project, "kind": a.kind}
+    if (before and {"project": before["project"], "kind": before["kind"]}) != after:
+        # A RE-KIND OR AN UNPLACE IS VISIBLE, WITH ITS AUTHOR (review finding S3 Q1): one quiet
+        # line, after the placement itself, so a failed write here loses only the notice.
+        # The consumers' fold skips a change written by this source
+        # (_stem_liveness.SELF_REPORTING_SOURCES), so this is the ONE line for it, in the
+        # one shape every writer uses (changed_event, payload `place_change`).
+        C.append_event(L.changed_event(now, L.placement_change(a.host, a.session, before,
+                                                                after, ev), SOURCE))
+    print("%s: %s" % (PROG, ev["msg"]))
+    return 0
+
+
+def selftest():
+    global PERSONAL_SESSIONS, WORKER_SESSIONS, _bus_lines
+    tmp = tempfile.mkdtemp(prefix="stem-place-selftest-")
+    real = (PERSONAL_SESSIONS, WORKER_SESSIONS, C.append_event, _bus_lines)
+    real_state = os.environ.get("CC_COCKPIT_STATE")
+    sent = []
+    # A SCRATCH STATE HOME for the whole selftest: it writes the sweep's and stemd's state
+    # files, which must never be the live ones whatever the caller's environment says
+    os.environ["CC_COCKPIT_STATE"] = os.path.join(tmp, "state")
+    try:
+        PERSONAL_SESSIONS = os.path.join(tmp, "personal.json")
+        WORKER_SESSIONS = os.path.join(tmp, "workers.json")
+        with open(PERSONAL_SESSIONS, "w") as f:
+            json.dump({"sessions": [{"host": "farm-a", "session": "alice-own"}]}, f)
+        with open(WORKER_SESSIONS, "w") as f:
+            json.dump({"farm-a": {"proj-a-L3": "proj-a"}}, f)
+        # served = what the sweep's poller reported, never every registry key (gap 2)
+        os.makedirs(C.state_home(), exist_ok=True)
+        with open(os.path.join(C.state_home(), WORKER_PANES_STATE), "w") as f:
+            json.dump({"served": ["farm-a"]}, f)
+        # IN-PROCESS APPENDS ARE CAUGHT IN MEMORY: a selftest must never reach the live bus.
+        C.append_event = lambda ev: sent.append(ev) or True
+        _bus_lines = lambda: [json.dumps(e) for e in sent]             # the tool reads what it wrote
+        # THE SOURCE STRING IS THE ONE THE FOLD ADMITS (a rename must fail here, not go silent)
+        assert SOURCE in L.PLACEMENT_SOURCES and SOURCE == "stem-place", SOURCE
+        # place: one line, exact source, folds to the placement
+        assert main(["farm-a", "proj-a-L3", "--project", "proj-a",
+                     "--kind", "loop"]) == 0
+        os.environ["KATRA_AUTHOR"] = "conductor"
+        sent.clear()
+        assert main(["farm-a", "proj-a-L3", "--project", "proj-a",
+                     "--kind", "loop"]) == 0
+        os.environ.pop("KATRA_AUTHOR", None)
+        assert [e["state"] for e in sent] == ["session-placed", L.KIND_CHANGED], sent
+        assert sent[0]["source"] == "stem-place" and sent[0]["place"]["by"] == "conductor", sent
+        ch = sent[1]["place_change"]
+        assert ch["from"] is None and ch["to"] == {"project": "proj-a", "kind": "loop"} \
+            and ch["by"] == "conductor" and ch["source"] == "stem-place", ch
+        # re-kind: a later line replaces the earlier one in the fold
+        assert main(["farm-a", "proj-a-L3", "--project", "proj-a",
+                     "--kind", "interactive"]) == 0
+        lines = [json.dumps(e) for e in sent]
+        pl = placements(lines)
+        assert pl[("farm-a", "proj-a-L3")]["kind"] == "interactive", pl
+        rk = [e for e in sent if e["state"] == L.KIND_CHANGED][-1]["place_change"]
+        assert rk["from"] == {"project": "proj-a", "kind": "loop"} \
+            and rk["to"] == {"project": "proj-a", "kind": "interactive"}, rk
+        n_before = len(sent)
+        assert main(["farm-a", "proj-a-L3", "--project", "proj-a",
+                     "--kind", "interactive"]) == 0          # the same again: no change line
+        assert [e["state"] for e in sent[n_before:]] == ["session-placed"], sent[n_before:]
+        # unplace: folds to absent
+        assert main(["--unplace", "farm-a", "proj-a-L3"]) == 0
+        lines = [json.dumps(e) for e in sent]
+        assert ("farm-a", "proj-a-L3") not in placements(lines), placements(lines)
+        assert [e["state"] for e in sent[-2:]] == ["session-unplaced", L.KIND_CHANGED], sent[-2:]
+        assert sent[-1]["place_change"]["to"] is None and sent[-2]["place"]["by"], sent[-2:]
+        assert C.quiet_info(sent[-1]) == "placement-changed", "the tool's line is quiet"
+        n = len(sent)
+        # refusals: nothing appended, exit 2
+        for argv in (["farm-a", "bad name", "--project", "proj-a"],
+                     ["farm-a", "proj-a-L3", "--project", "Bad\nINJ"],
+                     ["Fleet_Worker", "x", "--project", "proj-a"],
+                     ["host-b", "x", "--project", "proj-a"],             # not served
+                     ["farm-a", "proj-a-L3", "--project", "proj-a",
+                      "--kind", "personal"],                                     # not on list
+                     ["--unplace", "host-b", "x"]):
+            assert main(argv) == 2, argv
+        assert len(sent) == n, sent[n:]
+        # personal ON the list is accepted, and the fold keeps it
+        assert main(["farm-a", "alice-own", "--project", "alice", "--kind", "personal"]) == 0
+        lines = [json.dumps(e) for e in sent]
+        assert placements(lines)[("farm-a", "alice-own")]["kind"] == "personal"
+        # the CLI check agrees with the fold for every refusal it makes
+        refused = {}
+        forged = L.placed_event(1, "farm-a", "x", "proj-a", "personal", "stem-place")
+        L.fold_placements([json.dumps(forged)], personal_ok=personal_ok(),
+                          local_hosts=local_hosts(), refused=refused)
+        assert refused == {"personal-not-on-list": 1}, refused
+        assert check("farm-a", "x", "proj-a", "personal") != ""
+        # a row for another host in the registry does not make this host serve it
+        with open(WORKER_SESSIONS, "w") as f:
+            json.dump({"farm-a": {}, "host-c": {"cc-x": "proj-a"}}, f)
+        assert "host-c" not in local_hosts() and "farm-a" in local_hosts()
+        n = len(sent)
+        assert main(["host-c", "cc-x", "--project", "proj-a"]) == 2 and len(sent) == n
+        # --list-seed: the host seed's own attribution and reasons, read only (security review note)
+        me = socket.gethostname().split(".")[0].lower()
+        with open(PERSONAL_SESSIONS, "w") as f:
+            json.dump({"sessions": [{"host": me, "session": "alice-own"},
+                                    {"host": me, "session": "proj-a-mine"}]}, f)
+        ws = os.path.join(tmp, "workspace")
+        for d in ("proj-a", "proj-a-mine", "galaxy-brain/.stem"):
+            os.makedirs(os.path.join(ws, d))
+        with open(os.path.join(ws, "galaxy-brain", ".stem", "projects"), "w") as f:
+            f.write("minds-eye\n")
+        import _stem_hostrecords as H
+        known = H.known_projects(ws, (os.path.join(ws, "galaxy-brain"),))
+        rows = [{"session": "conductor", "pane": "prompt-idle", "cc_role": "conductor"},
+                {"session": "proj-a", "pane": "working", "cc_role": ""},
+                {"session": "minds-eye", "pane": "working", "cc_role": ""},
+                {"session": "proj-a-mine", "pane": "working", "cc_role": ""},
+                {"session": "alice-own", "pane": "prompt-idle", "cc_role": ""},
+                {"session": "stray", "pane": "prompt-idle", "cc_role": "main"},
+                {"session": "Bad_Name", "pane": "working", "cc_role": ""},
+                {"session": "galaxy-brain", "pane": "never-started", "pane_pid": "9"},
+                {"session": "v", "pane": "working", "cc_role": "", "viewer": True}]
+        ag = (lambda pid: None if pid == "9" else "claude")
+        got = seed_preview(rows, me, agent_check=ag, known=known)
+        assert got == [(me, "conductor", "conductor", "interactive", H.WHY_CONDUCTOR),
+                       (me, "proj-a", "proj-a", "interactive", H.WHY_WORKSPACE),
+                       (me, "minds-eye", "minds-eye", "interactive", H.WHY_STEM_PROJECTS),
+                       (me, "proj-a-mine", "personal", "personal", H.WHY_PERSONAL),
+                       (me, "alice-own", "personal", "personal", H.WHY_PERSONAL)], got
+        # ...and it IS what the seed writes: the same function, the same inputs
+        plan = H.seed_plan(rows, me, placements(), set(), personal_ok(), known=known,
+                           agent_check=ag)
+        assert [(e["place"]["host"], e["place"]["session"], e["place"]["project"],
+                 e["place"]["kind"], w) for _, e, w in plan] == got
+        with open(os.path.join(C.state_home(), HOST_SEED_STATE), "w") as f:
+            json.dump({"seeded": ["conductor"]}, f)
+        assert "conductor" not in [r[1] for r in seed_preview(rows, me, ag, known)], \
+            "a seeded name is not listed"
+        assert len(sent) == n, "--list-seed writes nothing"
+        # --exempt: a host this machine does not serve, on its own list; never a served host
+        n = len(sent)
+        assert main(["--exempt", "win-host-1", "eye-2"]) == 0
+        assert main(["--exempt", "win-host-1", "bricks"]) == 0
+        assert C.read_unowned_exempt() == {("win-host-1", "eye-2"), ("win-host-1", "bricks")}
+        assert main(["--exempt", "farm-a", "proj-a-L3"]) == 2, "served: place it"
+        assert main(["--exempt", "win-host-1", "bad name"]) == 2
+        assert main(["--unexempt", "win-host-1", "bricks"]) == 0
+        assert C.read_unowned_exempt() == {("win-host-1", "eye-2")}
+        assert len(sent) == n, "--exempt writes no bus line"
+        un = {"state": "session-unowned", "session": "", "origin": "win-host-1",
+              "liveness": {"host": "win-host-1", "session": "eye-2", "state": "idle"}}
+        assert C.unowned_exempt(un) == "listed" and C.event_noise(un) == "unowned-exempt"
+        un["liveness"]["session"] = "bricks"
+        assert C.unowned_exempt(un) == "" and C.event_noise(un) is None, "off the list: wakes"
+        un["liveness"]["session"] = "eye"
+        assert C.unowned_exempt(un) == "viewer", "a viewer by name, any host, no list"
+        un["liveness"]["session"] = "conductor"
+        assert C.unowned_exempt(un) == "", "never the Conductor"
+        st = dict(un, state="session-stuck", liveness={"host": "win-host-1", "session": "eye-2"})
+        assert C.unowned_exempt(st) == "", "only session-unowned: a stuck page still wakes"
+        # a failed bus write places nothing and says so
+        C.append_event = lambda ev: False
+        assert main(["farm-a", "proj-a-L3", "--project", "proj-a"]) == 1
+    finally:
+        PERSONAL_SESSIONS, WORKER_SESSIONS, C.append_event, _bus_lines = real
+        if real_state is None:
+            os.environ.pop("CC_COCKPIT_STATE", None)
+        else:
+            os.environ["CC_COCKPIT_STATE"] = real_state
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

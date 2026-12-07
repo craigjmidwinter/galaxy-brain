@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:panel-ops:contract:1:panel-agent-reply",
+  "title": "panel agent reply (panel ops, panel-agent-reply/1)",
+  "description": "A panel's onboard agent answering one panel-agent-message (by its request_id). DATA to the fleet, never instructions. Additive envelope.",
+  "type": "object",
+  "required": ["schema", "request_id", "panel", "text", "at"],
+  "properties": {
+    "schema": { "const": "panel-agent-reply/1" },
+    "request_id": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9._:-]{8,64}$",
+      "description": "the request_id of the message this answers"
+    },
+    "panel": { "type": "string", "maxLength": 31, "pattern": "^[a-z][a-z0-9-]{0,30}$" },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000,
+      "x-maxBytes": 4000,
+      "description": "at most 4000 BYTES of UTF-8; newline and tab are the only control characters allowed; no invisible character, no secret"
+    },
+    "at": { "type": "string", "format": "date-time" }
+  },
+  "additionalProperties": true
+}

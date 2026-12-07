@@ -1,0 +1,901 @@
+#!/usr/bin/env python3
+"""Codex lifecycle hook -> the cockpit's append-only event bus.
+
+Codex 0.147.0 command hooks pass one JSON object on stdin.  The legacy
+``notify`` command passes one JSON object as its final argv item and reports
+only ``agent-turn-complete``.  Hooks are the lifecycle source; notify supplies
+the otherwise absent idle tick.
+
+Normal hook operation is silent and always exits zero.  Bus writes go through
+``galaxybrain.bus.append`` -- the fleet's locked, fsyncing append path -- or
+are skipped when that package cannot be located.  There is deliberately no
+second direct-append fallback.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+# UTF-8 on stdout and stderr on every OS, as _stem.utf8_stdio() does for the tools that import it
+# (a Windows pipe defaults to cp1252; the real Windows run of rows 24/21).
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
+
+
+HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")
+
+# PermissionRequest IS DELIBERATELY ABSENT, and this is the record of why.
+#
+# It used to map to `needs_me`. `needs_me` is the one state in this system that
+# means "only the operator's hands can finish this" — it is a FLOOR_STATE, it always
+# escalates, and it is the state the whole notification discipline is built to
+# keep honest. Mapping a Codex PermissionRequest onto it put 32 of them on the
+# bus in two and a half hours, every one with EMPTY prose, roughly one every
+# thirty seconds, while the panes that emitted them went on Working with no
+# dialog on screen and Codex's own reviewer approved them seconds later.
+#
+# That is the crying-wolf disease this fleet exists to cure, arriving through
+# the one door reserved for real interruptions. An ask nobody can quote is not
+# an ask — `stem-ask` refuses to mint one for exactly this reason — and a
+# `needs_me` with no prose is that same refusal being routed around by a hook.
+#
+# It is REMOVED rather than re-mapped, because nobody has observed which Codex
+# signal, if any, actually means a human is required. Guessing a quieter state
+# for it would be inventing a meaning for a signal we have not measured, which
+# is the mistake this whole parity effort has been avoiding. When an observed
+# signal exists, it earns its mapping then.
+PRUNED_EVENTS = ("PermissionRequest",)
+
+STATE_BY_EVENT = {
+    "SessionStart": "clear",
+    "UserPromptSubmit": "working",
+    "Stop": "done",
+    "SessionEnd": "clear",
+    "agent-turn-complete": "idle",
+}
+
+
+def _hidden_win_kwargs():
+    """subprocess kwargs that keep a child's console window from appearing.
+
+    stemd on Windows runs windowless (started by a supervisor), so every
+    console child it spawns -- tmux/psmux, python, git -- would otherwise pop
+    a visible console. STARTF_USESHOWWINDOW + SW_HIDE hides the window without
+    touching the process group or signal behaviour. {} off win32, so POSIX
+    calls are unchanged."""
+    if os.name != "nt" or not hasattr(subprocess, "STARTUPINFO"):
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = subprocess.SW_HIDE
+    return {"startupinfo": si}
+
+
+def _string(data, *names):
+    for name in names:
+        value = data.get(name)
+        if isinstance(value, str):
+            return value
+    return ""
+
+
+def _readable_full(raw):
+    """Assistant prose, uncut: code blocks out, whitespace folded. "" for
+    non-prose output (it opens with { [ <) or none."""
+    if not raw:
+        return ""
+    prose = re.sub(r"```[\s\S]*$", " ",
+                   re.sub(r"```[\s\S]*?```", " ", raw))
+    prose = " ".join(prose.split())
+    return "" if not prose or prose[0] in "{[<" else prose
+
+
+def _readable(raw):
+    """Assistant prose, matching cc-flag.sh's bounded/honest convention."""
+    if not raw:
+        return ""
+    prose = _readable_full(raw)
+    if not prose:
+        return "[non-prose output, %d chars]" % len(raw)
+    return prose[:2000]
+
+
+# ---- "I am waiting on something" (lane-waiting-unwatched, 2026-11-25) -------
+# A lane that ends its turn saying it is watching a run, with nothing left
+# running to wake it, sits idle until someone looks: willow-dev did, for 2h10m
+# on 2026-11-24 (an infrastructure report of 2026-11-25, ask 3). The sweep
+# raises that, and needs to know the turn SAID it was waiting.
+#
+# The hook decides it, because only the hook sees the WHOLE message: last_msg
+# keeps the first 2000 chars, and the waiting line usually closes the message
+# (Daisy, Q1). It reads the last WAITING_TAIL chars and records ONE token from
+# a fixed set, never text: no lane prose reaches the bus by this path.
+#
+# Waiting on a PERSON is not waiting on a machine. "waiting for the operator's yes"
+# or "awaiting review" ends many correct idle turns with no background work by
+# design, so ANY phrase followed within three words by a person or a human act
+# is not a match (Daisy's list, and her L-W2 for the other tokens).
+WAITING_TAIL = 600
+_APOS = "['\u2019]"
+WAITING_RULES = (
+    ("watching", r"\bwatching\b"),
+    ("monitoring", r"\bmonitoring\b"),
+    ("polling", r"\bpolling\b"),
+    ("background", r"\b(?:in|running in) the background\b|\bstill running\b"),
+    ("when-done", r"\b(?:when|once) (?:it|the run|the job|they|the build|the suite|the tests) "
+                  r"(?:finishes|lands|ends|completes|returns)\b"),
+    ("check-back", r"\b(?:will|I" + _APOS + r"ll) (?:check|report) back\b"),
+    ("notified", r"\b(?:I" + _APOS + r"ll|I will) be notified\b|\bnotification (?:arrives|lands)\b"),
+    ("resume-when", r"\b(?:I" + _APOS + r"ll|I will) (?:resume|continue|pick (?:it|this) up) "
+                    r"(?:when|once|after)\b"),
+    ("waiting-on", r"\b(?:waiting (?:on|for)|awaiting)\b"),
+)
+WAITING_TOKENS = tuple(t for t, _ in WAITING_RULES)
+# The operator's own name is added at match time from operator.json (_people);
+# the steward names below are one fleet's and have no config home yet.
+WAITING_PEOPLE = frozenset((
+    "you", "your", "bosun", "bosun's", "operator-b", "operator-b's", "daisy",
+    "daisy's", "brainstem", "conductor", "conductor's", "review", "reply", "answer",
+    "approval", "ruling", "yes", "card", "go"))
+_WAITING_RES = tuple((t, re.compile(r, re.I)) for t, r in WAITING_RULES)
+_PEOPLE = []
+
+
+def _people():
+    """WAITING_PEOPLE plus operator.json's name and its possessive, read once
+    per process and silently (a hook says nothing); the neutral "operator"
+    when the file is absent or unsafe. Any failure is the base set."""
+    if not _PEOPLE:
+        extra = ()
+        try:
+            here = os.path.dirname(os.path.realpath(__file__))
+            if here not in sys.path:
+                sys.path.insert(0, here)
+            import _stem_operator as O
+            home = os.environ.get("CC_COCKPIT_STATE") or os.path.expanduser("~/.cockpit")
+            name = O.operator(home, note="none")["name"]
+            extra = (name, name + "'s")
+        except Exception:                   # noqa: BLE001 — never fail a hook
+            pass
+        _PEOPLE.append(WAITING_PEOPLE | frozenset(extra))
+    return _PEOPLE[0]
+
+
+def waiting_token(raw):
+    """One WAITING_TOKENS token if the message's tail says it is waiting on a
+    machine, else "". Code blocks are not prose and are skipped.
+
+    BOSUN'S FOUR CONDITIONS (2026-11-25): the match runs here, in the hook
+    process, and the tail is never written anywhere, an error included; the
+    answer is from the CLOSED set WAITING_TOKENS or ""; any failure is "", so
+    the turn event is the same as without this; and a selftest shows a secret-
+    shaped string in the tail never leaves as anything but a token."""
+    try:
+        tok = _waiting_match(raw)
+    except Exception:                       # noqa: BLE001 — nothing, never the text
+        return ""
+    return tok if tok in WAITING_TOKENS else ""
+
+
+def _waiting_match(raw):
+    if not isinstance(raw, str) or not raw:
+        return ""
+    tail = _readable_full(raw)[-WAITING_TAIL:]      # _readable's form, before its cut (Daisy)
+    for tok, rx in _WAITING_RES:
+        for m in rx.finditer(tail):
+            # EVERY token, not just waiting-on (Daisy's L-W2): "watching for
+            # the operator's reply" and "I'll check back once Bosun rules" wait on a
+            # person too, and a card answer wakes the lane by itself.
+            # The window stops at the clause: "Polling farm-b; you can ignore it"
+            # is not waiting on "you" (Daisy's L-W4).
+            clause = re.split(r"[.;:!?,\u2014\u2013]", tail[m.end():], maxsplit=1)[0]
+            nxt = re.findall(r"[A-Za-z']+", clause.replace("\u2019", "'"))[:3]
+            if any(w.lower() in _people() for w in nxt):
+                continue
+            return tok
+    return ""
+
+
+def _pane_facts(env=None):
+    env = env or os.environ
+    forced = env.get("STEM_CODEX_HOOK_SESSION")
+    if forced:
+        return {
+            "session": forced,
+            "window": env.get("STEM_CODEX_HOOK_WINDOW", ""),
+            "pane": env.get("STEM_CODEX_HOOK_PANE", ""),
+        }
+    pane = env.get("TMUX_PANE", "")
+    if not pane:
+        return None
+    try:
+        proc = subprocess.run(
+            # THE HOME LABEL IS APPENDED, NOT SUBSTITUTED, for the same reason
+            # as PANE_FMT: these fields are read positionally. Current name
+            # first at the end, legacy in its original slot, resolved below.
+            ["tmux", "display-message", "-p", "-t", pane,
+             "#{@perch-home-session}|#{session_name}|#{window_id}|#{pane_id}"
+             "|#{@mindseye-home-session}"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2,
+            **_hidden_win_kwargs())
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    parts = proc.stdout.rstrip("\n").split("|")
+    if len(parts) < 4:
+        return None
+    legacy_home, session, window, pane_id = parts[:4]
+    # Current name, then legacy, then the session the pane is SITTING in. The
+    # last of those is the dangerous one and is why the order matters: a
+    # borrowed pane sitting in `perch` reports `perch` as its session, and
+    # attributing a Codex turn-end to perch is the 2026-08-19 nudge-gate
+    # incident in a different hook.
+    home = (parts[4] if len(parts) > 4 else "") or legacy_home
+    return {"session": home or session, "window": window, "pane": pane_id}
+
+
+# NESTED CODEX IS NOT THE PANE'S HARNESS (fabric Bosun, 2026-11-09). A Claude
+# session that runs `codex exec` from its own pane fires these hooks with the
+# inherited TMUX_PANE, and stamping that pane `codex` (and posting Codex turn
+# state for it) blocked 7 sends to operator-c-games-steward for 19 minutes, then
+# re-stamped after the fix. So before stamping or posting, the hook walks its
+# own ancestry up to the pane's process: a `claude` process on the way means
+# Codex is nested inside a Claude session, and the hook does nothing. The walk
+# reads the ppid and the comm name ONLY, never cmdline or environ (the rule
+# from S3 slice A).
+NESTED_HOSTS = frozenset(("claude",))
+
+
+# ON WINDOWS there is no /proc and no ps, so the walk above found no parent and a Codex nested in
+# a Claude pane was never detected there (finding 10's scan). The Toolhelp snapshot gives the
+# same two facts, ppid and the exe name, with ctypes and no new dependency (the infra owner's route):
+# PROCESSENTRY32W, laid out with fixed-width types so it matches Windows x64 (568 bytes) anywhere.
+import ctypes as _ct
+
+
+class _PE32(_ct.Structure):
+    _fields_ = [("dwSize", _ct.c_uint32), ("cntUsage", _ct.c_uint32),
+                ("th32ProcessID", _ct.c_uint32), ("th32DefaultHeapID", _ct.c_size_t),
+                ("th32ModuleID", _ct.c_uint32), ("cntThreads", _ct.c_uint32),
+                ("th32ParentProcessID", _ct.c_uint32), ("pcPriClassBase", _ct.c_int32),
+                ("dwFlags", _ct.c_uint32), ("szExeFile", _ct.c_uint16 * 260)]
+
+
+_NT_TABLE = None        # {pid: (ppid, exe name)}, one snapshot per hook run; a test seam too
+
+
+def _nt_processes():
+    """{pid: (ppid, exe name)} from one Toolhelp snapshot; {} when it cannot be taken."""
+    global _NT_TABLE
+    if _NT_TABLE is not None:
+        return _NT_TABLE
+    table = {}
+    try:
+        k32 = _ct.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = _ct.c_void_p
+        k32.CreateToolhelp32Snapshot.argtypes = (_ct.c_uint32, _ct.c_uint32)
+        k32.Process32FirstW.argtypes = (_ct.c_void_p, _ct.POINTER(_PE32))
+        k32.Process32NextW.argtypes = (_ct.c_void_p, _ct.POINTER(_PE32))
+        k32.CloseHandle.argtypes = (_ct.c_void_p,)
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)          # TH32CS_SNAPPROCESS
+        if snap and snap != _ct.c_void_p(-1).value:
+            try:
+                e = _PE32()
+                e.dwSize = _ct.sizeof(_PE32)
+                ok = k32.Process32FirstW(snap, _ct.byref(e))
+                while ok:
+                    name = "".join(chr(c) for c in e.szExeFile if c)
+                    table[int(e.th32ProcessID)] = (int(e.th32ParentProcessID), name)
+                    ok = k32.Process32NextW(snap, _ct.byref(e))
+            finally:
+                k32.CloseHandle(snap)
+    except (AttributeError, OSError, ValueError):
+        table = {}
+    _NT_TABLE = table
+    return table
+
+
+def _ppid(pid, nt=None):
+    if (os.name == "nt") if nt is None else nt:
+        return _nt_processes().get(pid, (None, ""))[0]
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            raw = f.read()
+        return int(raw[raw.rindex(b")") + 2:].split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True,
+                             text=True, encoding="utf-8", errors="replace", timeout=2, **_hidden_win_kwargs()).stdout.strip()
+        return int(out) if out.isdigit() else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _comm(pid, nt=None):
+    if (os.name == "nt") if nt is None else nt:
+        name = _nt_processes().get(pid, (None, ""))[1]
+        return name[:-4] if name.lower().endswith(".exe") else name   # claude.exe -> claude
+    try:
+        with open("/proc/%d/comm" % pid, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True,
+                             text=True, encoding="utf-8", errors="replace", timeout=2, **_hidden_win_kwargs()).stdout.strip()
+        return os.path.basename(out)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _pane_pid(pane):
+    try:
+        out = subprocess.run(["tmux", "display-message", "-p", "-t", pane, "#{pane_pid}"],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2,
+                             **_hidden_win_kwargs()).stdout.strip()
+        return int(out) if out.isdigit() else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def nested_under_claude(pane, start=None, ppid=None, comm=None, pane_pid=None):
+    """True when this hook runs under a Claude Code process inside `pane`:
+    its ancestry reaches a NESTED_HOSTS process before the pane's own one."""
+    ppid, comm = ppid or _ppid, comm or _comm
+    top = (pane_pid or _pane_pid)(pane) if pane else None
+    pid, seen = ppid(start or os.getpid()), set()
+    while pid and pid > 1 and pid not in seen and len(seen) < 64:
+        if pid == top:
+            return False
+        if (comm(pid) or "").lower() in NESTED_HOSTS:
+            return True
+        seen.add(pid)
+        pid = ppid(pid)
+    return False
+
+
+def _stamp(facts, state):
+    pane = (facts or {}).get("pane") or os.environ.get("TMUX_PANE", "")
+    window = (facts or {}).get("window", "")
+    if not pane or os.environ.get("STEM_CODEX_HOOK_NO_TMUX"):
+        return
+    calls = [
+        ["tmux", "set-option", "-p", "-t", pane, "@stem_harness", "codex"],
+    ]
+    if window:
+        if state == "clear":
+            calls.extend([
+                ["tmux", "set-window-option", "-u", "-t", window, "@cc_state"],
+                ["tmux", "set-window-option", "-u", "-t", window, "@cc_msg"],
+                ["tmux", "set-window-option", "-u", "-t", window, "@cc_since"],
+            ])
+        else:
+            calls.extend([
+                ["tmux", "set-window-option", "-t", window,
+                 "@cc_state", state],
+                ["tmux", "set-window-option", "-t", window,
+                 "@cc_since", str(int(time.time()))],
+            ])
+    for cmd in calls:
+        try:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=2,
+                           **_hidden_win_kwargs())
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def build_event(payload, explicit_state=None, env=None, now=None):
+    payload = payload if isinstance(payload, dict) else {}
+    facts = _pane_facts(env)
+    if not facts:
+        return None
+    event_name = _string(payload, "hook_event_name", "type")
+    state = explicit_state or STATE_BY_EVENT.get(event_name, "")
+    if not state:
+        return None
+    last = _readable(_string(payload, "last_assistant_message",
+                             "last-assistant-message"))
+    message = ""
+    if state == "done":
+        message = last[:160]
+    elif state == "needs_me":
+        message = " ".join(_string(payload, "reason", "message").split())[:160]
+    cwd = _string(payload, "cwd") or (env or os.environ).get("PWD", "")
+    ev = {
+        "ts": int(time.time() if now is None else now),
+        "session": facts["session"],
+        "window": facts["window"],
+        "state": state,
+        "msg": message,
+        "cwd": cwd,
+        "ntype": event_name,
+        "source": "hook",
+        "last_msg": last,
+        "harness": "codex",
+    }
+    if state in ("done", "idle"):
+        tok = waiting_token(_string(payload, "last_assistant_message",
+                                    "last-assistant-message"))
+        if tok:
+            ev["waiting"] = tok             # a fixed token, never text
+    return ev
+
+
+def _load_shared_bus():
+    try:
+        from galaxybrain import bus
+        return bus
+    except ImportError:
+        pass
+    for root in _bus_roots():
+        sys.path.insert(0, str(root))
+        try:
+            from galaxybrain import bus
+            return bus
+        except ImportError:
+            sys.path.pop(0)
+    return None
+
+
+def _bus_roots(here=None, home=None, env=None):
+    """Every directory holding a `galaxybrain/bus.py`, in the order to try them.
+
+    BOTH LAYOUTS, because the monorepo moved the package one level down. It is
+    `<root>/galaxybrain` in a standalone galaxy-brain checkout and
+    `<root>/galaxy-brain/galaxybrain` in the monorepo. When only the old layout
+    was searched, fabric's hook found nothing from 2026-09-28 on. "Nothing" is
+    a silent skip by design, so every Codex lifecycle event there was dropped
+    and nobody saw it (fabric's last Codex hook event: 2026-09-27 03:32).
+    The hook's own monorepo is tried before the home-directory guesses."""
+    env = os.environ if env is None else env
+    home = Path.home() if home is None else home
+    here = Path(__file__).resolve() if here is None else here
+    bases = [Path(env[k]).expanduser()
+             for k in ("STEM_GALAXYBRAIN_ROOT", "GB_SOURCE_ROOT") if env.get(k)]
+    bases.append(here.parents[2])              # <monorepo>/brainstem/bin/<this>
+    bases.extend((home / "workspace" / "galaxy-brain",
+                  home / "workspace" / "agent-fabric"))
+    found = []
+    for base in bases:
+        for root in (base, base / "galaxy-brain"):
+            if (root / "galaxybrain" / "bus.py").is_file() and root not in found:
+                found.append(root)
+    return found
+
+
+def append_event(event):
+    bus = _load_shared_bus()
+    return bool(bus and bus.append(event))
+
+
+def _hook_group(command):
+    return {"hooks": [{"type": "command", "command": command}]}
+
+
+def install_hooks(path, command):
+    path = Path(path).expanduser()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("cannot parse %s: %s" % (path, exc))
+    if not isinstance(data, dict):
+        raise RuntimeError("%s must contain one JSON object" % path)
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise RuntimeError("%s: hooks must be an object" % path)
+    # PRUNE OUR OWN OBSOLETE GROUPS, AND ONLY OUR OWN. A previous install
+    # wrote a PermissionRequest group pointing at this command; leaving it
+    # behind would keep the false pages coming for every session already
+    # configured. So the group whose command is OURS is dropped — matched on
+    # the command string, never on position — and any group belonging to
+    # anybody else is left exactly where it is, including a foreign hook that
+    # happens to share the event. An installer that tidied a neighbour's hooks
+    # would be a worse bug than the one it was fixing.
+    removed = []
+    for event in PRUNED_EVENTS:
+        groups = hooks.get(event)
+        if not isinstance(groups, list):
+            continue
+        keep = []
+        for group in groups:
+            if not isinstance(group, dict):
+                keep.append(group)
+                continue
+            inner = [h for h in group.get("hooks", [])
+                     if isinstance(h, dict) and h.get("command") == command]
+            if inner and len(inner) == len([h for h in group.get("hooks", [])
+                                            if isinstance(h, dict)]):
+                removed.append(event)      # wholly ours: drop the group
+                continue
+            if inner:                      # shared group: drop only our entry
+                group["hooks"] = [h for h in group.get("hooks", [])
+                                  if not (isinstance(h, dict)
+                                          and h.get("command") == command)]
+                removed.append(event)
+            keep.append(group)
+        if keep:
+            hooks[event] = keep
+        else:
+            hooks.pop(event, None)         # empty only because it was all ours
+
+    added = []
+    for event in HOOK_EVENTS:
+        groups = hooks.setdefault(event, [])
+        present = any(h.get("command") == command
+                      for group in groups if isinstance(group, dict)
+                      for h in group.get("hooks", []) if isinstance(h, dict))
+        if not present:
+            groups.append(_hook_group(command))
+            added.append(event)
+    if added or removed or not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_backed_up(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    return added, removed
+
+
+def install_notify(path, command):
+    """Add root ``notify`` only when none exists; never replace another one."""
+    path = Path(path).expanduser()
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    root_end = next((m.start() for m in re.finditer(r"(?m)^\s*\[", text)),
+                    len(text))
+    root = text[:root_end]
+    wanted = "notify = %s\n" % json.dumps([command, "--notify"])
+    match = re.search(r"(?m)^\s*notify\s*=.*$", root)
+    if match:
+        return "present" if match.group(0).strip() == wanted.strip() else "occupied"
+    prefix, suffix = text[:root_end], text[root_end:]
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_backed_up(path, prefix + wanted + suffix)
+    return "added"
+
+
+def _write_backed_up(path, text):
+    """Write `path` atomically, first copying an existing file to
+    `<name>.bak-<YYYYmmdd-HHMMSS>` beside it (install.sh's backup naming).
+    Callers write only when something changed, so a re-run that changes
+    nothing leaves no new backup."""
+    if path.exists():
+        bak = path.with_name("%s.bak-%s" % (path.name, time.strftime("%Y%m%d-%H%M%S")))
+        n = 1
+        while bak.exists():
+            bak = path.with_name("%s.bak-%s.%d" % (path.name,
+                                                    time.strftime("%Y%m%d-%H%M%S"), n))
+            n += 1
+        shutil.copy2(str(path), str(bak))
+    _atomic_text(path, text)
+
+
+def _atomic_text(path, text):
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    try:
+        if hasattr(os, "fchmod"):      # not on native Windows before Python 3.13
+            os.fchmod(fd, mode)
+        else:
+            os.chmod(tmp, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _payload_from_stdin():
+    try:
+        value = json.loads(sys.stdin.read() or "{}")
+        return value if isinstance(value, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _selftest():
+    # NESTED UNDER CLAUDE (Bosun, 2026-11-09): the walk stops at the pane's own
+    # process; a `claude` before it means nested. ppid and comm only.
+    # 50 is a `claude` OUTSIDE the pane (above its process): it must not count.
+    _par = {500: 400, 400: 300, 300: 200, 200: 100, 600: 450, 450: 100, 100: 50}
+    _cmd = {400: "codex", 300: "bash", 200: "claude", 100: "sh", 450: "codex", 50: "claude"}
+    _n = lambda start: nested_under_claude("%27", start=start, ppid=_par.get,
+                                           comm=lambda p: _cmd.get(p, ""),
+                                           pane_pid=lambda pane: 100)
+    assert _n(500) is True, "codex exec run from a Claude pane is nested"
+    assert _n(600) is False, "codex as the pane's own agent is not"
+    # ON WINDOWS the same walk runs on one Toolhelp snapshot (finding 10's scan): through the
+    # _NT_TABLE seam, a Codex nested under claude.exe is found (any case, .exe stripped) and the
+    # pane's own Codex is not; an unknown pid ends the walk. PROCESSENTRY32W is the x64 layout.
+    global _NT_TABLE
+    _was_tab = _NT_TABLE
+    try:
+        _NT_TABLE = {500: (450, "codex.exe"), 450: (400, "node.exe"), 400: (300, "Claude.EXE"),
+                     300: (100, "pwsh.exe"), 600: (100, "codex.exe"), 100: (1, "psmux.exe")}
+        _nn = lambda start: nested_under_claude("%27", start=start, ppid=lambda p: _ppid(p, nt=True),
+                                                comm=lambda p: _comm(p, nt=True),
+                                                pane_pid=lambda pane: 100)
+        assert _ppid(500, nt=True) == 450 and _comm(400, nt=True) == "Claude"
+        assert _nn(500) is True, "nested under claude.exe on Windows"
+        assert _nn(600) is False, "the pane's own codex on Windows"
+        assert _ppid(999, nt=True) is None and _comm(999, nt=True) == ""
+    finally:
+        _NT_TABLE = _was_tab
+    if _ct.sizeof(_ct.c_void_p) == 8:
+        assert _ct.sizeof(_PE32) == 568, _ct.sizeof(_PE32)
+    import inspect
+    _src = inspect.getsource(nested_under_claude) + inspect.getsource(_comm) + \
+        inspect.getsource(_ppid)
+    assert "cmdline" not in _src and "environ" not in _src, "ppid and comm only"
+    # ...and main() then neither stamps nor posts.
+    _calls = []
+    _g = globals()
+    _saved = (_g["_stamp"], _g["append_event"], _g["_pane_facts"], _g["nested_under_claude"])
+    _g["_stamp"] = lambda *a: _calls.append("stamp")
+    _g["append_event"] = lambda e: _calls.append("post")
+    _g["_pane_facts"] = lambda env=None: {"session": "operator-c", "window": "@27", "pane": "%27"}
+    _forced = os.environ.pop("STEM_CODEX_HOOK_SESSION", None)
+    try:
+        _g["nested_under_claude"] = lambda pane: True
+        assert main(["--notify", "--state", "working", "{}"]) == 0 and _calls == [], _calls
+        _g["nested_under_claude"] = lambda pane: False
+        main(["--notify", "--state", "working", "{}"])
+        assert _calls == ["stamp", "post"], _calls
+    finally:
+        _g["_stamp"], _g["append_event"], _g["_pane_facts"], _g["nested_under_claude"] = _saved
+        if _forced is not None:
+            os.environ["STEM_CODEX_HOOK_SESSION"] = _forced
+    env = {"STEM_CODEX_HOOK_SESSION": "daisy",
+           "STEM_CODEX_HOOK_WINDOW": "@8",
+           "STEM_CODEX_HOOK_PANE": "%21", "PWD": "/work"}
+    for name, want in (("SessionStart", "clear"),
+                       ("UserPromptSubmit", "working"),
+                       ("Stop", "done"),
+                       ("SessionEnd", "clear"),
+                       ("agent-turn-complete", "idle")):
+        event = build_event({"hook_event_name": name,
+                             "last_assistant_message": "finished"},
+                            env=env, now=1)
+        assert event["state"] == want and event["harness"] == "codex", event
+        assert set(event) == {"ts", "session", "window", "state", "msg",
+                              "cwd", "ntype", "source", "last_msg", "harness"}
+    # WAITING (lane-waiting-unwatched): a fixed token from the TAIL of the
+    # whole message, on a turn end only; waiting on a person is not a match.
+    for text, want in (
+            ("Started the run on farm-c. Watching it.", "watching"),
+            ("x " * 1500 + "Monitoring the gate run.", "monitoring"),     # past last_msg's 2000
+            ("Waiting for the farm-b run to finish.", "waiting-on"),
+            ("Awaiting the suite result.", "waiting-on"),
+            ("I'll check back when it lands.", "when-done"),             # rule order decides
+            ("I'll check back in a bit.", "check-back"),
+            ("I\u2019ll be notified.", "notified"),
+            ("The build is still running.", "background"),
+            ("I'll resume once the job completes.", "when-done"),
+            ("I'll continue after the copy.", "resume-when"),
+            ("Polling farm-b every minute.", "polling"),
+            ("Waiting on your yes.", ""),
+            ("Awaiting review from Daisy.", ""),
+            ("Waiting for your answer.", ""),
+            ("Waiting on Bosun, then waiting for the run.", "waiting-on"),
+            ("I'll be notified when you answer the card.", ""),          # L-W2
+            ("Watching for your reply.", ""),
+            ("I'll check back once Bosun rules.", ""),
+            ("Polling farm-b; you can ignore it.", "polling"),                  # L-W4: the clause ends
+            ("Watching the run. You, nothing needed.", "watching"),
+            ("Watching, then your review.", "watching"),
+            ("Watching ```\nwatching\n``` nothing", "watching"),
+            ("Done. ```\nwatching the log\n```", ""),
+            ("Monitoring. " + "y " * 400, ""),                             # outside the tail
+            ("{\"status\": \"watching\"}", ""),                           # non-prose output
+            ("x " * 1500 + "```\nwatching\n```", ""),                     # past 2000, in a block
+            ("x " * 1500 + "```\nlog\n``` Watching farm-c.", "watching"),     # past 2000, after one
+            ("All green, merged.", ""), ("", ""), (None, "")):
+        assert waiting_token(text) == want, (text and text[-60:], waiting_token(text), want)
+        assert waiting_token(text) in WAITING_TOKENS + ("",)
+    # the operator's name is operator.json's (here the vectors' operator, passed explicitly)
+    _saved = list(_PEOPLE)
+    _PEOPLE[:] = [WAITING_PEOPLE | {"zed", "zed's"}]
+    try:
+        for text, want in (("Waiting on Zed.", ""), ("Awaiting Zed's ruling.", ""),
+                           ("Waiting on Ada.", "waiting-on")):
+            assert waiting_token(text) == want, (text, want)
+    finally:
+        _PEOPLE[:] = _saved
+    assert "zed" not in WAITING_PEOPLE, "the operator's name comes from operator.json, not code"
+    ev = build_event({"hook_event_name": "Stop", "last_assistant_message": "Watching run 5."},
+                     env=env, now=1)
+    assert ev["waiting"] == "watching", ev
+    # Bosun's condition 4: a secret-shaped string in the TAIL (past last_msg's
+    # 2000) beside "waiting on" leaves the hook only as the token.
+    fake_secret = "sk-ant-FAKE0123456789abcdefTOKEN"
+    ev = build_event({"hook_event_name": "Stop", "last_assistant_message":
+                      "x " * 1500 + "Key %s set; waiting on the farm-b run." % fake_secret},
+                     env=env, now=1)
+    assert ev["waiting"] == "waiting-on" and fake_secret not in json.dumps(ev), ev["waiting"]
+    # condition 3: a failing matcher adds nothing and changes nothing else.
+    real_m = globals()["_waiting_match"]
+    try:
+        globals()["_waiting_match"] = lambda raw: 1 / 0
+        bad = build_event({"hook_event_name": "Stop", "last_assistant_message": "Watching."},
+                          env=env, now=1)
+        globals()["_waiting_match"] = lambda raw: "free text " + raw
+        odd = build_event({"hook_event_name": "Stop", "last_assistant_message": "Watching."},
+                          env=env, now=1)
+    finally:
+        globals()["_waiting_match"] = real_m
+    plain = build_event({"hook_event_name": "Stop", "last_assistant_message": "Watching."},
+                        env=env, now=1)
+    plain.pop("waiting")
+    assert bad == plain and odd == plain, "condition 2+3: no token, no text, same event"
+    ev = build_event({"hook_event_name": "UserPromptSubmit",
+                      "last_assistant_message": "Watching run 5."}, env=env, now=1)
+    assert "waiting" not in ev, "only a turn END carries it"
+    # BOTH PACKAGE LAYOUTS ARE FOUND. Only the standalone one used to be
+    # searched, and the monorepo layout returned nothing, silently.
+    lay = Path(tempfile.mkdtemp(prefix="stem-codex-hook-layout-"))
+    try:
+        mono = lay / "workspace" / "galaxy-brain"
+        (mono / "galaxy-brain" / "galaxybrain").mkdir(parents=True)
+        (mono / "galaxy-brain" / "galaxybrain" / "bus.py").write_text("", encoding="utf-8")
+        me = mono / "brainstem" / "bin" / "stem-codex-hook"
+        assert _bus_roots(here=me, home=lay, env={}) == [mono / "galaxy-brain"], \
+            "the monorepo layout must be found"
+        old = lay / "workspace" / "agent-fabric"
+        (old / "galaxybrain").mkdir(parents=True)
+        (old / "galaxybrain" / "bus.py").write_text("", encoding="utf-8")
+        assert _bus_roots(here=lay / "x" / "bin" / "h", home=lay, env={}) == \
+            [mono / "galaxy-brain", old], "standalone still found, in order"
+        assert _bus_roots(here=lay / "x" / "bin" / "h", home=lay / "nowhere",
+                          env={}) == [], "nothing found is an empty list"
+    finally:
+        shutil.rmtree(lay, ignore_errors=True)
+    tmp = Path(tempfile.mkdtemp(prefix="stem-codex-hook-selftest-"))
+    try:
+        hp = tmp / "hooks.json"
+        hp.write_text(json.dumps({"hooks": {"PreToolUse": [_hook_group("keep-me")]}}), encoding="utf-8")
+        added, removed = install_hooks(hp, "/bin/stem-codex-hook")
+        saved = json.loads(hp.read_text(encoding="utf-8"))
+        assert len(added) == len(HOOK_EVENTS)
+        assert saved["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "keep-me"
+        assert install_hooks(hp, "/bin/stem-codex-hook") == ([], [])
+        # THE USER'S FILE IS BACKED UP, once: the first change copies it aside,
+        # and a re-run that changes nothing writes no second backup.
+        baks = sorted(p.name for p in tmp.glob("hooks.json.bak-*"))
+        assert len(baks) == 1, baks
+        assert json.loads((tmp / baks[0]).read_text(encoding="utf-8"))["hooks"].keys() == {"PreToolUse"}, \
+            "the backup is the user's original file"
+
+        # NO needs_me FROM PermissionRequest, EVER AGAIN. 32 of these in two
+        # and a half hours, empty prose, panes still Working with no dialog —
+        # false pages through the one door reserved for real interruptions.
+        assert "PermissionRequest" not in HOOK_EVENTS, HOOK_EVENTS
+        assert "PermissionRequest" not in STATE_BY_EVENT, STATE_BY_EVENT
+        assert "needs_me" not in STATE_BY_EVENT.values(), STATE_BY_EVENT
+        assert build_event({"hook_event_name": "PermissionRequest",
+                            "last_assistant_message": "x"},
+                           env=env, now=1) is None, \
+            "a PermissionRequest payload must produce no event at all"
+
+        # PRUNES OURS, KEEPS THEIRS. A previous install left a
+        # PermissionRequest group pointing at this command; it must go, or the
+        # false pages continue for every session already configured. A foreign
+        # hook on the SAME event must survive, and a group we merely share must
+        # lose only our own entry.
+        pp = tmp / "prune.json"
+        pp.write_text(json.dumps({"hooks": {
+            "PermissionRequest": [
+                _hook_group("/bin/stem-codex-hook"),
+                _hook_group("someone-elses-tool"),
+                {"hooks": [{"type": "command",
+                            "command": "/bin/stem-codex-hook"},
+                           {"type": "command", "command": "shared-neighbour"}]},
+            ]}}), encoding="utf-8")
+        _, pruned = install_hooks(pp, "/bin/stem-codex-hook")
+        after = json.loads(pp.read_text(encoding="utf-8"))["hooks"]["PermissionRequest"]
+        cmds = [h.get("command") for g in after for h in g.get("hooks", [])]
+        assert "/bin/stem-codex-hook" not in cmds, cmds
+        assert "someone-elses-tool" in cmds, cmds
+        assert "shared-neighbour" in cmds, cmds
+        assert pruned, pruned
+        # IDEMPOTENT: a second pass prunes nothing and changes nothing.
+        text_once = pp.read_text(encoding="utf-8")
+        _, again = install_hooks(pp, "/bin/stem-codex-hook")
+        assert again == [], again
+        assert pp.read_text(encoding="utf-8") == text_once, "second install must be a no-op"
+
+        # AND WHEN THE EVENT WAS WHOLLY OURS, the key goes rather than being
+        # left as an empty list somebody later reads as configured.
+        op = tmp / "only-ours.json"
+        op.write_text(json.dumps({"hooks": {
+            "PermissionRequest": [_hook_group("/bin/stem-codex-hook")]}}), encoding="utf-8")
+        install_hooks(op, "/bin/stem-codex-hook")
+        assert "PermissionRequest" not in json.loads(op.read_text(encoding="utf-8"))["hooks"], \
+            json.loads(op.read_text(encoding="utf-8"))
+        cp = tmp / "config.toml"
+        cp.write_text('model = "x"\n\n[features]\nhooks = true\n', encoding="utf-8")
+        assert install_notify(cp, "/bin/stem-codex-hook") == "added"
+        assert cp.read_text(encoding="utf-8").count("notify =") == 1
+        assert install_notify(cp, "/bin/stem-codex-hook") == "present"
+        occupied = tmp / "occupied.toml"
+        occupied.write_text('notify = ["someone-else"]\n', encoding="utf-8")
+        assert install_notify(occupied, "/bin/stem-codex-hook") == "occupied"
+        assert "someone-else" in occupied.read_text(encoding="utf-8")
+    finally:
+        shutil.rmtree(tmp)
+    print("selftest ok — 5 states, no needs_me, additive hooks.json with scoped prune, non-clobbering notify")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="stem-codex-hook")
+    ap.add_argument("--notify", action="store_true",
+                    help="read legacy notify JSON from the final argument")
+    ap.add_argument("--state", choices=("working", "done", "idle", "clear",
+                                         "needs_me"),
+                    help="explicit state for a live acceptance probe")
+    ap.add_argument("--install", action="store_true",
+                    help="merge lifecycle hooks and an unoccupied notify setting")
+    ap.add_argument("--command", help="installed absolute command used by --install")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="print the event instead of appending it")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("payload", nargs="?")
+    args = ap.parse_args(argv)
+    if args.selftest:
+        return _selftest()
+    if args.install:
+        command = os.path.abspath(os.path.expanduser(
+            args.command or shutil.which("stem-codex-hook") or __file__))
+        added, removed = install_hooks(Path.home() / ".codex" / "hooks.json",
+                                       command)
+        notify = install_notify(Path.home() / ".codex" / "config.toml", command)
+        print("hooks.json: %s%s; notify: %s; command: %s" %
+              (",".join(added) if added else "already present",
+               "; pruned " + ",".join(sorted(set(removed))) if removed else "",
+               notify, command))
+        if notify == "occupied":
+            print("notify was not changed; hooks remain the lifecycle authority",
+                  file=sys.stderr)
+        return 0
+    if args.notify:
+        try:
+            payload = json.loads(args.payload or "{}")
+        except ValueError:
+            payload = {}
+    else:
+        payload = _payload_from_stdin()
+    event = build_event(payload, args.state)
+    if event:
+        facts = _pane_facts()
+        # Nested inside a Claude session: not this pane's harness, so no stamp
+        # and no Codex turn state for it. A forced session (a probe) has no real
+        # pane to check.
+        if (facts and facts.get("pane") and not os.environ.get("STEM_CODEX_HOOK_SESSION")
+                and nested_under_claude(facts["pane"])):
+            return 0
+        _stamp(facts, event["state"])
+        if args.dry_run:
+            print(json.dumps(event, ensure_ascii=False))
+        else:
+            append_event(event)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

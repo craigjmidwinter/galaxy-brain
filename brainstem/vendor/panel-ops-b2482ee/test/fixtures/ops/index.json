@@ -1,0 +1,524 @@
+{
+  "_note": "Panel ops test vectors (contract/CONTRACT.md §15, contract/PANEL-OPS.md B1): the shared spec both sides test against. One document per file, named <kind>--valid|invalid--<what it proves>. For an invalid vector, `path` is a JSON path the checker must report (other findings may come with it). Driven by test/ops-contract.test.js. Secret-shaped strings here are fake.",
+  "vectors": [
+    {
+      "file": "ops-request--valid--minimal.json",
+      "kind": "ops-request",
+      "valid": true,
+      "proves": "the smallest conformant request"
+    },
+    {
+      "file": "ops-request--valid--dry-run-with-priority-and-multiline-param.json",
+      "kind": "ops-request",
+      "valid": true,
+      "proves": "dry_run and an asserted priority are accepted; every request_id character class is allowed; a param may hold a newline"
+    },
+    {
+      "file": "ops-result--valid--ok-with-ids.json",
+      "kind": "ops-result",
+      "valid": true,
+      "proves": "ok names what it created"
+    },
+    {
+      "file": "ops-result--valid--refused-id-reuse.json",
+      "kind": "ops-result",
+      "valid": true,
+      "proves": "a refusal carries a closed reason code"
+    },
+    {
+      "file": "ops-result--valid--replayed.json",
+      "kind": "ops-result",
+      "valid": true,
+      "proves": "a replay of the stored first result"
+    },
+    {
+      "file": "ops-result--valid--not-seen-without-capability.json",
+      "kind": "ops-result",
+      "valid": true,
+      "proves": "A1: the GET for a request that never arrived; capability may be absent only here"
+    },
+    {
+      "file": "ops-result--valid--unknown-internal.json",
+      "kind": "ops-result",
+      "valid": true,
+      "proves": "unknown may carry internal"
+    },
+    {
+      "file": "panel-agent-message--valid--text-exactly-4000-bytes-multibyte.json",
+      "kind": "panel-agent-message",
+      "valid": true,
+      "proves": "text at exactly 4000 UTF-8 bytes (multibyte) is accepted"
+    },
+    {
+      "file": "panel-agent-reply--valid--multiline-text.json",
+      "kind": "panel-agent-reply",
+      "valid": true,
+      "proves": "newline and tab are allowed in text"
+    },
+    {
+      "file": "ops-manifest--valid--read-and-write-inline-params.json",
+      "kind": "ops-manifest",
+      "valid": true,
+      "proves": "a manifest with read and write capabilities, each with an inline closed params schema (a served manifest never names a file)"
+    },
+    {
+      "file": "ops-manifest--valid--no-capabilities.json",
+      "kind": "ops-manifest",
+      "valid": true,
+      "proves": "a panel may declare nothing"
+    },
+    {
+      "file": "ops-request--invalid--request-id-too-short.json",
+      "kind": "ops-request",
+      "valid": false,
+      "path": "$.request_id",
+      "proves": "request_id is 8 to 64 characters"
+    },
+    {
+      "file": "ops-request--invalid--request-id-too-long.json",
+      "kind": "ops-request",
+      "valid": false,
+      "path": "$.request_id",
+      "proves": "request_id is 8 to 64 characters"
+    },
+    {
+      "file": "ops-request--invalid--request-id-bad-character.json",
+      "kind": "ops-request",
+      "valid": false,
+      "path": "$.request_id",
+      "proves": "request_id is only A-Z a-z 0-9 . _ : -"
+    },
+    {
+      "file": "ops-request--invalid--secret-in-params.json",
+      "kind": "ops-request",
+      "valid": false,
+      "path": "$.params.item",
+      "proves": "every string is secret-scanned, params included"
+    },
+    {
+      "file": "ops-request--invalid--missing-params.json",
+      "kind": "ops-request",
+      "valid": false,
+      "path": "$.params",
+      "proves": "params is required (an empty object when the capability takes none)"
+    },
+    {
+      "file": "panel-agent-message--invalid--text-over-4000-bytes-multibyte.json",
+      "kind": "panel-agent-message",
+      "valid": false,
+      "path": "$.text",
+      "proves": "text is capped in UTF-8 BYTES: 1334 characters but 4002 bytes is refused"
+    },
+    {
+      "file": "panel-agent-message--invalid--invisible-character-in-text.json",
+      "kind": "panel-agent-message",
+      "valid": false,
+      "path": "$.text",
+      "proves": "a zero-width space (an invisible character) is refused, as in the secret-help text"
+    },
+    {
+      "file": "panel-agent-message--invalid--secret-in-text.json",
+      "kind": "panel-agent-message",
+      "valid": false,
+      "path": "$.text",
+      "proves": "a string matching a secret pattern is refused (server/secretscan.js)"
+    },
+    {
+      "file": "panel-agent-message--invalid--newline-in-topic.json",
+      "kind": "panel-agent-message",
+      "valid": false,
+      "path": "$.topic",
+      "proves": "topic is one line: newline is allowed only in text"
+    },
+    {
+      "file": "panel-agent-reply--invalid--wrong-schema-constant.json",
+      "kind": "panel-agent-reply",
+      "valid": false,
+      "path": "$.schema",
+      "proves": "the schema constant is panel-agent-reply/1"
+    },
+    {
+      "file": "ops-result--invalid--unknown-status.json",
+      "kind": "ops-result",
+      "valid": false,
+      "path": "$.status",
+      "proves": "status is a closed enum"
+    },
+    {
+      "file": "ops-result--invalid--free-form-reason.json",
+      "kind": "ops-result",
+      "valid": false,
+      "path": "$.reason",
+      "proves": "reason is a closed code, never free text"
+    },
+    {
+      "file": "ops-result--invalid--refused-without-reason.json",
+      "kind": "ops-result",
+      "valid": false,
+      "path": "$.reason",
+      "proves": "a refusal names its reason"
+    },
+    {
+      "file": "ops-result--invalid--ok-with-reason.json",
+      "kind": "ops-result",
+      "valid": false,
+      "path": "$.reason",
+      "proves": "ok carries no reason"
+    },
+    {
+      "file": "ops-manifest--invalid--dangerous-effect.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "path": "$.capabilities[0].effect",
+      "proves": "A5: no dangerous capability in v1"
+    },
+    {
+      "file": "ops-manifest--invalid--capability-named-delete-event.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "path": "$.capabilities[0].id",
+      "proves": "P3: a capability id naming a delete is excluded in v1"
+    },
+    {
+      "file": "ops-manifest--invalid--summary-names-a-login-change.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "path": "$.capabilities[0].summary",
+      "proves": "P3: a summary naming a login change is excluded in v1 (case-insensitive)"
+    },
+    {
+      "file": "ops-manifest--invalid--extra-field-on-capability.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "path": "$.capabilities[0].confirm",
+      "proves": "a capability entry is strict: no field the contract does not name"
+    },
+    {
+      "file": "ops-manifest--invalid--dry-run-false.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "path": "$.capabilities[0].dry_run",
+      "proves": "P5: every capability supports a dry run"
+    },
+    {
+      "file": "ops-manifest--invalid--inline-params-not-closed.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "path": "$.capabilities[0].params.additionalProperties",
+      "proves": "an inline params schema must be closed (additionalProperties false)"
+    },
+    {
+      "file": "ops-manifest--invalid--duplicate-capability-id.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "path": "$.capabilities[1].id",
+      "proves": "capability ids are unique within a panel"
+    },
+    {
+      "file": "ops-manifest--valid--bounded-inline-params.json",
+      "kind": "ops-manifest",
+      "valid": true,
+      "proves": "S1: every string capped, every array capped, every number bounded on both sides; an enum is its own bound"
+    },
+    {
+      "file": "ops-manifest--invalid--string-param-without-maxlength.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "proves": "S1: a string param needs maxLength (so its pattern only runs on a capped string)",
+      "path": "$.capabilities[0].params.properties.item.maxLength"
+    },
+    {
+      "file": "ops-manifest--invalid--array-param-without-maxitems.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "proves": "S1: an array param needs maxItems",
+      "path": "$.capabilities[0].params.properties.tags.maxItems"
+    },
+    {
+      "file": "ops-manifest--invalid--number-param-without-maximum.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "proves": "S1: a number param needs both minimum and maximum",
+      "path": "$.capabilities[0].params.properties.qty.maximum"
+    },
+    {
+      "file": "ops-manifest--invalid--untyped-param.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "proves": "S1: a param must say what it accepts (a type, enum, const or anyOf)",
+      "path": "$.capabilities[0].params.properties.any.type"
+    },
+    {
+      "file": "ops-manifest--valid--max-bytes-at-both-bounds.json",
+      "kind": "ops-manifest",
+      "valid": true,
+      "proves": "D1: max_bytes 1 and 16777216 (16 MiB) are accepted"
+    },
+    {
+      "file": "ops-manifest--invalid--max-bytes-zero.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "proves": "D1: max_bytes 0 is refused",
+      "path": "$.capabilities[0].max_bytes"
+    },
+    {
+      "file": "ops-manifest--invalid--max-bytes-negative.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "proves": "D1: a negative max_bytes is refused",
+      "path": "$.capabilities[0].max_bytes"
+    },
+    {
+      "file": "ops-manifest--invalid--max-bytes-over-16-mib.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "proves": "D1: max_bytes over 16 MiB is refused",
+      "path": "$.capabilities[0].max_bytes"
+    },
+    {
+      "file": "ops-manifest--invalid--max-bytes-a-string.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "proves": "D1: max_bytes is an integer, not a string",
+      "path": "$.capabilities[0].max_bytes"
+    },
+    {
+      "file": "ops-lookup--valid--minimal.json",
+      "kind": "ops-lookup",
+      "valid": true,
+      "proves": "the door asks what happened to a request without resending it"
+    },
+    {
+      "file": "ops-lookup--invalid--missing-request-id.json",
+      "kind": "ops-lookup",
+      "valid": false,
+      "proves": "request_id is required",
+      "path": "$.request_id"
+    },
+    {
+      "file": "ops-lookup--invalid--request-id-bad-character.json",
+      "kind": "ops-lookup",
+      "valid": false,
+      "proves": "request_id keeps the request alphabet",
+      "path": "$.request_id"
+    },
+    {
+      "file": "ops-lookup--invalid--extra-field.json",
+      "kind": "ops-lookup",
+      "valid": false,
+      "proves": "a lookup is closed: it never carries the request again",
+      "path": "$.params"
+    },
+    {
+      "file": "ops-lookup--invalid--panel-not-a-string.json",
+      "kind": "ops-lookup",
+      "valid": false,
+      "proves": "panel is a panel id string",
+      "path": "$.panel"
+    },
+    {
+      "file": "ops-audit--valid--gate-refusal-ok-and-id-reuse.json",
+      "kind": "ops-audit",
+      "valid": true,
+      "proves": "derived fields only, in seq order; a gate refusal has no request_id, capability or actor"
+    },
+    {
+      "file": "ops-audit--invalid--row-carries-params.json",
+      "kind": "ops-audit",
+      "valid": false,
+      "proves": "a row never carries params (rows are closed)",
+      "path": "$.rows[0].params"
+    },
+    {
+      "file": "ops-audit--invalid--row-carries-a-body.json",
+      "kind": "ops-audit",
+      "valid": false,
+      "proves": "a row never carries the body",
+      "path": "$.rows[0].body"
+    },
+    {
+      "file": "ops-audit--invalid--window-over-48-hours.json",
+      "kind": "ops-audit",
+      "valid": false,
+      "proves": "the window is at most 48 hours",
+      "path": "$.until"
+    },
+    {
+      "file": "ops-audit--invalid--rows-not-in-seq-order.json",
+      "kind": "ops-audit",
+      "valid": false,
+      "proves": "rows are in ascending seq order (not by at)",
+      "path": "$.rows[1].seq"
+    },
+    {
+      "file": "ops-audit--invalid--missing-truncated.json",
+      "kind": "ops-audit",
+      "valid": false,
+      "proves": "truncated is required",
+      "path": "$.truncated"
+    },
+    {
+      "file": "ops-audit--invalid--status-not-seen.json",
+      "kind": "ops-audit",
+      "valid": false,
+      "proves": "not_seen is an answer, never an audit row",
+      "path": "$.rows[0].status"
+    },
+    {
+      "file": "ops-audit--valid--coalesced-gate-refusals.json",
+      "kind": "ops-audit",
+      "valid": true,
+      "proves": "gate refusals coalesced per minute: one row carries the repeats in suppressed, an ordinary row has none (additive)"
+    },
+    {
+      "file": "ops-audit--invalid--suppressed-zero.json",
+      "kind": "ops-audit",
+      "valid": false,
+      "proves": "suppressed is at least 1 when present (an ordinary row leaves it out)",
+      "path": "$.rows[0].suppressed"
+    },
+    {
+      "file": "ops-audit--valid--seq-order-with-earlier-gate-row.json",
+      "kind": "ops-audit",
+      "valid": true,
+      "proves": "rows are in seq order even when a coalesced row (written when its minute closed) has an earlier at"
+    },
+    {
+      "file": "ops-audit--invalid--seq-zero.json",
+      "kind": "ops-audit",
+      "valid": false,
+      "proves": "seq is at least 1",
+      "path": "$.rows[0].seq"
+    },
+    {
+      "file": "ops-audit--invalid--seq-a-string.json",
+      "kind": "ops-audit",
+      "valid": false,
+      "proves": "seq is an integer, not a string",
+      "path": "$.rows[0].seq"
+    },
+    {
+      "file": "ops-audit--invalid--missing-seq.json",
+      "kind": "ops-audit",
+      "valid": false,
+      "proves": "seq is required on every row (the paging cursor)",
+      "path": "$.rows[0].seq"
+    },
+    {
+      "file": "ops-manifest--valid--base64-file-14-mib.json",
+      "kind": "ops-manifest",
+      "valid": true,
+      "proves": "K3: file.upload carries a ~10 MiB file as base64; its maxLength (14 MiB) fits max_bytes"
+    },
+    {
+      "file": "ops-manifest--invalid--x-encoding-not-base64.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "proves": "K3: base64 is the only x-encoding",
+      "path": "$.capabilities[0].params.properties.data.x-encoding"
+    },
+    {
+      "file": "ops-manifest--invalid--base64-without-maxlength.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "proves": "K3 / S1: a base64 field needs maxLength",
+      "path": "$.capabilities[0].params.properties.data.maxLength"
+    },
+    {
+      "file": "ops-manifest--invalid--base64-maxlength-over-max-bytes.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "proves": "K3: a base64 maxLength over max_bytes (here the 64 KiB default) is refused",
+      "path": "$.capabilities[0].params.properties.data.maxLength"
+    },
+    {
+      "file": "ops-manifest--invalid--base64-on-a-number.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "proves": "K3: x-encoding base64 is only on a plain string",
+      "path": "$.capabilities[0].params.properties.data.type"
+    },
+    {
+      "file": "ops-manifest--valid--pac-brief-patterns-are-portable.json",
+      "kind": "ops-manifest",
+      "valid": true,
+      "proves": "F3: the patterns in the PAC brief (\\d, a class with a range and a literal -, {n} and {n,m}, anchors) are in the portable regex subset"
+    },
+    {
+      "file": "ops-manifest--invalid--pattern-lookbehind.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "path": "$.capabilities[0].params.properties.x.pattern",
+      "proves": "F3: a lookbehind (?<=...) is outside the portable regex subset, so a port (Python re) would read it differently or not at all"
+    },
+    {
+      "file": "ops-manifest--invalid--pattern-negative-lookbehind.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "path": "$.capabilities[0].params.properties.x.pattern",
+      "proves": "F3: a negative lookbehind (?<!...) is outside the portable regex subset, so a port (Python re) would read it differently or not at all"
+    },
+    {
+      "file": "ops-manifest--invalid--pattern-property-escape.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "path": "$.capabilities[0].params.properties.x.pattern",
+      "proves": "F3: a Unicode property escape \\p{...} is outside the portable regex subset, so a port (Python re) would read it differently or not at all"
+    },
+    {
+      "file": "ops-manifest--invalid--pattern-named-group.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "path": "$.capabilities[0].params.properties.x.pattern",
+      "proves": "F3: a named group (?<name>...) is outside the portable regex subset, so a port (Python re) would read it differently or not at all"
+    },
+    {
+      "file": "ops-manifest--invalid--pattern-inline-flag.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "path": "$.capabilities[0].params.properties.x.pattern",
+      "proves": "F3: an inline flag group (?i:...) (a regex flag) is outside the portable regex subset, so a port (Python re) would read it differently or not at all"
+    },
+    {
+      "file": "ops-manifest--invalid--pattern-backreference.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "path": "$.capabilities[0].params.properties.x.pattern",
+      "proves": "F3: a backreference \\1 is outside the portable regex subset, so a port (Python re) would read it differently or not at all"
+    },
+    {
+      "file": "ops-manifest--invalid--pattern-u-mode-escape.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "path": "$.capabilities[0].params.properties.x.pattern",
+      "proves": "F3: a \\u{...} escape, which needs the u mode is outside the portable regex subset, so a port (Python re) would read it differently or not at all"
+    },
+    {
+      "file": "ops-manifest--invalid--pattern-v-mode-set-operation.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "path": "$.capabilities[0].params.properties.x.pattern",
+      "proves": "F3: a v-mode class set operation (&&) is outside the portable regex subset, so a port (Python re) would read it differently or not at all"
+    },
+    {
+      "file": "ops-manifest--valid--file-declared-base64-served-inline.json",
+      "kind": "ops-manifest",
+      "valid": true,
+      "proves": "a capability registered with the guard by params FILE (paramsSchema) whose schema has a bounded x-encoding base64 field is served with that schema INLINE, so the door sees the field and exempts it as the guard does"
+    },
+    {
+      "file": "ops-manifest--invalid--params-is-a-file-name.json",
+      "kind": "ops-manifest",
+      "valid": false,
+      "path": "$.capabilities[0].params",
+      "proves": "a SERVED manifest carries params inline, always: a file name is refused (only config/panels.json ops[].params may name one), because the broker cannot see a file and a base64 field declared by name would get no exemption at the door"
+    },
+    {
+      "file": "ops-request--invalid--newline-in-a-top-level-key-named-params-dot-note.json",
+      "kind": "ops-request",
+      "valid": false,
+      "path": "$.params.note",
+      "proves": "F4: the newline allowance is for the top-level params key matched by SEGMENT; a top-level key spelled params.note gets none (its path prints the same as params > note)"
+    }
+  ]
+}

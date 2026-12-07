@@ -1,0 +1,1205 @@
+#!/usr/bin/env python3
+"""stem-grant — the RFC-S3 grant fold over this machine's bus, and the bus transport for grant events.
+
+  stem-grant fold [--json] [--at ISO]       the folded view fleet-grant check reads (always JSON)
+  stem-grant list [--all] [--json] [--why]  live and blocked grants (--all adds revoked and expired;
+                                            --why counts the refused lines by reason)
+  stem-grant validate                       the refusal reason of each refused line; exit 1 if any is not voided
+  stem-grant record --principal P --capability C --target T [--target T2 ...] --scope TEXT
+                    --words "THE OPERATOR'S TYPED WORDS" --source REF --verified-by WHO --at WHEN
+                    [--conditions TEXT] [--enforced-at WHERE] [--requires TEXT ...]
+                    [--expires-at ISO] [--record PATH] [--recorded-by WHO]
+  stem-grant revoke GRANT_ID --by WHO --reason TEXT
+
+Reads this machine's bus ($CC_COCKPIT_STATE/events.jsonl), judging only lines
+that carry a "grant- or "ruling- marker; a marker line that does not parse is
+counted as refused, never fatal. `--bus PATH` reads another bus file the same
+way. `--file PATH` reads the fleet-grant registry file instead, where an unknown kind
+or a non-JSON line makes the whole registry unreadable (exit 2). Both are
+read-only: `record` and `revoke` append to this machine's bus and nowhere else.
+
+REF is card:<6hex>, transcript:<id>:<line>@YYYY-MM-DDTHH:MM:SSZ or
+attested:<abs path>. The event schema is fleet-grant's (schema 2,
+source "fleet-grant"), and the validator is the spec's: a line it refuses is
+never written, and on the bus it is counted by reason and id, never by its
+words, and never grants. One grant per capability. Record only words the operator
+typed; a click is never a grant for access, credentials or spend.
+
+Also refused, by name: a line carrying `origin` (mirrored from a peer:
+grants are this machine's own), a line over 4000 bytes or a field over its cap
+(oversized), and secret-shaped text in words, scope, conditions, targets,
+record or requires (secretish). A refused revoke is a WARNING in list and
+validate, since the grant it names may still be live. Each record or revoke
+is ONE write(2) on an O_APPEND descriptor.
+
+`verified` is computed by the fold: "signed" only when a card's answer on
+this bus verifies with Overview's answer signature and its typed text is the
+grant's words, and no earlier grant already cites that card; otherwise
+"attested". A RECORD IS NOT A GRANT: nothing here
+mints a key or opens a path, and a grant with no enforced_at is advisory.
+Matching an actor, capability and target is fleet-grant check's, not this
+tool's.
+
+Exit: 0 ok, 1 validate found refused lines not voided, 2 refused or unreadable.
+"""
+import argparse
+import json
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_flock as FL  # noqa: E402
+import _stem_grant as G  # noqa: E402
+
+ASK_MARK = C.ASK_LINE_MARK.encode()
+MARKS = tuple(m.encode() for m in G.BUS_MARKERS)
+
+
+def read_bus(path):
+    """(marker items [(n, line)], ask lines) streamed from a bus file; a
+    missing bus is an empty one. Bytes are filtered before decoding, so the
+    whole bus is never held (the 2026-11-04 OOM; _stem.ask_lines)."""
+    items, asks = [], []
+    try:
+        with open(path, "rb") as f:
+            for n, raw in enumerate(f, 1):
+                grant = any(m in raw for m in MARKS)
+                ask = ASK_MARK in raw
+                if not (grant or ask):
+                    continue
+                line = raw.decode("utf-8", "replace")
+                if grant:
+                    items.append((n, line))
+                if ask:
+                    asks.append(line)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise G.GrantError("cannot read %s: %s" % (path, e.strerror or e))
+    return items, asks
+
+
+def read_registry(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeDecodeError) as e:
+        raise G.GrantError("cannot read %s: %s" % (path, e))
+
+
+def load(a, keys=None, now=None):
+    """The fold of whatever the global options name."""
+    if a.file:
+        return G.fold(G.parse(read_registry(a.file), bus=False), (), keys, now)
+    items, asks = read_bus(a.bus or C.events_path())
+    return G.fold(G.parse(items, bus=True), asks, keys, now)
+
+
+# ------------------------------------------------------------------ verbs
+
+
+def cmd_fold(a, out):
+    at = a.at or G.now_iso()
+    out.write(json.dumps(G.view(load(a), at), indent=2, ensure_ascii=False) + "\n")
+    return 0
+
+
+def cmd_list(a, out):
+    at = G.now_iso()
+    v = G.view(load(a), at)
+    rows = v["grants"] if a.all else [g for g in v["grants"] if g["state"] in ("live", "blocked")]
+    warn = G.revoke_warning(v)
+    if a.json:
+        out.write(json.dumps(rows, indent=2, ensure_ascii=False) + "\n")
+        if warn:
+            sys.stderr.write(warn + "\n")
+        return 0
+    for g in rows:
+        adv = " [advisory]" if g["advisory"] else ""
+        out.write("%s  %-7s %s  %s  %s  \"%s\"  (%s; %s)%s\n" % (
+            g["id"], g["state"], g["principal"], g["capability"], ",".join(g["targets"]),
+            g["words"], g["source_ref"], g["verified"], adv))
+    out.write("%d grant(s); %d refused line(s)\n" % (len(rows), len(v["refused"])))
+    if a.why:
+        for reason in G.REASONS:
+            if v["refused_by_reason"].get(reason):
+                out.write("  refused %-20s %d\n" % (reason, v["refused_by_reason"][reason]))
+    if warn:
+        out.write(warn + "\n")
+    return 0
+
+
+def cmd_validate(a, out):
+    f = load(a)
+    for r in f["refused"]:
+        out.write("refused %s %s%s\n" % (r["reason"], r["id"],
+                                         " (voided)" if r["id"] in f["revoked"] else ""))
+    live = [r for r in f["refused"] if r["id"] not in f["revoked"]]
+    out.write("%d valid grant(s), %d refused line(s), %d refused and not voided\n"
+              % (len(f["grants"]), len(f["refused"]), len(live)))
+    warn = G.revoke_warning(G.view(f, G.now_iso()))
+    if warn:
+        out.write(warn + "\n")
+    return 0 if not live else 1
+
+
+HINTS = {
+    "no-words": "--words, the operator's typed words verbatim, is required",
+    "granted-by-not-operator": "only the operator grants (operator.json's name); a steward's ruling "
+                               "is ruling-recorded",
+    "bad-source-ref": "--source must be card:<6hex>, transcript:<id>:<line>@YYYY-MM-DDTHH:MM:SSZ "
+                      "or attested:<abs path>",
+    "no-verifier": "--verified-by is required",
+    "malformed": "a field is missing or badly shaped (one capability; targets; --at)",
+    "mirrored": "a line carrying origin came from a peer; grants are this machine's own",
+}
+
+
+def detail(ev, why):
+    """The refusal's own detail: which field, which cap or rule. Never a value."""
+    if why == "secretish":
+        hit = G.secret_hit(ev, G.SCREENED if ev["kind"] == G.KIND_REC else ("by", "reason"))
+        return "%s matches %s" % hit if hit else ""
+    if why == "oversized":
+        return G.oversized_field(ev) or ""
+    return HINTS.get(G.reason_code(why), "")
+
+
+def append_once(path, line):
+    """Append one bus line: ONE whole-line write under the bus lock (C.append_bytes: a thread lock and
+    the file lock on <bus>.lock, the one gbd takes), so a concurrent writer on Windows, where an append is
+    a seek and a write, cannot clobber it (R18 finding 6). Same bytes as append_event, which the other bus
+    writers use. False when the write did not happen; nothing partial is left behind."""
+    return C.append_bytes(path, G.encode_line(line))
+
+
+def write(ev, path, append=None, lock_path=None):
+    """Admit `ev` against the fold of the bus at `path` and append it, under
+    an exclusive lock so two writers cannot both record one id. Returns the
+    bus line written. `append` is append_once onto `path` unless a selftest
+    stubs it; the line is measured against LINE_CAP before either."""
+    append = append or (lambda line: append_once(path, line))
+    lock_path = lock_path or os.path.join(os.path.dirname(os.path.abspath(path)), "grants.lock")
+    os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+    fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        FL.lock_ex(fd)
+        items, _asks = read_bus(path)
+        ok, why = G.admit(ev, G.fold(G.parse(items, bus=True)))
+        if not ok:
+            d = detail(ev, why) if G.reason_code(why) in G.REASONS else ""
+            raise G.GrantError("refused (%s)%s" % (why, ": " + d if d else ""))
+        line = G.on_bus(ev)
+        G.encode_line(line)
+        if not append(line):
+            raise G.GrantError("the bus write failed; nothing was recorded")
+        return line
+    finally:
+        FL.unlock(fd)
+        os.close(fd)
+
+
+def cmd_record(a, out, append=None):
+    ev = G.build_record(principal=a.principal, capability=a.capability, targets=a.target,
+                        scope=a.scope, words=a.words, source_ref=a.source,
+                        verified_by=a.verified_by, at=a.at, granted_by=a.granted_by,
+                        recorded_by=a.recorded_by or C.actor() or "unattributed",
+                        conditions=a.conditions, enforced_at=a.enforced_at,
+                        requires=a.requires, expires_at=a.expires_at, record=a.record)
+    write(ev, C.events_path(), append)
+    out.write("recorded %s\n" % ev["id"])
+    return 0
+
+
+def cmd_revoke(a, out, append=None):
+    write(G.build_revoke(a.grant_id, a.by, a.reason), C.events_path(), append)
+    out.write("revoked %s\n" % a.grant_id)
+    return 0
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="stem-grant", description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                epilog="\n\n".join(__doc__.split("\n\n")[1:]))
+    p.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    src = p.add_mutually_exclusive_group()
+    src.add_argument("--bus", help="read this bus file instead of this machine's (read verbs only)")
+    src.add_argument("--file", help="read the fleet-grant registry file; fails closed (read verbs only)")
+    sub = p.add_subparsers(dest="cmd")
+
+    fo = sub.add_parser("fold", help="the folded view as JSON (what fleet-grant check reads)")
+    fo.add_argument("--json", action="store_true", help="accepted for parity; always JSON")
+    fo.add_argument("--at", help="judge expiry as of this time (YYYY-MM-DDTHH:MM:SSZ; default now)")
+    fo.set_defaults(fn=cmd_fold)
+
+    li = sub.add_parser("list", help="live and blocked grants")
+    li.add_argument("--all", action="store_true", help="add revoked and expired grants")
+    li.add_argument("--json", action="store_true")
+    li.add_argument("--why", action="store_true",
+                    help="also count the refused lines by reason (never their words)")
+    li.set_defaults(fn=cmd_list)
+
+    va = sub.add_parser("validate", help="refusal reason per refused line")
+    va.set_defaults(fn=cmd_validate)
+
+    r = sub.add_parser("record", help="append one grant-recorded event to this machine's bus")
+    r.add_argument("--principal", required=True, help="who holds the capability (glob)")
+    r.add_argument("--capability", "--action", dest="capability", required=True,
+                   help="ONE capability")
+    r.add_argument("--target", action="append", required=True,
+                   help="target glob; {actor} expands at check; '*' = untargeted (repeatable)")
+    r.add_argument("--scope", required=True, help="the scope in plain words")
+    r.add_argument("--words", help="the operator's typed words, verbatim (required)")
+    r.add_argument("--source", help="card:<6hex>, transcript:<id>:<line>@<iso> or "
+                   "attested:<abs path> (required)")
+    r.add_argument("--verified-by", help="who checked the words against the source (required)")
+    r.add_argument("--at", help="when the operator said it (UTC)")
+    r.add_argument("--granted-by", default=None)
+    r.add_argument("--recorded-by", help="default: this session's identity")
+    r.add_argument("--conditions")
+    r.add_argument("--enforced-at", help="key fingerprint, token id or gate path; omit = advisory")
+    r.add_argument("--requires", action="append", help="a precondition still unmet (BLOCKED)")
+    r.add_argument("--expires-at")
+    r.add_argument("--record", help="path of the file that quotes the words")
+    r.set_defaults(fn=cmd_record)
+
+    v = sub.add_parser("revoke", help="append one grant-revoked event to this machine's bus")
+    v.add_argument("grant_id")
+    v.add_argument("--by", required=True)
+    v.add_argument("--reason", required=True)
+    v.set_defaults(fn=cmd_revoke)
+    return p
+
+
+def main(argv=None, out=None):
+    out = out or sys.stdout
+    p = parser()
+    a = p.parse_args(argv)
+    if a.selftest:
+        return selftest()
+    if not a.cmd:
+        p.print_help(sys.stderr)
+        return 2
+    try:
+        if a.cmd in ("record", "revoke") and (a.bus or a.file):
+            raise G.GrantError("refused: --bus and --file are read-only; "
+                               "record and revoke append to this machine's bus")
+        return a.fn(a, out)
+    except G.GrantError as e:
+        sys.stderr.write("stem-grant: %s\n" % e)
+        return 2
+
+
+# ------------------------------------------------------------------ selftest
+#
+# In process, every append is caught in memory (C.append_event is never the
+# real one here: a temp CC_COCKPIT_STATE reaches only subprocesses). The CLI
+# runs as a subprocess against a temp state home and writes only there.
+
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+FIX = os.path.join(HERE, "fixtures", "s3-grants")
+FROZEN_V2_SHA = "8ede76f945b9807551763b41c639a910d50af5754b0e571567877606120e7639"
+T = 1795720000                              # 2026-11-27T05:46:40Z, after every fixture `at`
+
+
+def _bus_line(ev, ts=T):
+    """A grant fixture event as it lands on a bus: flat, on the base keys."""
+    return json.dumps(dict({"ts": ts, "session": "x", "window": "", "state": ev.get("kind", ""),
+                            "msg": "", "cwd": "", "ntype": "", "last_msg": ""}, **ev))
+
+
+def _verdict(f, actor, capability, target, at):
+    """fleet-grant check's verdict, rebuilt from the fold for the frozen cases
+    (fleet-grant owns matching; this holds the fold to what check needs)."""
+    by = {"live": [], "blocked": [], "revoked": [], "expired": []}
+    for g in f["grants"].values():
+        if G.grant_matches(g, actor, capability, target):
+            by[G.state_of(g, f, at)].append(g)
+    for state in ("live", "blocked", "revoked", "expired"):
+        if by[state]:
+            return state, by[state][0]
+    return "none", None
+
+
+def _t_frozen():
+    """the review's FROZEN v2 (Amendment 3): every case, in file mode AND as bus
+    lines, folds to the same verdict. Probes 13-17, spec 1C, Amendments 1-2."""
+    import hashlib
+    path = os.path.join(FIX, "frozen-v2.jsonl")
+    raw = open(path, "rb").read()
+    assert hashlib.sha256(raw).hexdigest() == FROZEN_V2_SHA, "frozen v2 changed"
+    cases = [json.loads(line) for line in raw.decode().splitlines()]
+    assert len(cases) == 24, len(cases)
+    at = "2026-11-27T13:00:00Z"
+    # The frozen file names its own operator (the granted_by of its accepted cases); fold it
+    # under that name, read from the data, not the selftest's test-kit operator.
+    op = next(e["granted_by"] for c in cases if "refused" in c["expect"] and c["expect"]["refused"] is None
+              for e in c["events"] if e.get("granted_by"))
+    for c in cases:
+        name, exp = c["case"], c["expect"]
+        file_f = G.fold(G.parse([json.dumps(e) for e in c["events"]], bus=False), operator=op)
+        bus_f = G.fold(G.parse(["noise " + str(i) for i in range(3)]
+                               + [_bus_line(e) for e in c["events"]], bus=True), operator=op)
+        assert G.view(file_f, at)["refused"] == G.view(bus_f, at)["refused"], name
+        assert [g["id"] for g in file_f["grants"].values()] == \
+            [g["id"] for g in bus_f["grants"].values()], name
+        for f in (file_f, bus_f):
+            if "refused" in exp:
+                if exp["refused"] is None:
+                    assert not f["refused"] and len(f["grants"]) == 1, (name, f["refused"])
+                else:
+                    # the frozen fixture keeps the v0 spelling: read through reason_code
+                    assert f["refused"] == [{"reason": G.reason_code(exp["refused"]),
+                                             "id": c["events"][0]["id"]}], (name, f["refused"])
+                    assert not f["grants"], name
+            if "refused_on_load" in exp:
+                assert f["refused"] == exp["refused_on_load"], (name, f["refused"])
+            if "check" in exp:
+                actor, cap, target = exp["check"]
+                state, g = _verdict(f, actor, cap, target, at)
+                text = json.dumps(G.view(f, at))
+                if exp["exit"] == 0:
+                    assert state == "live", (name, state)
+                    for want in exp["prints"]:
+                        if want == "ADVISORY":
+                            assert g["advisory"] is True, name
+                        elif want == "ATTESTED":
+                            assert g["source_ref"].startswith("attested:") \
+                                and g["verified"] == "attested", name
+                        elif want.startswith("enforced_at: "):
+                            assert g["enforced_at"] == want[len("enforced_at: "):], name
+                        else:
+                            assert want.strip('"') in text, (name, want)
+                    for no in exp.get("not_prints", []):
+                        assert no != "ADVISORY" or g["advisory"] is False, name
+                else:
+                    assert state != "live", (name, state)
+                    joined = " ".join(exp["prints"])
+                    if "revoked:" in joined:
+                        assert state == "revoked" and "fixture revoke" in \
+                            G.view(f, at)["grants"][0]["revoked"]["reason"], name
+                    if "expired" in joined:
+                        assert state == "expired" and g["id"] in joined, name
+                    if "BLOCKED" in joined:
+                        assert state == "blocked" and "time window" in g["requires"][0], name
+                    if joined == "NO GRANT":
+                        assert state == "none", (name, state)
+    # probe 16 on its own: a ruling is folded, counted, and never a grant
+    rul = [c for c in cases if c["case"] == "ruling never grants"][0]
+    f = G.fold(G.parse([json.dumps(e) for e in rul["events"]], bus=False))
+    assert not f["grants"] and len(f["rulings"]) == 1 and G.view(f, at)["rulings"] == 1
+    return len(cases)
+
+
+def _t_modes():
+    """the review's item 3: the kind filter on the bus; fail closed on the file."""
+    good = {"kind": "grant-recorded", "schema": 2, "source": "fleet-grant", "id": "g-20261127-aa000001",
+            "granted_by": _opn(), "words": "yes give the key", "source_ref": "card:36dd53",
+            "verified_by": "cedar", "verified": "attested", "at": "2026-11-27T01:43:29Z",
+            "principal": "orchard", "capability": "pane-gate", "targets": ["*"], "scope": "s",
+            "enforced_at": None, "advisory": True}
+    quoting = json.dumps({"ts": T, "state": "done", "msg": 'it said "grant-recorded" twice',
+                          "last_msg": '{"kind": "grant-recorded"}'})
+    refusedkind = json.dumps({"ts": T, "state": "grant-refused", "kind": "grant-refused",
+                              "grant": {"reason": "no-words", "id": "g-x"}})
+    truncated = _bus_line(good)[:-5]
+    bus = [json.dumps({"ts": T, "state": "idle"}), quoting, refusedkind, truncated, _bus_line(good)]
+    f = G.fold(G.parse(bus, bus=True))
+    assert list(f["grants"]) == ["g-20261127-aa000001"], f["grants"]
+    assert f["refused"] == [{"reason": "malformed", "id": "bus-line-4"}], f["refused"]
+    # the bus base keys do not leak into the folded grant, and state is the fold's
+    g = G.view(f, "2026-11-27T13:00:00Z")["grants"][0]
+    assert g["state"] == "live" and "ts" not in g and "msg" not in g and "session" not in g, g
+    # numbered items keep the bus's own line number
+    f = G.fold(G.parse([(9001, truncated)], bus=True))
+    assert f["refused"] == [{"reason": "malformed", "id": "bus-line-9001"}]
+    # file mode: a foreign line or a non-JSON line is fatal, never skipped
+    for bad in ('{"kind": "done"}', truncated, '{"kind": "grant-refused"}'):
+        try:
+            G.parse([json.dumps(good), bad], bus=False)
+        except G.GrantError:
+            continue
+        raise AssertionError("file mode skipped %r" % bad)
+    # a revoke voids, the first revoke wins, and a malformed revoke never applies
+    rev = {"kind": "grant-revoked", "schema": 2, "source": "fleet-grant",
+           "grant_id": good["id"], "by": "maple", "at": "2026-11-27T13:00:00Z", "reason": "first"}
+    f = G.fold(G.parse([_bus_line(good), _bus_line(dict(rev, reason="")), _bus_line(rev),
+                        _bus_line(dict(rev, reason="second"))], bus=True))
+    v = G.view(f, "2026-11-27T13:00:00Z")
+    assert v["grants"][0]["state"] == "revoked" and v["grants"][0]["revoked"]["reason"] == "first"
+    assert v["refused"] == [{"reason": "malformed", "id": good["id"]}], v["refused"]
+    # computed, not taken: advisory from enforced_at; a claimed "signed" with no card is attested
+    lie = dict(good, id="g-20261127-aa000002", advisory=False, verified="signed",
+               source_ref="attested:/home/you/x.md")
+    g = G.fold(G.parse([_bus_line(lie)], bus=True))["grants"]["g-20261127-aa000002"]
+    assert g["advisory"] is True and g["verified"] == "attested", g
+    assert g["verified_note"].startswith("claimed signed, did not verify"), g
+    # Amendment 2: targets are REQUIRED. Missing, empty, a non-list or an empty glob is refused
+    for bad in ({k: v for k, v in good.items() if k != "targets"}, dict(good, targets=[]),
+                dict(good, targets="*"), dict(good, targets=[""])):
+        f = G.fold(G.parse([_bus_line(bad)], bus=True))
+        assert not f["grants"] and f["refused"] == [{"reason": "malformed", "id": good["id"]}], bad
+    # a second line with a recorded id is refused, and the first stands
+    f = G.fold(G.parse([_bus_line(good), _bus_line(dict(good, words="yes to all of it"))], bus=True))
+    assert f["grants"][good["id"]]["words"] == "yes give the key"
+    assert f["refused"] == [{"reason": "malformed", "id": good["id"]}], f["refused"]
+    # a source other than fleet-grant is refused, also on the bus
+    f = G.fold(G.parse([_bus_line(dict(good, source="stem-grant"))], bus=True))
+    assert f["refused"] == [{"reason": "source-not-allowed", "id": good["id"]}]
+
+    # F2 / Q3: a line carrying `origin` (mirrored from a peer) is refused and
+    # counted, never grants, never voids, and is never a ruling. Any value.
+    at = "2026-11-27T13:00:00Z"
+    for origin in ("laptop", "", None):
+        f = G.fold(G.parse([_bus_line(dict(good, origin=origin))], bus=True))
+        assert not f["grants"] and f["refused"] == [{"reason": "mirrored", "id": good["id"]}], (origin, f)
+        assert good["id"] not in f["all_ids"], "a peer's line does not occupy a local id"
+    f = G.fold(G.parse([_bus_line(good), _bus_line(dict(rev, origin="laptop"))], bus=True))
+    v = G.view(f, at)
+    assert v["grants"][0]["state"] == "live" and not f["revoked"], "a peer cannot void a fabric grant"
+    assert v["refused"] == [{"reason": "mirrored", "id": good["id"]}], v["refused"]
+    rul = {"kind": "ruling-recorded", "schema": 2, "source": "fleet-grant", "id": "r-1", "by": "operator-b"}
+    f = G.fold(G.parse([_bus_line(dict(rul, origin="laptop")), _bus_line(rul)], bus=True))
+    assert len(f["rulings"]) == 1 and f["refused"] == [{"reason": "mirrored", "id": "r-1"}], f
+    # the same in file mode: refused, not fatal
+    f = G.fold(G.parse([json.dumps(dict(good, origin="laptop"))], bus=False))
+    assert f["refused"] == [{"reason": "mirrored", "id": good["id"]}]
+    # mirrored is judged first, before the spec's own reasons
+    f = G.fold(G.parse([_bus_line(dict(good, origin="laptop", words=""))], bus=True))
+    assert f["refused"] == [{"reason": "mirrored", "id": good["id"]}]
+
+    # F3: field caps (G.CAPS) refuse as `oversized`; at the cap is fine
+    def one(ev, bus=True):
+        return G.fold(G.parse([_bus_line(ev) if bus else json.dumps(ev)], bus=bus))
+    for k, n in (("words", 1000), ("scope", 500), ("conditions", 500), ("verified_by", 200),
+                 ("recorded_by", 200), ("enforced_at", 200), ("record", 512)):
+        prose = ("ab " * n)[:n]           # prose, so no secretish run trips first
+        ok = one(dict(good, **{k: prose}))
+        assert ok["grants"] and not ok["refused"], (k, ok["refused"])
+        bad = one(dict(good, **{k: prose + "c"}))
+        assert not bad["grants"] and bad["refused"] == [{"reason": "oversized", "id": good["id"]}], k
+    assert one(dict(good, targets=["t%d" % i for i in range(16)]))["grants"]
+    assert one(dict(good, targets=["t%d" % i for i in range(17)]))["refused"][0]["reason"] == "oversized"
+    assert one(dict(good, targets=["t" * 200]))["grants"]
+    assert one(dict(good, targets=["t" * 201]))["refused"][0]["reason"] == "oversized"
+    assert one(dict(good, requires=["r" * 500] + ["r"] * 7))["grants"]
+    assert one(dict(good, requires=["r" * 501]))["refused"][0]["reason"] == "oversized"
+    assert one(dict(good, requires=["r"] * 9))["refused"][0]["reason"] == "oversized"
+    assert one(dict(good, id="g-" + "1" * 199))["refused"][0]["reason"] == "oversized"
+    # a whole line over 4000 bytes is refused, every field under its own cap; file mode too
+    big = dict(good, words="w " * 500, scope="s " * 250, conditions="c " * 250,
+               targets=["t%02d " % i + "x " * 95 for i in range(16)])
+    assert len(_bus_line(big).encode()) > G.LINE_CAP
+    for bus in (True, False):
+        f = one(big, bus)
+        assert not f["grants"] and f["refused"] == [{"reason": "oversized", "id": good["id"]}], (bus, f)
+    # an oversized or mirrored revoke is refused and counted, and the grant stays live (validate shows it)
+    f = G.fold(G.parse([_bus_line(good), _bus_line(dict(rev, by="b" * 201))], bus=True))
+    assert not f["revoked"] and f["refused"] == [{"reason": "oversized", "id": good["id"]}], f["refused"]
+    f = G.fold(G.parse([_bus_line(good), _bus_line(dict(rev, reason="r" * 4000))], bus=True))
+    assert not f["revoked"] and f["refused"] == [{"reason": "oversized", "id": good["id"]}], f["refused"]
+    # an oversized ruling is refused, not counted as a ruling
+    f = G.fold(G.parse([_bus_line(dict(rul, text="x" * 4000))], bus=True))
+    assert not f["rulings"] and f["refused"] == [{"reason": "oversized", "id": "r-1"}]
+
+    # F3: the SECRETISH screen on words, scope, conditions, targets, record and requires;
+    # refused as `secretish`, and secret_hit names the field and the rule, never the match
+    keyish = {"api key (sk-)": "sk-" + "a1B2" * 6, "github token": "ghp_" + "Ab1" * 12,
+              "aws access key": "AKIA" + "ABCDEFGH23456789", "long-token": "Zx9" * 9,
+              "private key block": "-----BEGIN OPENSSH PRIVATE KEY-----"}
+    for field in ("words", "scope", "conditions", "targets", "record", "requires"):
+        for rule, sec in keyish.items():
+            val = "use " + sec
+            bad = dict(good, **{field: [val] if field in ("targets", "requires") else val})
+            f = one(bad)
+            assert not f["grants"] and f["refused"] == [{"reason": "secretish", "id": good["id"]}], \
+                (field, rule, f["refused"])
+            hit = G.secret_hit(bad)
+            assert hit == (field, rule), (field, rule, hit)
+            assert sec not in json.dumps(G.view(f, at)), "a refusal never carries the match"
+    # the old words rule still holds: a 32-character key-ish run in the words
+    assert G.secret_hit(dict(good, words="key " + "A" * 40)) == ("words", "long-run")
+    # what a grant legitimately says passes: slugs, paths, hosts, a card id, the seed's own text
+    for field, val in (("record", "/home/you/shared-agent-docs/maple/"
+                                  "GRANT-harbor-test-signin-fleet-node-conditions-2026-11-22.md"),
+                       ("targets", ["farm-a:orchard-L*", "host-a:galaxy-brain-monorepo-worktree-*"]),
+                       ("scope", "deploy overview to me.example.com from fabric, commit 904e1bf"),
+                       ("conditions", "only between 22:00 and 06:00 America/Chicago; card 36dd53")):
+        f = one(dict(good, **{field: val}))
+        assert f["grants"] and not f["refused"], (field, f["refused"])
+    # enforced_at is a key fingerprint or token id by design, so it is NOT screened
+    assert one(dict(good, enforced_at="SHA256:" + "Ab1+" * 10 + "xyz"))["grants"]
+    # Q5: refusals are counted by reason in the view (`--why`), never an event per refusal
+    f = G.fold(G.parse([_bus_line(dict(good, origin="x")), _bus_line(dict(good, words="")),
+                        _bus_line(dict(good, id="g-20261127-aa000009", words=""))], bus=True))
+    assert G.view(f, at)["refused_by_reason"] == {"mirrored": 1, "no-words": 2}, G.view(f, at)
+    assert G.view(f, at)["refused_revokes"] == 0
+
+    # Q4 (review): a refused revoke is counted apart, so list and validate WARN
+    f = G.fold(G.parse([_bus_line(good), _bus_line(dict(rev, by="")),
+                        _bus_line(dict(rev, origin="laptop"))], bus=True))
+    v = G.view(f, at)
+    assert v["refused_revokes"] == 2 and v["grants"][0]["state"] == "live", v
+    assert G.revoke_warning(v) == ("WARNING: 2 revoke line(s) refused (malformed 1, mirrored 1); "
+                                   "a grant they name may still be live: stem-grant validate"), \
+        G.revoke_warning(v)
+    assert G.revoke_warning(G.view(G.fold([]), at)) is None
+
+    # Q5 (review): ONE quiet summary line, only when the counts changed. Ids,
+    # enums and counts only; the sweep step that appends it is a follow-up.
+    s1 = G.refusal_summary(v, None, now=T)
+    assert s1["state"] == "grant-refusals" and s1["source"] == "stem-grant", s1
+    assert s1["counts"] == {"malformed": 1, "mirrored": 1} and s1["refused_revokes"] == 2, s1
+    assert s1["msg"] == "grant refusals: malformed 1, mirrored 1 (2 revoke)", s1["msg"]
+    assert "kind" not in s1 and "yes give" not in json.dumps(s1), "no grant kind, no words"
+    for k in ("ts", "session", "window", "cwd", "ntype", "last_msg"):
+        assert k in s1, k
+    assert G.refusal_summary(v, s1, now=T) is None, "unchanged counts write nothing"
+    assert G.refusal_summary(G.view(G.fold([]), at), None, now=T) is None, "nothing, from nothing"
+    line = json.dumps(s1)
+    assert G.last_summary(["noise", line, json.dumps({"state": "idle"})]) == s1
+    assert G.last_summary(["noise"]) is None
+    # the summary carries a "grant- marker, and the fold skips it: it is never a grant event
+    f2 = G.fold(G.parse([_bus_line(good), line], bus=True))
+    assert len(f2["grants"]) == 1 and not f2["refused"], f2["refused"]
+    s2 = G.refusal_summary(G.view(G.fold(G.parse([_bus_line(dict(rev, by=""))], bus=True)), at),
+                           s1, now=T)
+    assert s2["counts"] == {"malformed": 1} and s2["refused_revokes"] == 1, s2
+
+
+def _t_registry():
+    """the review's registry, copied byte for byte (fixtures/s3-grants), in file
+    mode: the 18 voided v1 lines are refused and voided, 23 live, 1 blocked
+    (item J), 13 revoked (the f2fd5b re-record), and 36dd53's at is 01:43:29Z."""
+    lines = open(os.path.join(FIX, "registry-seed.jsonl"), encoding="utf-8").read().splitlines()
+    assert len(lines) == 86, len(lines)
+    # the seed names its own operator (its records' granted_by): fold under that name
+    op = next((json.loads(l).get("granted_by") for l in lines
+               if l.strip().startswith("{") and json.loads(l).get("granted_by")), None)
+    f = G.fold(G.parse(lines, bus=False), operator=op)
+    v = G.view(f, "2026-11-27T13:00:00Z")
+    states = {}
+    for g in v["grants"]:
+        states[g["state"]] = states.get(g["state"], 0) + 1
+    assert states == {"live": 23, "revoked": 13, "blocked": 1}, states
+    assert len(v["refused"]) == 18 and {r["reason"] for r in v["refused"]} == {"bad-source-ref"}
+    assert len(v["voided"]) == 18, "every refused v1 line is voided"
+    assert all(g["verified"] == "attested" for g in v["grants"]), "no bus, so nothing is signed"
+    key = [g for g in v["grants"] if g["id"] == "g-20261127-4a42d284"][0]
+    assert key["at"] == "2026-11-27T01:43:29Z" and key["state"] == "live", key
+    # fleet-grant's id, the same bytes: re-deriving the live grant gives its id
+    assert G.grant_id(key["principal"], key["capability"], key["targets"], key["words"],
+                      key["source_ref"], key["at"]) == "g-20261127-4a42d284"
+    # and the whole file read as a bus folds the same
+    vb = G.view(G.fold(G.parse(lines, bus=True), operator=op), "2026-11-27T13:00:00Z")
+    assert vb["grants"] == v["grants"] and vb["refused"] == v["refused"]
+
+
+def _test_seed():
+    import _stem_answersig_testkit as TK
+    with open(os.path.join(HERE, "fixtures", "n5", "answer-signing-vectors.json"), encoding="utf-8") as f:
+        seed = bytes.fromhex(json.load(f)["key"]["seed_hex"])
+    return seed, TK.test_pin(seed)
+
+
+def _t_signed():
+    """The answersig hook: "signed" only for a card whose first answer
+    verifies and whose signed typed text is the words."""
+    import hashlib
+    import _stem_request as R
+    import _stem_answersig_testkit as TK
+    seed, TP = _test_seed()
+    t_open = T - 600
+
+    def ask(rid, kind="answer", options=None):
+        q = C.ask_event(rid, C.ASK_OPEN, "orchard", "may the laptop panes use the key?", now=t_open)
+        q["ask"]["kind"] = kind
+        if options:
+            q["ask"]["options"] = options
+            q["ask"]["spec"] = {"options": options}
+        return json.dumps(q)
+
+    def answer(rid, lines, s=seed, at=T - 300, **ans):
+        it = {i["id"]: R.public_item(i) for i in R.collect(lines, board=[])}[rid]
+        ev = C.ask_event(rid, C.ASK_RESOLVED, "orchard", "x", now=at)
+        f = TK.test_signed_fields(s, it, answered_at=at, seq=1, **ans)
+        f.pop("option_key", None)
+        ev["ask"].update(f, resolver=TK.RESOLVER, outcome="answered")
+        if "text" in ans:
+            ev["ask"]["answer_text"] = ans["text"]
+        if "choice" in ans:
+            ev["ask"]["choice"] = ans["choice"]
+        return json.dumps(ev)
+
+    def grant(ref, words="yes give the key", gid="g-20261127-bb000001", **kw):
+        return dict({"kind": "grant-recorded", "schema": 2, "source": "fleet-grant", "id": gid,
+                     "granted_by": _opn(), "words": words, "source_ref": ref, "verified_by": "cedar",
+                     "verified": "attested", "at": "2026-11-27T01:43:29Z", "principal": "orchard",
+                     "capability": "pane-gate", "targets": ["farm-a:orchard-L*"], "scope": "s",
+                     "enforced_at": None}, **kw)
+
+    def verified(asks, g, keys=TP, now=T):
+        gl = [_bus_line(g)]
+        f = G.fold(G.parse(gl + asks, bus=True), asks, keys=keys, now=now)
+        g = list(f["grants"].values())[0]
+        return g["verified"], g["verified_note"]
+
+    rid = "20261127-36dd53"
+    q = ask(rid)
+    noise = [json.dumps({"ts": T, "state": "idle", "msg": "n%d" % i}) for i in range(5)]
+    ok_ans = answer(rid, [q], text="yes give the key")
+    base = noise + [q] + noise + [ok_ans]
+    assert verified(base, grant("card:36dd53")) == \
+        ("signed", rid + ": signed answer, typed text is these words"), verified(base, grant("card:36dd53"))
+    # filtering to the lines naming the ask gives the bus-wide answer
+    assert R.verified_answer(rid, base, now=T, keys=TP, lapse=False)[0] is \
+        R.verified_answer(rid, [x for x in base if rid in x], now=T, keys=TP, lapse=False)[0] is True
+    # the ends are stripped; anything else is a different text
+    assert verified(base, grant("card:36dd53", words="  yes give the key "))[0] == "signed"
+    for words in ("yes give the keys", "Yes give the key", "yes  give the key"):
+        v = verified(base, grant("card:36dd53", words=words))
+        assert v[0] == "attested" and "not these words" in v[1], (words, v)
+    # the line's own "signed" claim is ignored either way
+    assert verified(base, grant("card:36dd53", verified="signed"))[0] == "signed"
+    # the real pin refuses the public TEST key: attested
+    v = verified(base, grant("card:36dd53"), keys=None)
+    assert v[0] == "attested" and "no answer that verifies" in v[1], v
+    # an unknown key, even with a valid signature
+    other = hashlib.sha256(b"not the pinned key").digest()
+    assert verified([q, answer(rid, [q], s=other, text="yes give the key")],
+                    grant("card:36dd53"))[0] == "attested"
+    # a forged board:<operator> line with no attest; then the operator's real answer after it verifies (E7-1)
+    forged = C.ask_event(rid, C.ASK_RESOLVED, "orchard", "yes give the key", now=T - 400)
+    forged["ask"].update(resolver=TK.RESOLVER, answer_text="yes give the key")
+    assert verified([q, json.dumps(forged)], grant("card:36dd53"))[0] == "attested"
+    assert verified([q, json.dumps(forged), ok_ans], grant("card:36dd53"))[0] == "signed"
+    # tampered text after signing
+    t = json.loads(ok_ans)
+    t["ask"]["answer_text"] = "yes give the key to everyone"
+    assert verified([q, json.dumps(t)], grant("card:36dd53", words="yes give the key to everyone"))[0] \
+        == "attested"
+    # a click is not typed words (ruling 5): a signed choice is attested
+    cid = "20261127-46493e"
+    cq = ask(cid, kind="choose", options=["yes", "no"])
+    v = verified([cq, answer(cid, [cq], choice=0)], grant("card:46493e", words="yes"))
+    assert v == ("attested", cid + ": signed, but a click, not typed words"), v
+    # no ask, no answer, and an ambiguous suffix
+    assert "no ask with that id" in verified([], grant("card:36dd53"))[1]
+    assert "no answer that verifies" in verified([q], grant("card:36dd53"))[1]
+    twin = ask("20251127-36dd53")
+    v = verified([twin] + base, grant("card:36dd53"))
+    assert v[0] == "attested" and "ambiguous" in v[1], v
+    # not a card: attested whatever the bus holds
+    for ref in ("transcript:0c9d5ccf:14581@2026-11-27T01:43:29Z", "attested:/home/you/x.md"):
+        assert verified(base, grant(ref)) == ("attested", "not a card ref")
+    # a grant does not stop having been signed after VALID_S; a GO still lapses
+    late = T + R.VALID_S + 3600
+    assert verified(base, grant("card:36dd53"), now=late)[0] == "signed"
+    assert R.verify_resolved(rid, base, now=late, keys=TP)[0] is False
+    # a revoked kid fails NOW, even on an old answer
+    revoked = {k: dict(e, status="revoked") for k, e in TP.items()}
+    assert verified(base, grant("card:36dd53"), keys=revoked)[0] == "attested"
+    # R1: a line claiming "signed" on a card whose only answer is forged folds attested, and says so
+    v = verified([q, json.dumps(forged)], grant("card:36dd53", verified="signed"))
+    assert v[0] == "attested" and v[1].startswith("claimed signed, did not verify; ") \
+        and "no answer that verifies" in v[1], v
+
+    # F1 (review on 904e1bf): one card signs at most ONE grant. The first valid
+    # grant in bus order that cites the card and verifies is signed; a later one
+    # naming the same card, with the same words, folds attested.
+    def fold_all(grants, asks=base):
+        return G.fold(G.parse([_bus_line(g) for g in grants] + asks, bus=True), asks, keys=TP, now=T)
+    g1 = grant("card:36dd53")
+    g2 = grant("card:36dd53", gid="g-20261127-bb000002", principal="*", capability="spend",
+               targets=["*"])
+    f = fold_all([g1, g2])
+    assert f["grants"][g1["id"]]["verified"] == "signed", f["grants"][g1["id"]]
+    assert f["grants"][g2["id"]]["verified"] == "attested", f["grants"][g2["id"]]
+    assert f["grants"][g2["id"]]["verified_note"] == \
+        "card 36dd53 already signs g-20261127-bb000001", f["grants"][g2["id"]]["verified_note"]
+    # a later grant that CLAIMS signed is still attested, and the claim is noted
+    n = fold_all([g1, dict(g2, verified="signed")])["grants"][g2["id"]]["verified_note"]
+    assert n == "claimed signed, did not verify; card 36dd53 already signs g-20261127-bb000001", n
+    # only a grant that verifies uses the card: different words first, then the real one
+    g0 = grant("card:36dd53", gid="g-20261127-bb000000", words="yes give the key to all")
+    f = fold_all([g0, g1])
+    assert f["grants"][g0["id"]]["verified"] == "attested" and f["grants"][g1["id"]]["verified"] == "signed"
+    # a refused line does not use the card either
+    f = fold_all([dict(g0, words="yes give the key", granted_by="maple"), g1])
+    assert f["grants"][g1["id"]]["verified"] == "signed" and len(f["refused"]) == 1
+    # revoking the signer does not free its card
+    rv = {"kind": "grant-revoked", "schema": 2, "source": "fleet-grant", "grant_id": g1["id"],
+          "by": "maple", "at": "2026-11-27T13:00:00Z", "reason": "selftest"}
+    f = G.fold(G.parse([_bus_line(g1), _bus_line(rv), _bus_line(g2)] + base, bus=True), base,
+               keys=TP, now=T)
+    assert f["grants"][g2["id"]]["verified"] == "attested" and g1["id"] in f["revoked"]
+    # the same card twice in reverse order: whichever comes first signs
+    f = fold_all([g2, g1])
+    assert f["grants"][g2["id"]]["verified"] == "signed" and f["grants"][g1["id"]]["verified"] == "attested"
+    return dict(q=q, rid=rid, base=base, ok_ans=ok_ans, forged=json.dumps(forged), grant=grant,
+                verified=verified, answer=answer, TP=TP, seed=seed)
+
+
+def _t_neg_signed_only_via_answersig(ctx, tmp, me):
+    """NEG-1 (review): only the answersig path can make verified:"signed". A
+    grant line hand-appended to a bus that claims any `verified` value folds
+    attested (a value other than attested/signed is refused malformed), and
+    never signed: in process, and through the CLI reading a real bus file."""
+    q, rid, grant, TP = ctx["q"], ctx["rid"], ctx["grant"], ctx["TP"]
+    claims = ("signed", "attested", "SIGNED", "verified", True, 1, None, {"signed": True})
+    for claim in claims:
+        for ref in ("card:36dd53", "attested:/home/you/x.md",
+                    "transcript:0c9d5ccf:14581@2026-11-27T01:43:29Z"):
+            g = grant(ref, verified=claim)
+            for asks in ([], [q], [q, ctx["forged"]]):       # no ask, no answer, a forged answer
+                f = G.fold(G.parse([_bus_line(g)] + asks, bus=True), asks, keys=TP, now=T)
+                got = [x["verified"] for x in f["grants"].values()]
+                if claim in ("signed", "attested"):
+                    assert got == ["attested"], (claim, ref, got)
+                else:
+                    assert got == [] and f["refused"] == [{"reason": "malformed", "id": g["id"]}], \
+                        (claim, ref, f["refused"])
+    # the same through the CLI: a hand-appended bus, read by `stem-grant fold`
+    home = os.path.join(tmp, "neg1")
+    os.makedirs(home)
+    bus = os.path.join(home, "events.jsonl")
+    with open(bus, "w") as fh:
+        fh.write(q + "\n" + ctx["forged"] + "\n")
+        fh.write(_bus_line(grant("card:36dd53", verified="signed")) + "\n")
+        fh.write(_bus_line(grant("attested:/x", gid="g-20261127-bb000003", verified="signed")) + "\n")
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("GB_BUS", "FABRIC_BUS", "GB_STATE", "FABRIC_STATE", "TMUX", "TMUX_PANE")}
+    env.update(C.scratch_home(home))
+    env.update(CC_COCKPIT_STATE=home, TMUX_TMPDIR=home)
+    _write_operator(home)
+    rc, out, err = C.run_tool(me, ["fold", "--json"], env)
+    v = json.loads(out)
+    assert rc == 0 and [g["verified"] for g in v["grants"]] == ["attested", "attested"], (rc, out, err)
+    assert all(g["verified_note"].startswith("claimed signed, did not verify") for g in v["grants"])
+    # and the writer never writes "signed", whatever it is handed
+    assert G.build_record(principal="p", capability="c", targets=["*"], scope="s", words="w",
+                          source_ref="card:36dd53", verified_by="v",
+                          at="2026-11-27T01:43:29Z")["verified"] == "attested"
+
+
+def _t_neg_exact_answer_bytes(ctx):
+    """NEG-2 (review): the signature is checked over the EXACT answer bytes.
+    The bytes compared are DOMAIN || JCS(answer object), and the object's
+    `text` is the answer line's `answer_text` exactly as it stands (no
+    trimming at verify time: Overview trims before it signs). Altering one
+    byte of that text, or any whitespace in it, turns signed into attested,
+    even when the grant's words are changed to match the altered text."""
+    import _stem_answersig as A
+    import _stem_answersig_testkit as TK
+    import _stem_request as R
+    q, rid, ok_ans, grant, TP = ctx["q"], ctx["rid"], ctx["ok_ans"], ctx["grant"], ctx["TP"]
+    signed = "yes give the key"
+    assert ctx["verified"]([q, ok_ans], grant("card:36dd53", words=signed))[0] == "signed"
+    item = {i["id"]: R.public_item(i) for i in R.collect([q], board=[])}[rid]
+    ans = json.loads(ok_ans)["ask"]
+    kid = ans["attest"]["kid"]
+
+    def msg(text):
+        return A.message(A.answer_object(kid, item, ask_hash=A.ask_sha256(item),
+                                         answered_at=ans["answered_at"], seq=ans["seq"],
+                                         for_=TK.FOR, resolver=TK.RESOLVER, text=text))
+    m0 = msg(signed)
+    n_one = 0
+    assert m0.startswith(A.DOMAIN) and b'"text":"yes give the key"' in m0, m0
+    for altered in ("yes give the kez", "Yes give the key", "yes give  the key", "yes give\tthe key",
+                    "yes give\u00a0the key", "yes give the key ", " yes give the key",
+                    "yes give the key\n", "yes give the key."):
+        m1 = msg(altered)
+        diff = [i for i, (x, y) in enumerate(zip(m0, m1)) if x != y]
+        assert m1 != m0 and (diff or len(m1) != len(m0)), altered
+        if len(m1) == len(m0):              # a same-length edit: exactly one byte apart
+            assert len(diff) == 1, (altered, diff)
+        n_one += len(m1) == len(m0)
+        t = json.loads(ok_ans)
+        t["ask"]["answer_text"] = altered
+        # the words match the altered text, so only the signature can say no
+        v = ctx["verified"]([q, json.dumps(t)], grant("card:36dd53", words=altered))
+        assert v == ("attested", rid + ": no answer that verifies"), (altered, v)
+        assert A.verify_answer(item, ans["attest"], answered_at=ans["answered_at"], seq=ans["seq"],
+                               text=altered, keys=TP, now=T, for_=TK.FOR, resolver=TK.RESOLVER) == \
+            (False, "signature does not verify")
+    assert n_one == 2, "kez and Yes are each exactly one byte from the signed message"
+    assert A.verify_answer(item, ans["attest"], answered_at=ans["answered_at"], seq=ans["seq"],
+                           text=signed, keys=TP, now=T, for_=TK.FOR, resolver=TK.RESOLVER)[0] is True
+
+
+def _t_neg_revoke_never_grants():
+    """NEG-3 (review): a revoke cannot be forged into a grant. A grant-revoked
+    line, valid or malformed, carrying grant fields (capability, targets,
+    words, principal, a card ref) never creates or broadens a grant, and a
+    revoke of an unknown id grants nothing."""
+    at = "2026-11-27T13:00:00Z"
+    fields = {"principal": "*", "capability": "spend", "targets": ["*"], "words": "yes to all of it",
+              "granted_by": _opn(), "source_ref": "card:36dd53", "verified_by": "cedar",
+              "verified": "signed", "scope": "everything", "at": "2026-11-27T01:43:29Z",
+              "id": "g-20261127-ee000001", "advisory": False, "enforced_at": "farm-a"}
+    rev = {"kind": "grant-revoked", "schema": 2, "source": "fleet-grant",
+           "grant_id": "g-20261127-ee000001", "by": "maple", "at": at, "reason": "r"}
+    good = {"kind": "grant-recorded", "schema": 2, "source": "fleet-grant", "id": "g-20261127-ee000002",
+            "granted_by": _opn(), "words": "yes give the key", "source_ref": "attested:/home/you/x.md",
+            "verified_by": "cedar", "verified": "attested", "at": "2026-11-27T01:43:29Z",
+            "principal": "orchard", "capability": "pane-gate", "targets": ["farm-a:orchard-L*"],
+            "scope": "s", "enforced_at": None}
+    forged = [dict(rev, **fields),                                   # a valid revoke with grant fields
+              dict(rev, **dict(fields, by="")),                     # a malformed one
+              dict(rev, **dict(fields, grant_id=None)),
+              dict({k: v for k, v in rev.items() if k != "grant_id"}, **fields),
+              dict(rev, **dict(fields, state="grant-recorded"))]    # state lies, kind decides
+    for ev in forged:
+        for bus in (True, False):
+            f = G.fold(G.parse([_bus_line(ev) if bus else json.dumps(ev)], bus=bus))
+            v = G.view(f, at)
+            assert v["grants"] == [] and not f["all_ids"], (ev, v)
+            # alongside a real grant: it is not broadened, and is revoked only by its own id
+            f = G.fold(G.parse([_bus_line(good), _bus_line(ev)], bus=True))
+            v = G.view(f, at)
+            assert len(v["grants"]) == 1, v
+            g = v["grants"][0]
+            assert (g["principal"], g["capability"], g["targets"], g["words"], g["state"]) == \
+                ("orchard", "pane-gate", ["farm-a:orchard-L*"], "yes give the key", "live"), g
+    # revoking an unknown id grants nothing, at read and at write
+    f = G.fold(G.parse([_bus_line(rev)], bus=True))
+    assert G.view(f, at)["grants"] == [] and not f["all_ids"]
+    assert G.admit(G.build_revoke("g-20261127-ee000009", "maple", "x"), G.fold([])) == \
+        (False, "no grant g-20261127-ee000009")
+    # a revoke never folds as a ruling or a grant, whatever else it says
+    assert not f["rulings"] and not f["grants"]
+
+
+def _t_write(tmp):
+    """record and revoke: the validator runs before the write, the id is
+    fleet-grant's, duplicates and unknown revokes are refused, and the line
+    lands flat on the base keys. Every append is caught in memory."""
+    bus = os.path.join(tmp, "write", "events.jsonl")
+    os.makedirs(os.path.dirname(bus))
+    caught = []
+
+    def append(ev):                       # caught, then written to the TEMP bus only
+        caught.append(ev)
+        with open(bus, "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(ev) + "\n")
+        return True
+
+    real = C.append_event
+    C.append_event = lambda *a, **k: (_ for _ in ()).throw(AssertionError("live append"))
+    try:
+        rec = dict(principal="orchard", capability="pane-gate", targets=["farm-a:orchard-L*"],
+                   scope="the laptop's orchard panes on farm-a", words="yes give the key",
+                   source_ref="card:36dd53", verified_by="cedar", at="2026-11-27T01:43:29Z",
+                   recorded_by="maple", enforced_at="farm-a cc-pane-gate")
+        ev = G.build_record(**rec)
+        assert ev["id"] == "g-20261127-de02d654" and ev["verified"] == "attested"
+        line = write(ev, bus, append)
+        assert caught == [line] and line["state"] == line["kind"] == "grant-recorded"
+        assert line["source"] == "fleet-grant" and line["session"] == "orchard"
+        assert "yes give the key" not in line["msg"], "msg never carries the words"
+        for k in ("ts", "window", "cwd", "ntype", "last_msg"):
+            assert k in line, k
+        # what was written folds back to the grant, and fleet-grant --bus would read it
+        f = G.fold(G.parse(open(bus).read().splitlines(), bus=True))
+        assert list(f["grants"]) == ["g-20261127-de02d654"]
+        assert json.loads(open(bus).read().splitlines()[0])["kind"] == "grant-recorded"
+        # refused before any write
+        for bad, reason in ((dict(rec, words=""), "no-words"), (dict(rec, granted_by="maple"),
+                            "granted-by-not-operator"), (dict(rec, source_ref="pane"), "bad-source-ref"),
+                            (dict(rec, verified_by=""), "no-verifier"), (dict(rec, targets=[]),
+                            "malformed"), (dict(rec, words="key " + "A" * 40), "secretish"),
+                            (dict(rec, capability="pane-gate,spend"), "malformed"),
+                            (dict(rec, scope="s " * 251), "oversized"),
+                            (dict(rec, words="w " * 500, scope="s " * 250, conditions="c " * 250,
+                                  targets=["t%02d " % i + "x " * 95 for i in range(16)]), "oversized"),
+                            (dict(rec, conditions="token sk-" + "a1B2" * 6), "secretish"),
+                            (dict(rec, targets=["AKIAABCDEFGH23456789"]), "secretish")):
+            try:
+                write(G.build_record(**bad), bus, append)
+            except G.GrantError as e:
+                assert "(%s)" % reason in str(e), (reason, str(e))
+            else:
+                raise AssertionError("wrote a %s line" % reason)
+        # the refusal names the field and the rule, never the matched text
+        for bad, want in ((dict(rec, conditions="token sk-" + "a1B2" * 6),
+                           "refused (secretish): conditions matches api key (sk-)"),
+                          (dict(rec, scope="s " * 251), "refused (oversized): scope is over 500")):
+            try:
+                write(G.build_record(**bad), bus, append)
+                raise AssertionError("written: " + want)
+            except G.GrantError as e:
+                assert str(e).startswith(want) and "a1B2" not in str(e), str(e)
+        try:
+            write(G.build_record(**rec), bus, append)
+            raise AssertionError("a duplicate was written")
+        except G.GrantError as e:
+            assert "already recorded" in str(e)
+        n = len(caught)
+        assert n == 1, "nothing refused reached the bus"
+        # revoke: unknown, then good, then twice
+        for gid, by, why, want in (("g-20261127-00000000", "maple", "x", "no grant"),
+                                   ("g-20261127-de02d654", "", "x", "--by and --reason"),
+                                   ("g-20261127-de02d654", "maple", " ", "--by and --reason"),
+                                   ("g-20261127-de02d654", "b" * 201, "x", "(oversized)"),
+                                   ("g-20261127-de02d654", "maple", "r" * 201, "(oversized)"),
+                                   ("g-20261127-de02d654", "maple", "key ghp_" + "Ab1" * 12,
+                                    "(secretish): reason matches github token")):
+            try:
+                write(G.build_revoke(gid, by, why), bus, append)
+                raise AssertionError("revoke written: " + want)
+            except G.GrantError as e:
+                assert want in str(e), str(e)
+        write(G.build_revoke("g-20261127-de02d654", "maple", "selftest"), bus, append)
+        try:
+            write(G.build_revoke("g-20261127-de02d654", "maple", "again"), bus, append)
+            raise AssertionError("revoked twice")
+        except G.GrantError as e:
+            assert "already revoked" in str(e)
+        assert len(caught) == 2 and caught[1]["state"] == "grant-revoked"
+        v = G.view(G.fold(G.parse(open(bus).read().splitlines(), bus=True)), G.now_iso())
+        assert v["grants"][0]["state"] == "revoked"
+        # a failed bus write records nothing and says so
+        try:
+            write(G.build_record(**dict(rec, capability="spend")), bus, lambda ev: False)
+            raise AssertionError("a failed write passed")
+        except G.GrantError as e:
+            assert "nothing was recorded" in str(e)
+        # a ruling or anything else is never written here
+        assert G.admit({"kind": "ruling-recorded"}, G.fold([]))[0] is False
+    finally:
+        C.append_event = real
+    # F3: the default append is ONE os.write on an O_APPEND fd, of the whole
+    # line, in append_event's own encoding (into a temp file, never the bus)
+    path = os.path.join(tmp, "write", "once.jsonl")
+    with open(path, "w") as fh:
+        fh.write("prior\n")
+    calls, real_write, real_open = [], os.write, os.open
+
+    def spy_open(p, flags, *a):
+        calls.append(("open", p, flags))
+        return real_open(p, flags, *a)
+
+    def spy_write(fd, data):
+        calls.append(("write", len(data)))
+        return real_write(fd, data)
+    line = G.on_bus(G.build_record(**dict(rec, words="w " * 495, scope="é " * 240,
+                                                 conditions="c " * 249, now=T)), now=T)
+    os.open, os.write = spy_open, spy_write
+    try:
+        assert append_once(path, line) is True
+    finally:
+        os.open, os.write = real_open, real_write
+    want = (json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8")
+    assert 2800 < len(want) <= G.LINE_CAP + 1, len(want)
+    assert [c for c in calls if c[0] == "write"] == [("write", len(want))], calls
+    # the bus itself is opened ONCE, O_APPEND, and written once with the whole line; the bus lock
+    # (C.append_bytes: <bus>.lock, no O_APPEND) is opened beside it
+    assert [c[2] & os.O_APPEND for c in calls if c[0] == "open" and not c[1].endswith(".lock")] \
+        == [os.O_APPEND], calls
+    assert [c[1] for c in calls if c[0] == "open" and c[1].endswith(".lock")] == [path + ".lock"], calls
+    assert open(path, "rb").read() == b"prior\n" + want
+    # and an oversized line is never written at all, even by a caller that skips admit
+    try:
+        append_once(path, dict(line, conditions="c " * 2000))
+        raise AssertionError("an oversized line was appended")
+    except G.GrantError as e:
+        assert "oversized" in str(e)
+    assert open(path, "rb").read() == b"prior\n" + want
+
+
+def _t_cli(tmp, me):
+    """The CLI against a temp state home, as subprocesses: record, fold,
+    list, validate, revoke; read-only --bus/--file; exit codes."""
+    home = os.path.join(tmp, "cli")
+    os.makedirs(home)
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("GB_BUS", "FABRIC_BUS", "GB_STATE", "FABRIC_STATE", "TMUX", "TMUX_PANE")}
+    env.update(C.scratch_home(home))
+    env.update(CC_COCKPIT_STATE=home, TMUX_TMPDIR=home, KATRA_AUTHOR="selftest")
+    bus = os.path.join(home, "events.jsonl")
+
+    def run(*args):
+        return C.run_tool(me, list(args), env)
+
+    rc, out, err = run("fold", "--json")
+    assert rc == 0 and json.loads(out)["grants"] == [] and not os.path.exists(bus), (rc, out, err)
+    rec = ["record", "--principal", "orchard", "--capability", "pane-gate",
+           "--target", "farm-a:orchard-L*", "--scope", "s", "--words", "yes give the key",
+           "--source", "card:36dd53", "--verified-by", "cedar", "--at", "2026-11-27T01:43:29Z"]
+    rc, out, err = run(*rec)
+    assert rc == 2 and "granted-by-not-operator" in err and not os.path.exists(bus), \
+        ("no operator.json: nobody may grant", rc, err)
+    _write_operator(home)
+    rc, out, err = run(*rec + ["--granted-by", "maple"])
+    assert rc == 2 and "granted-by-not-operator" in err, (rc, err)
+    rc, out, err = run(*rec)
+    assert rc == 0 and out.strip() == "recorded g-20261127-de02d654", (rc, out, err)
+    line = json.loads(open(bus).read().splitlines()[0])
+    assert line["recorded_by"] == "selftest", line
+    assert run(*rec)[0] == 2, "a duplicate exits 2"
+    rc, out, err = run(*[x if x != "card:36dd53" else "pane" for x in rec])
+    assert rc == 2 and "bad-source-ref" in err, (rc, err)
+    assert run(*rec[:5] + rec[7:])[0] == 2, "--target is required"
+    assert len(open(bus).read().splitlines()) == 1, "refusals wrote nothing"
+    rc, out, err = run("fold", "--json")
+    v = json.loads(out)
+    assert rc == 0 and set(v) >= {"grants", "refused", "rulings"} and v["rulings"] == 0
+    g = v["grants"][0]
+    assert g["state"] == "live" and g["advisory"] is True and g["verified"] == "attested", g
+    rc, out, err = run("list")
+    assert rc == 0 and "g-20261127-de02d654  live" in out and "[advisory]" in out, out
+    assert run("validate")[0] == 0
+    with open(bus, "a", encoding="utf-8", newline="") as f:            # a hand-appended bad ref: counted, never grants
+        f.write(_bus_line(dict(line, id="g-20261127-cc000001", source_ref="reviewer pane")) + "\n")
+    rc, out, err = run("validate")
+    assert rc == 1 and "refused bad-source-ref g-20261127-cc000001" in out, out
+    rc, out, err = run("list", "--why")
+    assert rc == 0 and "refused bad-source-ref" in out and "WARNING" not in out, out
+    with open(bus, "a", encoding="utf-8", newline="") as f:            # a hand-appended malformed revoke: refused, and WARNED
+        f.write(_bus_line({"kind": "grant-revoked", "schema": 2, "source": "fleet-grant",
+                           "grant_id": "g-20261127-de02d654", "by": "", "at": "x", "reason": "x"}) + "\n")
+    for verb in (["list"], ["list", "--why"], ["validate"]):
+        rc, out, err = run(*verb)
+        assert "WARNING: 1 revoke line(s) refused (malformed 1)" in out, (verb, out)
+    rc, out, err = run("list", "--json")
+    assert "WARNING: 1 revoke" in err and json.loads(out), (out, err)
+    rc, out, err = run("revoke", "g-20261127-de02d654", "--by", "maple", "--reason", "selftest")
+    assert rc == 0, err
+    rc, out, err = run("list")
+    assert "0 grant(s)" in out, out
+    rc, out, err = run("list", "--all", "--json")
+    assert json.loads(out)[0]["state"] == "revoked"
+    # the read-only sources
+    for src in (["--bus", bus], ["--file", bus]):
+        rc, out, err = run(*src + rec)
+        assert rc == 2 and "read-only" in err, (src, err)
+    rc, out, err = run("--bus", bus, "fold")
+    assert rc == 0 and json.loads(out)["grants"][0]["state"] == "revoked"
+    rc, out, err = run("--file", bus, "fold")
+    assert rc == 0, "a bus of grant lines only is also a valid registry"
+    with open(bus, "a", encoding="utf-8", newline="") as f:
+        f.write(json.dumps({"ts": T, "state": "idle"}) + "\n")
+    rc, out, err = run("--file", bus, "fold")
+    assert rc == 2 and "not a grant event" in err, (rc, err)
+    seed = os.path.join(FIX, "registry-seed.jsonl")
+    with open(seed, encoding="utf-8") as fh:            # the seed names its own operator
+        seed_op = next(json.loads(l)["granted_by"] for l in fh
+                       if l.strip().startswith("{") and json.loads(l).get("granted_by"))
+    _write_operator(home, seed_op)
+    rc, out, err = run("--file", seed, "fold", "--at", "2026-11-27T13:00:00Z")
+    assert rc == 0 and len(json.loads(out)["grants"]) == 37
+    assert run()[0] == 2
+
+
+def _opn():
+    """The selftest's operator name: the shared N5 vectors' (testkit), never a real person."""
+    import _stem_answersig_testkit as TK
+    return TK.OPERATOR["name"]
+
+
+def _write_operator(home, name=None):
+    """operator.json in a selftest's OWN temp state home, for its subprocesses. `name`
+    replaces the test kit's operator (a fixture that names its own operator)."""
+    import _stem_answersig_testkit as TK
+    path = os.path.join(home, "operator.json")
+    doc = dict(TK.OPERATOR, version=1)
+    if name:
+        doc.update(name=name, board_login=name)
+    with open(path, "w") as f:
+        json.dump(doc, f)
+    os.chmod(path, 0o600)
+
+
+def _t_operator():
+    """Who may grant is operator config (C1, C5): no trusted operator, no
+    grant; the v0 reason code is still read; the default --granted-by is the
+    operator's name."""
+    import shutil
+    import _stem_operator as O
+    rec = {"kind": "grant-recorded", "schema": 2, "source": "fleet-grant", "id": "g-20261127-op000001",
+           "granted_by": _opn(), "words": "yes give the key", "source_ref": "attested:/home/you/x.md",
+           "verified_by": "cedar", "verified": "attested", "at": "2026-11-27T01:43:29Z",
+           "principal": "orchard", "capability": "pane-gate", "targets": ["farm-a:x"], "scope": "s",
+           "enforced_at": None}
+    lines = [_bus_line(rec)]
+    assert list(G.fold(G.parse(lines, bus=True))["grants"]) == ["g-20261127-op000001"], "override operator"
+    for who in ("", "zed"):
+        f = G.fold(G.parse(lines, bus=True), operator=who)
+        assert not f["grants"] and f["refused"] == [{"reason": "granted-by-not-operator",
+                                                      "id": "g-20261127-op000001"}], (who, f)
+    assert G.refusal(dict(rec, granted_by=""), "") == "granted-by-not-operator", "'' never matches ''"
+    assert G.refusal(dict(rec, granted_by=_opn()), _opn()) is None, "the configured name grants"
+    # C5: no operator.json (or an unsafe one) re-folds the grants already on the bus as refused
+    saved, O.OVERRIDE_OPERATOR = O.OVERRIDE_OPERATOR, None
+    tmp = tempfile.mkdtemp(prefix="stem-grant-op-")
+    real = O._home
+    O._home = lambda home: home or tmp
+    try:
+        f = G.fold(G.parse(lines, bus=True))
+        assert not f["grants"] and f["refused"][0]["reason"] == "granted-by-not-operator", f
+        assert G.build_record(principal="p", capability="c", targets=["*"], scope="s", words="w",
+                              source_ref="attested:/x", verified_by="v",
+                              at="2026-11-27T01:43:29Z")["granted_by"] == "", "no name to default to"
+        _write_operator(tmp)
+        assert list(G.fold(G.parse(lines, bus=True))["grants"]) == ["g-20261127-op000001"], \
+            "the file written: the same bus folds the grant back, no restart"
+        os.chmod(os.path.join(tmp, "operator.json"), 0o666)
+        assert not G.fold(G.parse(lines, bus=True))["grants"], "an unsafe file grants nothing"
+    finally:
+        O._home = real
+        O.OVERRIDE_OPERATOR = saved
+        shutil.rmtree(tmp, ignore_errors=True)
+    assert G.build_record(principal="p", capability="c", targets=["*"], scope="s", words="w",
+                          source_ref="attested:/x", verified_by="v",
+                          at="2026-11-27T01:43:29Z")["granted_by"] == _opn(), "the default is the name"
+    # read compatibility: the v0 code is the new one
+    assert G.reason_code("granted-by-not-craig") == "granted-by-not-operator"
+    assert G.reason_code("no-words") == "no-words" and "granted-by-not-craig" not in G.REASONS
+    v = {"refused_by_reason": {"granted-by-not-operator": 2}, "refused_revokes": 0}
+    old = {"counts": {"granted-by-not-craig": 2}, "refused_revokes": 0}
+    assert G.refusal_summary(v, old, now=T) is None, "a v0 summary line with the same counts is unchanged"
+    assert HINTS.get(G.reason_code("granted-by-not-craig")), "the v0 code still has its hint"
+    # the alias is READ-ONLY: a line written after a v0 one carries only today's code
+    out = G.refusal_summary({"refused_by_reason": {"granted-by-not-operator": 3}, "refused_revokes": 0},
+                            old, now=T)
+    assert out and out["counts"] == {"granted-by-not-operator": 3}, out
+    assert "granted-by-not-craig" not in repr(out), "the legacy alias is never written"
+
+
+def selftest():
+    import _stem_operator as O
+    import _stem_answersig_testkit as TK
+    O.OVERRIDE_OPERATOR = TK.OPERATOR       # in process: the vectors' operator, explicitly
+    try:
+        return _selftest()
+    finally:
+        O.OVERRIDE_OPERATOR = None
+
+
+def _selftest():
+    me = os.path.realpath(__file__)
+    _t_operator()
+    n = _t_frozen()
+    _t_modes()
+    _t_registry()
+    ctx = _t_signed()
+    _t_neg_revoke_never_grants()
+    _t_neg_exact_answer_bytes(ctx)
+    with tempfile.TemporaryDirectory() as tmp:
+        _t_neg_signed_only_via_answersig(ctx, tmp, me)
+        _t_write(tmp)
+        _t_cli(tmp, me)
+    print("selftest ok — %d frozen v2 cases (file and bus), kind filter, registry seed, "
+          "answersig hook, one card one grant, mirrored, caps, secretish, single write, "
+          "NEG-1 signed only via answersig, NEG-2 exact answer bytes, NEG-3 revoke never grants, "
+          "record/revoke, CLI" % n)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

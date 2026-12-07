@@ -1,0 +1,623 @@
+"""_stem_grant — the RFC-S3 grant fold: what the operator's own words have granted, read off the bus.
+
+SPEC-RFC-S3 section 1C, brainstem's column of section 2; Bosun's
+DESIGN-S3-grant-registry ("Not done here"). Bosun's `fleet-grant` is the
+registry tool and keeps the matching rules (globs, `{actor}`, `requires`,
+`expires_at` against a TARGET); this module is the fold it reads through
+`stem-grant fold --json`, the one place a grant can be `verified:"signed"`,
+and the shape of the bus line `stem-grant record|revoke` appends.
+
+A RECORD IS NOT A GRANT. Nothing here mints a key or opens a path. A grant
+with no `enforced_at` is advisory, and on fabric every grant is advisory
+(shared uid) until RFC section 9 item 7 lands.
+
+THE EVENT SCHEMA IS BOSUN'S, EXACTLY (fleet-grant schema 2): `grant-recorded`,
+`grant-revoked` and `ruling-recorded`, in a `kind` field, with
+`source:"fleet-grant"`. On the bus the same object is written flat on the
+base keys every event carries (ts, session, window, state, msg, cwd, ntype,
+last_msg), with `state` equal to `kind`, so `fleet-grant --bus` reads a
+brainstem bus unchanged and this fold reads Bosun's registry file unchanged.
+
+TWO READ MODES, and they fail differently on purpose (Daisy's review, item 3):
+
+  file  Bosun's registry. A line that is not JSON, or not one of the three
+        kinds, makes the whole registry unreadable (GrantError): a skipped
+        revoke would re-open a grant, so nothing is skipped silently.
+  bus   a brainstem events.jsonl. Only lines carrying a `"grant-` or
+        `"ruling-` marker are judged; a marker line of another kind
+        (grant-refused, a message quoting a marker) is skipped; a marker line
+        that does not parse is counted as refused `malformed`, never fatal.
+
+THE VALIDATOR IS THE SPEC'S, in the spec's order, and a refused line is
+counted by {reason, id} only, never by its words, and never grants:
+no-words, granted-by-not-operator, bad-source-ref, no-verifier,
+source-not-allowed, malformed.
+
+WHO MAY GRANT IS OPERATOR CONFIG: `granted_by` must equal the `name` in a
+safe, valid $CC_COCKPIT_STATE/operator.json (`_stem_operator`). With no such
+file nothing matches and every grant is refused `granted-by-not-operator`,
+including grants already on the bus, since the fold runs from byte 0 (C5).
+The reason was `granted-by-not-craig` before the name became config; that
+spelling is still ACCEPTED ON READ (REASON_ALIASES, `reason_code`), as the
+lease rung "bosun" is, and never written.
+
+`verified` IS COMPUTED, NEVER TAKEN FROM THE LINE. It is "signed" only when the
+grant's source_ref is `card:<6hex>`, exactly one ask on the bus has that id
+suffix, its first answer verifies through `_stem_request.verified_answer`
+(Overview's Ed25519 signature, checked against the pin in `_stem_answersig`),
+and that signed answer's typed text is the grant's words (ends stripped).
+Everything else is "attested": a transcript or attested ref, a click (a
+choice or a verb, which carries no typed words: ruling 5), a text that differs,
+no answer, an unsigned or forged answer line, an ambiguous suffix. A line
+that CLAIMS "signed" is folded as "attested" unless it verifies here.
+`advisory` is computed the same way: no `enforced_at` means advisory, whatever
+the line says.
+
+Pure: it reads no network, and no file or clock unless a caller passes none
+(`operator`/`op`/`keys`: operator.json and answer-keys.json; `now`: the clock).
+The CLI is bin/stem-grant.
+"""
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+SCHEMA = 2
+SOURCE = "fleet-grant"
+SOURCES_ALLOWED = (SOURCE,)
+KIND_REC, KIND_REV, KIND_RUL = "grant-recorded", "grant-revoked", "ruling-recorded"
+KINDS = (KIND_REC, KIND_REV, KIND_RUL)
+REASONS = ("mirrored", "no-words", "granted-by-not-operator", "bad-source-ref", "no-verifier",
+           "source-not-allowed", "malformed", "oversized", "secretish")
+# v0 spellings still read (a frozen fixture, an older summary line, fleet-grant), never written
+# LEGACY ALIAS, read-only: a v0 reason code folded to today's on read, never written (selftest checks).
+REASON_ALIASES = {"granted-by-not-craig": "granted-by-not-operator"}
+
+
+def reason_code(r):
+    """A refusal reason in today's spelling: the v0 alias read as its new code."""
+    return REASON_ALIASES.get(r, r)
+ISO = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"
+ISO_RE = re.compile(ISO + r"\Z")
+# Spec 1C plus Amendment 1: card:<6hex> | transcript:<id>:<line>@<iso> | attested:<abs path>
+SOURCE_REF_RE = re.compile(r"(card:[0-9a-f]{6}|transcript:[A-Za-z0-9-]{1,64}:[0-9]{1,9}@" + ISO
+                           + r"|attested:/[^\s]{1,511})\Z")
+CARD_RE = re.compile(r"card:([0-9a-f]{6})\Z")
+AT_RE = re.compile(r"\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?Z)?\Z")
+NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
+CAP_RE = re.compile(r"[a-z][a-z0-9-]{0,63}\Z")
+# A long unbroken run of key-ish characters looks like a secret. The operator's words never need one.
+SECRETISH = re.compile(r"[A-Za-z0-9+/_=-]{32,}")
+
+# THE SECRETISH SCREEN (Bosun F3 on 904e1bf). Named rules, so a refusal says
+# WHICH rule fired without quoting what it matched. The vendor patterns are
+# secretscan.js's, through its Python mirror `_stem_opscheck.SECRET_PATTERNS`
+# (one list, not a third copy). Two generic rules are this module's:
+#   long-run    the original SECRETISH, words only: 32+ key-ish characters
+#               with hyphens and underscores. A slug path in `record` or a
+#               target glob has runs like that, so it is not applied there.
+#   long-token  24+ characters of [A-Za-z0-9+/=] (no hyphen, no underscore)
+#               with at least one letter AND one digit: base64 and hex keys,
+#               which a slug, a host, a date or a 6-hex card id is not.
+# Screened: words, scope, conditions, every target, record, every requires;
+# and on a revoke, by and reason (at write time only: see revoke_refusal).
+# NOT screened: enforced_at, which is a key fingerprint or token id by design.
+LONG_TOKEN = re.compile(r"(?<![A-Za-z0-9+/=])(?=[A-Za-z0-9+/=]*\d)(?=[A-Za-z0-9+/=]*[A-Za-z])"
+                        r"[A-Za-z0-9+/=]{24,}")
+SCREENED = ("words", "scope", "conditions", "targets", "record", "requires")
+
+# FIELD CAPS (Bosun F3), in code points, checked before any write and again
+# in the fold. Sized from Bosun's suggestion and the registry seed (longest
+# conditions 253, scope 152, line 1050 bytes), with room to spare.
+#   words 1000; scope, conditions 500; targets <= 16 of <= 200; requires <= 8
+#   of <= 500; record 512 (a path); id, verified_by, recorded_by, granted_by,
+#   enforced_at, expires_at, and a revoke's grant_id, by and reason, 200.
+# And LINE_CAP: a whole bus or registry line over 4000 bytes (UTF-8, without
+# its newline) is refused `oversized` whatever its kind, before it is judged.
+CAPS = {"words": 1000, "scope": 500, "conditions": 500, "record": 512, "id": 200,
+        "verified_by": 200, "recorded_by": 200, "granted_by": 200, "enforced_at": 200,
+        "expires_at": 200, "grant_id": 200, "by": 200, "reason": 200}
+LIST_CAPS = {"targets": (16, 200), "requires": (8, 500)}
+LINE_CAP = 4000
+BUS_MARKERS = ('"grant-', '"ruling-')
+# The base keys every bus event carries; stripped from the folded view so a
+# grant reads the same from the bus as from Bosun's file. `origin` is not a
+# base key: a line carrying it was mirrored from a peer and is refused
+# (`mirrored`, Bosun F2 / Q3), so it never reaches a folded grant.
+BUS_BASE = ("ts", "session", "window", "msg", "cwd", "ntype", "last_msg")
+ASK_ID_RE = re.compile(r"\d{8}-([0-9a-f]{6})\Z")
+
+
+class GrantError(Exception):
+    pass
+
+
+def now_iso(now=None):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() if now is None else now))
+
+
+def iso_to_epoch(s):
+    import calendar
+    return calendar.timegm(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))
+
+
+# ----------------------------------------------------------------- reading
+
+
+def is_marker_line(line):
+    return any(m in line for m in BUS_MARKERS)
+
+
+def parse(lines, bus=True):
+    """Every grant event, parsed, in order. See the module doc for the modes.
+    An item may be a line or (line number, line), so a reader that filtered
+    the bus first still names a bad line by its number in the file."""
+    events = []
+    for n, line in enumerate(lines, 1):
+        if isinstance(line, tuple):
+            n, line = line
+        if not line.strip():
+            continue
+        if bus and not is_marker_line(line):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError as e:
+            if bus:
+                events.append({"kind": KIND_REC, "id": "bus-line-%d" % n, "_unparsed": True})
+                continue
+            raise GrantError("line %d: not JSON (%s)" % (n, e))
+        if not isinstance(ev, dict) or ev.get("kind") not in KINDS:
+            if bus:
+                continue
+            raise GrantError("line %d: not a grant event" % n)
+        if len(line.rstrip("\r\n").encode("utf-8", "replace")) > LINE_CAP:
+            ev = {"kind": ev["kind"], "id": ev.get("id"), "grant_id": ev.get("grant_id"),
+                  "_oversized": True, **({"origin": ev["origin"]} if "origin" in ev else {})}
+        events.append(ev)
+    return events
+
+
+# --------------------------------------------------------------- validating
+
+
+def is_mirrored(ev):
+    """A line that carries `origin` at all came from a peer (Bosun F2 / Q3).
+    Grants are fabric-local authority: any value, even empty, is refused."""
+    return isinstance(ev, dict) and "origin" in ev
+
+
+def oversized_field(ev):
+    """The first field over its cap, as a phrase naming it (never its value),
+    or None. The whole-line cap is parse's, and the writer's."""
+    for k, cap in CAPS.items():
+        v = ev.get(k)
+        if isinstance(v, str) and len(v) > cap:
+            return "%s is over %d characters" % (k, cap)
+    for k, (most, cap) in LIST_CAPS.items():
+        v = ev.get(k)
+        if isinstance(v, list):
+            if len(v) > most:
+                return "%s has more than %d entries" % (k, most)
+            if any(isinstance(t, str) and len(t) > cap for t in v):
+                return "a %s entry is over %d characters" % (k[:-1] if k.endswith("s") else k, cap)
+    return None
+
+
+def secret_rule(text, words=False):
+    """The NAME of the first secretish rule `text` matches, or None."""
+    if not isinstance(text, str) or not text:
+        return None
+    import _stem_opscheck as O
+    name = O.secret_pattern_in(text)
+    if name:
+        return name
+    if words and SECRETISH.search(text):
+        return "long-run"
+    if LONG_TOKEN.search(text):
+        return "long-token"
+    return None
+
+
+def secret_hit(ev, fields=SCREENED):
+    """(field, rule name) for the first screened field that looks like a
+    secret, or None. Names only: the matched text is never returned."""
+    for k in fields:
+        v = ev.get(k)
+        for item in (v if isinstance(v, list) else [v]):
+            rule = secret_rule(item, words=(k == "words"))
+            if rule:
+                return k, rule
+    return None
+
+
+def operator_name(operator=None):
+    """The one name that may grant: `operator` when a caller passes one (a
+    selftest, or a fold that read it once), else operator.json's trusted name,
+    or "" when it is absent, unsafe or malformed (then nothing matches)."""
+    if operator is not None:
+        return operator
+    import _stem_operator as O
+    return O.trusted_name() or ""
+
+
+def refusal(ev, operator=None):
+    """The validator for one grant-recorded event: None, else a reason.
+    The order, which fleet-grant must keep too so both tools refuse alike:
+    mirrored, then oversized for a line over LINE_CAP, then the spec's
+    (no-words, granted-by-not-operator, bad-source-ref, no-verifier,
+    source-not-allowed, malformed), then oversized for a field over its cap,
+    then secretish. `operator` is the name that may grant (operator_name)."""
+    if is_mirrored(ev):
+        return "mirrored"
+    if isinstance(ev, dict) and ev.get("_oversized"):
+        return "oversized"
+    if not isinstance(ev, dict) or ev.get("kind") != KIND_REC or ev.get("_unparsed"):
+        return "malformed"
+    words = ev.get("words")
+    if not isinstance(words, str) or not words.strip():
+        return "no-words"
+    who = operator_name(operator)
+    if not who or ev.get("granted_by") != who:
+        return "granted-by-not-operator"
+    if not isinstance(ev.get("source_ref"), str) or not SOURCE_REF_RE.match(ev["source_ref"]):
+        return "bad-source-ref"
+    if not isinstance(ev.get("verified_by"), str) or not ev["verified_by"].strip():
+        return "no-verifier"
+    if ev.get("source") not in SOURCES_ALLOWED:
+        return "source-not-allowed"
+    if not isinstance(ev.get("id"), str) or not ev["id"] \
+            or not isinstance(ev.get("principal"), str) \
+            or not NAME_RE.match(ev["principal"].replace("*", "x")) \
+            or not isinstance(ev.get("capability"), str) or not CAP_RE.match(ev["capability"]) \
+            or not isinstance(ev.get("scope"), str) or not ev["scope"].strip() \
+            or not isinstance(ev.get("at"), str) or not AT_RE.match(ev["at"]) \
+            or not isinstance(ev.get("targets"), list) or not ev["targets"] \
+            or not all(isinstance(t, str) and t for t in ev["targets"]) \
+            or ev.get("verified") not in ("attested", "signed") \
+            or not all(isinstance(ev.get(k), str) for k in ("conditions", "record", "recorded_by",
+                                                            "enforced_at", "expires_at")
+                       if ev.get(k) is not None) \
+            or (ev.get("requires") is not None and (
+                not isinstance(ev["requires"], list)
+                or not all(isinstance(r, str) for r in ev["requires"]))):
+        return "malformed"
+    if oversized_field(ev):
+        return "oversized"
+    if secret_hit(ev):
+        return "secretish"
+    return None
+
+
+def revoke_refusal(ev, write=False):
+    """None, or why a grant-revoked line is refused: mirrored, oversized,
+    malformed (Q4), and at write time only, secretish on by and reason. The
+    fold does not screen a revoke for secrets: refusing a revoke keeps a grant
+    live, so only the writer, where the author can retype it, does."""
+    if is_mirrored(ev):
+        return "mirrored"
+    if ev.get("_oversized"):
+        return "oversized"
+    if not all(isinstance(ev.get(k), str) and ev[k].strip() for k in ("grant_id", "by", "reason")):
+        return "malformed"
+    if oversized_field({k: ev.get(k) for k in ("grant_id", "by", "reason")}):
+        return "oversized"
+    if write and secret_hit(ev, ("by", "reason")):
+        return "secretish"
+    return None
+
+
+def revoke_ok(ev):
+    return revoke_refusal(ev) is None
+
+
+# ------------------------------------------------------- the answersig hook
+
+
+def card_asks(ask_lines):
+    """{6hex: set(ask ids)} for every ask-opened id of the date-hex shape."""
+    import _stem as C
+    out = {}
+    for line in ask_lines:
+        if not C.is_ask_line(line) or '"ask-opened"' not in line:
+            continue
+        ev = C.parse_event(line)
+        a = ev.get("ask") if ev and ev.get("state") == C.ASK_OPEN else None
+        rid = a.get("id") if isinstance(a, dict) else None
+        m = ASK_ID_RE.match(rid) if isinstance(rid, str) else None
+        if m:
+            out.setdefault(m.group(1), set()).add(rid)
+    return out
+
+
+def signed_check(g, ask_lines, cards=None, keys=None, now=None, op=None):
+    """('signed'|'attested', note). The only path to 'signed'. `keys` is the
+    pin and `op` the operator (None: the operator's answer-keys.json and
+    operator.json); `now` the clock for the key's status. The note is a
+    fixed phrase plus ids, never the words."""
+    m = CARD_RE.match(g.get("source_ref") or "")
+    if not m:
+        return "attested", "not a card ref"
+    cards = card_asks(ask_lines) if cards is None else cards
+    ids = sorted(cards.get(m.group(1), ()))
+    if not ids:
+        return "attested", "card %s: no ask with that id on the bus" % m.group(1)
+    if len(ids) > 1:
+        return "attested", "card %s: ambiguous, %d asks share the suffix" % (m.group(1), len(ids))
+    rid = ids[0]
+    import _stem_request as R
+    # only the lines naming this ask: everything the ask fold for `rid` reads
+    mine = [line for line in ask_lines if rid in line]
+    ok, _line, _notes, ans = R.verified_answer(rid, mine, now=now, keys=keys, lapse=False, op=op)
+    if not ok or not isinstance(ans, dict):
+        return "attested", "%s: no answer that verifies" % rid
+    text = ans.get("answer_text")
+    if not isinstance(text, str):
+        return "attested", "%s: signed, but a click, not typed words" % rid
+    if text.strip() != g["words"].strip():
+        return "attested", "%s: signed, but the typed text is not these words" % rid
+    return "signed", "%s: signed answer, typed text is these words" % rid
+
+
+# ------------------------------------------------------------------ folding
+
+
+def fold(events, ask_lines=(), keys=None, now=None, operator=None, op=None):
+    """-> dict: grants (valid, by id, in order, verified/advisory computed),
+    revoked (grant id -> first valid revoke), refused [{reason, id}],
+    rulings [events], all_ids (every recorded id). `operator` is the name
+    that may grant and `op` the operator record the signed check uses; None
+    reads operator.json (once per fold)."""
+    operator = operator_name(operator)
+    grants, revoked, refused, rulings, all_ids = {}, {}, [], [], set()
+    cards = None
+    signer = {}                                # card 6hex -> the one grant id it signs (F1)
+    rev_refused = []                           # reasons, one per refused revoke (Q4: warned)
+    for ev in events:
+        k = ev["kind"]
+        if k == KIND_REC:
+            gid = ev.get("id") if isinstance(ev.get("id"), str) else ""
+            if not is_mirrored(ev):            # a peer's line never occupies a local id
+                all_ids.add(gid)
+            why = refusal(ev, operator)
+            if why is None and gid in grants:
+                why = "malformed"              # a duplicate id
+            if why:
+                refused.append({"reason": why, "id": gid})
+                continue
+            g = {x: v for x, v in ev.items() if x not in BUS_BASE and x != "state"}
+            claimed = g.get("verified")
+            if CARD_RE.match(g["source_ref"]):
+                if cards is None:
+                    cards = card_asks(ask_lines)
+                g["verified"], note = signed_check(g, ask_lines, cards, keys, now, op)
+                card = g["source_ref"][5:]
+                if g["verified"] == "signed":
+                    if card in signer:         # F1: one card signs at most ONE grant
+                        g["verified"], note = "attested", "card %s already signs %s" % (card, signer[card])
+                    else:
+                        signer[card] = gid
+            else:
+                g["verified"], note = "attested", "not a card ref"
+            if claimed == "signed" and g["verified"] != "signed":
+                note = "claimed signed, did not verify; " + note
+            g["verified_note"] = note
+            g["advisory"] = not g.get("enforced_at")
+            grants[gid] = g
+        elif k == KIND_REV:
+            why = revoke_refusal(ev)
+            if why is None:
+                revoked.setdefault(ev["grant_id"], ev)
+            else:
+                gid = ev.get("grant_id")
+                refused.append({"reason": why, "id": gid if isinstance(gid, str) else ""})
+                rev_refused.append(why)
+        else:
+            why = "mirrored" if is_mirrored(ev) else "oversized" if ev.get("_oversized") else None
+            if why:
+                rid = ev.get("id")
+                refused.append({"reason": why, "id": rid if isinstance(rid, str) else ""})
+            else:
+                rulings.append(ev)
+    return {"grants": grants, "revoked": revoked, "refused": refused,
+            "rulings": rulings, "all_ids": all_ids, "refused_revokes": rev_refused}
+
+
+def state_of(g, f, at):
+    """live | blocked | revoked | expired, in fleet-grant's precedence."""
+    if g["id"] in f["revoked"]:
+        return "revoked"
+    exp = g.get("expires_at")
+    if exp and exp <= at:
+        return "expired"
+    if g.get("requires"):
+        return "blocked"
+    return "live"
+
+
+def _count(reasons):
+    out = {}
+    for r in reasons:
+        out[r] = out.get(r, 0) + 1
+    return out
+
+
+def _counts_phrase(counts):
+    return ", ".join("%s %d" % (r, counts[r]) for r in sorted(counts))
+
+
+def revoke_warning(v):
+    """Q4 (Daisy): a refused revoke is never silent. The one WARNING line
+    `list` and `validate` print, or None. Reasons and counts only."""
+    n = v.get("refused_revokes") or 0
+    if not n:
+        return None
+    return ("WARNING: %d revoke line(s) refused (%s); a grant they name may still be live: "
+            "stem-grant validate" % (n, _counts_phrase(v.get("refused_revoke_reasons") or {})))
+
+
+SUMMARY_STATE = "grant-refusals"
+
+
+def refusal_summary(v, prev, now=None):
+    """Q5 (Daisy, with Bosun: never an event per refusal). The ONE quiet bus
+    line a sweep pass appends: counts by reason, only when they differ from
+    `prev` (the last such line, or None). None when unchanged, or when there
+    is nothing and never was. Enums and counts only: no ids, no words. It has
+    no `kind`, so the fold skips it although it carries a "grant- marker.
+    Pure. The sweep step that appends it, and its QUIET_STATES entry and
+    stemd pin, are a follow-up."""
+    counts = dict(v.get("refused_by_reason") or {})
+    nrev = v.get("refused_revokes") or 0
+    old = {}
+    for r, c in ((prev or {}).get("counts") or {}).items():     # a v0 reason reads as today's
+        old[reason_code(r)] = old.get(reason_code(r), 0) + c
+    before = old, (prev or {}).get("refused_revokes") or 0
+    if (counts, nrev) == before:
+        return None
+    msg = "grant refusals: %s" % (_counts_phrase(counts) or "none")
+    if nrev:
+        msg += " (%d revoke)" % nrev
+    return {"ts": int(time.time() if now is None else now), "session": "", "window": "",
+            "state": SUMMARY_STATE, "source": "stem-grant", "msg": msg[:400], "cwd": "",
+            "ntype": "", "last_msg": "", "counts": counts, "refused_revokes": nrev}
+
+
+def last_summary(lines):
+    """The last grant-refusals line on a bus (lines, newest last), or None."""
+    mark = '"%s"' % SUMMARY_STATE
+    for line in reversed(list(lines)):
+        if mark not in line:
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("state") == SUMMARY_STATE:
+            return ev
+    return None
+
+
+def view(f, at):
+    """What `stem-grant fold --json` prints. fleet-grant's fold shape (grants
+    with `state`, refused [{reason, id}], rulings as a count), plus what its
+    check needs to stop reading the file: the revocation on a revoked grant,
+    `voided` (refused ids a revoke voids, for validate), and `as_of`."""
+    grants = []
+    for g in f["grants"].values():
+        row = dict(g, state=state_of(g, f, at))
+        r = f["revoked"].get(g["id"])
+        if r:
+            row["revoked"] = {"by": r["by"], "at": r.get("at"), "reason": r["reason"]}
+        grants.append(row)
+    by_reason = _count(r["reason"] for r in f["refused"])
+    return {"grants": grants, "refused": list(f["refused"]), "rulings": len(f["rulings"]),
+            "refused_by_reason": by_reason,
+            "refused_revokes": len(f.get("refused_revokes", ())),
+            "refused_revoke_reasons": _count(f.get("refused_revokes", ())),
+            "voided": sorted({r["id"] for r in f["refused"] if r["id"] in f["revoked"]}),
+            "as_of": at, "schema": SCHEMA, "source": "stem-grant"}
+
+
+def grant_matches(g, actor, capability, target):
+    """fleet-grant's matcher, for this module's own tests only: fleet-grant
+    owns matching, and `stem-grant` has no check verb on purpose."""
+    def m(pattern, value):
+        return fnmatch.fnmatchcase(value.lower(), pattern.replace("{actor}", actor).lower())
+    if not m(g["principal"], actor) or not m(g["capability"], capability):
+        return False
+    return target is None or any(m(t, target) for t in g["targets"])
+
+
+# ------------------------------------------------------------------ writing
+
+
+def grant_id(principal, capability, targets, words, source_ref, at):
+    """fleet-grant's id, the same bytes: the same grant gets the same id from
+    either tool, so a re-record is refused as a duplicate on both."""
+    blob = json.dumps([principal, capability, targets, words, source_ref, at], sort_keys=True)
+    return "g-%s-%s" % (at[:10].replace("-", ""), hashlib.sha256(blob.encode()).hexdigest()[:8])
+
+
+def build_record(*, principal, capability, targets, scope, words, source_ref, verified_by, at,
+                 granted_by=None, recorded_by="", conditions="", enforced_at=None,
+                 requires=None, expires_at=None, record=None, now=None):
+    """One grant-recorded event in fleet-grant's schema. `verified` is always
+    written "attested": only this module's fold says "signed", and it says so
+    from the bus, not from the line. `granted_by` None is the operator's name
+    from operator.json ("" when it is not configured, which admit refuses)."""
+    if granted_by is None:
+        granted_by = operator_name()
+    words = words or ""
+    enforced = enforced_at or None
+    ev = {
+        "kind": KIND_REC, "schema": SCHEMA, "source": SOURCE,
+        "id": grant_id(principal, capability, targets, words, source_ref or "", at or ""),
+        "granted_by": granted_by, "words": words, "source_ref": source_ref or "",
+        "verified_by": verified_by or "", "verified": "attested", "at": at or "",
+        "principal": principal, "capability": capability, "targets": targets, "scope": scope,
+        "conditions": conditions or "", "enforced_at": enforced, "advisory": enforced is None,
+        "recorded_by": recorded_by, "recorded_at": now_iso(now),
+    }
+    for k, v in (("requires", requires), ("expires_at", expires_at), ("record", record)):
+        if v:
+            ev[k] = v
+    return ev
+
+
+def build_revoke(grant_id_, by, reason, now=None):
+    return {"kind": KIND_REV, "schema": SCHEMA, "source": SOURCE, "grant_id": grant_id_,
+            "by": by, "at": now_iso(now), "reason": reason}
+
+
+def on_bus(ev, now=None):
+    """The bus line for a grant event: Bosun's object, flat, on the base keys.
+    `msg` names the grant and never carries the words."""
+    if ev["kind"] == KIND_REC:
+        msg = "grant %s recorded: %s %s %s" % (ev["id"], ev["principal"], ev["capability"],
+                                               ",".join(ev["targets"]))
+        session = ev["principal"]
+    else:
+        msg = "grant %s revoked by %s" % (ev["grant_id"], ev["by"])
+        session = ""
+    base = {"ts": int(time.time() if now is None else now), "session": session, "window": "",
+            "state": ev["kind"], "msg": msg[:400], "cwd": "", "ntype": "", "last_msg": ""}
+    return dict(base, **ev)
+
+
+def encode_line(line):
+    """The bytes of one bus line, exactly as C.append_event encodes it, or a
+    GrantError if it is over LINE_CAP. The one place the writer measures."""
+    data = (json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(data) - 1 > LINE_CAP:
+        raise GrantError("refused (oversized): the line is %d bytes, over %d" % (len(data) - 1, LINE_CAP))
+    return data
+
+
+def admit(ev, existing, operator=None):
+    """Refuse a write the fold would not keep: (ok, why). `existing` is
+    fold() over what is already there. Checked under the writer's lock."""
+    if ev["kind"] == KIND_REC:
+        why = refusal(ev, operator)
+        if why:
+            return False, why
+        if ev["id"] in existing["all_ids"]:
+            return False, "grant %s is already recorded" % ev["id"]
+        return True, ""
+    if ev["kind"] == KIND_REV:
+        why = revoke_refusal(ev, write=True)
+        if why == "malformed":
+            return False, "--by and --reason are required"
+        if why:
+            return False, why
+        if ev["grant_id"] not in existing["all_ids"]:
+            return False, "no grant %s" % ev["grant_id"]
+        if ev["grant_id"] in existing["revoked"]:
+            return False, "grant %s is already revoked" % ev["grant_id"]
+        return True, ""
+    return False, "only grant-recorded and grant-revoked are written here"

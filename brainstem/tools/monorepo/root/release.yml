@@ -1,0 +1,52 @@
+name: release
+
+# THE ONE VERSIONED RELEASE PATH (monorepo M4). A tag vX.Y.Z is released only if
+# it agrees with VERSION at that commit, has a CHANGELOG.md section, and passes
+# the WHOLE ci.yml matrix. Then the source tarball and its SHA256SUMS are
+# attached. One version for all three layers: coordinated releases are why the
+# monorepo exists.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: the tag agrees with VERSION and CHANGELOG.md
+        run: python3 tools/release.py check "${{ github.ref_name }}"
+
+  ci:
+    needs: check
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: [check, ci]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: build the artifact
+        run: python3 tools/release.py build "${{ github.ref_name }}" dist
+      - name: the checksum verifies
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" dist/* --verify-tag \
+            --title "galaxy-brain ${{ github.ref_name }}" \
+            --notes "One version for all three layers. See CHANGELOG.md, section ${GITHUB_REF_NAME#v}. Verify with: sha256sum -c SHA256SUMS"

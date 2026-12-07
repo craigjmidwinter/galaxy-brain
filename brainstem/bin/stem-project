@@ -1,0 +1,534 @@
+#!/usr/bin/env python3
+"""stem-project — snooze a whole project until work on it starts again.
+
+  stem-project list [--json]
+  stem-project snooze PROJECT [--reason TEXT] [--dry-run] [--json] [--infra]
+  stem-project wake PROJECT [--json]
+  stem-project snooze|wake PROJECT --origin wire --action-ts TS [--json]
+
+A snooze names a project from the Conductor's registry
+(briefs/conductor-holds.yml `projects:`) and covers all of its member
+sessions. A wake brings back, by id, what went stale while it slept. State is
+two bus events and a fold (_stem_project); nothing else is written.
+
+STEP 1 OF THE BUILD (spec §7): this records state and quiets nothing yet,
+and it ends no session. Sessions are listed in the event as kept. The sweep,
+stem-status, the router and the Hop panel learn about snoozes in step 2;
+stemd's auto-wake is step 3; ending and resuming sessions is step 4.
+
+Exit codes, which the overview's worker relies on: 0 done; 2 refused, with
+one line on stderr saying why (unknown, already in that state, not snoozable,
+infrastructure, your own project, a runner, a stale or malformed wire action);
+3 partly done. Every refusal is also a `project-lifecycle-refused` line on the
+bus, so a refusal leaves a record too.
+
+--origin wire is the overview's path (the review's conditions, spec §11, §12): it
+refuses --infra and any verb but snooze, wake and list, and an action older
+than 10 minutes by its own --action-ts.
+"""
+import argparse
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_boardfeed as F  # noqa: E402
+import _stem_project as P  # noqa: E402
+
+PROG = "stem-project"
+
+
+def bus_asks(path=None):
+    """fold_asks() over the bus, streamed: only ask lines are kept."""
+    asks = {}
+    try:
+        with open(path or C.events_path(), "rb") as f:
+            batch = [ln.decode("utf-8", "replace") for ln in f if C.is_ask_line(ln)]
+    except OSError:
+        return asks
+    return C.fold_asks(batch, asks)
+
+
+def caller_session():
+    """The tmux session this runs in, or "" outside tmux."""
+    if not os.environ.get("TMUX"):
+        return ""
+    try:
+        return subprocess.run(["tmux", "display-message", "-p", "#S"], capture_output=True,
+                              text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def live_sessions():
+    try:
+        out = subprocess.run(["tmux", "list-sessions", "-F", "#{session_name}"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return set(out.split())
+
+
+class Refused(Exception):
+    pass
+
+
+def refuse(pid, origin, reason, action, now, emit, err):
+    emit(P.event(P.REFUSED, pid or "unknown",
+                 {"origin": origin, "reason": reason, "wire_action": action}, now,
+                 "%s refused for %s: %s" % (PROG, pid or "?", reason)))
+    err.write("%s: refused: %s\n" % (PROG, reason))
+    return 2
+
+
+def summary(pid, reg, states, asks, now, home=None):
+    st = states.get(pid) or {"state": "active"}
+    rec = reg.get(pid) or {"owner": "", "members": [pid], "snoozable": True, "aliases": [pid]}
+    return {"id": pid, "state": st["state"], "since": st.get("since"), "by": st.get("by"),
+            "reason": st.get("reason"), "owner": rec["owner"], "members": rec["members"],
+            "aliases": rec["aliases"], "snoozable": rec["snoozable"],
+            "infra": P.is_infra(pid, reg, home),
+            "open_asks": [str(r["id"]) for r in P.open_project_asks(pid, asks, reg)]}
+
+
+def run(argv, now=None, home=None, emit=None, out=sys.stdout, err=sys.stderr,
+        caller=None, live=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="snooze or wake a whole project")
+    ap.add_argument("verb", choices=("list", "snooze", "wake"))
+    ap.add_argument("project", nargs="?")
+    ap.add_argument("--reason", default="")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--infra", action="store_true", help="allow an infrastructure project")
+    ap.add_argument("--origin", default="cli", choices=("cli", "wire"))
+    ap.add_argument("--action-ts", type=float, default=None)
+    ap.add_argument("--action-id", default="")
+    a = ap.parse_args(argv)
+    now = time.time() if now is None else now
+    home = home or C.state_home()
+    emit = emit or C.append_event
+    reg = P.registry(home)
+    states = P.read_projects()
+    asks = bus_asks()
+
+    if a.verb == "list":
+        ids = sorted(set(reg) | set(states))
+        rows = [summary(pid, reg, states, asks, now, home) for pid in ids]
+        if a.json:
+            json.dump({"projects": rows}, out, indent=2, sort_keys=True)
+            out.write("\n")
+        else:
+            for r in rows:
+                age = "" if r["state"] == "active" or not r["since"] else \
+                    " %dh" % ((now - r["since"]) // 3600)
+                out.write("%-22s %-8s%s  asks %d%s\n" % (
+                    r["id"], r["state"], age, len(r["open_asks"]),
+                    "  (not snoozable)" if not r["snoozable"] else
+                    "  (infra)" if r["infra"] else ""))
+        return 0
+
+    raw = a.project or ""
+    action = a.action_id[:80]
+    shown = raw if P.ID_RE.match(raw) else ""     # never echo unvalidated argv to the bus
+    if a.origin == "wire":
+        if a.infra:
+            return refuse(shown, a.origin, "--infra is not allowed from the wire", action, now, emit, err)
+        if a.action_ts is None or a.action_ts > now + 60:
+            return refuse(shown, a.origin, "a wire action needs a valid --action-ts", action, now, emit, err)
+        if now - a.action_ts > P.WIRE_TTL:
+            return refuse(shown, a.origin, "stale wire action (%ds old, limit %ds)"
+                          % (now - a.action_ts, P.WIRE_TTL), action, now, emit, err)
+    if os.path.exists(os.path.join(home, "conductor.json")):
+        return refuse(shown, a.origin, "this machine is a runner; lifecycle is written on the "
+                      "conductor node only", action, now, emit, err)
+    if not P.ID_RE.match(raw):
+        return refuse("", a.origin, "not a project name", action, now, emit, err)
+    pid = P.resolve(raw, reg)
+    if pid is None:
+        live = live_sessions() if live is None else live
+        if raw not in live:
+            return refuse(raw, a.origin, "unknown project %r (not in the registry, no such session)"
+                          % raw, action, now, emit, err)
+        pid = raw                            # an unlisted live session is its own lane
+    cur = (states.get(pid) or {}).get("state", "active")
+    # a wire action is labelled with operator.json's overview_actor ("operator-overview"
+    # when the file is absent or unsafe): a label, it grants nothing
+    import _stem_operator as O
+    by = O.overview_actor(home) if a.origin == "wire" else \
+        (caller if caller is not None else caller_session()) or "cli"
+
+    if a.verb == "snooze":
+        rec = reg.get(pid) or {"members": [pid], "snoozable": True}
+        if cur == "snoozed":
+            return refuse(pid, a.origin, "%s is already snoozed" % pid, action, now, emit, err)
+        if not rec["snoozable"]:
+            return refuse(pid, a.origin, "%s is marked snoozable: false" % pid, action, now, emit, err)
+        if not os.path.lexists(os.path.join(home, P.INFRA_FILE)):
+            # a protection list: absent means --infra guards nothing (security review N1 on e2b4a30)
+            err.write("%s: note: no %s file in %s, so --infra guards nothing "
+                      "(examples/our-fleet/infra-members shows the shape)\n" % (PROG, P.INFRA_FILE, home))
+        if P.is_infra(pid, reg, home) and not a.infra:
+            return refuse(pid, a.origin, "%s is infrastructure; --infra to snooze it" % pid,
+                          action, now, emit, err)
+        me = caller if caller is not None else caller_session()
+        if me and (me == pid or me in rec["members"] or P.resolve(me, reg) == pid):
+            return refuse(pid, a.origin, "%s is your own project (session %s)" % (pid, me),
+                          action, now, emit, err)
+        live = live_sessions() if live is None else live
+        payload = {"by": by, "origin": a.origin, "reason": F.plain(a.reason, 200) or None,
+                   "wire_action": action or None,
+                   "sessions": [{"name": m, "live": m in live, "ended": False, "why": "kept"}
+                                for m in rec["members"]],
+                   "open_asks": [str(r["id"]) for r in P.open_project_asks(pid, asks, reg)],
+                   "stale_at_snooze": P.stale_now(pid, asks, reg, now)}
+        ev = P.event(P.SNOOZED, pid, payload, now, "%s snoozed by %s" % (pid, by))
+    else:
+        if cur != "snoozed":
+            return refuse(pid, a.origin, "%s is not snoozed" % pid, action, now, emit, err)
+        snoozed = states.get(pid) or {}
+        payload = {"by": by, "origin": a.origin, "trigger": "overview" if a.origin == "wire" else "hand",
+                   "wire_action": action or None,
+                   "slept": int(now - (snoozed.get("since") or now)),
+                   "resurface": P.resurface(
+                       pid, snoozed, asks, reg, now,
+                       P.quieted_findings(pid, snoozed.get("since"), open_ids={
+                           str(r["id"]) for r in P.open_project_asks(pid, asks, reg)}))}
+        ev = P.event(P.WOKEN, pid, payload, now, "%s woken by %s: %d to re-check"
+                     % (pid, by, len(payload["resurface"])))
+
+    if a.dry_run:
+        json.dump({"would": ev}, out, indent=2, sort_keys=True)
+        out.write("\n")
+        return 0
+    if not emit(ev):
+        err.write("%s: could not append to the bus\n" % PROG)
+        return 3
+    states[pid] = P.fold_projects([json.dumps(ev)])[pid]
+    result = summary(pid, reg, states, asks, now, home)
+    if a.verb == "wake":
+        result["resurface"] = ev["project"]["resurface"]
+    if a.json:
+        json.dump(result, out, indent=2, sort_keys=True)
+        out.write("\n")
+    else:
+        out.write("%s %s%s\n" % (pid, "snoozed" if a.verb == "snooze" else "woken",
+                                 "" if a.verb == "snooze" else
+                                 ": %d item(s) to re-check" % len(result["resurface"])))
+    return 0
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv == ["--selftest"]:
+        return selftest()
+    return run(argv)
+
+
+# ----- selftest ----------------------------------------------------------------
+
+HOLDS = """projects:
+  recyclarr:
+    owner: recyclarr
+    members: [recyclarr]
+  homelab:
+    owner: homelab
+    members: [homelab, unifi]
+    snoozable: false
+  galaxy-brain:
+    owner: host-steward
+    members: [stack-core, host-steward]
+  scroller:
+    owner: scroller
+    members: [scroller, scroller-anim]
+aliases:
+  scroll: scroller-anim
+"""
+
+
+def selftest():
+    tmp = tempfile.mkdtemp(prefix="stem-project-test.")
+    old = os.environ.get("CC_COCKPIT_STATE")
+    os.environ["CC_COCKPIT_STATE"] = tmp
+    fails = []
+
+    def check(c, what):
+        if not c:
+            fails.append(what)
+    try:
+        _selftest(tmp, check)
+    finally:
+        if old is None:
+            os.environ.pop("CC_COCKPIT_STATE", None)
+        else:
+            os.environ["CC_COCKPIT_STATE"] = old
+        shutil.rmtree(tmp, ignore_errors=True)
+    for f in fails:
+        print("FAIL:", f)
+    if fails:
+        return 1
+    print("selftest ok")
+    return 0
+
+
+def _selftest(tmp, check):
+    os.makedirs(os.path.join(tmp, "briefs"))
+    with open(os.path.join(tmp, F.HOLDS_FILE), "w") as f:
+        f.write(HOLDS)
+    bus = C.events_path()
+    now = 1_800_000_000.0
+    day = 86400
+
+    def ask(aid, project, opened, state="ask-opened"):
+        with open(bus, "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps({"ts": int(opened), "session": project, "window": "", "state": state,
+                                "msg": "", "cwd": "", "ntype": "", "source": "stem-ask",
+                                "last_msg": "", "ask": {"id": aid, "text": "q " + aid,
+                                                        "project": project}}) + "\n")
+    ask("20270101-aaaaaa", "recyclarr", now - 3 * day)       # stale before the snooze
+    ask("20270101-bbbbbb", "recyclarr", now - 3600)          # fresh at snooze, ages while asleep
+    ask("20270101-cccccc", "scroller-anim", now - 5 * day)   # another project, via member
+    ask("20270101-dddddd", "recyclarr", now - 9 * day)
+    ask("20270101-dddddd", "recyclarr", now - 8 * day, state="ask-resolved")
+
+    def go(*argv, at=now, caller="", live=frozenset(("recyclarr", "loose"))):
+        o, e = io.StringIO(), io.StringIO()
+        rc = run(list(argv), now=at, home=tmp, out=o, err=e, caller=caller, live=set(live))
+        return rc, o.getvalue(), e.getvalue()
+
+    def lines(state=None):
+        with open(bus) as f:
+            evs = [json.loads(x) for x in f if x.strip()]
+        return [e for e in evs if state is None or e["state"] == state]
+
+    # registry: members, aliases and snoozable resolve
+    reg = P.registry(tmp)
+    check(P.resolve("scroll", reg) == "scroller" and P.resolve("unifi", reg) == "homelab",
+          "aliases and members resolve")
+    check(reg["homelab"]["snoozable"] is False and reg["recyclarr"]["snoozable"] is True, "snoozable")
+    # infra members are operator config (OSS tier 0): absent means nothing is infra
+    check(not P.is_infra("galaxy-brain", reg, tmp), "no infra-members file: nothing is infra")
+    rc, _, e = go("snooze", "galaxy-brain", "--dry-run")
+    check(rc == 0 and "--infra guards nothing" in e, ("an absent protection list is said on snooze", rc, e))
+    with open(os.path.join(tmp, P.INFRA_FILE), "w") as f:
+        f.write("# sessions the fleet's health depends on\nhost-steward\nbad name!\n")
+    if os.name != "nt":                       # chmod sets no ACL on Windows; trust_problem's ACL branch is seam-tested
+        os.chmod(os.path.join(tmp, P.INFRA_FILE), 0o620)
+        check(P.infra_members(tmp) == frozenset(), "a group-writable file trusts nothing")
+    os.chmod(os.path.join(tmp, P.INFRA_FILE), 0o600)
+    # Windows: owner-only as an operator's own file is; a temp dir's inherited ACL (an unresolved
+    # SID's Modify) is refused before the cases below (the real-Windows re-measure 8)
+    import _stem_winacl as WACL
+    WACL.fixture_owner_only(os.path.join(tmp, P.INFRA_FILE))
+    check(P.infra_members(tmp) == frozenset(["host-steward"]), "names, comments; a bad name skipped")
+
+    def _straddle(head, cut, rest, cap=65536):
+        gap = cap - len(head) - len(cut)          # the first `cap` bytes end INSIDE the name cut+rest (a pad comment fills the gap)
+        assert gap >= 2
+        return head + "#" + "x" * (gap - 2) + "\n" + cut + rest
+    for text, want, why in ((_straddle("host-steward\n", "operator-c-in", "fra\n"), P.INFRA_ALL,
+                             "a cap that cuts 'operator-c-infra' protects EVERYTHING, never reads 'operator-c-in' as the one name"),
+                            (_straddle("host-steward\n", "operator-c-infra\n", ""), frozenset(["host-steward", "operator-c-infra"]),
+                             "exactly the cap reads whole")):
+        with open(os.path.join(tmp, P.INFRA_FILE), "wb") as f:
+            f.write(text.encode("utf-8"))
+        check(P.infra_members(tmp) == want, why)
+    with open(os.path.join(tmp, P.INFRA_FILE), "w") as f:
+        f.write("# sessions the fleet's health depends on\nhost-steward\nbad name!\n")
+    os.chmod(os.path.join(tmp, P.INFRA_FILE), 0o600)
+    check(P.is_infra("galaxy-brain", reg, tmp) and not P.is_infra("recyclarr", reg, tmp), "infra")
+
+    # list
+    rc, o, _ = go("list", "--json")
+    rows = {r["id"]: r for r in json.loads(o)["projects"]}
+    check(rc == 0 and rows["recyclarr"]["state"] == "active"
+          and rows["recyclarr"]["open_asks"] == ["20270101-aaaaaa", "20270101-bbbbbb"], rows.get("recyclarr"))
+
+    # snooze: event first, payload ids only
+    rc, o, e = go("snooze", "recyclarr", "--reason", "parked; see joe@example.org", "--json")
+    snz = lines(P.SNOOZED)
+    check(rc == 0 and len(snz) == 1, (rc, e))
+    p = snz[0]["project"]
+    check(p["id"] == "recyclarr" and p["stale_at_snooze"] == ["20270101-aaaaaa"]
+          and p["open_asks"] == ["20270101-aaaaaa", "20270101-bbbbbb"], p)
+    check(p["sessions"] == [{"name": "recyclarr", "live": True, "ended": False, "why": "kept"}],
+          "step 1 ends nothing: %r" % p["sessions"])
+    check("joe@" not in json.dumps(p) and "[contact]" in (p["reason"] or ""), "reason is cleaned")
+    check(json.loads(o)["state"] == "snoozed", o)
+    check(P.read_projects()["recyclarr"]["state"] == "snoozed", "the fold says snoozed")
+
+    # the cockpit's pin list: owner-only, cached, said once, never writes
+    pl, pd, said = P.PinnedList(), os.path.join(tmp, "pins"), []
+    os.makedirs(pd)
+    pp = os.path.join(pd, P.PINNED_FILE)
+    check(pl.read(pd, said.append) == frozenset() and not said, "no file: no pins, nothing said")
+    with open(pp, "w") as f:
+        f.write("# the lanes that matter\nhost-steward\nrecyclarr  # tail\nbad name!\n")
+    if os.name != "nt":                       # chmod sets no ACL on Windows; trust_problem's ACL branch is seam-tested
+        os.chmod(pp, 0o620)
+        check(pl.read(pd, said.append) == frozenset() and len(said) == 1 and "group or other can write it" in said[0],
+              ("a group-writable list pins nothing and says why once", said))
+        check(pl.read(pd, said.append) == frozenset() and len(said) == 1, "the same problem is not said again on the next poll")
+    os.chmod(pp, 0o600)
+    WACL.fixture_owner_only(pp)               # Windows: owner-only as the operator's own (re-measure 11); rewrites keep it
+    check(pl.read(pd, said.append) == frozenset(["host-steward", "recyclarr"]), "names and comments; a bad name skipped")
+    n_say = len(said)
+    check(pl.read(pd, said.append) == frozenset(["host-steward", "recyclarr"]) and len(said) == n_say, "cached: nothing re-read, nothing said")
+    with open(pp, "w") as f:
+        f.write("host-steward\n" + "# pad\n" * 13200)
+    os.chmod(pp, 0o600)
+    check(pl.read(pd, said.append) == frozenset() and "over 64 KiB" in said[-1], ("over the cap pins nothing", said[-1:]))
+    os.unlink(pp)
+    try:
+        os.symlink(os.path.join(pd, "elsewhere"), pp)
+        check(pl.read(pd, said.append) == frozenset(), "a symlink pins nothing")
+        os.unlink(pp)
+    except OSError as exc:
+        if not (os.name == "nt" and getattr(exc, "winerror", None) == 1314):
+            raise
+        print("stem-project selftest: SKIPPED the symlinked pins case "
+              "(Windows Developer Mode/symlink privilege is unavailable)")
+    check(pl.read(pd, said.append) == frozenset(), "the file removed: no pins")
+
+    # already snoozed: refused and recorded
+    rc, _, e = go("snooze", "recyclarr")
+    check(rc == 2 and "already snoozed" in e and lines(P.REFUSED)[-1]["project"]["reason"]
+          .startswith("recyclarr is already"), (rc, e))
+
+    # guards
+    for argv, needle in ((("snooze", "homelab"), "snoozable: false"),
+                         (("snooze", "unifi"), "snoozable: false"),
+                         (("snooze", "galaxy-brain"), "infrastructure"),
+                         (("snooze", "nope"), "unknown project"),
+                         (("snooze", "../etc"), "not a project name"),
+                         (("wake", "scroller"), "not snoozed")):
+        rc, _, e = go(*argv)
+        check(rc == 2 and needle in e, (argv, rc, e))
+    rc, _, e = go("snooze", "scroller", caller="scroller-anim")
+    check(rc == 2 and "your own project" in e, ("own project", rc, e))
+    rc, _, e = go("snooze", "galaxy-brain", "--infra", "--dry-run")
+    check(rc == 0, ("--infra by a person allows infra", rc, e))
+    rc, _, _ = go("snooze", "loose", "--dry-run")
+    check(rc == 0, "an unlisted live session is its own lane")
+
+    # the wire path: TTL, no --infra, an action id in the log
+    rc, _, e = go("snooze", "scroller", "--origin", "wire", "--action-ts", str(now - 601))
+    check(rc == 2 and "stale wire action" in e, (rc, e))
+    rc, _, e = go("snooze", "scroller", "--origin", "wire")
+    check(rc == 2 and "--action-ts" in e, (rc, e))
+    rc, _, e = go("snooze", "galaxy-brain", "--origin", "wire", "--infra", "--action-ts", str(now))
+    check(rc == 2 and "--infra is not allowed" in e, (rc, e))
+    import _stem_operator as O
+    check(O.overview_actor(tmp) == "operator-overview", "no operator.json: the neutral label")
+    with open(os.path.join(tmp, "operator.json"), "w") as f:      # this selftest's own temp home
+        json.dump({"version": 1, "name": "ada", "board_login": "ada", "overview_actor": "ada-overview"}, f)
+    os.chmod(os.path.join(tmp, "operator.json"), 0o600)
+    WACL.fixture_owner_only(os.path.join(tmp, "operator.json"))
+    rc, _, e = go("snooze", "scroller", "--origin", "wire", "--action-ts", str(now - 30),
+                  "--action-id", "wa-77")
+    last = lines(P.SNOOZED)[-1]["project"]
+    check(rc == 0 and last["by"] == "ada-overview" and last["origin"] == "wire"
+          and last["wire_action"] == "wa-77", ("operator.json's overview_actor", rc, e, last))
+
+    # a refusal before the name check never echoes unvalidated argv (review F5)
+    rc, _, e = go("snooze", "x\u202e$(evil)\nnext", "--origin", "wire")
+    bad = lines(P.REFUSED)[-1]
+    check(rc == 2 and bad["session"] == "unknown" and "evil" not in json.dumps(bad), bad)
+
+    # a runner refuses to write lifecycle at all
+    with open(os.path.join(tmp, "conductor.json"), "w") as f:
+        f.write("{}")
+    rc, _, e = go("wake", "recyclarr")
+    check(rc == 2 and "runner" in e, (rc, e))
+    os.unlink(os.path.join(tmp, "conductor.json"))
+
+    # findings the sweep quieted while asleep (review F1): the sweep's memory
+    # says "already said", so the wake is the only place they come back
+    def groom(state, gid, target, rule, ts, snoozed="recyclarr"):
+        ev = C.groom_event(state, {"id": gid, "project": "recyclarr", "text": "secret words"},
+                           target, rule, "evidence", ts)
+        if snoozed:
+            ev["snoozed"] = snoozed
+        with open(bus, "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(ev) + "\n")
+    groom(C.GROOM_PIN_STALE, "pin-p1", "pin", "disk-ok", now + day)
+    groom(C.GROOM_PIN_STALE, "pin-p1", "pin", "disk-ok", now + day + 5)       # a repeat: once
+    groom(C.GROOM_ASK_STALE, "20270101-bbbbbb", "ask", "quote-gone", now + day)
+    groom(C.GROOM_ASK_STALE, "20270101-dddddd", "ask", "session-gone", now + day)  # resolved: moot
+    groom(C.GROOM_ASK_AGING, "20270101-bbbbbb", "ask", "aging", now + day)    # covered by age
+    groom(C.GROOM_PIN_STALE, "pin-p0", "pin", "disk-ok", now - 60)             # before the snooze
+    groom(C.GROOM_PIN_STALE, "pin-p2", "pin", "disk-ok", now + day, snoozed="scroller")
+    groom(C.GROOM_PIN_STALE, "pin-p3", "pin", "disk-ok", now + day, snoozed=None)
+
+    # wake two days later: both asks resurface, each with its why, ids only
+    rc, o, e = go("wake", "recyclarr", "--json", at=now + 2 * day)
+    wk = lines(P.WOKEN)
+    check(rc == 0 and len(wk) == 1, (rc, e))
+    got = wk[0]["project"]["resurface"]
+    rs = {(r["kind"], r["id"]): r["why"] for r in got}
+    check(rs == {("ask", "20270101-aaaaaa"): "stale-at-snooze",
+                 ("ask", "20270101-bbbbbb"): "aged-while-asleep",
+                 (C.GROOM_PIN_STALE, "pin-p1"): "disk-ok",
+                 (C.GROOM_ASK_STALE, "20270101-bbbbbb"): "quote-gone"}, rs)
+    check(len(got) == len(rs), "each item once")
+    check(all(set(r) == {"kind", "id", "project", "opened_at", "age_s", "why"}
+              for r in got if r["kind"] == "ask"), "resurface carries ids, no text")
+    check(all(set(r) == {"kind", "id", "project", "target", "why"}
+              for r in got if r["kind"] != "ask"), "findings carry ids, no text")
+    check("secret words" not in json.dumps(wk[0]), "no groom text rides the wake")
+    check(wk[0]["project"]["slept"] == 2 * day and wk[0]["project"]["trigger"] == "hand", wk[0]["project"])
+    check(P.read_projects()["recyclarr"]["state"] == "active", "woken folds to active")
+    rc, _, e = go("wake", "recyclarr", at=now + 2 * day)
+    check(rc == 2 and "not snoozed" in e, "a second wake is refused")
+
+    # the fold: newest wins, garbage skipped, bytes and str alike
+    folded = P.fold_projects([b'{"state": "project-snoozed", "ts": 5, "project": {"id": "x"}}',
+                              '{"state": "project-woken", "ts": 6, "project": {"id": "x"}}',
+                              'not json "project-snoozed"',
+                              '{"state": "project-snoozed", "ts": 7, "project": {"id": "../x"}}'])
+    check(folded == {"x": {"id": "x", "state": "active", "since": 6}}, folded)
+
+    # STEP 2: the sweep marks, the router quiets, safety stays loud
+    import _stem_router as R
+    rc, _, e = go("snooze", "recyclarr", at=now + 3 * day)
+    check(rc == 0, ("re-snooze for step 2", rc, e))
+    asks_open = [dict(r, project="recyclarr") for r in
+                 [{"id": "20270101-eeeeee", "text": "is the profile right?", "opened": now - 5 * day},
+                  {"id": "20270101-ffffff", "text": "approve the rollout?", "opened": now - 5 * day,
+                   "kind": "approve"}]]
+    asks_open.append({"id": "20270101-gggggg", "text": "unrelated?", "opened": now - 5 * day,
+                      "project": "orchard"})
+    q = P.quieter(home=tmp, fleet_names=())
+    gstate = {}
+    evs = C.groom_findings(asks_open, [], {}, {}, gstate, now + 3 * day, dry=True, snoozed=q)
+    aging = {e["groom"]["id"]: e for e in evs if e["state"] == C.GROOM_ASK_AGING}
+    check(aging["20270101-eeeeee"].get("snoozed") == "recyclarr", "a snoozed project's finding is marked")
+    check("snoozed" not in aging["20270101-ffffff"], "a safety (approve) ask is never quieted")
+    check("snoozed" not in aging["20270101-gggggg"], "another project's finding is not marked")
+    v = {k: R.rule_verdict(e) for k, e in aging.items()}
+    check(v["20270101-eeeeee"] == (R.INFO, "snoozed:recyclarr"), v)
+    check(v["20270101-ffffff"][0] == R.ESCALATE and v["20270101-gggggg"][0] == R.ESCALATE, v)
+    check(P.is_safety({"tags": ["safety"]}, "ask") and P.is_safety({"kind": "alert"}, "pin")
+          and not P.is_safety({"kind": "todo"}, "pin"), "safety rule")
+    check(R.rule_verdict({"state": "dead", "session": "recyclarr", "snoozed": "recyclarr"})[0]
+          == R.ESCALATE, "the marker only quiets the sweep's groom findings, never a floor state")
+    rc, _, _ = go("wake", "recyclarr", at=now + 4 * day)
+    q2 = P.quieter(home=tmp)
+    check(rc == 0 and q2 is not None and q2(asks_open[0], "ask") is None,
+          "after the wake its findings are loud again (scroller is still asleep)")
+    rc, _, _ = go("wake", "scroller", at=now + 4 * day)
+    check(rc == 0 and P.quieter(home=tmp) is None, "nothing snoozed: no quieter at all")
+
+    # dry-run writes nothing
+    n = len(lines())
+    rc, o, _ = go("snooze", "recyclarr", "--dry-run")
+    check(rc == 0 and len(lines()) == n and json.loads(o)["would"]["state"] == P.SNOOZED, "dry-run")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

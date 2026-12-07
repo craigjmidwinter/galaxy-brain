@@ -1,0 +1,176 @@
+{
+  "_note": "snapshot/1 test vectors (contract/BOARD.md): one document per file, named board--valid|invalid--<what it proves>. For an invalid vector, `path` is a JSON path ingest() must report (other findings may come with it). Timestamps are checked against a receive time of 2026-10-23T12:30:00Z. Driven by test/board.test.js. Secret-shaped strings here are fake. hostile.json is the reviewer's hostile set (one assertion per case).",
+  "vectors": [
+    {
+      "file": "board--valid--minimal.json",
+      "valid": true,
+      "proves": "the smallest conformant snapshot: one initiative"
+    },
+    {
+      "file": "board--valid--no-optional-lists.json",
+      "valid": true,
+      "proves": "asks, sessions and dust may be left out"
+    },
+    {
+      "file": "board--valid--every-field.json",
+      "valid": true,
+      "proves": "every field of every kind"
+    },
+    {
+      "file": "board--invalid--wrong-schema.json",
+      "valid": false,
+      "proves": "schema must be snapshot/1",
+      "path": "$.schema"
+    },
+    {
+      "file": "board--invalid--version-zero.json",
+      "valid": false,
+      "proves": "version is a positive integer",
+      "path": "$.version"
+    },
+    {
+      "file": "board--invalid--cadence-too-long.json",
+      "valid": false,
+      "proves": "expected_every_minutes is 1..1440",
+      "path": "$.expected_every_minutes"
+    },
+    {
+      "file": "board--invalid--age-field.json",
+      "valid": false,
+      "proves": "ages are never accepted (computed from timestamps)",
+      "path": "$.initiatives[0].age_days"
+    },
+    {
+      "file": "board--invalid--idle-field.json",
+      "valid": false,
+      "proves": "idle_for is never accepted",
+      "path": "$.initiatives[0].idle_for"
+    },
+    {
+      "file": "board--invalid--unknown-top-field.json",
+      "valid": false,
+      "proves": "unknown fields are refused",
+      "path": "$.extra"
+    },
+    {
+      "file": "board--invalid--bad-id.json",
+      "valid": false,
+      "proves": "ids are [a-z0-9][a-z0-9._:-]{0,63}",
+      "path": "$.initiatives[0].id"
+    },
+    {
+      "file": "board--invalid--title-too-long.json",
+      "valid": false,
+      "proves": "title is at most 120 characters",
+      "path": "$.initiatives[0].title"
+    },
+    {
+      "file": "board--invalid--owner-too-long.json",
+      "valid": false,
+      "proves": "owner is at most 60 characters",
+      "path": "$.initiatives[0].owner"
+    },
+    {
+      "file": "board--invalid--bad-status.json",
+      "valid": false,
+      "proves": "status is one of the six",
+      "path": "$.initiatives[0].status"
+    },
+    {
+      "file": "board--invalid--bad-project.json",
+      "valid": false,
+      "proves": "project matches the sessions project regex",
+      "path": "$.initiatives[0].project"
+    },
+    {
+      "file": "board--invalid--duplicate-id.json",
+      "valid": false,
+      "proves": "ids are unique per kind",
+      "path": "$.initiatives[1].id"
+    },
+    {
+      "file": "board--invalid--bad-link-kind.json",
+      "valid": false,
+      "proves": "a link kind is ask/session/artifact/pr/branch, never a URL",
+      "path": "$.initiatives[0].links[0].kind"
+    },
+    {
+      "file": "board--invalid--link-with-href.json",
+      "valid": false,
+      "proves": "a link carries no href",
+      "path": "$.initiatives[0].links[0].href"
+    },
+    {
+      "file": "board--invalid--too-many-links.json",
+      "valid": false,
+      "proves": "at most 20 links",
+      "path": "$.initiatives[0].links"
+    },
+    {
+      "file": "board--invalid--too-many-blockers.json",
+      "valid": false,
+      "proves": "at most 20 blocked_by",
+      "path": "$.initiatives[0].blocked_by"
+    },
+    {
+      "file": "board--invalid--notes-too-long.json",
+      "valid": false,
+      "proves": "notes are at most 500 characters",
+      "path": "$.initiatives[0].notes"
+    },
+    {
+      "file": "board--invalid--bad-timestamp.json",
+      "valid": false,
+      "proves": "timestamps are ISO 8601 with a zone",
+      "path": "$.initiatives[0].last_activity_at"
+    },
+    {
+      "file": "board--invalid--timestamp-no-zone.json",
+      "valid": false,
+      "proves": "a timestamp without a zone is refused",
+      "path": "$.initiatives[0].last_activity_at"
+    },
+    {
+      "file": "board--invalid--excerpt-too-long.json",
+      "valid": false,
+      "proves": "text_excerpt is at most 300 characters",
+      "path": "$.asks[0].text_excerpt"
+    },
+    {
+      "file": "board--invalid--duplicate-ask-id.json",
+      "valid": false,
+      "proves": "ask ids are unique",
+      "path": "$.asks[1].ask_id"
+    },
+    {
+      "file": "board--invalid--bad-dust-kind.json",
+      "valid": false,
+      "proves": "dust kinds are fixed",
+      "path": "$.dust[0].kind"
+    },
+    {
+      "file": "board--invalid--dust-ref-too-long.json",
+      "valid": false,
+      "proves": "dust ref is at most 200 characters",
+      "path": "$.dust[0].ref"
+    },
+    {
+      "file": "board--invalid--session-age.json",
+      "valid": false,
+      "proves": "no ages on sessions either",
+      "path": "$.sessions[0].idle_for"
+    },
+    {
+      "file": "board--invalid--title-invisible-only.json",
+      "valid": false,
+      "proves": "a string empty once invisible characters are removed is refused",
+      "path": "$.initiatives[0].title"
+    },
+    {
+      "file": "board--invalid--secret-in-notes.json",
+      "valid": false,
+      "proves": "a secret anywhere refuses the snapshot (path only)",
+      "path": "$.initiatives[0].notes"
+    }
+  ]
+}

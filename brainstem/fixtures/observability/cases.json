@@ -1,0 +1,158 @@
+{
+  "about": "Composed cases for the five native adapters in bin/_stem_observe.py, run by `stem-steward --selftest`. Each adapter's manifest names its positive-control, missing-data and unauthorised case here (contract section 7). `at` is the collector clock every case is evaluated at. Setup keys: state_home = a directory beside this file copied in as the state home, `empty` for a home with no files, `absent` for none; chmod000 = paths inside the home made unreadable (skipped as root, where nothing is unreadable); dir_at = paths inside the home created as directories, so opening them is an OSError that is neither missing nor a permission; fleet = a reply file beside this file, or an exception stemd's client raises; katra = registered project directories beside this file (a name that is not on disk is registered anyway), whether katra is installed, and whether the registry is readable. expect.measurements keys are metric@scope, values are [status, value] or [status, value, missing reason].",
+  "at": 1790001000,
+  "cases": {
+    "fleet-positive": {
+      "adapter": "brainstem.fleet",
+      "setup": {"state_home": "state-home", "fleet": {"reply": "fleet-reply.json"}},
+      "expect": {"snapshot": "fresh", "measurements": {
+        "fleet.agents_by_pane_state@fleet": ["fresh", {"working": 1, "prompt-idle": 1, "dialog": 1, "unknown": 0, "dead": 1, "stalled": 0, "never-started": 0, "other": 1}],
+        "fleet.survey_age_seconds@fleet": ["fresh", 1.5]}}
+    },
+    "fleet-stale": {
+      "adapter": "brainstem.fleet",
+      "setup": {"state_home": "state-home", "fleet": {"reply": "fleet-reply-stale.json"}},
+      "expect": {"snapshot": "stale", "measurements": {
+        "fleet.survey_age_seconds@fleet": ["stale", 120.0]}}
+    },
+    "fleet-missing": {
+      "adapter": "brainstem.fleet",
+      "setup": {"state_home": "state-home", "fleet": {"raise": "ConnectionRefusedError"}},
+      "expect": {"snapshot": "unavailable", "missing_reason": "daemon_unreachable", "measurements": {
+        "fleet.agents_by_pane_state@fleet": ["unavailable", null]}}
+    },
+    "fleet-unauthorised": {
+      "adapter": "brainstem.fleet",
+      "setup": {"state_home": "state-home", "fleet": {"raise": "PermissionError"}},
+      "expect": {"snapshot": "unauthorised", "missing_reason": "permission_denied"}
+    },
+    "fleet-invalid": {
+      "adapter": "brainstem.fleet",
+      "setup": {"state_home": "state-home", "fleet": {"raise": "ValueError"}},
+      "expect": {"snapshot": "invalid", "missing_reason": "bad_reply"}
+    },
+    "work-positive": {
+      "adapter": "brainstem.work",
+      "setup": {"state_home": "state-home", "katra": {"projects": ["alpha"], "installed": true, "gate": "ok"}},
+      "expect": {"snapshot": "fresh", "measurements": {
+        "work.tasks_doing@fleet": ["fresh", 2],
+        "work.tasks_doing@project:alpha": ["fresh", 2],
+        "work.gate@project:alpha": ["fresh", "ok"]}}
+    },
+    "work-partial": {
+      "adapter": "brainstem.work",
+      "setup": {"state_home": "state-home", "katra": {"projects": ["alpha", "gone"], "installed": true, "gate": "unknown"}},
+      "expect": {"snapshot": "fresh", "measurements": {
+        "work.tasks_doing@fleet": ["unavailable", null],
+        "work.tasks_doing@project:alpha": ["fresh", 2],
+        "work.tasks_doing@project:gone": ["unavailable", null],
+        "work.gate@project:alpha": ["unavailable", null]}}
+    },
+    "work-zero": {
+      "adapter": "brainstem.work",
+      "setup": {"state_home": "state-home", "katra": {"registry": "absent", "installed": true}},
+      "expect": {"snapshot": "fresh", "measurements": {
+        "work.tasks_doing@fleet": ["fresh", 0]}}
+    },
+    "work-missing": {
+      "adapter": "brainstem.work",
+      "setup": {"state_home": "state-home", "katra": {"registry": "absent", "installed": false}},
+      "expect": {"snapshot": "unavailable", "missing_reason": "katra_absent"}
+    },
+    "work-unauthorised": {
+      "adapter": "brainstem.work",
+      "setup": {"state_home": "state-home", "katra": {"projects": ["alpha"], "installed": true, "registry_chmod000": true}},
+      "expect": {"snapshot": "unauthorised", "missing_reason": "permission_denied"}
+    },
+    "plan-positive": {
+      "adapter": "brainstem.plan",
+      "setup": {"state_home": "state-home"},
+      "expect": {"snapshot": "fresh", "measurements": {
+        "plan.autonomy@fleet": ["fresh", {"dispatch": 2, "confirm": 0, "watch": 1, "invalid": 1, "unreadable": 0}],
+        "plan.autonomy@session:alpha": ["fresh", "dispatch"],
+        "plan.autonomy@session:beta": ["fresh", "watch"],
+        "plan.autonomy@session:gamma": ["fresh", "dispatch"],
+        "plan.autonomy@session:delta": ["invalid", null, "not_a_grant"]}}
+    },
+    "plan-zero": {
+      "adapter": "brainstem.plan",
+      "setup": {"state_home": "empty"},
+      "expect": {"snapshot": "fresh", "measurements": {
+        "plan.autonomy@fleet": ["fresh", {"dispatch": 0, "confirm": 0, "watch": 0, "invalid": 0, "unreadable": 0}]}}
+    },
+    "plan-missing": {
+      "adapter": "brainstem.plan",
+      "setup": {"state_home": "absent"},
+      "expect": {"snapshot": "unavailable", "missing_reason": "no_state_home"}
+    },
+    "plan-unauthorised": {
+      "adapter": "brainstem.plan",
+      "setup": {"state_home": "state-home", "chmod000": ["plans"]},
+      "expect": {"snapshot": "unauthorised", "missing_reason": "permission_denied"}
+    },
+    "ask-positive": {
+      "adapter": "brainstem.ask",
+      "setup": {"state_home": "state-home"},
+      "expect": {"snapshot": "fresh", "measurements": {
+        "ask.open_count@fleet": ["fresh", 1],
+        "ask.oldest_open_age_seconds@fleet": ["fresh", 6000.0]}}
+    },
+    "ask-zero": {
+      "adapter": "brainstem.ask",
+      "setup": {"state_home": "empty"},
+      "expect": {"snapshot": "fresh", "measurements": {
+        "ask.open_count@fleet": ["fresh", 0],
+        "ask.oldest_open_age_seconds@fleet": ["unknown", null]}}
+    },
+    "ask-missing": {
+      "adapter": "brainstem.ask",
+      "setup": {"state_home": "absent"},
+      "expect": {"snapshot": "unavailable", "missing_reason": "no_state_home"}
+    },
+    "ask-unauthorised": {
+      "adapter": "brainstem.ask",
+      "setup": {"state_home": "state-home", "chmod000": ["events.jsonl"]},
+      "expect": {"snapshot": "unauthorised", "missing_reason": "permission_denied"}
+    },
+    "ask-invalid": {
+      "adapter": "brainstem.ask",
+      "setup": {"state_home": "invalid"},
+      "expect": {"snapshot": "invalid", "missing_reason": "not_jsonl"}
+    },
+    "board-positive": {
+      "adapter": "brainstem.board",
+      "setup": {"state_home": "state-home"},
+      "expect": {"snapshot": "fresh", "measurements": {
+        "board.open_decisions@board": ["fresh", 1],
+        "board.open_pins@board": ["fresh", 1],
+        "board.over_max@board": ["fresh", false]}}
+    },
+    "board-zero": {
+      "adapter": "brainstem.board",
+      "setup": {"state_home": "empty"},
+      "expect": {"snapshot": "fresh", "measurements": {
+        "board.open_decisions@board": ["fresh", 0],
+        "board.open_pins@board": ["fresh", 0]}}
+    },
+    "board-missing": {
+      "adapter": "brainstem.board",
+      "setup": {"state_home": "absent"},
+      "expect": {"snapshot": "unavailable", "missing_reason": "no_state_home"}
+    },
+    "board-unauthorised": {
+      "adapter": "brainstem.board",
+      "setup": {"state_home": "state-home", "chmod000": ["board.jsonl"]},
+      "expect": {"snapshot": "unauthorised", "missing_reason": "permission_denied"}
+    },
+    "board-oserror": {
+      "adapter": "brainstem.board",
+      "setup": {"state_home": "empty", "dir_at": ["board.jsonl"]},
+      "expect": {"snapshot": "unavailable", "missing_reason": "read_error"}
+    },
+    "board-invalid": {
+      "adapter": "brainstem.board",
+      "setup": {"state_home": "invalid"},
+      "expect": {"snapshot": "invalid", "missing_reason": "not_jsonl"}
+    }
+  }
+}

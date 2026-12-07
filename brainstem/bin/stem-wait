@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""stem-wait — register THIS session as waiting on an ask; stemd wakes it when the ask resolves.
+
+  stem-wait ASK_ID [--session NAME]   add ASK_ID to <state>/waits/<session>.json
+  stem-wait --list [--session NAME]   the asks this session waits on
+  stem-wait --selftest
+
+When the ask is resolved (in the terminal, or on the board once the operator enables
+that), stemd queues one message to this session: `[ask:<id> resolved] <text>`.
+It goes through the normal send queue, so it never types into a dialog or over
+a typed line. The waiter registers its own wait (review A8); the session woken
+is always the wait file's own name. The hook is OFF unless
+<state>/ask-wake.json says {"enabled": true}. See _stem_askwake.py.
+"""
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_askwake as W  # noqa: E402
+
+PROG = "stem-wait"
+
+
+def this_session():
+    who = C.actor()
+    if who:
+        return who
+    pane = os.environ.get("TMUX_PANE")
+    if pane:
+        rc, out = C.tmux(["display-message", "-p", "-t", pane, "#{session_name}"])
+        if rc == 0:
+            return out.strip()
+    return ""
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="wait on an ask; stemd wakes you")
+    ap.add_argument("ask_id", nargs="?")
+    ap.add_argument("--session", default="")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return selftest()
+    session = a.session or this_session()
+    if not session:
+        sys.stderr.write("%s: no session: pass --session, or run inside one\n" % PROG)
+        return 2
+    if a.list:
+        waits, _ = W.read_waits()
+        for aid in waits.get(session, []):
+            print(aid)
+        return 0
+    if not a.ask_id:
+        ap.error("an ask id is required")
+    try:
+        W.add_wait(session, a.ask_id)
+    except ValueError as e:
+        sys.stderr.write("%s: %s\n" % (PROG, e))
+        return 2
+    on, off = W.enabled()
+    print("%s waits on [ask:%s]%s" % (session, a.ask_id,
+                                     "" if on else " (the wake hook is off: %s)" % off))
+    return 0
+
+
+def _ev(**kw):
+    return json.dumps(kw) + "\n"
+
+
+def selftest():
+    tmp = tempfile.mkdtemp(prefix="stem-wait-test.")
+    old = os.environ.get("CC_COCKPIT_STATE")
+    os.environ["CC_COCKPIT_STATE"] = tmp
+    try:
+        bus = os.path.join(tmp, "events.jsonl")
+        open(bus, "w").close()
+        logs, sent = [], []
+
+        def enqueue(session, text):
+            sent.append((session, text))
+            return "m%d" % len(sent)
+
+        hook = W.AskWake(log=logs.append, env={})
+        # ships OFF: nothing happens without ask-wake.json
+        W.add_wait("waiter", "20261023-aaaaaa")
+        with open(bus, "a", encoding="utf-8", newline="") as f:
+            f.write(_ev(ts=1, session="x", state="ask-resolved",
+                        ask={"id": "20261023-aaaaaa", "text": "yes, ship it"}))
+        assert hook.step(enqueue) == [] and sent == [] and "off" in logs[0], logs
+        with open(os.path.join(tmp, W.CONFIG_FILE), "w") as f:
+            json.dump({"enabled": True}, f)
+        assert hook.step(enqueue) == [("20261023-aaaaaa", "waiter", "m1")]
+        assert sent == [("waiter", "[ask:20261023-aaaaaa resolved] yes, ship it")], sent
+        # exactly once, also across a restart (a fresh hook re-reads ask-woke)
+        assert hook.step(enqueue) == [] and len(sent) == 1
+        assert W.AskWake(log=logs.append, env={}).step(enqueue) == [] and len(sent) == 1
+        # a resolution that landed before the wait was registered still wakes
+        with open(bus, "a", encoding="utf-8", newline="") as f:
+            f.write(_ev(ts=2, session="x", state="ask-resolved",
+                        ask={"id": "20261023-bbbbbb", "text": "no"}))
+        W.add_wait("waiter", "20261023-bbbbbb")
+        assert [w[0] for w in hook.step(enqueue)] == ["20261023-bbbbbb"]
+        # an unaddressable session is retried, not marked woken
+        W.add_wait("gone", "20261023-aaaaaa")
+        assert hook.step(lambda s, t: None) == []
+        assert [w[1] for w in hook.step(enqueue)] == ["gone"]
+        # unresolved and malformed waits do nothing; a bad file name is skipped
+        W.add_wait("waiter", "20261023-cccccc")
+        with open(os.path.join(W.waits_dir(), "Bad Name!.json"), "w") as f:
+            f.write('{"asks": ["20261023-aaaaaa"]}')
+        fifo = hasattr(os, "mkfifo")        # no FIFOs on native Windows: that half of the case is POSIX-only
+        if fifo:
+            os.mkfifo(os.path.join(W.waits_dir(), "fifo.json"))
+        n = len(sent)
+        assert hook.step(enqueue) == [] and len(sent) == n
+        waits, problems = W.read_waits()
+        assert "Bad Name!.json" in problems and ("fifo.json" in problems or not fifo), problems
+        # the target is the FILE's name: an ask's text cannot redirect the wake
+        assert all(s in ("waiter", "gone") for s, _ in sent), sent
+        # kill switch by env
+        assert W.AskWake(env={"STEM_ASK_WAKE": "off"}, log=logs.append).step(enqueue) == []
+        # bad input refused at the door
+        for bad in (("two words", "20261023-aaaaaa"), ("ok", "not an id!")):
+            try:
+                W.add_wait(*bad)
+                raise AssertionError("accepted %r" % (bad,))
+            except ValueError:
+                pass
+        # the hook's own events are on the bus, one per wake
+        woke = [json.loads(l) for l in open(bus, encoding="utf-8") if '"ask-woke"' in l]
+        assert len(woke) == 3 and {w["mid"] for w in woke} == {"m1", "m2", "m3"}, woke
+        # the CLI
+        assert main(["20261023-dddddd", "--session", "cli-waiter"]) == 0
+        assert W.read_waits()[0]["cli-waiter"] == ["20261023-dddddd"]
+        # stemd wiring: the thread exists and is started from main()
+        src = open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "stemd"), encoding="utf-8").read()
+        assert "target=ask_wake_loop" in src[src.index("def main(argv=None):"):]
+        assert threading  # noqa
+    finally:
+        if old is None:
+            os.environ.pop("CC_COCKPIT_STATE", None)
+        else:
+            os.environ["CC_COCKPIT_STATE"] = old
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

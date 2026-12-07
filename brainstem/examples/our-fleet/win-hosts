@@ -1,0 +1,5 @@
+# The Windows hosts your sweep serves (stem-sweep reads them through _stem_workerpanes.win_hosts()).
+# One name per line: the host name the Windows watcher reports in win-panes.json. Replace these two
+# placeholders with yours; with no file and no $STEM_WIN_HOSTS no host is served, the default.
+win-host-1
+win-host-2

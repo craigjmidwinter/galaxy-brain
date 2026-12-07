@@ -1,0 +1,21 @@
+{
+  "schema": "ops-manifest/1",
+  "panel": "pac",
+  "capabilities": [
+    {
+      "id": "shopping.add",
+      "effect": "write",
+      "params": {
+        "type": "object",
+        "properties": {
+          "item": {
+            "type": "string",
+            "maxLength": 80
+          }
+        }
+      },
+      "dry_run": true,
+      "summary": "Add an item to the shared shopping list"
+    }
+  ]
+}

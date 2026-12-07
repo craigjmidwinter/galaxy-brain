@@ -1,0 +1,666 @@
+#!/usr/bin/env python3
+"""stem-ops — the door to the stem-ops broker, and its operator verbs (OFF; spec M3).
+
+  stem-ops submit CALLER     the forced command: SSH_ORIGINAL_COMMAND names what
+                             stdin is, `submit <capability>` (an ops-request/1),
+                             `submit agent.message` or `submit lookup`
+  stem-ops ingest [--spool P]  copy the broker's spool onto the bus (operator side)
+  stem-ops reconcile         broker audit vs each panel's audit, 24 h (as stemops)
+  stem-ops rotate PANEL CALLER FAMILY   mint one caller's panel token (as root)
+  stem-ops check-install     the D6 guard over the real install paths
+  stem-ops --selftest
+
+SUBMIT IS A THIN CLIENT (D5). sshd runs it as `stemops-door` through exactly
+`/usr/bin/python3 -I /usr/local/lib/stem-ops/stem-ops submit <caller>` (S5).
+It parses SSH_ORIGINAL_COMMAND strictly (S2), refusing anything else with exit 2
+before stdin is read, sends the caller and capability, streams stdin to
+/run/stem-ops/submit.sock, and copies the reply to stdout. It never opens the
+credentials, a token file or the registry, and it does not parse the request.
+Exit codes: 0 a result was written (any status, including refused), 2 malformed
+or too large, 3 broker unavailable — "nothing sent" when the connect failed, "it
+may or may not have been sent" when the reply was lost; either way retry with
+the SAME request_id (D2) — 4 the door's own limits (rate, busy), 5 caller not
+allowed. While OFF there is no socket, so submit exits 3.
+
+INGEST is the operator-side half of the one-way spool (spec 11A): bounded per
+pass, a poison line costs only itself, only the pinned section-5 key sets are
+copied, and its byte cursor ($CC_COCKPIT_STATE/stem-ops-ingest.cursor) survives
+rotation and truncation. RECONCILE reads the broker's audit and each panel's
+ops-audit/1 under the broker's own `stem-ops` token, paged by `after_seq` only
+(spec section 6) within a page budget, and never reads the bus. A panel that
+cannot be read that way is UNRECONCILABLE, and one that runs out of budget is
+INCOMPLETE; both are reported on stderr (exit 1), and the other panels are
+still reconciled.
+
+CHECK-INSTALL exits 0 when the install is sound, 1 when it has problems, and 7
+("not-installed") while /etc/stem-ops does not exist — the OFF state.
+
+See docs/STEM-OPS.md.
+"""
+import argparse
+import hashlib
+import io
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+# UTF-8 on stdout and stderr on every OS, as _stem.utf8_stdio() does for the tools that import _stem at load time
+# (a Windows pipe defaults to cp1252; the real Windows run of rows 24/21). This tool does not import it at load.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem_ops as O  # noqa: E402
+import _stem_opscheck as K  # noqa: E402
+
+PROG = "stem-ops"
+HERE = os.path.dirname(os.path.realpath(__file__))
+CURSOR_NAME = "stem-ops-ingest.cursor"
+
+
+def check_install(paths, expect=None, code_files=None, trust_root=None):
+    """(exit_code, lines). OFF is its own answer, not a failure."""
+    if not os.path.isdir(paths.etc_dir):
+        return O.EXIT_NOT_INSTALLED, ["not-installed (OFF): %s does not exist" % paths.etc_dir]
+    probs = O.install_problems(paths, expect, code_files, trust_root)
+    if probs:
+        return 1, probs
+    return 0, ["install ok: code, config, registry, audit and spool are as spec section 1 and 11 require"]
+
+
+def report_reconcile(found, bad, stats, budget, out, err):
+    """Mismatches and per-panel counts on stdout; UNRECONCILABLE and INCOMPLETE
+    panels on stderr. Exit 1 if any panel was not fully reconciled. Neither is
+    a bus event: the spec defines only ops-mismatch."""
+    for p, kind, ids in found:
+        out.write("%s %s %d\n" % (p, kind, len(ids)))
+    for p, st in sorted(stats.items()):
+        out.write("%s reconciled: %d pages, %d rows in window, %d gate rows (%d suppressed)\n"
+                  % (p, st["pages"], st["in_window"], st["gate_rows"], st["suppressed"]))
+        if not st["complete"]:
+            err.write("%s: %s: INCOMPLETE, page budget %d reached; broker-ok-panel-missing not claimed\n"
+                      % (PROG, p, budget))
+    for p, why in sorted(bad.items()):
+        err.write("%s: %s: UNRECONCILABLE, nothing compared: %s\n" % (PROG, p, why))
+    return 1 if bad or any(not st["complete"] for st in stats.values()) else 0
+
+
+def real_runner(cmd, stdin_bytes):
+    """For rotate. The token goes on stdin; nothing is captured or printed."""
+    r = subprocess.run(cmd, input=stdin_bytes, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return r.returncode
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog=PROG, description="the door to the stem-ops broker and its operator verbs "
+        "(OFF until installed; see docs/STEM-OPS.md)")
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("submit", help="the forced command: SSH_ORIGINAL_COMMAND 'submit <capability>' "
+                                      "names stdin; -> broker -> stdout (exits 0/2/3/4/5)")
+    p.add_argument("caller", help="the caller label, fixed by the key line's command=")
+    p = sub.add_parser("ingest", help="copy new broker spool lines onto the bus (bounded, one pass)")
+    p.add_argument("--spool", default=O.OpsPaths().spool, help="spool file (default: %(default)s)")
+    sub.add_parser("reconcile", help="compare the broker audit with each panel's audit (runs as stemops)")
+    p = sub.add_parser("rotate", help="mint a (panel, caller, family) token into the credstore; prints "
+                                      "its sha256 only (runs as root)")
+    p.add_argument("panel")
+    p.add_argument("caller", help="a door caller, or stem-ops for the ops (ops.audit) family")
+    p.add_argument("family")
+    sub.add_parser("check-install", help="the D6 guard over the real paths; exit 7 = not-installed (OFF)")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    if not a.cmd:
+        ap.print_help()
+        return 2
+
+    if a.cmd == "submit":
+        # The ssh command is the caller's own words (S2): parsed strictly, never trusted further.
+        return O.client_submit(a.caller, os.environ.get("SSH_ORIGINAL_COMMAND"),
+                               sys.stdin.buffer, sys.stdout, sys.stderr,
+                               O.OpsPaths().socket_path)
+
+    if a.cmd == "ingest":
+        import _stem as C
+        if not os.path.exists(a.spool):
+            print("no spool at %s (broker not installed: OFF)" % a.spool)
+            return 0
+        home = C.state_home()
+        os.makedirs(home, exist_ok=True)
+        st = O.ingest(a.spool, os.path.join(home, CURSOR_NAME), append=C.append_event)
+        print("copied %d, skipped %d%s%s" % (st["copied"], st["skipped"],
+                                              ", rotated" if st["rotated"] else "",
+                                              ", truncated" if st["truncated"] else ""))
+        return 1 if st["append_failed"] else 0
+
+    paths = O.OpsPaths()
+    if a.cmd == "check-install":
+        code, lines = check_install(paths)
+        for line in lines:
+            print(line)
+        return code
+
+    if a.cmd == "reconcile":
+        # Runs as stemops under stem-ops-reconcile.service, with each panel's
+        # `<panel>.stem-ops.ops` token (the ops.audit family) loaded by systemd.
+        try:
+            panels = O.load_panels(paths.panels, paths.etc_dir)
+            vendor = K.Vendor(paths.vendor)
+            budget = O.load_reconcile_config(paths.reconcile_config)["page_budget"]
+        except (O.ConfigError, K.VendorError) as e:
+            sys.stderr.write("%s: %s\n" % (PROG, e))
+            return 1
+        fetch = O.audit_fetcher(vendor, panels, os.environ.get("CREDENTIALS_DIRECTORY"), budget)
+        found, bad, stats = O.run_reconcile(paths, sorted(panels), fetch, O.Spool(paths.spool))
+        return report_reconcile(found, bad, stats, budget, sys.stdout, sys.stderr)
+
+    if a.cmd == "rotate":
+        if os.geteuid() != 0:
+            sys.stderr.write("%s: rotate runs as root (spec section 7)\n" % PROG)
+            return 1
+        try:
+            digest = O.rotate(paths, a.panel, a.caller, a.family, real_runner)
+        except (ValueError, RuntimeError) as e:
+            sys.stderr.write("%s: %s\n" % (PROG, e))
+            return 1
+        print(digest)
+        return 0
+    return 2
+
+
+# ----- selftest ------------------------------------------------------------------
+
+BODY_MARKER = "BODYMARKER-q7Zx"
+TOKEN_MARKER = "TOKENMARKER"
+
+
+def _line(state="ops-result", session="pac-dashboard", ts=1792000000, **payload):
+    key = O.SPOOL_KINDS[state][0]
+    if not payload:
+        payload = {"panel": "pac", "capability": "shopping.add", "request_id": "rq-0001-ingest",
+                   "dry_run": False, "status": "ok", "ids": ["row-1"]}
+    return json.dumps({"ts": ts, "session": session, "state": state, key: payload}) + "\n"
+
+
+def _fake_broker(sock_path, reply, got):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(sock_path)
+    s.listen(4)
+
+    def serve():
+        while True:
+            try:
+                c, _ = s.accept()
+            except OSError:
+                return
+            data = b""
+            while True:
+                b = c.recv(65536)
+                if not b:
+                    break
+                data += b
+            got.append(data)
+            c.sendall(reply[0])
+            c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    return s
+
+
+def _spool_writer(path, max_bytes, barrier, session):
+    """One process of the S4 race: wait for the other, then write one line,
+    pausing inside the critical section so an unlocked rotation would collide."""
+    sp = O.Spool(path, max_bytes=max_bytes)
+    sp.pause_before_rotate = lambda: time.sleep(0.3)
+    barrier.wait(10)
+    sp.mismatch("pac", "status-disagree", ["rq-%s-0001" % session])
+
+
+def _selftest():
+    # PORTABLE: a fresh 0700 temp dir is the trust root for every install check,
+    # and sockets live in a short /tmp dir (AF_UNIX paths are limited to 107 bytes).
+    tmp = tempfile.mkdtemp(prefix="stem-ops-selftest-")
+    os.chmod(tmp, 0o700)
+    sockdir = tempfile.mkdtemp(prefix="so-", dir="/tmp")
+    try:
+        # 1) SUBMIT with no broker: exit 3, nothing sent — the OFF state.
+        out, err = io.StringIO(), io.StringIO()
+        code = O.client_submit("pac-dashboard", "submit shopping.add", io.BytesIO(b"{}"), out, err,
+                               os.path.join(sockdir, "absent.sock"))
+        assert code == 3 and out.getvalue() == "" and "nothing sent" in err.getvalue(), (code, err.getvalue())
+
+        # 1b) S2: the door takes exactly `submit <capability>`; anything else is
+        #     exit 2 BEFORE stdin is read and before the socket is touched.
+        class NoRead(object):
+            def read(self, n=-1):
+                raise AssertionError("stdin was read for a refused command")
+        for bad in (None, "", "submit", "submit ", "submit a..b", "submit a.", "submit file.upload extra",
+                    "submit file.upload; ls", "rm -rf /", "submit File.upload", "submit file.upload\n",
+                    " submit file.upload", "lookup"):
+            out, err = io.StringIO(), io.StringIO()
+            code = O.client_submit("pac-dashboard", bad, NoRead(), out, err, os.path.join(sockdir, "absent.sock"))
+            assert code == 2 and "submit <capability>" in err.getvalue(), (bad, code, err.getvalue())
+        for good in ("submit file.upload", "submit lookup", "submit agent.message", "submit a-b.c_d.e.f"):
+            assert O.parse_door_command(good) == good[7:], good
+        print("submit: OFF is exit 3 'nothing sent'; the door takes only 'submit <capability>' (S2), anything "
+              "else is exit 2 before stdin is read")
+
+        # 2) D5: the client passes stdin through VERBATIM and opens no file.
+        sock = os.path.join(sockdir, "b.sock")
+        got, reply = [], [O.encode_reply(0, None, {"schema": O.SCHEMA_RESULT, "status": "ok"})]
+        srv = _fake_broker(sock, reply, got)
+        body = json.dumps({"params": {"note": BODY_MARKER}, "not": "parsed"}).encode() + b"\n\x00junk"
+        opened = []
+        active = [True]
+
+        def hook(event, args):
+            if active[0] and event == "open":
+                opened.append(args[0])
+        sys.addaudithook(hook)
+        out, err = io.StringIO(), io.StringIO()
+        code = O.client_submit("pac-dashboard", "submit file.upload", io.BytesIO(body), out, err, sock)
+        active[0] = False
+        assert code == 0 and json.loads(out.getvalue())["status"] == "ok", (code, err.getvalue())
+        assert opened == [], "submit opened %r" % opened
+        hdr, rest = got[-1].split(b"\n", 1)
+        assert json.loads(hdr) == {"v": 1, "caller": "pac-dashboard", "capability": "file.upload"} and rest == body
+        # a refusal: the reason on stderr, nothing on stdout, the broker's exit code
+        for c, r in ((2, "too_large"), (4, "door_rate_limited"), (5, "not_allowed")):
+            reply[0] = O.encode_reply(c, r)
+            out, err = io.StringIO(), io.StringIO()
+            assert O.client_submit("x", "submit shopping.add", io.BytesIO(b"{}"), out, err, sock) == c
+            assert out.getvalue() == "" and r in err.getvalue()
+        # N1: sent with no reply is exit 3 that says it may have been sent
+        reply[0] = b"garbage"
+        out, err = io.StringIO(), io.StringIO()
+        assert O.client_submit("x", "submit shopping.add", io.BytesIO(b"{}"), out, err, sock) == 3
+        assert "it may or may not have been sent" in err.getvalue() and "nothing sent" not in err.getvalue()
+        srv.close()
+        print("submit: stdin passes verbatim with the capability in the header; no file opened (D5); exit codes "
+              "relayed; a lost reply says 'may or may not have been sent' (N1)")
+
+        # 2b) S4: two PROCESSES rotate the spool at once; flock keeps every line.
+        import multiprocessing
+        mp = multiprocessing.get_context("fork")
+        for trial in range(2):
+            sdir = os.path.join(tmp, "race%d" % trial)
+            os.makedirs(sdir)
+            sp = os.path.join(sdir, "bus-spool.jsonl")
+            for i in (1, 2):
+                O.Spool(sp).mismatch("pac", "status-disagree", ["rq-prefill-%04d" % i])
+            size = os.path.getsize(sp)          # two lines; the limit holds two, not three
+            barrier = mp.Barrier(2)
+            procs = [mp.Process(target=_spool_writer, args=(sp, size * 5 // 4, barrier, "p%d" % i))
+                     for i in range(2)]
+            for pr in procs:
+                pr.start()
+            for pr in procs:
+                pr.join(30)
+            assert [pr.exitcode for pr in procs] == [0, 0], [pr.exitcode for pr in procs]
+            lines = []
+            for p in (sp + ".1", sp):
+                if os.path.exists(p):
+                    lines += [json.loads(x)["mismatch"]["request_ids"][0] for x in open(p).read().splitlines()]
+            assert sorted(lines) == ["rq-p0-0001", "rq-p1-0001", "rq-prefill-0001", "rq-prefill-0002"], lines
+        assert os.path.exists(O.Spool.lock_path_of(sp))
+        print("spool: two processes rotating at once under flock lose no line (S4)")
+
+        # 3) CHECK-INSTALL: OFF is its own exit code; the real paths too.
+        code, lines = check_install(O.OpsPaths.under(os.path.join(tmp, "nothing")))
+        assert code == O.EXIT_NOT_INSTALLED == 7 and "not-installed" in lines[0], (code, lines)
+        if not os.path.isdir("/etc/stem-ops"):
+            r = subprocess.run([sys.executable, os.path.realpath(__file__), "check-install"],
+                               capture_output=True, text=True)
+            assert r.returncode == 7 and "not-installed (OFF)" in r.stdout, (r.returncode, r.stdout)
+        me = os.getuid()
+        ok = O.OpsPaths.under(os.path.join(tmp, "inst"))
+        os.makedirs(os.path.join(tmp, "inst"))
+        os.chmod(os.path.join(tmp, "inst"), 0o755)
+        for d, m in ((ok.etc_dir, 0o755), (ok.code_dir, 0o755), (ok.audit_dir, 0o700), (ok.spool_dir, 0o755)):
+            os.makedirs(d)
+            os.chmod(d, m)
+        shutil.copytree(os.path.join(os.path.dirname(HERE), O.VENDOR_REL), ok.vendor)
+        for r, dirs, files in os.walk(os.path.join(ok.code_dir, "vendor")):
+            os.chmod(r, 0o755)
+            for fn in files:
+                os.chmod(os.path.join(r, fn), 0o644)
+
+        def put(path, text, mode=0o644):
+            with open(path, "w") as f:
+                f.write(text)
+            os.chmod(path, mode)
+        put(ok.registry, "{}")
+        exp = O.Expect(root_uid=me, stemops_uid=me, door_uid=me)
+
+        def ci():
+            return check_install(ok, exp, trust_root=tmp)
+        assert ci()[0] == 0, ci()
+        os.chmod(ok.registry, 0o666)
+        assert ci()[0] == 1
+        os.chmod(ok.registry, 0o644)
+        # S5: door key lines, both ways
+        cmd = O.door_command(ok, "pac-dashboard")
+        assert cmd == "/usr/bin/python3 -I %s/stem-ops submit pac-dashboard" % ok.code_dir
+        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBkeyBYTESxx ops:pac-dashboard"
+        good_line = 'restrict,from="198.51.100.0/24",command="%s" %s' % (cmd, key)
+        put(ok.door_keys, "# door keys\n" + good_line + "\n" +
+            'restrict,no-pty,from="127.0.0.1",command="%s" %s\n' % (O.door_command(ok, "conductor"), key))
+        assert ci()[0] == 0, ci()
+        bad_lines = {
+            "no restrict": 'from="1.2.3.4",command="%s" %s' % (cmd, key),
+            "no from=": 'restrict,command="%s" %s' % (cmd, key),
+            "command=": 'restrict,from="1.2.3.4",command="/usr/local/bin/stem-ops submit pac-dashboard" %s' % key,
+            "env python": 'restrict,from="1.2.3.4",command="/usr/bin/env python3 %s/stem-ops submit x" %s'
+                          % (ok.code_dir, key),
+            "no -I": 'restrict,from="1.2.3.4",command="/usr/bin/python3 %s/stem-ops submit x" %s' % (ok.code_dir, key),
+            "bad label": 'restrict,from="1.2.3.4",command="%s" %s' % (O.door_command(ok, "Bad Label"), key),
+            "option pty": 'restrict,pty,from="1.2.3.4",command="%s" %s' % (cmd, key),
+            "option permitopen": 'restrict,permitopen="localhost:22",from="1.2.3.4",command="%s" %s' % (cmd, key),
+            "no command": 'restrict,from="1.2.3.4" %s' % key,
+            "no key": 'restrict,from="1.2.3.4",command="%s"' % cmd,
+        }
+        for why, line in bad_lines.items():
+            put(ok.door_keys, good_line + "\n" + line + "\n")
+            code, probs = ci()
+            assert code == 1 and any("door key line 2" in x for x in probs), (why, probs)
+            assert not any("line 1" in x for x in probs), (why, probs)
+            assert not any("AAAAC3" in x for x in probs), "key material in a finding"
+        put(ok.door_keys, good_line + "\n")
+        print("check-install: not-installed is exit 7 (OFF); sound is 0; a writable registry is 1; a door key "
+              "line must be restrict + from= + exactly '%s' (S5), %d bad shapes refused"
+              % (O.door_command(O.OpsPaths(), "<caller>"), len(bad_lines)))
+
+        # 4) ROTATE through an injected runner: nothing real is called.
+        calls = []
+
+        def runner(cmd, stdin):
+            calls.append((cmd, stdin))
+            return 0
+        digest = O.rotate(ok, "pac", "pac-dashboard", "expense", runner)
+        (enc, tok), (restart, none) = calls
+        assert enc[:2] == ["systemd-creds", "encrypt"] and "--name=pac.pac-dashboard.expense" in enc
+        assert enc[-1] == os.path.join(ok.credstore_dir, "pac.pac-dashboard.expense")
+        assert restart == ["systemctl", "restart", "stem-opsd.service"] and none is None
+        assert len(tok) >= 43 and tok.decode() not in " ".join(enc), "the token is on argv"
+        assert digest == hashlib.sha256(tok).hexdigest()
+        calls.clear()
+        try:
+            O.rotate(ok, "pac", "pac-dashboard", "expense", lambda c, s: (calls.append(c), 1)[1])
+            raise AssertionError("a failed encrypt was reported as a rotation")
+        except RuntimeError as e:
+            assert len(calls) == 1 and "nothing rotated" in str(e)
+        calls.clear()
+        O.rotate(ok, "pac", "stem-ops", "ops", runner)
+        assert "--name=pac.stem-ops.ops" in calls[0][0]
+        for badname in (("PAC", "a", "x"), ("pac", "a", "../x"), ("pac", "a", ""), ("pac", "A B", "x"),
+                        ("pac", "stem-ops", "expense")):
+            try:
+                O.rotate(ok, badname[0], badname[1], badname[2], runner)
+                raise AssertionError("rotate accepted %r" % (badname,))
+            except ValueError:
+                pass
+        print("rotate: one token per (panel, caller, family), on stdin only, only its sha256 returned; "
+              "stem-ops holds only the ops family; encrypt failure restarts nothing")
+
+        # 5) INGEST: bounded, poison-proof, pinned, cursor survives rotation.
+        spool = os.path.join(tmp, "bus-spool.jsonl")
+        cur = os.path.join(tmp, "cursor")
+        bus = []
+
+        def app(ev):
+            bus.append(ev)
+            return True
+
+        def put(text, mode="a"):
+            with open(spool, mode, encoding="utf-8") as f:
+                f.write(text)
+        put(_line(), "w")
+        st = O.ingest(spool, cur, append=app)
+        assert st["copied"] == 1 and st["skipped"] == 0 and len(bus) == 1, st
+        ev = bus[0]
+        assert ev["source"] == "stem-ops" and ev["state"] == "ops-result" and ev["session"] == "pac-dashboard"
+        assert set(ev) == {"ts", "session", "window", "state", "msg", "cwd", "ntype", "source",
+                           "last_msg", "op"}, sorted(ev)
+        assert O.ingest(spool, cur, append=app)["copied"] == 0 and len(bus) == 1, "a rerun copied again"
+        print("ingest: a pinned line is copied once; a rerun copies nothing")
+
+        good = dict(panel="pac", capability="shopping.add", request_id="rq-0002-ingest",
+                    dry_run=False, status="ok")
+        poison = [
+            "{not json\n",
+            json.dumps({"ts": "1792000000", "session": "s", "state": "ops-result", "op": good}) + "\n",
+            json.dumps({"ts": 1792000000, "session": "pac-dashboard", "state": "ops-result", "op": good,
+                        "extra": 1}) + "\n",
+            _line(**dict(good, params={"note": BODY_MARKER})),
+            _line(**dict(good, reason=BODY_MARKER)),
+            _line(**dict(good, ids=["a b " + TOKEN_MARKER])),
+            _line(**dict(good, status="maybe")),
+            _line(**dict(good, dry_run="false")),
+            _line(state="ops-requested", **dict(good)),           # status is not an ops-requested key
+            json.dumps({"ts": 1792000000, "session": "pac-dashboard", "state": "ops-deleted", "op": good}) + "\n",
+            _line(session="Not A Label " + BODY_MARKER),
+            _line(state="panel-agent-reply", panel="pac", request_id="rq-0003-ingest", at=O.utc_iso(),
+                  text=BODY_MARKER),
+            "[1,2,3]\n",
+            "\xff\n",
+        ]
+        put("".join(poison))
+        put(_line(**dict(good, request_id="rq-0004-ingest")))
+        st = O.ingest(spool, cur, append=app)
+        assert st["skipped"] == len(poison) and st["copied"] == 1, st
+        assert bus[-1]["op"]["request_id"] == "rq-0004-ingest"
+        assert O.ingest(spool, cur, append=app) == dict(st, copied=0, skipped=0, offset=st["offset"])
+        print("ingest: %d poison lines (bad JSON, wrong types, extra keys, markers in fields, unknown "
+              "state) skipped and counted; the good line after them copied" % len(poison))
+
+        # an over-long line costs itself; the next good one still lands
+        put("x" * (O.INGEST_LINE_CAP * 3) + "\n" + _line(**dict(good, request_id="rq-0005-ingest")))
+        total = 0
+        for _ in range(10):
+            s = O.ingest(spool, cur, append=app, read_cap=O.INGEST_LINE_CAP + 10)
+            total += s["copied"]
+        assert total == 1 and bus[-1]["op"]["request_id"] == "rq-0005-ingest", (total, bus[-1])
+        # capped read: 60 lines, a small cap, several passes, each line exactly once
+        n0 = len(bus)
+        put("".join(_line(**dict(good, request_id="rq-%04d-batch" % i)) for i in range(60)))
+        one = O.ingest(spool, cur, append=app, read_cap=2000)
+        assert 0 < one["copied"] < 60, one
+        for _ in range(60):
+            if not O.ingest(spool, cur, append=app, read_cap=2000)["copied"]:
+                break
+        ids = [e["op"]["request_id"] for e in bus[n0:]]
+        assert ids == ["rq-%04d-batch" % i for i in range(60)], ids[:5]
+        print("ingest: the read is capped per pass (%d of 60 on the first) and catches up exactly once"
+              % one["copied"])
+
+        # truncation: the file shrinks below the cursor -> restart at 0
+        put(_line(**dict(good, request_id="rq-0006-trunc")), "w")
+        st = O.ingest(spool, cur, append=app)
+        assert st["truncated"] and st["copied"] == 1 and bus[-1]["op"]["request_id"] == "rq-0006-trunc", st
+        # rotation: half-read file renamed to .1, a new file begun -> finish .1, then the new one
+        put("".join(_line(**dict(good, request_id="rq-%04d-rot" % i)) for i in range(20)))
+        n0 = len(bus)
+        O.ingest(spool, cur, append=app, read_cap=1200)
+        os.replace(spool, spool + ".1")
+        put("".join(_line(**dict(good, request_id="rq-%04d-new" % i)) for i in range(5)), "w")
+        rotated = False
+        for _ in range(30):
+            s = O.ingest(spool, cur, append=app, read_cap=1200)
+            rotated = rotated or s["rotated"]
+        ids = [e["op"]["request_id"] for e in bus[n0:]]
+        assert rotated and ids == ["rq-%04d-rot" % i for i in range(20)] + ["rq-%04d-new" % i for i in range(5)], ids
+        # a failed bus append keeps the line for the next pass
+        put(_line(**dict(good, request_id="rq-0007-retry")))
+        st = O.ingest(spool, cur, append=lambda e: False)
+        assert st["append_failed"] and st["copied"] == 0
+        assert O.ingest(spool, cur, append=app)["copied"] == 1 and bus[-1]["op"]["request_id"] == "rq-0007-retry"
+        print("ingest: truncation restarts at 0; rotation finishes .1 then the new file, no line twice; "
+              "a failed append is retried")
+
+        # through the real _stem.append_event into a temp bus: markers never arrive
+        state = os.path.join(tmp, "state")
+        os.makedirs(state)
+        os.environ["CC_COCKPIT_STATE"] = state
+        import _stem as C
+        put(_line(), "w")
+        put("".join(poison))
+        st = O.ingest(spool, os.path.join(state, CURSOR_NAME), append=C.append_event)
+        assert st["copied"] == 1 and st["skipped"] == len(poison), st
+        text = open(C.events_path(), encoding="utf-8").read()
+        assert BODY_MARKER not in text and TOKEN_MARKER not in text
+        assert json.loads(text)["source"] == "stem-ops"
+        print("ingest: through _stem.append_event the body and token markers never reach the bus")
+
+        # 6) THE ops.audit PAGER. `seq` is in the vendored b2482ee schema: required, an integer >= 1.
+        vendor = K.Vendor(os.path.join(os.path.dirname(HERE), O.VENDOR_REL))
+        base = json.loads(vendor.read("test/fixtures/ops/ops-audit--valid--gate-refusal-ok-and-id-reuse.json"))
+        row = dict(base["rows"][1])
+        assert not K.ops_check(vendor, "ops-audit", base)
+        f = K.ops_check(vendor, "ops-audit", dict(base, rows=[{k: v for k, v in row.items() if k != "seq"}]))
+        assert ("$.rows[0].seq", "is required") in f, f
+        for bad_seq in ("3", True, 0, -1, 1.5, None, [1]):
+            f = K.ops_check(vendor, "ops-audit", dict(base, rows=[dict(row, seq=bad_seq)]))
+            assert any(p == "$.rows[0].seq" for p, _ in f), (bad_seq, f)
+        f = K.ops_check(vendor, "ops-audit", dict(base, rows=[dict(row, note="x")]))
+        assert ("$.rows[0].note", "is not allowed here") in f, f
+        print("ops-audit: the vendored schema requires seq (integer >= 1); a missing or wrong-typed seq and "
+              "any unknown field are refused")
+
+        # The after_seq walk (spec section 6, sha256 a50e0c7d...): no fallback paging exists.
+        def mk(seq, minute=30, rid="auto", **kw):
+            r = {"at": "2026-10-21T12:%02d:00Z" % minute,
+                 "request_id": ("rq-%04d-page" % (seq or 0)) if rid == "auto" else rid,
+                 "capability": "shopping.add", "actor": "pac-dashboard", "status": "ok", "bytes": 1,
+                 "body_sha256": None}
+            if seq is not None:
+                r["seq"] = seq
+            r.update(kw)
+            return r
+
+        class FakeAudit(object):
+            """A guard answering ?after_seq&limit; `overlap` re-sends the last row of the previous page.
+            Its answer goes through opsCheck as http_audit_page's does."""
+            def __init__(self, rows, overlap=False):
+                self.rows, self.calls, self.overlap = rows, [], overlap
+
+            def get_page(self, after, limit):
+                self.calls.append(after)
+                if any("seq" not in r for r in self.rows):
+                    page = self.rows[:limit]
+                else:
+                    page = [r for r in self.rows if r["seq"] > after][:limit]
+                    if self.overlap and after:
+                        page = [r for r in self.rows if r["seq"] == after] + page[:limit - 1]
+                d = {"schema": "ops-audit/1", "panel": "pac", "since": "2026-10-21T00:00:00Z",
+                     "until": "2026-10-21T23:00:00Z", "truncated": False, "rows": page}
+                if K.ops_check(vendor, "ops-audit", d):
+                    raise O.Unreconcilable("ops-audit answer fails opsCheck")
+                return d
+        since_ms, until_ms = K.epoch_ms("2026-10-21T12:00:00Z"), K.epoch_ms("2026-10-21T13:00:00Z")
+        # a multi-page walk: every row exactly once, none skipped at a boundary (seq need not be contiguous)
+        fa = FakeAudit([mk(2 * i + 2) for i in range(10)])
+        rows, st = O.page_audit(fa.get_page, since_ms, until_ms, limit=3)
+        assert [r["seq"] for r in rows] == [2 * i + 2 for i in range(10)], rows
+        assert fa.calls == [0, 6, 12, 18] and st["pages"] == 4, (fa.calls, st)
+        # a total that is an exact multiple of the limit ends on an empty page
+        fa = FakeAudit([mk(i + 1) for i in range(9)])
+        rows, st = O.page_audit(fa.get_page, since_ms, until_ms, limit=3)
+        assert [r["seq"] for r in rows] == list(range(1, 10)) and fa.calls == [0, 3, 6, 9], (rows, fa.calls)
+        # a panel that re-sends the boundary row is refused, never double-counted
+        for bad_rows, overlap, why in (([mk(i + 1) for i in range(6)], True, "re-sent boundary"),
+                                      ([mk(1), mk(3), mk(2)], False, "seq falls within a page"),
+                                      ([mk(1), mk(1)], False, "seq repeats"),
+                                      ([mk(None), mk(None)], False, "no seq")):
+            try:
+                O.page_audit(FakeAudit(bad_rows, overlap).get_page, since_ms, until_ms, limit=3)
+                raise AssertionError("an audit with %s was reconciled" % why)
+            except O.Unreconcilable:
+                pass
+        # the 24 h window is a filter on `at`, never a paging parameter
+        fa = FakeAudit([dict(mk(1), at="2026-10-21T11:59:59Z"), mk(2, minute=0), mk(3, minute=30),
+                        mk(4, minute=59), dict(mk(5), at="2026-10-21T13:00:01Z")])
+        rows, st = O.page_audit(fa.get_page, since_ms, until_ms, limit=10)
+        assert [r["seq"] for r in rows] == [2, 3, 4] and st["rows_seen"] == 5, (rows, st)
+        # coalesced gate refusals (the vendored fixture's shape): counted, never keyed, never a mismatch
+        gate = json.loads(vendor.read("test/fixtures/ops/ops-audit--valid--coalesced-gate-refusals.json"))["rows"]
+        gate = [dict(r, seq=i + 1, at="2026-10-21T12:0%d:00Z" % i) for i, r in enumerate(gate)]
+        fa = FakeAudit(gate + [mk(10, rid="rq-real-00001")])
+        rows, st = O.page_audit(fa.get_page, since_ms, until_ms, limit=10)
+        assert st["gate_rows"] == 2 and st["suppressed"] == 4999, st
+        now = K.epoch_ms("2026-10-21T13:00:00Z") / 1000
+        brow = {"ts": "2026-10-21T12:00:00.000Z", "exit": 0, "panel": "pac", "capability": "shopping.add",
+                "request_id": "rq-real-00001", "status": "ok", "reason": None}
+        assert O.reconcile([brow], {"pac": rows}, now) == [], O.reconcile([brow], {"pac": rows}, now)
+        own = [mk(0, rid="unparsed-0123456789abcdef"), mk(1, capability="ops.audit")]
+        assert O.reconcile([], {"pac": own}, now) == []
+        # an unreconcilable panel is reported; the next panel is still reconciled
+        rp = O.OpsPaths.under(os.path.join(tmp, "rec"))
+        os.makedirs(rp.audit_dir)
+        os.makedirs(rp.spool_dir)
+        with open(rp.audit, "w") as f:
+            f.write(json.dumps(brow) + "\n")
+
+        def fetch(p, s_ms, u_ms):
+            if p == "aaa":
+                return O.page_audit(FakeAudit([mk(None)]).get_page, s_ms, u_ms)
+            return O.page_audit(FakeAudit([mk(1, rid="rq-panel-only1")]).get_page, s_ms, u_ms)
+        found, bad, stats = O.run_reconcile(rp, ["aaa", "pac"], fetch, O.Spool(rp.spool), now=now)
+        assert list(bad) == ["aaa"] and "opsCheck" in bad["aaa"], bad
+        assert sorted((p, k) for p, k, _ in found) == [("pac", "broker-ok-panel-missing"),
+                                                       ("pac", "panel-row-broker-missing")], found
+        print("pager: after_seq walk, every row once and none skipped at a boundary; a re-sent, falling or "
+              "missing seq is UNRECONCILABLE; the window filters on at; gate rows never mismatch; one bad "
+              "panel does not stop the others")
+
+        # THE PAGE BUDGET (a reviewer's rate budget): a run reads at most `budget` pages
+        # of a panel; past it the panel is INCOMPLETE and only sound claims are made.
+        fa = FakeAudit([mk(i + 1, rid="rq-%04d-budget" % i) for i in range(10)])
+        rows, st = O.page_audit(fa.get_page, since_ms, until_ms, limit=3, budget=2)
+        assert len(fa.calls) == 2 and st["pages"] == 2 and not st["complete"] and len(rows) == 6, (fa.calls, st)
+        # broker ok rows: one the panel showed (read), one in the unread remainder,
+        # one that disagrees in what was read
+        brows = [dict(brow, request_id=rid) for rid in ("rq-0000-budget", "rq-0008-budget", "rq-0001-budget")]
+        brows[2]["status"] = "refused"
+        brows[2]["reason"] = "bad_params"
+        partial = O.reconcile(brows, {"pac": rows}, now, incomplete={"pac"})
+        kinds = {k: ids for _, k, ids in partial}
+        assert "broker-ok-panel-missing" not in kinds, ("a claim about the unread remainder", partial)
+        assert kinds["status-disagree"] == ["rq-0001-budget"], partial
+        assert "rq-0005-budget" in kinds["panel-row-broker-missing"], partial
+        full = O.reconcile(brows, {"pac": rows}, now)
+        assert dict((k, i) for _, k, i in full)["broker-ok-panel-missing"] == ["rq-0008-budget"]
+        out, err = io.StringIO(), io.StringIO()
+        assert report_reconcile(partial, {"zzz": "rate_limited by the panel"}, {"pac": st}, 2, out, err) == 1
+        assert "pac: INCOMPLETE, page budget 2 reached" in err.getvalue() and "zzz: UNRECONCILABLE" in err.getvalue()
+        # the budget is configurable in /etc/stem-ops/reconcile.json, within a ceiling
+        rc = os.path.join(tmp, "reconcile.json")
+        assert O.load_reconcile_config(rc) == {"page_budget": O.AUDIT_PAGE_BUDGET == 10 and 10}
+        for n, okay in ((1, True), (50, True), (51, False), (0, False), (True, False), ("5", False)):
+            with open(rc, "w") as f:
+                f.write(json.dumps({"schema": "stem-ops-reconcile/1", "page_budget": n}))
+            try:
+                assert O.load_reconcile_config(rc) == {"page_budget": n} and okay, n
+            except O.ConfigError:
+                assert not okay, n
+        assert O.AUDIT_PAGE_LIMIT == K.OPS_AUDIT_MAX_ROWS == 5000
+        print("pager: a page budget (default 10, ceiling 50) stops a panel INCOMPLETE; with partial data no "
+              "broker-ok-panel-missing is claimed, the sound kinds still are")
+        print("selftest ok")
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(sockdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

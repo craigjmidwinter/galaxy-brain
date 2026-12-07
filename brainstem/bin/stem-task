@@ -1,0 +1,945 @@
+#!/usr/bin/env python3
+"""stem-task — the work ledger: owned work with a next action, a clock and a blocker (fleet RFC S6).
+
+  stem-task new "title" --next "..." --project P [--kind K] [--steward S] [--owner O]
+  stem-task start ID --beat 30m | --due 2026-11-30T12:00Z     # doing, with a clock
+  stem-task wait ID --due ... | --beat 30m (and a blocker)    # waiting
+  stem-task beat ID --next "..." [--due ...]                  # the end of every lap
+  stem-task block ID --on ask:<id>|gate:<g>|lease:<box>|handoff:<ref>|external:<ref>
+  stem-task unblock ID
+  stem-task done ID | drop ID
+  stem-task handoff ID --to host/owner      stem-task claim ID [--owner O]
+  stem-task list [--mine|--late|--host H|--all] [--json]      stem-task show ID [--json]
+  stem-task fold --check                    # the fold's digest (probe 4)
+  stem-task leases [--json]                 stem-task lease-live BOX TASK [--mode exclusive]
+
+THE STORE IS THE BUS: every verb appends one `task-*` line and the state is a fold over them
+(_stem_task), exactly as asks are. A task's home host is in its id; only the home host writes it,
+and a hand-off moves it only when the receiver claims. Every write is folded into a copy first and
+refused here (exit 2, nothing appended) when the fold would reject it: a second writer, a move out
+of done, a beat under 15 minutes, a sixth open task for one owner, a missing `next`.
+
+THE CLOCK IS ENFORCED by stem-sweep's ledger step on this host: a doing task whose clock runs out
+goes late (rung 1, the owner), then to its steward (rung 2), then to the Conductor (rung 3, which
+wakes it). A beat, a move or a blocker of kind ask, gate, handoff or lease stops it, and a task
+blocked that way for 7 days with no change shows as STALE-BLOCKED in `list --late`. The ladder
+(_stem_task.enforce) also sends ONE fixed nudge to the owner before rung 1 and ONE to the steward
+at rung 2 through stemd's queue, given a nudger; stem-sweep never types, so it passes none, and
+those sends wait for stemd to host the enforcer. Leases are written by the boxes (`fleet-box`, the lease gate's writer); `lease-live` exits 0 when
+TASK holds a live lease on BOX, for the gate scripts. Which boxes are trusted, and which host
+relays each one's lines, is `$CC_COCKPIT_STATE/lease-relays`: one `<box> <relay-host>` per line,
+owner-only (mode 0600). With no such file every lease line is rejected `unknown-box`.
+"""
+import argparse
+import calendar
+import json
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_task as K  # noqa: E402
+
+PROG = "stem-task"
+_DUR = re.compile(r"([0-9]+)\s*(s|m|h|d)?\Z")
+
+
+def self_host():
+    import _stem_sessions as S
+    return S.self_name()
+
+
+def parse_dur(s):
+    m = _DUR.match((s or "").strip().lower())
+    if not m:
+        raise ValueError("not a duration: %r (e.g. 30m, 2h)" % s)
+    return int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2) or "m"]
+
+
+def parse_due(s):
+    s = (s or "").strip()
+    if s.isdigit():
+        return int(s)
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%MZ", "%Y-%m-%dT%H:%M:%S+00:00"):
+        try:
+            return calendar.timegm(time.strptime(s, fmt))
+        except ValueError:
+            pass
+    raise ValueError("not a UTC time: %r (e.g. 2026-11-30T12:00Z, or epoch seconds)" % s)
+
+
+def parse_blocker(s):
+    kind, _, ref = (s or "").partition(":")
+    b = {"kind": kind, "ref": ref or None}
+    if not K.valid_blocker(b):
+        raise ValueError("not a blocker: %r (ask:<id>, gate:<g>, lease:<box>, handoff:<ref>, "
+                         "external:<ref>)" % s)
+    return b
+
+
+def my_session():
+    """The tmux session this runs in: the task's owner unless --owner says otherwise."""
+    pane = os.environ.get("TMUX_PANE")
+    if not pane:
+        return ""
+    rc, out = C.tmux(["display-message", "-p", "-t", pane, "#{session_name}"])
+    return out.strip() if rc == 0 else ""
+
+
+def read_fold(host):
+    """The fold over the marker-filtered stream. A missing or unreadable bus raises OSError:
+    missing is not empty."""
+    f = K.empty()
+    batch, off = [], 0
+    with open(C.events_path(), "rb") as fh:
+        for line in fh:
+            if not line.endswith(b"\n"):
+                break
+            if K.relevant(line):
+                batch.append((off, line))
+            off += len(line)
+    return K.fold(batch, f, host)
+
+
+def ago(secs):
+    secs = int(secs)
+    if secs < 0:
+        return "in " + ago(-secs)
+    for n, u in ((86400, "d"), (3600, "h"), (60, "m")):
+        if secs >= n:
+            return "%d%s" % (secs // n, u)
+    return "%ds" % secs
+
+
+def row(r, now):
+    clk = K.clock_at(r)
+    bits = ["%-26s %-8s %-14s" % (r["id"], r["state"], r["owner"][:14])]
+    if clk is not None:
+        bits.append("clock %s" % ("overdue " + ago(now - clk) if now > clk else ago(clk - now)))
+    if r["late"]:
+        bits.append("LATE rung %d (%s)" % (r["late"], r["late_reason"]))
+    if K.stale_blocked(r, now):
+        bits.append("STALE-BLOCKED")
+    if r["blocker"]:
+        bits.append("blocked on %s:%s" % (r["blocker"]["kind"], r["blocker"]["ref"] or ""))
+    if r["handoff"]:
+        bits.append("handoff to %s/%s" % (r["handoff"]["to_host"], r["handoff"]["to_owner"]))
+    bits.append("next: %s" % r["next"])
+    return "  ".join(bits)
+
+
+def write(f, host, ev):
+    why = K.would_reject(f, ev, host)
+    if why:
+        sys.stderr.write("%s: refused (%s): nothing was written\n" % (PROG, why))
+        return 2
+    if not C.append_event(ev):
+        sys.stderr.write("%s: the bus could not be written\n" % PROG)
+        return 1
+    print("%s %s" % (ev["task"]["id"], ev["msg"].split(" ", 2)[-1]))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="the work ledger: owned tasks with a "
+                                 "next action, a clock and a blocker, folded from the bus")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    sub = ap.add_subparsers(dest="verb", metavar="VERB")
+    p = sub.add_parser("new", help="open a task (prints its id)")
+    p.add_argument("title")
+    p.add_argument("--next", required=True, help="the next action")
+    p.add_argument("--project", required=True)
+    p.add_argument("--kind", default="")
+    p.add_argument("--steward", default="", help="who rung 2 goes to")
+    p.add_argument("--owner", default="", help="the owning tmux session (default: this one)")
+    for verb, what in (("start", "move to doing"), ("wait", "move to waiting")):
+        p = sub.add_parser(verb, help=what + ", with a clock")
+        p.add_argument("id")
+        p.add_argument("--beat", help="beat interval, at least 15m")
+        p.add_argument("--due", help="UTC deadline")
+        if verb == "wait":
+            p.add_argument("--on", help="the blocker it waits on")
+    p = sub.add_parser("beat", help="report a lap: the next action, resetting the clock")
+    p.add_argument("id")
+    p.add_argument("--next", required=True)
+    p.add_argument("--due")
+    p = sub.add_parser("block", help="record what it waits on")
+    p.add_argument("id")
+    p.add_argument("--on", required=True)
+    p = sub.add_parser("unblock", help="clear the blocker")
+    p.add_argument("id")
+    for verb in ("done", "drop"):
+        p = sub.add_parser(verb, help="close it (%s)" % ("done" if verb == "done" else "dropped"))
+        p.add_argument("id")
+    p = sub.add_parser("handoff", help="offer it to another host's session")
+    p.add_argument("id")
+    p.add_argument("--to", required=True, help="host/owner")
+    p = sub.add_parser("claim", help="take a task handed to this host")
+    p.add_argument("id")
+    p.add_argument("--owner", default="")
+    p = sub.add_parser("list", help="open tasks")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--mine", action="store_true", help="owned by this session")
+    g.add_argument("--late", action="store_true", help="late only")
+    g.add_argument("--host", help="homed on this host")
+    p.add_argument("--all", action="store_true", help="closed ones too")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("show", help="one task")
+    p.add_argument("id")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("fold", help="the fold's digest and counts")
+    p.add_argument("--check", action="store_true", help="print the digest (the default)")
+    p = sub.add_parser("leases", help="the lease fold")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("lease-live", help="exit 0 when TASK holds a live lease on BOX")
+    p.add_argument("box")
+    p.add_argument("task")
+    p.add_argument("--mode", choices=("exclusive",))
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    if not a.verb:
+        ap.print_help()
+        return 2
+    host = self_host()
+    try:
+        f = read_fold(host)
+    except OSError as e:
+        sys.stderr.write("%s: the bus could not be read (%s); a missing bus is not an empty "
+                         "ledger\n" % (PROG, type(e).__name__))
+        return 1
+    now = int(time.time())
+    try:
+        return run(a, f, host, now)
+    except ValueError as e:
+        sys.stderr.write("%s: %s\n" % (PROG, e))
+        return 2
+
+
+def _rec(f, tid):
+    r = f["tasks"].get(tid)
+    if r is None:
+        raise ValueError("no such task %r" % tid)
+    return r
+
+
+def run(a, f, host, now):
+    v = a.verb
+    if v == "new":
+        owner = a.owner or my_session()
+        if not owner:
+            raise ValueError("not in a tmux session: say --owner")
+        tid = K.new_id(host, now)
+        payload = {"id": tid, "title": a.title, "owner": owner, "project": a.project, "next": a.next}
+        if a.kind:
+            payload["kind"] = a.kind
+        if a.steward:
+            payload["steward"] = a.steward
+        return write(f, host, K.task_event(K.OPENED, now, a.project, payload))
+    if v in ("start", "wait", "done", "drop"):
+        r = _rec(f, a.id)
+        to = {"start": "doing", "wait": "waiting", "done": "done", "drop": "dropped"}[v]
+        payload = {"id": a.id, "to": to}
+        if v in ("start", "wait"):
+            if a.beat:
+                payload["beat_every"] = parse_dur(a.beat)
+            if a.due:
+                payload["due"] = parse_due(a.due)
+            if v == "wait" and a.on:
+                payload["blocker"] = parse_blocker(a.on)
+        return write(f, host, K.task_event(K.MOVED, now, r["project"], payload))
+    if v == "beat":
+        r = _rec(f, a.id)
+        payload = {"id": a.id, "next": a.next}
+        if a.due:
+            payload["due"] = parse_due(a.due)
+        return write(f, host, K.task_event(K.BEAT, now, r["project"], payload))
+    if v == "block":
+        r = _rec(f, a.id)
+        return write(f, host, K.task_event(K.BLOCKED, now, r["project"],
+                                           {"id": a.id, "blocker": parse_blocker(a.on)}))
+    if v == "unblock":
+        r = _rec(f, a.id)
+        if not r["blocker"]:
+            raise ValueError("%s has no blocker" % a.id)
+        return write(f, host, K.task_event(K.UNBLOCKED, now, r["project"],
+                                           {"id": a.id, "ref": r["blocker"]["ref"], "wake": False}))
+    if v == "handoff":
+        r = _rec(f, a.id)
+        to_host, _, to_owner = a.to.partition("/")
+        return write(f, host, K.task_event(K.HANDOFF, now, r["project"],
+                                           {"id": a.id, "to_host": to_host, "to_owner": to_owner}))
+    if v == "claim":
+        r = _rec(f, a.id)
+        payload = {"id": a.id, "host": host}
+        if a.owner:
+            payload["owner"] = a.owner
+        return write(f, host, K.task_event(K.CLAIMED, now, r["project"], payload))
+    if v == "list":
+        recs = sorted(f["tasks"].values(), key=lambda r: (r["opened"], r["id"]))
+        if not a.all:
+            recs = [r for r in recs if r["state"] in K.OPEN_STATES]
+        if a.mine:
+            me = my_session()
+            recs = [r for r in recs if r["home"] == host and r["owner"] == me]
+        elif a.late:
+            recs = [r for r in recs if r["late"] or K.stale_blocked(r, now)]
+        elif a.host:
+            recs = [r for r in recs if r["home"] == a.host]
+        if a.json:
+            print(json.dumps(recs, indent=1, sort_keys=True))
+            return 0
+        if not recs:
+            print("no tasks")
+        for r in recs:
+            print(row(r, now))
+        if f["rejected"]:
+            print("(%d rejected line(s) on the bus: `stem-task fold --check`)" % len(f["rejected"]))
+        return 0
+    if v == "show":
+        r = f["tasks"].get(a.id)
+        if r is None:
+            sys.stderr.write("%s: no such task %r\n" % (PROG, a.id))
+            return 1
+        print(json.dumps(r, indent=1, sort_keys=True) if a.json else row(r, now) + "\n  " + r["title"])
+        return 0
+    if v == "fold":
+        why = {}
+        for x in f["rejected"]:
+            why[x["reason"]] = why.get(x["reason"], 0) + 1
+        print("digest %s" % K.digest(f))
+        print("tasks %d, open %d, lines %d, rejected %d%s, unreported %d" % (
+            len(f["tasks"]), sum(1 for r in f["tasks"].values() if r["state"] in K.OPEN_STATES),
+            f["lines"], len(f["rejected"]),
+            " (%s)" % ", ".join("%s %d" % kv for kv in sorted(why.items())) if why else "",
+            len(K.unreported(f))))
+        return 0
+    if v == "leases":
+        if a.json:
+            print(json.dumps({"leases": f["leases"], "wanted": f["wanted"]}, indent=1, sort_keys=True))
+            return 0
+        for box in sorted(set(f["leases"]) | set(f["wanted"])):
+            for tid, h in sorted((f["leases"].get(box) or {}).items()):
+                print("%-10s %-26s %-12s %-12s %s" % (box, tid, h["mode"], h["holder"],
+                                                      "live, " + ago(h["until"] - now) + " left"
+                                                      if h["until"] > now else "OVERDUE " + ago(now - h["until"])))
+            for tid, since in sorted((f["wanted"].get(box) or {}).items()):
+                print("%-10s %-26s wanted for %s" % (box, tid, ago(now - since)))
+        return 0
+    if v == "lease-live":
+        return 0 if K.lease_live(f, a.box, a.task, now, a.mode) else 1
+    return 2
+
+
+# ----- selftest --------------------------------------------------------------
+
+def _selftest_enforce(check, ev, H, T):
+    LAD = {"grace": 5, "nudge_wait": 10, "rung2_after": 30, "rung3_after": 60, "lease_steward_after": 30}
+
+    class Bus(object):
+        """The bus as a list; every pass refolds it from the start, as a TaskTail rebuild does."""
+
+        def __init__(self, *evs):
+            self.lines = [json.dumps(e) for e in evs]
+            self.pending, self.sent = {}, []
+
+        def fold(self):
+            return K.fold([(i, l) for i, l in enumerate(self.lines)], None, H)
+
+        def run(self, now, nudger=None, classes=None):
+            f = self.fold()
+            before = K.digest(f)
+            evs, self.pending, unenf = K.enforce(f, now, H, LAD, nudger, classes, self.pending)
+            check(K.digest(f) == before, "enforce never changes the fold it is given")
+            self.lines += [json.dumps(e) for e in evs]
+            return evs, unenf
+
+    def kinds(evs):
+        return [(e["state"], e["task"].get("rung") if e["state"] == K.LATE else e["task"].get("delivered"))
+                for e in evs]
+    X = "T-%s-20261130-e00001" % H
+    OPEN = ev(K.OPENED, {"id": X, "title": "t", "owner": "proj-a", "project": "brainstem", "next": "n"}, 0)
+    START = ev(K.MOVED, {"id": X, "to": "doing", "beat_every": 900}, 1)
+    clk = T + 1 + 900
+    for e in (OPEN, START):
+        check(e["source"] == K.CLI_SOURCE, e)
+    # probe 8 without a nudger (stem-sweep never types): rung 1 at clock + grace, 2, 3, each once
+    bus = Bus(OPEN, START)
+    seen = []
+    for now in range(clk, clk + 200):
+        evs, _ = bus.run(now)
+        seen += [(now, k) for k in kinds(evs)]
+    check(seen == [(clk + 5, (K.LATE, 1)), (clk + 35, (K.LATE, 2)), (clk + 95, (K.LATE, 3))], seen)
+    lates = [json.loads(l)["task"] for l in bus.lines if K.LATE in l]
+    check([x["to"] for x in lates] == ["owner", "steward", "conductor"]
+          and all(x["reason"] == "missed-beat" for x in lates), lates)
+    rung3 = [json.loads(l) for l in bus.lines if '"rung": 3' in l][0]
+    check(C.quiet_info(rung3) == "" and all(C.quiet_info(json.loads(l)) for l in bus.lines
+                                            if K.LATE in l and '"rung": 3' not in l),
+          "rung 3 wakes the Conductor; rungs 1 and 2 are quiet")
+    bus.lines.append(json.dumps(ev(K.BEAT, {"id": X, "next": "back"}, clk + 300)))
+    check(bus.fold()["tasks"][X]["late"] == 0, "a beat clears late")
+    evs, _ = bus.run(clk + 301)
+    check(evs == [], "and a new episode starts")
+    # probe 12: a nudger, owner pane on a dialog: one task-nudged delivered=false, rung 1 at once,
+    # never retried
+    calls = []
+
+    def nudger(owner, text):
+        calls.append((owner, text))
+        return "q.%d" % len(calls)
+    bus = Bus(OPEN, START)
+    evs, _ = bus.run(clk + 5, nudger, {"proj-a": "dialog"})
+    check(kinds(evs) == [(K.NUDGED, False), (K.LATE, 1)] and evs[0]["task"]["refusal"] == "dialog"
+          and calls == [], (kinds(evs), calls))
+    for now in range(clk + 6, clk + 34):
+        check(bus.run(now, nudger, {"proj-a": "prompt-idle"})[0] == [], "not retried")
+    check(calls == [], "no nudge after a refusal")
+    # probe 8 with a nudger: idle owner -> ONE nudge queued; stemd says sent -> delivered=true;
+    # still no beat at nudge_wait -> rung 1 idle-after-nudge
+    bus = Bus(OPEN, START)
+    evs, _ = bus.run(clk + 5, nudger, {"proj-a": "prompt-idle"})
+    check(evs == [] and len(calls) == 1 and calls[0][0] == "proj-a" and X in calls[0][1]
+          and bus.pending[X]["mid"] == "q.1", (evs, calls, bus.pending))
+    bus.pending[X]["outcome"] = "sent"
+    evs, _ = bus.run(clk + 6, nudger, {"proj-a": "prompt-idle"})
+    check(kinds(evs) == [(K.NUDGED, True)] and evs[0]["task"]["mid"] == "q.1", kinds(evs))
+    evs, _ = bus.run(clk + 14, nudger, {"proj-a": "prompt-idle"})
+    check(evs == [], "not before nudge_wait")
+    evs, _ = bus.run(clk + 15, nudger, {"proj-a": "prompt-idle"})
+    check(kinds(evs) == [(K.LATE, 1)] and evs[0]["task"]["reason"] == "idle-after-nudge"
+          and len(calls) == 1 and not bus.pending, kinds(evs))
+    # stemd refused the queued nudge -> delivered=false + rung 1, not retried
+    calls[:] = []
+    bus = Bus(OPEN, START)
+    bus.run(clk + 5, nudger, {"proj-a": "prompt-idle"})
+    bus.pending[X]["outcome"] = "send-refused"
+    evs, _ = bus.run(clk + 6, nudger, {"proj-a": "prompt-idle"})
+    check(kinds(evs) == [(K.NUDGED, False), (K.LATE, 1)] and evs[0]["task"]["refusal"] == "send-refused"
+          and evs[1]["task"]["reason"] == "nudge-refused" and len(calls) == 1, kinds(evs))
+    # no verdict by nudge_wait -> unconfirmed; the owner's session absent -> rung 1 directly
+    bus = Bus(OPEN, START)
+    bus.run(clk + 5, nudger, {"proj-a": "prompt-idle"})
+    evs, _ = bus.run(clk + 15, nudger, {"proj-a": "prompt-idle"})
+    check(kinds(evs) == [(K.NUDGED, False), (K.LATE, 1)] and evs[0]["task"]["refusal"] == "unconfirmed", evs)
+    evs, _ = Bus(OPEN, START).run(clk + 5, nudger, {})
+    check(kinds(evs) == [(K.LATE, 1)], "no such session: late, no nudge")
+    # a beat in between drops the pending nudge
+    bus = Bus(OPEN, START)
+    bus.run(clk + 5, nudger, {"proj-a": "prompt-idle"})
+    bus.lines.append(json.dumps(ev(K.BEAT, {"id": X, "next": "n2"}, clk + 7)))
+    check(bus.run(clk + 20, nudger, {"proj-a": "prompt-idle"})[0] == [] and not bus.pending, "beat")
+    # probe 11: blocked on an ask -> no nudge, no late; the ask resolved -> ONE wake
+    calls[:] = []
+    AID = "20261130-0a0b0c"
+    bus = Bus(OPEN, START, ev(K.BLOCKED, {"id": X, "blocker": {"kind": "ask", "ref": AID}}, 2))
+    for now in range(clk, clk + 200, 7):
+        check(bus.run(now, nudger, {"proj-a": "prompt-idle"})[0] == [], "blocked: nothing")
+    check(calls == [], "blocked: no nudge")
+    bus.lines.append(json.dumps(C.ask_event(AID, C.ASK_RESOLVED, "brainstem", now=clk + 300)))
+    evs, _ = bus.run(clk + 301, nudger, {"proj-a": "prompt-idle"})
+    check([e["state"] for e in evs] == [K.UNBLOCKED] and evs[0]["task"]["wake"] is True
+          and len(calls) == 1 and "cleared" in calls[0][1], (evs, calls))
+    check(bus.run(clk + 302, nudger, {"proj-a": "prompt-idle"})[0] == [] and len(calls) == 1, "one wake")
+    # a lease blocker clears when the box shows the lease live for this task
+    bus = Bus(OPEN, START, ev(K.BLOCKED, {"id": X, "blocker": {"kind": "lease", "ref": "farm-c"}}, 2))
+    check(bus.run(clk + 50)[0] == [], "waiting on farm-c")
+    bus.lines.append(json.dumps(K.lease_event(K.L_TAKEN, clk + 60, {"box": "farm-c", "mode": "exclusive",
+                                                                     "task": X, "holder": "c",
+                                                                     "until": clk + 9000})))
+    check([e["state"] for e in bus.run(clk + 61)[0]] == [K.UNBLOCKED], "the lease unblocks")
+    # an external blocker does not stop the clock (RFC 4.4 names four kinds)
+    bus = Bus(OPEN, START, ev(K.BLOCKED, {"id": X, "blocker": {"kind": "external", "ref": "vendor"}}, 2))
+    check(kinds(bus.run(clk + 5)[0]) == [(K.LATE, 1)], "external: still late")
+    # waiting with a due: rung 1 reason overdue, no nudge
+    W = ev(K.MOVED, {"id": X, "to": "waiting", "due": T + 50}, 1)
+    evs, _ = Bus(OPEN, W).run(T + 55, nudger, {"proj-a": "prompt-idle"})
+    check(kinds(evs) == [(K.LATE, 1)] and evs[0]["task"]["reason"] == "overdue", evs)
+    # A6: a task homed on another host is folded, never enforced here
+    LT = "T-host-b-20261130-e00002"
+    lo = ev(K.OPENED, {"id": LT, "title": "t", "owner": "o", "project": "brainstem", "next": "n"}, 0,
+            origin="host-b")
+    lm = ev(K.MOVED, {"id": LT, "to": "doing", "beat_every": 900}, 1, origin="host-b")
+    evs, unenf = Bus(lo, lm).run(clk + 500)
+    check(evs == [] and unenf == 1, (evs, unenf))
+    # E-4: a rejected line is reported once, with its offset; a task-rejected wakes
+    forged = ev(K.BEAT, {"id": X, "next": "forged"}, 3, origin="host-c")
+    bus = Bus(OPEN, START, forged)
+    evs, _ = bus.run(T + 10)
+    check([e["state"] for e in evs] == [K.REJECTED] and evs[0]["task"]["line_offset"] == 2
+          and evs[0]["task"]["reason"] == "origin-mismatch" and C.quiet_info(evs[0]) == "", evs)
+    check(bus.run(T + 11)[0] == [], "reported once")
+    bad = dict(forged, task={"id": "nonsense", "next": "x"})
+    bus = Bus(bad)
+    evs, _ = bus.run(T)
+    check(len(evs) == 1 and bus.run(T + 1)[0] == [], "a malformed id is reported once, not forever")
+    # Review finding D3: an overdue lease (rung holder from the box) gets the operator rung (wire
+    # value "operator"; v0 wrote a fleet name, still read) from this host, once
+    LID = "L-farm-c-20261130T000000Z-0001"
+    bus = Bus(K.lease_event(K.L_TAKEN, T, {"box": "farm-c", "mode": "exclusive", "task": X, "holder": "c",
+                                          "until": T + 100, "id": LID, "seq": 1}),
+              K.lease_event(K.L_OVERDUE, T + 120, {"box": "farm-c", "task": X, "rung": "holder", "id": LID,
+                                                  "seq": 2}))
+    check(bus.run(T + 129)[0] == [], "not before lease_steward_after")
+    evs, _ = bus.run(T + 130)
+    check([(e["state"], e["lease"]["rung"], e["lease"]["id"]) for e in evs] == [(K.L_OVERDUE, "operator", LID)]
+          and C.quiet_info(evs[0]) and bus.run(T + 500)[0] == [], evs)
+    # probe 18 (Amendment 2): with a nudger, rung 2 queues exactly ONE send, to the steward named
+    # on task-opened, with the fixed text; rung 3 sends nothing more. The owner's pane is in a
+    # dialog, so rung 1 came without an owner nudge and every call below is the steward's.
+    SOPEN = ev(K.OPENED, {"id": X, "title": "t", "owner": "proj-a", "project": "brainstem", "next": "n",
+                          "steward": "steward-a"}, 0)
+    calls[:] = []
+    bus = Bus(SOPEN, START)
+    seen = []
+    for now in range(clk, clk + 200):
+        evs, _ = bus.run(now, nudger, {"proj-a": "dialog"})
+        seen += [(now, k) for k in kinds(evs)]
+    check([k for _, k in seen] == [(K.NUDGED, False), (K.LATE, 1), (K.LATE, 2), (K.LATE, 3)], seen)
+    check(calls == [("steward-a", K.STEWARD_TEXT % (X, X))], ("probe 18: one steward send", calls))
+    # no steward named: rung 2 is the quiet line alone; no nudger (stem-sweep): no send at all
+    calls[:] = []
+    bus = Bus(OPEN, START)
+    for now in range(clk, clk + 200):
+        bus.run(now, nudger, {"proj-a": "dialog"})
+    check(calls == [], "no steward, no send")
+    bus = Bus(SOPEN, START)
+    for now in range(clk, clk + 200):
+        bus.run(now)
+    check(calls == [], "no nudger, no send")
+    # OQ-4 (reviewer ruling, accepted): an idle stuck on a session holding a doing task is the ladder's;
+    # a dialog stuck still pages, and so does an idle one on a session with only a todo task
+    f = Bus(OPEN, START).fold()
+    check(K.stuck_suppressed(f, H, "proj-a", "idle") and not K.stuck_suppressed(f, H, "proj-a", "dialog")
+          and not K.stuck_suppressed(f, H, "brainstem", "idle")
+          and not K.stuck_suppressed(f, "host-b", "proj-a", "idle"), "OQ-4")
+    check(not K.stuck_suppressed(Bus(OPEN).fold(), H, "proj-a", "idle"), "todo is not doing")
+    # Amendment 2: blocked on an ask with no change for 7 days is stale-blocked (rendering only)
+    g = Bus(OPEN, START, ev(K.BLOCKED, {"id": X, "blocker": {"kind": "ask", "ref": AID}}, 2)).fold()
+    r = g["tasks"][X]
+    check(not K.stale_blocked(r, T + 2 + K.STALE_BLOCKED_AFTER - 1) and K.stale_blocked(r, T + 2 + K.STALE_BLOCKED_AFTER),
+          "stale-blocked at 7 days")
+    g = Bus(OPEN, START, ev(K.BLOCKED, {"id": X, "blocker": {"kind": "external", "ref": "v"}}, 2)).fold()
+    check(not K.stale_blocked(g["tasks"][X], T + 10 * 86400), "external is not a stopping blocker")
+
+
+
+# THE S6 SPEC'S PROBES -> where each is tested (spec section 3, Amendments 1 and 2).
+#   1 happy path ............ fixture "probe 1: done"; section 5 CLI new/start/beat/done
+#   2 second writer, local .. section 3 "probe 2: R-a local"; section 5 CLI "probe 2" (exit 2, no line)
+#   3 second writer, mirror . fixture (third-host beat, second-host task-opened = R-a at birth); "R-a mirror";
+#                             enforcer E-4 task-rejected once (here and stem-sweep _ledger_selftest)
+#   4 fold CLI == reader .... section 4: `fold --check` digest == TaskTail digest over 1000+ lines
+#                             (stemd's /api/tasks digest: NOT BUILT, TaskIndex is the next increment)
+#   5 reset rebuild ......... section 4: truncate-and-regrow and inode swap rebuild, folds +1
+#   6 503 on unreadable ..... CLI half only: a missing bus is an error (rc 1), never empty;
+#                             /api/tasks 503: NOT BUILT (stemd TaskIndex)
+#   7 handoff/claim ......... fixture "probe 7: claimed"; section 5 CLI handoff, claim, both refusals
+#   8 forced late 1->2->3 ... _selftest_enforce (each rung once, rung 3 wakes, a beat clears);
+#                             stem-sweep _ledger_selftest (the real step, seconds timings)
+#   9 run refused w/o lease . the lease gate's (outside brainstem); brainstem's half is `lease-live` exit codes, section 5
+#  10 contention ............ fixture "probe 10" and "shared:2 admits 2"; section 2 conflict findings
+#  11 blocked = no nudge .... _selftest_enforce "probe 11" (no nudge, no late; one wake on resolve)
+#  12 refused nudge ......... _selftest_enforce "probe 12" (dialog: delivered=false, rung 1, no retry)
+#  13 limits ................ section 3 R-c 15m; section 5 CLI "probe 13" (6th task, --beat 10m)
+#  14 absorbing ............. fixture bad-transition; section 5 CLI "probe 14 at the CLI"
+#  15 memory/RSS ............ NOT BUILT (needs stemd TaskIndex over the live bus; a number, not a test)
+#  16 two renews, one holder  section 2 "probe 16", "renew by lease id", "same (box, task)"
+#  17 REFUSED_BUSY_TIMING ... the lease gate's (on box farm-c); nothing in brainstem
+#  18 rung 2 -> one steward send  _selftest_enforce "probe 18" (via the injected nudger)
+def _selftest():
+    import shutil
+    import tempfile
+    here = os.path.dirname(os.path.realpath(__file__))
+    me = os.path.realpath(__file__)
+    n = [0]
+
+    def check(cond, what):
+        n[0] += 1
+        assert cond, what
+    H = K.FIXTURE_HOST
+    fx_path = os.path.join(here, "..", "fixtures", "s6", "ledger-v0.jsonl")
+
+    # 0. THE RELAY TABLE IS OPERATOR CONFIG (OSS review, on 8fc177a): read from
+    #    $CC_COCKPIT_STATE/lease-relays, trusted only when owner-only; absent or unsafe is empty
+    rd = tempfile.mkdtemp(prefix="stem-task-relay-")
+    try:
+        rp = os.path.join(rd, K.RELAY_FILE)
+        check(K.relay_table(rd) == {}, "no file: no box is trusted")
+        with open(rp, "w", encoding="utf-8") as fh:
+            fh.write("# box relay-host\nbox-a host-a\nbox-a host-z\nbox-b host-b  # second\n"
+                     "BAD host\nbox-c\nbox-d host-d extra\n")
+        os.chmod(rp, 0o600)
+        # Windows: owner-only as an operator's own file is; a temp dir's inherited ACL (an unresolved
+        # SID's Modify) is refused before the cases below (the real-Windows re-measure 8). Rewrites keep it.
+        import _stem_winacl as WACL
+        WACL.fixture_owner_only(rp)
+        check(K.relay_table(rd) == {"box-a": "host-a", "box-b": "host-b"},
+              ("first line wins; malformed lines are skipped", K.relay_table(rd)))
+
+        def _straddle(head, cut, rest, cap=65536):
+            gap = cap - len(head) - len(cut)      # the first `cap` bytes end INSIDE the host name cut+rest (a pad comment fills the gap)
+            assert gap >= 2
+            return head + "#" + "x" * (gap - 2) + "\n" + cut + rest
+        for text, want, why in ((_straddle("box-a host-a\n", "box-b host-b", "xyz\n"), {},
+                                 "a cap that cuts 'host-bxyz' trusts no box, never reads 'host-b'"),
+                                (_straddle("box-a host-a\n", "box-b host-b\n", ""), {"box-a": "host-a", "box-b": "host-b"},
+                                 "exactly the cap reads whole")):
+            with open(rp, "w", encoding="utf-8", newline="") as fh:   # LF exactly: CRLF on Windows moves the cap
+                fh.write(text)
+            os.chmod(rp, 0o600)
+            check(K.relay_table(rd) == want, (why, K.relay_table(rd)))
+        with open(rp, "w", encoding="utf-8") as fh:
+            fh.write("# box relay-host\nbox-a host-a\nbox-a host-z\nbox-b host-b  # second\n"
+                     "BAD host\nbox-c\nbox-d host-d extra\n")
+        os.chmod(rp, 0o600)
+        if hasattr(os, "getuid"):
+            os.chmod(rp, 0o620)
+            check(K.relay_table(rd) == {}, "a group-writable table trusts nothing")
+            os.chmod(rp, 0o600)
+            ln = os.path.join(rd, "link")
+            os.rename(rp, ln)
+            os.symlink(ln, rp)
+            check(K.relay_table(rd) == {}, "a symlinked table trusts nothing")
+        K.RELAY_OVERRIDE = {}               # "no table", whatever this host's real file says
+        f0 = K.fold([json.dumps(K.lease_event(K.L_TAKEN, 1, {
+            "box": "farm-c", "mode": "exclusive", "task": "T-%s-20261101-abcdef" % H,
+            "holder": "c", "until": 9}))], None, H)
+        check([r["reason"] for r in f0["rejected"]] == ["unknown-box"],
+              ("a stranger's box with no table is unknown-box", f0["rejected"]))
+    finally:
+        shutil.rmtree(rd, ignore_errors=True)
+    K.RELAY_OVERRIDE = K.FIXTURE_RELAY      # the fixture was recorded against this table
+
+    # 1. THE FIXTURE IS THE SCHEMA: byte for byte what the constructors build, and each line
+    #    folds exactly as fixture_events() says it does
+    with open(fx_path, encoding="utf-8") as fh:
+        fx = fh.read()
+    check(fx == K.fixture_text(), "fixtures/s6/ledger-v0.jsonl drifted from fixture_events()")
+    items, off = [], 0
+    for line in fx.splitlines(True):
+        items.append((off, line))
+        off += len(line.encode("utf-8"))
+    f = K.fold(items, None, H)
+    want = [e for _, e in K.fixture_events() if e]
+    check([r["reason"] for r in f["rejected"]] == want, ([r["reason"] for r in f["rejected"]], want))
+    # the fixture's own names (frozen in fixtures/s6/ledger-v0.jsonl): its home host is H, its
+    # second host "laptop", its loop project "orchard"
+    A, B, C2, D = ("T-%s-20261129-a0000%d" % (H, i) for i in range(1, 5))
+    t = f["tasks"]
+    check(t[A]["state"] == "done", "probe 1: done")
+    check("T-%s-20261129-a0000f" % H not in t and f["rejected"][1] == {
+        "offset": f["rejected"][1]["offset"], "id": "T-%s-20261129-a0000f" % H, "kind": K.OPENED,
+        "reason": "origin-mismatch"}, ("R-a at birth", f["rejected"][1]))
+    check(t[B]["state"] == "doing" and t[B]["late"] == 1 and t[B]["late_reason"] == "idle-after-nudge"
+          and t[B]["nudged"], "probe 8: a beat cleared rung 3, then a new episode")
+    check(t[C2]["state"] == "doing" and t[C2]["blocker"] is None, "probe 11: unblocked")
+    check(t[D]["home"] == "laptop" and t[D]["owner"] == "orchard", "probe 7: claimed")
+    check(t["T-laptop-20261129-b00001"]["home"] == "laptop", "a mirrored second-host task folds")
+    check(K.unreported(f) and len(f["reported"]) == 1 and f["rejected"][0]["offset"] == f["reported"][0],
+          "the reported set")
+    T = K.FIXTURE_T0
+    check(list(f["leases"]["farm-c"]) == [D] and not f["wanted"]["farm-c"], "probe 10: wanted became taken")
+    check(sorted(f["leases"]["farm-b"]) == sorted([A, C2]) and f["findings"] == {}, "shared:2 admits 2")
+    check(K.lease_live(f, "farm-c", D, T + 25000, "exclusive") and not K.lease_live(f, "farm-c", D, T + 27100)
+          and not K.lease_live(f, "farm-c", B, T + 21000), "lease-live by until")
+
+    # 2. LEASES (Amendment 1): two renews show one holder with the latest until (probe 16);
+    #    a third shared:2 holder, or an exclusive over a live one, is a finding, not a drop
+    def lz(kind, dt, **p):
+        return json.dumps(K.lease_event(kind, T + dt, p))
+    g = K.fold([lz(K.L_TAKEN, 0, box="farm-c", mode="exclusive", task=B, holder="c", until=T + 100),
+                lz(K.L_TAKEN, 50, box="farm-c", mode="exclusive", task=B, holder="c", until=T + 200, renews=1),
+                lz(K.L_TAKEN, 90, box="farm-c", mode="exclusive", task=B, holder="c", until=T + 300, renews=2)],
+               None, H)
+    check(list(g["leases"]["farm-c"]) == [B] and g["leases"]["farm-c"][B]["until"] == T + 300
+          and g["leases"]["farm-c"][B]["renews"] == 2 and g["leases"]["farm-c"][B]["taken"] == T, "probe 16")
+    # Review finding D2: a renew re-emits lease-taken with the SAME lease id; the fold REPLACES the
+    # holder by id, never adds a second one, and keeps when it was first taken
+    LID = "L-farm-c-20261129T000000Z-beef"
+    g2 = K.fold([lz(K.L_TAKEN, 0, box="farm-c", mode="exclusive", task=B, holder="c", until=T + 100, id=LID, seq=1),
+                 lz(K.L_TAKEN, 50, box="farm-c", mode="exclusive", task=B, holder="c", until=T + 200, id=LID,
+                    renews=1, seq=2),
+                 lz(K.L_TAKEN, 90, box="farm-c", mode="exclusive", task=B, holder="c", until=T + 300, id=LID,
+                    renews=2, seq=3)], None, H)
+    h = g2["leases"]["farm-c"]
+    check(len(h) == 1 and h[B]["id"] == LID and h[B]["until"] == T + 300 and h[B]["renews"] == 2
+          and h[B]["taken"] == T and g2["findings"] == {}, ("renew by lease id", h))
+    K.fold([lz(K.L_TAKEN, 95, box="farm-c", mode="exclusive", task=D, holder="c", until=T + 400, id=LID, seq=4)], g2, H)
+    check(list(g2["leases"]["farm-c"]) == [D] and g2["findings"] == {}, "one lease id is one holder")
+    # Amendment 1 and D2 together: the same (box, task) under a NEW id replaces too (a reclaim)
+    LID2 = "L-farm-c-20261129T010000Z-cafe"
+    g3 = K.fold([lz(K.L_TAKEN, 0, box="farm-c", mode="exclusive", task=B, holder="c", until=T + 100, id=LID),
+                 lz(K.L_TAKEN, 200, box="farm-c", mode="exclusive", task=B, holder="c", until=T + 900, id=LID2)],
+                None, H)
+    check(len(g3["leases"]["farm-c"]) == 1 and g3["leases"]["farm-c"][B]["id"] == LID2
+          and g3["leases"]["farm-c"][B]["taken"] == T + 200 and g3["findings"] == {}, ("same (box, task)", g3))
+    # the relay rule: only fleet-box, only from the box's relay host (K.RELAY)
+    def lease_refusal(src=K.BOX_SOURCE, origin=None, me=H, box="farm-c"):
+        e = K.lease_event(K.L_TAKEN, T, {"box": box, "mode": "exclusive", "task": B, "holder": "c",
+                                         "until": T + 60}, src)
+        if origin:
+            e["origin"] = origin
+        r = K.fold([json.dumps(e)], None, me)["rejected"]
+        return r[0]["reason"] if r else None
+    check(lease_refusal() is None and lease_refusal(origin=K.FIXTURE_RELAY["farm-c"], me="host-b") is None, "the relay")
+    check(lease_refusal(src=K.CLI_SOURCE) == "source-not-allowed", "not from fleet-box")
+    check(lease_refusal(src=K.SWEEP_SOURCE) == "source-not-allowed", "the sweep never writes lease-taken")
+    check(lease_refusal(origin="host-b") == "origin-mismatch", "mirrored from a non-relay host")
+    check(lease_refusal(me="host-b") == "origin-mismatch", "local on a host that is not the relay")
+    check(lease_refusal(origin="farm-c") == "origin-mismatch", "the box itself is not the relay")
+    check(lease_refusal(box="fleet-node") == "unknown-box", "a box with no relay row (OQ-7)")
+    check(K.fold([lz(K.L_TAKEN, 0, box="farm-c", mode="exclusive", task=B, holder="c", until=T, id="L-bad")], None, H)
+          ["rejected"][0]["reason"] == "malformed", "a malformed lease id")
+    K.fold([lz(K.L_OVERDUE, 400, box="farm-c", task=D, rung="holder", seq=5)], g2, H)
+    check(g2["leases"]["farm-c"][D]["overdue"] == 1, "rung holder is rung 1")
+    sw = K.lease_event(K.L_OVERDUE, T + 2400, {"box": "farm-c", "task": D, "rung": "bosun", "to": "bosun"},
+                       K.SWEEP_SOURCE)
+    K.fold([json.dumps(sw)], g2, H)
+    check(g2["leases"]["farm-c"][D]["overdue"] == 2 and not g2["rejected"], "a v0 'bosun' rung still reads as 2")
+    sw2 = K.lease_event(K.L_OVERDUE, T + 2400, {"box": "farm-c", "task": D, "rung": "operator", "to": "operator"},
+                        K.SWEEP_SOURCE)
+    g4 = K.fold([json.dumps(sw2)], json.loads(json.dumps(g2)), H)
+    check(g4["leases"]["farm-c"][D]["overdue"] == 2 and not g4["rejected"], "the operator rung is rung 2")
+    check(K.fold([json.dumps(dict(sw, state=K.L_TAKEN))], None, H)["rejected"][0]["reason"]
+          == "source-not-allowed", "the sweep never takes a lease")
+    K.fold([lz(K.L_TAKEN, 95, box="farm-c", mode="exclusive", task=D, holder="c", until=T + 400)], g, H)
+    check(g["findings"] == {"lease-conflict": 1}, "two exclusives: a finding")
+    g = K.fold([lz(K.L_TAKEN, 0, box="farm-b", mode="shared:2", task=x, holder="c", until=T + 100)
+                for x in (A, B, C2)], None, H)
+    check(g["findings"] == {"lease-conflict": 1}, "shared:2 and a third")
+    g = K.fold([lz(K.L_TAKEN, 0, box="farm-b", mode="shared:2", task=A, holder="c", until=T + 10),
+                lz(K.L_TAKEN, 20, box="farm-b", mode="exclusive", task=B, holder="c", until=T + 100)], None, H)
+    check(g["findings"] == {}, "an expired lease does not conflict")
+    mir = K.lease_event(K.L_TAKEN, T, {"box": "farm-c", "mode": "exclusive", "task": B, "holder": "c",
+                                       "until": T + 9})
+    mir["origin"] = K.FIXTURE_RELAY["farm-c"]
+    check(B in K.fold([json.dumps(mir)], None, "host-b")["leases"]["farm-c"], "relayed, read anywhere")
+    check(K.fold([lz(K.L_TAKEN, 0, box="farm-c", mode="sole", task=B, holder="c", until=T)], None, H)
+          ["rejected"][0]["reason"] == "malformed", "a bad mode")
+
+    # 3. THE ACCEPT RULES, one at a time, through would_reject (what the CLI refuses on)
+    def ev(kind, p, dt=0, src=K.CLI_SOURCE, origin=None):
+        e = K.task_event(kind, T + dt, "brainstem", p, src)
+        if origin:
+            e["origin"] = origin
+        return e
+    X = "T-%s-20261130-c00001" % H
+    base = K.fold([json.dumps(ev(K.OPENED, {"id": X, "title": "t", "owner": "brainstem",
+                                            "project": "brainstem", "next": "n"}))], None, H)
+    R = K.would_reject
+    check(R(base, ev(K.BEAT, {"id": X, "next": "n"}), "host-b") == "origin-mismatch", "probe 2: R-a local")
+    check(R(base, ev(K.BEAT, {"id": X, "next": "n"}, origin="host-c"), H) == "origin-mismatch", "R-a mirror")
+    check(R(base, ev(K.BEAT, {"id": X, "next": ""}), H) == "next-required", "R-b")
+    check(R(base, ev(K.BEAT, {"id": X, "next": "a\nb"}), H) == "next-required", "no newline in next")
+    check(R(base, ev(K.MOVED, {"id": X, "to": "doing"}), H) == "clock-required", "R-c")
+    check(R(base, ev(K.MOVED, {"id": X, "to": "doing", "beat_every": 899}), H) == "beat-too-short", "R-c 15m")
+    check(R(base, ev(K.MOVED, {"id": X, "to": "doing", "beat_every": 900}), H) is None, "900 s is allowed")
+    check(R(base, ev(K.MOVED, {"id": X, "to": "waiting", "beat_every": 900}), H) == "clock-required",
+          "A7: waiting needs a blocker or a due")
+    check(R(base, ev(K.MOVED, {"id": X, "to": "waiting", "beat_every": 900,
+                               "blocker": {"kind": "external", "ref": "vendor"}}), H) is None, "A7 ok")
+    check(R(base, ev(K.MOVED, {"id": X, "to": "waiting", "due": T + 99}), H) is None, "A7 due")
+    check(R(base, ev(K.MOVED, {"id": X, "to": "sideways"}), H) == "bad-transition", "unknown state")
+    check(R(base, ev(K.LATE, {"id": X, "rung": 3, "reason": "missed-beat", "to": "conductor"}), H)
+          == "source-not-allowed", "only the enforcer writes late")
+    check(R(base, ev(K.BLOCKED, {"id": X, "blocker": {"kind": "ask", "ref": "not-an-id"}}), H) == "malformed",
+          "an ask blocker names a real ask id")
+    check(R(base, ev(K.CLAIMED, {"id": X, "host": "host-b"}, origin="host-b"), H) == "no-handoff",
+          "no claim without a hand-off")
+    check(R(base, ev(K.OPENED, {"id": X, "title": "t", "owner": "brainstem", "project": "brainstem",
+                                "next": "n"}), H) == "duplicate-id", "an id once")
+    check(R(base, ev(K.OPENED, {"id": "T-host-b-20261130-c00002", "title": "t", "owner": "o",
+                                "project": "brainstem", "next": "n"}), H) == "origin-mismatch",
+          "a task is opened only on its home host")
+    check(R(base, ev(K.OPENED, {"id": "T-%s-20261130-c00003" % H, "title": "t", "owner": "o",
+                                "project": "Bad Project!", "next": "n"}), H) == "malformed", "project rule")
+    d = K.fold([json.dumps(ev(K.MOVED, {"id": X, "to": "dropped"}))], json.loads(json.dumps(base)), H)
+    check(R(d, ev(K.BEAT, {"id": X, "next": "n"}), H) == "bad-transition", "dropped absorbs")
+    check(K.would_reject(base, ev(K.BEAT, {"id": X, "next": "n"}), H) is None
+          and base["tasks"][X]["next"] == "n", "would_reject leaves the fold alone")
+    # a late echo is ignored; a beat clears late and the nudge flag
+    s = K.fold([json.dumps(ev(K.MOVED, {"id": X, "to": "doing", "beat_every": 900}, 1)),
+                json.dumps(ev(K.LATE, {"id": X, "rung": 2, "reason": "missed-beat", "to": "steward"}, 2,
+                              K.SWEEP_SOURCE)),
+                json.dumps(ev(K.LATE, {"id": X, "rung": 1, "reason": "missed-beat", "to": "owner"}, 3,
+                              K.SWEEP_SOURCE))], json.loads(json.dumps(base)), H)
+    check(s["tasks"][X]["late"] == 2 and s["tasks"][X]["late_at"] == T + 2 and not s["rejected"], "echo")
+    check(K.clock_at(s["tasks"][X]) == T + 1 + 900 and X in [r["id"] for r in s["tasks"].values()]
+          and K.doing_owners(s, H) == {"brainstem"} and K.doing_owners(s, "host-b") == set(), "views")
+
+    # 6. THE ENFORCER (pure; timings overridden to seconds, spec A9)
+    _selftest_enforce(check, ev, H, T)
+
+    # 4. TaskTail: incremental == fresh; a truncate-and-regrow past the offset with the same head,
+    #    and an inode swap, each rebuild from byte 0 with nothing of the old file surviving (probe 5);
+    #    and the CLI's digest equals the tail's over 1000+ lines with rejects (probe 4)
+    tmp = tempfile.mkdtemp(prefix="stem-task-selftest-")
+    try:
+        home = os.path.join(tmp, "cockpit")
+        os.makedirs(home)
+        bus = os.path.join(home, "events.jsonl")
+        lines = fx.splitlines(True)
+        tt = K.TaskTail(H)
+        with open(bus, "w", encoding="utf-8", newline="") as fh:
+            fh.write("".join(lines[:20]))
+        tt.read(bus)
+        with open(bus, "a", encoding="utf-8", newline="") as fh:
+            fh.write("".join(lines[20:]))
+        tt.read(bus)
+        check(tt.folds == 1 and K.digest(tt.fold) == K.digest(f), "incremental == fresh")
+        tt2 = K.TaskTail.load(json.loads(json.dumps(tt.dump())), H)
+        tt2.read(bus)
+        check(tt2.folds == 1 and K.digest(tt2.fold) == K.digest(f), "a saved tail resumes")
+        other = "".join(lines[:5]) + json.dumps(ev(K.OPENED, {"id": "T-%s-20261130-d00001" % H,
+                                                              "title": "new file", "owner": "o",
+                                                              "project": "brainstem", "next": "n"})) + "\n"
+        other += "x" * (len(fx.encode()) - len(other.encode()) + 10) + "\n"
+        with open(bus, "w", encoding="utf-8", newline="") as fh:        # same inode, same head, regrown past
+            fh.write(other)
+        tt.read(bus)
+        fo, fitems = 0, []
+        for l in other.splitlines(True):
+            fitems.append((fo, l))
+            fo += len(l.encode("utf-8"))
+        fresh = K.fold(fitems, None, H)
+        check(tt.folds == 2 and K.digest(tt.fold) == K.digest(fresh) and B not in tt.fold["tasks"],
+              "N2: truncated and regrown past the offset")
+        os.rename(bus, bus + ".old")
+        with open(bus, "w", encoding="utf-8", newline="") as fh:
+            fh.write(fx)
+        tt.read(bus)
+        check(tt.folds == 3 and K.digest(tt.fold) == K.digest(f), "an inode swap rebuilds")
+        # 1000+ generated lines with rejects; CLI fold --check vs the tail
+        big = []
+        for i in range(260):
+            tid = "T-%s-20261201-%06x" % (H, i)
+            big.append(ev(K.OPENED, {"id": tid, "title": "t%d" % i, "owner": "o%d" % (i % 12),
+                                     "project": "brainstem", "next": "n"}, i))
+            big.append(ev(K.MOVED, {"id": tid, "to": "doing", "beat_every": 900 + i}, i + 1))
+            big.append(ev(K.BEAT, {"id": tid, "next": "lap"}, i + 2, origin="host-c" if i % 7 == 0 else None))
+            big.append(ev(K.MOVED, {"id": tid, "to": "done" if i % 3 else "waiting"}, i + 3))
+        with open(bus, "w", encoding="utf-8", newline="") as fh:
+            fh.write("".join(json.dumps(e) + "\n" for e in big))
+        tt = K.TaskTail(H)
+        tt.read(bus)
+        env = dict(os.environ, CC_COCKPIT_STATE=home)
+        env.pop("TMUX_PANE", None)
+        with open(os.path.join(home, "runner-name"), "w") as fh:
+            fh.write(H + "\n")
+        rl = os.path.join(home, K.RELAY_FILE)        # the subprocess reads the operator's table
+        with open(rl, "w", encoding="utf-8") as fh:
+            fh.write("".join("%s %s\n" % kv for kv in sorted(K.FIXTURE_RELAY.items())))
+        os.chmod(rl, 0o600)
+        WACL.fixture_owner_only(rl)
+        rc, out, err = C.run_tool(me, ["fold", "--check"], env)
+        check(rc == 0 and out.split()[1] == K.digest(tt.fold) and len(big) >= 1000
+              and tt.fold["rejected"], (rc, out, err))
+        check(sum(1 for r in tt.fold["rejected"] if r["reason"] == "limit") > 0, "the generator hits R-d")
+
+        # 5. THE CLI: every verb is one line; a refusal writes nothing (exit 2)
+        with open(bus, "w"):
+            pass
+
+        def cli(*args):
+            return C.run_tool(me, list(args), env)
+
+        def become(new, old):
+            """This host turns into `new`: every line written so far without an origin was
+            written by `old`, so it now reads as mirrored from there (federation's stamp)."""
+            with open(bus, encoding="utf-8") as fh:
+                evs = [json.loads(l) for l in fh if l.strip()]
+            with open(bus, "w", encoding="utf-8", newline="") as fh:
+                for e in evs:
+                    if not e.get("origin"):
+                        e["origin"] = old
+                    elif e["origin"] == new:
+                        del e["origin"]
+                    fh.write(json.dumps(e) + "\n")
+            with open(os.path.join(home, "runner-name"), "w") as fh:
+                fh.write(new + "\n")
+
+        def nlines():
+            with open(bus) as fh:
+                return len(fh.read().splitlines())
+        rc, out, err = cli("new", "ship the ledger", "--next", "write it", "--project", "brainstem")
+        check(rc == 2 and "--owner" in err and nlines() == 0, "no tmux, no owner: refused")
+        rc, out, err = cli("new", "ship the ledger", "--next", "write it", "--project", "brainstem",
+                           "--owner", "brainstem", "--steward", "steward-a")
+        tid = out.split()[0]
+        check(rc == 0 and K.id_host(tid) == H and nlines() == 1, (rc, out, err))
+        check(cli("start", tid, "--beat", "10m")[0] == 2 and nlines() == 1, "probe 13: beat under 15m")
+        check(cli("start", tid, "--beat", "15m")[0] == 0 and nlines() == 2, "start")
+        check(cli("beat", tid, "--next", "test it")[0] == 0, "beat")
+        check(cli("block", tid, "--on", "ask:20261130-abcdef")[0] == 0, "block")
+        check(cli("block", tid, "--on", "nonsense")[0] == 2, "a bad blocker is refused")
+        rc, out, _ = cli("list", "--json")
+        r = json.loads(out)[0]
+        check(r["blocker"] == {"kind": "ask", "ref": "20261130-abcdef"} and r["next"] == "test it"
+              and r["steward"] == "steward-a", r)
+        check(cli("unblock", tid)[0] == 0 and cli("unblock", tid)[0] == 2, "unblock once")
+        check(cli("done", tid)[0] == 0 and cli("start", tid, "--beat", "30m")[0] == 2, "probe 14 at the CLI")
+        n0 = nlines()
+        # probe 2: the same id from another host is refused locally, with no bus line
+        become("host-b", H)
+        rc, out, err = cli("beat", tid, "--next", "x")
+        check(rc == 2 and "origin-mismatch" in err and nlines() == n0, ("probe 2", rc, err))
+        become(H, "host-b")
+        # probe 13: the 6th open task for one owner
+        for i in range(5):
+            check(cli("new", "t%d" % i, "--next", "n", "--project", "brainstem", "--owner", "owner-k")[0] == 0, i)
+        n0 = nlines()
+        check(cli("new", "t6", "--next", "n", "--project", "brainstem", "--owner", "owner-k")[0] == 2
+              and nlines() == n0, "probe 13: limit")
+        # hand-off and claim across two homes (probe 7 at the CLI)
+        rc, out, _ = cli("new", "move me", "--next", "n", "--project", "brainstem", "--owner", "brainstem")
+        mv = out.split()[0]
+        check(cli("handoff", mv, "--to", "host-b/proj-a")[0] == 0, "handoff")
+        become("host-b", H)
+        rc, out, err = cli("beat", mv, "--next", "early")
+        check(rc == 2 and "origin-mismatch" in err, ("host-b before claim", err))
+        check(cli("claim", mv)[0] == 0 and cli("beat", mv, "--next", "mine now")[0] == 0, "claim")
+        become(H, "host-b")
+        rc, out, err = cli("beat", mv, "--next", "home again")
+        check(rc == 2 and "origin-mismatch" in err, ("the old home after claim", err))
+        rc, out, _ = cli("list", "--host", "host-b")
+        check(mv in out and "mine now" in out, out)
+        rc, out, _ = cli("show", mv, "--json")
+        check(json.loads(out)["home"] == "host-b", out)
+        check(cli("show", "T-%s-20990101-000000" % H)[0] == 1, "show an unknown id")
+        # leases: lease-live answers by exit code (the lease gate's stub)
+        with open(bus, "a", encoding="utf-8", newline="") as fh:
+            fh.write(json.dumps(K.lease_event(K.L_TAKEN, int(time.time()),
+                                              {"box": "farm-c", "mode": "exclusive", "task": mv,
+                                               "holder": "proj-a", "until": int(time.time()) + 600})) + "\n")
+        check(cli("lease-live", "farm-c", mv)[0] == 0 and cli("lease-live", "farm-c", mv, "--mode", "exclusive")[0] == 0
+              and cli("lease-live", "farm-b", mv)[0] == 1 and cli("lease-live", "farm-c", tid)[0] == 1, "lease-live")
+        rc, out, _ = cli("leases")
+        check("farm-c" in out and "live" in out, out)
+        # Amendment 2: `list --late` shows a task blocked on an ask for 7 days as STALE-BLOCKED
+        old = int(time.time()) - 8 * 86400
+        sb = "T-%s-20261101-5ab0c1" % H
+        with open(bus, "a", encoding="utf-8", newline="") as fh:
+            for e in (K.task_event(K.OPENED, old, "brainstem", {"id": sb, "title": "t", "owner": "stale",
+                                                                 "project": "brainstem", "next": "n"}),
+                      K.task_event(K.BLOCKED, old, "brainstem",
+                                   {"id": sb, "blocker": {"kind": "ask", "ref": "20261101-abcdef"}})):
+                fh.write(json.dumps(e) + "\n")
+        rc, out, _ = cli("list", "--late")
+        check(rc == 0 and sb in out and "STALE-BLOCKED" in out and tid not in out, ("stale-blocked", out))
+        # a missing bus is an error, never an empty ledger
+        os.remove(bus)
+        rc, out, err = cli("list")
+        check(rc == 1 and "missing bus is not an empty" in err, (rc, out, err))
+        check(parse_dur("2h") == 7200 and parse_dur("30") == 1800 and parse_due("2026-11-30T12:00Z")
+              == calendar.timegm((2026, 11, 30, 12, 0, 0)), "parsers")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("stem-task: selftest ok (%d checks)" % n[0])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

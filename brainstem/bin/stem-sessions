@@ -1,0 +1,958 @@
+#!/usr/bin/env python3
+"""stem-sessions — which sessions exist, on every device, read from a local index.
+
+  stem-sessions [--json]            the sessions, from the index; no network, no ssh
+  stem-sessions --all               ...including ended and unconfirmed-gone rows
+  stem-sessions --reconcile         ask each runner what is live, correct the index
+  stem-sessions --records [--json] [--all] [--why]
+                                    the session RECORD: every agent pane's class, per host
+  stem-sessions --selftest
+
+The index is folded from the local bus (session-started / -ended / -refused,
+mirrored from every runner) and written to <state>/sessions-index.json. Reading
+is a file read plus the few bus bytes appended since the last read. stemd runs
+the reconcile in the background; this verb is for doing it by hand.
+
+`live` is believed | confirmed | unconfirmed-gone. The index never asserts a
+session dead: one that died without a `session-ended` stays `believed` until a
+reconcile fails to find it, and then it is `unconfirmed-gone`, not deleted.
+JSON shape (sessions-index/1): {schema, at, reconciled_at, self,
+sessions: [{id, name, runner, state, live, ts, kind, project, source}],
+snoozed: [names of sessions in snoozed projects]}. `snoozed` is what eye pick
+hides by default; nothing here hides a row itself.
+See _stem_sessions.py.
+
+--records is the fleet RFC's session record (4.1, step S2): `session-state` lines from every
+collector (each host's stemd, mirrored up; the fleet-worker adapter) folded by pane id, with
+attribution checked against the line's origin. A host not heard from for one pass plus 60 s
+shows `unknown (stale)`. `--why` adds the counted findings (a payload naming a host its
+line did not come from). JSON shape (session-records/1): {schema, at, self, records: [{id,
+host, session, project, harness, instance, state, prev, since, observed_at, source, ts,
+mirrored, shown, heard}], findings}. See _stem_records.py.
+"""
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_sessions as S  # noqa: E402
+import _stem_fedbearer as FB  # noqa: E402
+
+PROG = "stem-sessions"
+
+
+def _load_stemd():
+    import importlib.machinery
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "stemd")
+    loader = importlib.machinery.SourceFileLoader("stemd_for_sessions", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _ago(ts, now):
+    if not ts:
+        return "-"
+    d = max(0, int(now - ts))
+    return "%ds" % d if d < 90 else "%dm" % (d // 60) if d < 5400 else "%dh" % (d // 3600) \
+        if d < 172800 else "%dd" % (d // 86400)
+
+
+def _local_panes():
+    """{session name: pane class} for this machine's tmux sessions; {} when it cannot be read."""
+    try:
+        return {r["session"]: r["pane"] for r in C.survey(probe=False)
+                if r.get("pane") and r["pane"] != "-"}
+    except Exception:  # noqa: BLE001 - enrichment: tmux absent or silent narrows the answer
+        return {}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="sessions that exist, from a local index")
+    ap.add_argument("--json", action="store_true", help="machine-readable (sessions-index/1)")
+    ap.add_argument("--all", action="store_true", help="include ended and unconfirmed-gone")
+    ap.add_argument("--reconcile", action="store_true", help="ask each runner and correct the index")
+    ap.add_argument("--records", action="store_true",
+                    help="the session record: every agent pane's class, per host (fleet RFC S2)")
+    ap.add_argument("--why", action="store_true", help="with --records: the counted findings")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    if a.records:
+        return _records(a)
+    if a.reconcile:
+        d = _load_stemd()
+        index = S.run_reconcile(d.fed_fetch, d.fed_runners(), d.fed_self_name())
+    else:
+        index = S.refresh_all()
+    # `--json` rows carry the pane class (stem-status's no-daemon read, no freeze probe: it is
+    # one capture per session), so a picker can show what a session is DOING, not only that it
+    # started. Best effort: a tmux that will not answer leaves `pane` empty, never an error.
+    panes = _local_panes() if a.json else None
+    doc = S.document(index, include_gone=a.all, include_ended=a.all, panes=panes)
+    if a.json:
+        print(json.dumps(doc, ensure_ascii=False))
+        return 0
+    now = time.time()
+    for r in doc["sessions"]:
+        print("%-28s %-9s %-17s %s" % (r["id"], r["state"], r["live"], _ago(r["ts"], now)))
+    if not doc["sessions"]:
+        print("(no sessions in the index)")
+    return 0
+
+
+def _records(a):
+    import _stem_records as R
+    records, heard, findings, me = R.refresh()
+    doc = R.document(records, heard, findings, me, include_gone=a.all)
+    if a.json:
+        print(json.dumps(doc, ensure_ascii=False))
+        return 0
+    now = time.time()
+    for r in doc["records"]:
+        print("%-16s %-24s %-22s %-6s %s" % (r["host"], r["session"], r["shown"],
+                                             _ago(r.get("since"), now), r.get("project") or "-"))
+    if not doc["records"]:
+        print("(no session records on this bus yet)")
+    if a.why:
+        print("findings: %s" % (", ".join("%s %d" % kv for kv in doc["findings"].items())
+                                 or "none"))
+    return 0
+
+
+def _ev(ts, state, runner, name, origin=None, **extra):
+    e = {"ts": ts, "session": "fsession/%s/%s" % (runner, name), "state": state,
+         "source": "runner/" + runner, "sess": {"kind": "pinned", "labels": extra.get("labels", {})}}
+    if origin:
+        e["origin"] = origin
+    return json.dumps(e)
+
+
+def _selftest_bearer_b(tmp, now):
+    """sync() -> conductor_route() -> sync_remote() -> FB.bearer_open, over real
+    sockets: no grant no connection, the downgrade, redirect, proxy, no DNS, the
+    pin (openssl), the unsafe file, and the leak guard. One line per reason."""
+    import socket
+    import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    tok = "5e" * 32                     # #4b: path B presents this runner's PER-NODE secret
+    FPC = "SHA256:" + "Pb" * 22         # the conductor's fingerprint in conductor.json
+    busdata = (_ev(now, "session-started", "laptop", "via-b", origin="laptop") + "\n").encode()
+    seen = {"accepts": 0, "auth": [], "redirect": False}
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen["auth"].append(self.headers.get("Authorization") or "")
+            if seen["redirect"]:
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:%d/x" % trap.server_address[1])
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.path == "/api/health":
+                body, hdr = json.dumps({"bus": {"size": len(busdata)}}).encode(), {}
+            else:
+                start = int(self.path.split("from=")[1])
+                body, hdr = busdata[start:], {S.OFFSET_HEADER: str(start)}
+            self.send_response(200)
+            for k, v in hdr.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    class Srv(ThreadingHTTPServer):
+        daemon_threads = True
+
+        def get_request(self):
+            got = ThreadingHTTPServer.get_request(self)
+            if self is srv:
+                seen["accepts"] += 1
+            else:
+                seen.setdefault("trap", 0)
+                seen["trap"] = seen["trap"] + 1
+            return got
+    srv, trap, proxy = (Srv(("127.0.0.1", 0), H) for _ in range(3))
+    for x in (srv, trap, proxy):
+        threading.Thread(target=x.serve_forever, daemon=True).start()
+    gbs = os.path.join(tmp, "gb-b")
+    os.makedirs(gbs)
+    with open(os.path.join(gbs, "conductor.json"), "w") as f:
+        json.dump({"host": "127.0.0.1", "port": srv.server_address[1], "token": tok, "fingerprint": FPC}, f)
+    os.makedirs(os.path.join(gbs, FB.PEER_CREDS_DIR))
+    _cp = os.path.join(gbs, FB.PEER_CREDS_DIR, FB.creds_filename(FPC))
+    with open(_cp, "w") as f:
+        f.write(tok + "\n")
+    os.chmod(_cp, 0o600)
+    # Windows: the per-node secret is read only when STRICTLY owner-only, and a temp dir's inherited
+    # ACL (an unresolved SID's Modify) refuses it, so path B never gets a token (re-measure 11)
+    import _stem_winacl as WACL
+    WACL.fixture_owner_only(_cp)
+    rpath = os.path.join(gbs, "runners")
+    events = []
+    keep = (S.WITHHELD, S.EMIT, os.environ.get("GB_STATE"), socket.getaddrinfo)
+
+    def no_dns(*a, **k):
+        raise AssertionError("DNS on path B: %r" % (a,))
+
+    def sync():
+        socket.getaddrinfo = no_dns                     # C2
+        try:
+            return S.sync(S.empty(), force=True, now=now)
+        finally:
+            socket.getaddrinfo = keep[3]
+
+    def reasons():
+        return [(e["peer"], e["reason"]) for e in events]
+    try:
+        os.environ["GB_STATE"] = gbs
+        S.WITHHELD, S.EMIT = FB.Withheld(), events.append
+        # not listed: no connection, one line, and not again inside 6 h
+        assert sync() is False and seen["accepts"] == 0
+        assert sync() is False and reasons() == [("conductor", "not-listed")], reasons()
+        assert S.conductor_state() == "withheld:not-listed"
+        # listed without a grant: still no connection
+        FB._write_runners_fixture(rpath, ["fp1 falcon host=127.0.0.1"])
+        assert sync() is False and seen["accepts"] == 0
+        assert reasons()[-1] == ("falcon", "not-granted")
+        # the downgrade: the bearer arrives over cleartext, the bus folds, health says so
+        FB._write_runners_fixture(rpath, ["fp1 falcon host=127.0.0.1,bearer=lan-http"])
+        idx = S.empty()
+        socket.getaddrinfo = no_dns
+        try:
+            assert S.sync(idx, force=True, now=now) is True
+        finally:
+            socket.getaddrinfo = keep[3]
+        assert any(r["id"] == "laptop/via-b" for r in S.rows(idx, now=now + 1)), idx
+        assert seen["auth"] and set(seen["auth"]) == {"Bearer " + tok}, seen["auth"]
+        assert S.conductor_state() == "downgraded"
+        # a proxy in the environment is not used
+        saved = {k: os.environ.get(k) for k in ("HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy")}
+        try:
+            for k in ("HTTP_PROXY", "http_proxy"):
+                os.environ[k] = "http://127.0.0.1:%d" % proxy.server_address[1]
+            for k in ("NO_PROXY", "no_proxy"):
+                os.environ.pop(k, None)
+            assert sync() is True and "trap" not in seen, "the proxy saw the request"
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        # a redirect: refused, not followed, one line, health shows it until a success
+        seen["redirect"] = True
+        assert sync() is False and "trap" not in seen, "the redirect target saw a request"
+        assert reasons()[-1] == ("falcon", "redirect")
+        assert S.conductor_state() == "withheld:redirect"
+        seen["redirect"] = False
+        assert sync() is True and S.conductor_state() == "downgraded"
+        # a runners file that is not owner-only grants nothing
+        if os.name != "nt":
+            n = seen["accepts"]
+            os.chmod(rpath, 0o622)
+            assert sync() is False and seen["accepts"] == n
+            assert reasons()[-1] == ("falcon", "runners-unsafe")
+            os.chmod(rpath, 0o600)
+        # the pin, end to end through sync_remote
+        import shutil
+        import ssl
+        openssl = shutil.which("openssl")
+        if not openssl:
+            print("stem-sessions selftest: pinned path B SKIPPED, openssl not on PATH")
+        else:
+            key, crt = os.path.join(tmp, "b-k.pem"), os.path.join(tmp, "b-c.pem")
+            r = subprocess.run([openssl, "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                                "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", key,
+                                "-out", crt, "-days", "1", "-subj", "/CN=b.selftest"],
+                               capture_output=True)
+            assert r.returncode == 0, r.stderr[-300:]
+            pin = FB.leaf_fingerprint(ssl.PEM_cert_to_DER_cert(open(crt).read()))
+            tsrv = Srv(("127.0.0.1", 0), H)
+            sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            sctx.load_cert_chain(crt, key)
+            tsrv.socket = sctx.wrap_socket(tsrv.socket, server_side=True)
+            threading.Thread(target=tsrv.serve_forever, daemon=True).start()
+            try:
+                with open(os.path.join(gbs, "conductor.json"), "w") as f:
+                    json.dump({"host": "127.0.0.1", "port": tsrv.server_address[1],
+                               "token": tok, "fingerprint": FPC}, f)
+                FB._write_runners_fixture(rpath, ["fp1 falcon host=127.0.0.1,bearer=pin:" + pin])
+                n = len(seen["auth"])
+                assert sync() is True and S.conductor_state() == "pinned"
+                assert seen["auth"][n:] and set(seen["auth"][n:]) == {"Bearer " + tok}
+                n = len(seen["auth"])
+                FB._write_runners_fixture(rpath, ["fp1 falcon host=127.0.0.1,bearer=pin:" + "1" * 64])
+                assert sync() is False and len(seen["auth"]) == n, "no request after a mismatch"
+                e = events[-1]
+                assert (e["peer"], e["reason"], e["got"]) == ("falcon", "pin-mismatch", pin[:16]), e
+            finally:
+                tsrv.shutdown()
+                tsrv.server_close()
+        # TAILNET-HTTP on path B (a security reviewer's addendum T2-T4). No tailnet here:
+        # FB._connect goes to the loopback server, and the local address is the
+        # REAL one (127.0.0.1) unless FB._local_ip says otherwise.
+        real_connect, real_local = FB._connect, FB._local_ip
+        dialled = []
+
+        def to_loopback(ip, _port, timeout):
+            dialled.append(str(ip))
+            return real_connect(FB.ipaddress.ip_address("127.0.0.1"), srv.server_address[1], timeout)
+        FB._connect = to_loopback
+        S.LAST_FAIL["reason"] = ""
+        try:
+            for chost in ("100.100.1.1", "fd7a:115c:a1e0::1"):
+                with open(os.path.join(gbs, "conductor.json"), "w") as f:
+                    json.dump({"host": chost, "port": 8787, "token": tok, "fingerprint": FPC}, f)
+                FB._write_runners_fixture(rpath, ["fp1 falcon host=%s,port=8787,bearer=tailnet-http"
+                                                  % chost])
+                assert S.conductor_state() == "tailnet", S.conductor_state()
+                # T3: the local address is not a tailnet one: not-tailnet, zero bytes
+                n, d = len(seen["auth"]), len(dialled)
+                FB._local_ip = real_local
+                assert sync() is False and len(seen["auth"]) == n, "no request after not-tailnet"
+                assert dialled[d:] == [chost], dialled
+                assert reasons()[-1] == ("falcon", "not-tailnet")
+                assert S.conductor_state() == "withheld:not-tailnet"
+                # both ends on the tailnet: the bearer arrives and the state clears
+                FB._local_ip = lambda sock: FB.ip_literal("100.101.0.9")
+                assert sync() is True and S.conductor_state() == "tailnet"
+                assert seen["auth"][n:] and set(seen["auth"][n:]) == {"Bearer " + tok}
+            # lan-http still refuses the tailnet range; a MagicDNS name is refused unresolved
+            with open(os.path.join(gbs, "conductor.json"), "w") as f:
+                json.dump({"host": "100.100.1.1", "port": 8787, "token": tok, "fingerprint": FPC}, f)
+            FB._write_runners_fixture(rpath, ["fp1 falcon host=100.100.1.1,port=8787,bearer=lan-http"])
+            d = len(dialled)
+            assert sync() is False and reasons()[-1] == ("falcon", "not-private")
+            with open(os.path.join(gbs, "conductor.json"), "w") as f:
+                json.dump({"host": "peer.tail1234.ts.net", "port": 8787, "token": tok, "fingerprint": FPC}, f)
+            FB._write_runners_fixture(rpath, ["fp1 falcon host=peer.tail1234.ts.net,port=8787,"
+                                              "bearer=tailnet-http"])
+            assert sync() is False and reasons()[-1] == ("falcon", "not-tailnet")
+            assert len(dialled) == d, "a refused route is never dialled"
+        finally:
+            FB._connect, FB._local_ip = real_connect, real_local
+        # the leak guard
+        blob = json.dumps(events) + str(S.conductor_state())
+        assert tok not in blob, "the token leaked into a line"
+        assert all(len(e.get("got", "")) <= 16 for e in events)
+    finally:
+        S.WITHHELD, S.EMIT = keep[0], keep[1]
+        S.LAST_FAIL["reason"] = ""
+        socket.getaddrinfo = keep[3]
+        if keep[2] is None:
+            os.environ.pop("GB_STATE", None)
+        else:
+            os.environ["GB_STATE"] = keep[2]
+        for x in (srv, trap, proxy):
+            x.shutdown()
+            x.server_close()
+
+
+def _obs(ts, host, ses, inst, cls, source="adapter:worker-panes", origin=None, kind="session-state",
+         project=""):
+    """An adapter line as _stem_workerpanes writes it: `session` is the PROJECT, the host and
+    the tmux session are only in `liveness`. Ids and classes, no pane text."""
+    e = {"ts": ts, "session": project, "window": "", "state": kind, "msg": "", "cwd": "",
+         "source": source, "last_msg": "",
+         "liveness": {"id": "%s/%s/%s" % (host, ses, inst), "host": host, "session": ses,
+                      "project": project, "harness": "claude", "state": cls, "since": ts,
+                      "observed_at": ts, "source": source}}
+    if origin:
+        e["origin"] = origin
+    return json.dumps(e)
+
+
+def _selftest_observed(tmp, now):
+    def view(index, **kw):
+        return {r["id"]: r for r in S.rows(index, now=now + 100, **kw)}
+    i = S.empty()
+    S.fold_lines(i, [
+        _obs(now, "farm-a", "w-1", "%27@1", "idle"),
+        _obs(now + 1, "farm-c", "job-w1", "%2@1", "working", project="galaxy-brain"),
+        _obs(now + 2, "farm-a", "spoof", "%9@1", "idle", origin="laptop"),   # wrong host
+        _obs(now + 3, "laptop", "mirrored", "%1@1", "idle", origin="laptop"),         # its own host
+        _obs(now + 4, "farm-a", "bad name!", "%3@1", "idle"),
+        _obs(now + 5, "farm-a", "odd", "%4@1", "sideways"),
+        _obs(now + 6, "farm-b", "nosrc", "%5@1", "idle", source="stemd")])
+    v = view(i)
+    assert set(v) == {"farm-a/w-1", "farm-c/job-w1", "laptop/mirrored"}, v
+    r = v["farm-a/w-1"]
+    assert (r["live"], r["source"], r["observed"], r["harness"], r["state"]) == \
+        ("confirmed", S.OBSERVED, "idle", "claude", "idle"), r
+    assert v["farm-c/job-w1"]["project"] == "galaxy-brain"
+    # a stemd line with no origin is not an adapter's: the old activity rule has no origin either
+    assert "farm-b/nosrc" not in view(i, include_gone=True, include_ended=True)
+    # a recreated session: the OLD instance going gone later does not end the new one
+    S.fold_lines(i, [_obs(now + 10, "farm-a", "w-1", "%40@2", "working"),
+                     _obs(now + 11, "farm-a", "w-1", "%27@1", "gone")])
+    r = view(i)["farm-a/w-1"]
+    assert (r["live"], r["observed"]) == ("confirmed", "working"), r
+    # an older line arriving late never wins
+    S.fold_lines(i, [_obs(now + 5, "farm-a", "w-1", "%40@2", "gone")])
+    assert view(i)["farm-a/w-1"]["live"] == "confirmed"
+    # every instance gone: ended, hidden unless asked; no agent left in it: unconfirmed-gone
+    S.fold_lines(i, [_obs(now + 12, "farm-a", "w-1", "%40@2", "gone", kind="session-stuck"),
+                     _obs(now + 12, "farm-c", "job-w1", "%2@1", "dead")])
+    assert "farm-a/w-1" not in view(i)
+    assert view(i, include_ended=True)["farm-a/w-1"]["live"] == "ended"
+    assert view(i, include_gone=True)["farm-c/job-w1"]["live"] == "unconfirmed-gone"
+    # instances are bounded
+    S.fold_lines(i, [_obs(now + 20 + k, "farm-a", "churn", "%%%d@%d" % (k, k), "idle")
+                     for k in range(S.OBS_KEEP + 5)])
+    assert len(i["sessions"]["farm-a/churn"]["obs"]) == S.OBS_KEEP
+    # A WINDOWS RUNNER: a plain psmux session the bus knew only by activity becomes observed,
+    # and gbd's listing (which never has plain psmux) does not demote it
+    S.fold_lines(i, [json.dumps({"ts": now, "session": "undesk-a", "state": "working",
+                                 "origin": "win1", "source": "sweep"})])
+    assert i["sessions"]["win1/undesk-a"]["source"] == "activity"
+    S.fold_lines(i, [_obs(now + 30, "win1", "undesk-a", "%1@9", "dialog",
+                          source="adapter:win-watch")])
+    S.reconcile(i, {"win1": ["gbsess"], "farm-a": []}, now=now + 40)
+    v = view(i)
+    assert (v["win1/undesk-a"]["source"], v["win1/undesk-a"]["live"]) == (S.OBSERVED, "confirmed")
+    assert v["farm-a/churn"]["live"] == "confirmed", "a listing is not the adapter's word"
+    # the document's `pane` is the adapter's class for an observed row on another host
+    i["self"] = "falcon"
+    d = {r["id"]: r for r in S.document(i, now=now + 100, panes={"undesk-a": "x"})["sessions"]}
+    assert d["win1/undesk-a"]["pane"] == "dialog" and d["farm-a/churn"]["pane"] == "idle", d
+    assert d["win1/gbsess"]["pane"] == "" and d["win1/gbsess"]["observed"] == ""
+    # THE ADAPTERS' STATE FILES: the backfill for what never changed since the last transition
+    home = os.path.join(tmp, "obs-home")
+    os.makedirs(home)
+    j = S.empty()
+    S.fold_lines(j, [_obs(now - 50, "farm-a", "w-2", "%28@1", "working"),
+                     _obs(now - 50, "farm-b", "kept", "%1@1", "idle")])
+    rec = lambda h, ses, inst, cls: ("%s/%s/%s" % (h, ses, inst),
+                                     {"id": "%s/%s/%s" % (h, ses, inst), "host": h, "session": ses,
+                                      "sess_raw": ses, "project": "", "harness": "claude",
+                                      "cls": cls, "since": 1})
+    wp = os.path.join(home, "worker-panes.json")
+    with open(wp, "w", encoding="utf-8") as f:
+        json.dump({"served": ["farm-a"], "recs": dict([
+            rec("farm-a", "w-1", "%27@1", "idle"),
+            rec("farm-a", "job-w9", "%9@1", "gone"),
+            rec("farm-a", "bad name", "%3@1", "idle")])}, f)
+    os.utime(wp, (now, now))
+    with open(os.path.join(home, "win-panes-state.json"), "w", encoding="utf-8") as f:
+        f.write("{not json")
+    assert S.fold_observed_state(j, home=home) is True
+    assert S.fold_observed_state(j, home=home) is False, "a second fold of the same file is idempotent"
+    v = view(j, include_ended=True)
+    assert v["farm-a/w-1"]["live"] == "confirmed" and v["farm-a/w-1"]["ts"] == now
+    assert v["farm-a/w-2"]["live"] == "ended", "served, read, and not held: gone"
+    assert v["farm-b/kept"]["live"] == "confirmed", "a host the file did not read: untouched"
+    assert v["farm-a/job-w9"]["live"] == "ended" and "farm-a/bad name" not in v
+    # a bus line newer than the file still wins
+    S.fold_lines(j, [_obs(now + 5, "farm-a", "w-1", "%27@1", "gone")])
+    S.fold_observed_state(j, home=home)
+    assert view(j, include_ended=True)["farm-a/w-1"]["live"] == "ended"
+    # A STOPPED VM (farm-c, 2026-12-04): the adapter keeps its last records and marks it
+    # `down`. Those records fold at the outage's start, never the file's write, and past
+    # OBS_DOWN_AGE the row drops out (unconfirmed-gone); a good read brings it back.
+    k = S.empty()
+    for age, want in ((60, "confirmed"), (S.OBS_DOWN_AGE, "unconfirmed-gone")):
+        with open(wp, "w", encoding="utf-8") as f:
+            json.dump({"served": ["farm-c"],
+                       "down": {"farm-c": {"since": now - age, "fails": 9, "paged": True}},
+                       "recs": dict([rec("farm-c", "jobroom", "%4@1", "unknown")])}, f)
+        os.utime(wp, (now, now))
+        S.fold_observed_state(k, home=home)
+        r = view(k, include_gone=True)["farm-c/jobroom"]
+        assert (r["live"], r["ts"]) == (want, now - 60), (age, r)
+    assert "farm-c/jobroom" not in view(k), "off the jump list"
+    assert S.fold_observed_state(k, home=home) is False, "idempotent while down"
+    with open(wp, "w", encoding="utf-8") as f:
+        json.dump({"served": ["farm-c"],
+                   "recs": dict([rec("farm-c", "jobroom", "%4@1", "idle")])}, f)
+    os.utime(wp, (now + 300, now + 300))
+    S.fold_observed_state(k, home=home)
+    r = view(k)["farm-c/jobroom"]
+    assert (r["live"], r["ts"]) == ("confirmed", now + 300), r
+    assert S._down_since({"since": 50, "fail_since": 40}) == 40 and S._down_since(7) == 7
+    # ...the same rule over the Windows adapter's file (win-panes-state.json): a runner down
+    # 6 h drops out, and once the adapter has cleared `down` (it answered) a read brings it back
+    os.unlink(wp)
+    wps = os.path.join(home, "win-panes-state.json")
+    w = S.empty()
+    for doc, at, want in (
+            ({"down": {"win1": {"since": now - S.OBS_DOWN_AGE, "fail_since": now - S.OBS_DOWN_AGE - 60}}},
+             now, "unconfirmed-gone"),
+            ({"read_at": {"win1": now + 600}}, now + 600, "confirmed")):
+        doc["recs"] = dict([rec("win1", "psm", "%1@1", "idle")])
+        with open(wps, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        os.utime(wps, (at, at))
+        S.fold_observed_state(w, home=home)
+        assert view(w, include_gone=True)["win1/psm"]["live"] == want, (doc, view(w, include_gone=True))
+    os.unlink(wps)
+    assert S._down_since(True) == 0 and S._down_since({"since": "x"}) == 0
+    # an oversized file is not the adapter's
+    with open(wp, "w", encoding="utf-8") as f:
+        f.write(" " * (S.OBS_STATE_MAX + 1))
+    assert S.fold_observed_state(S.empty(), home=home) is False
+
+
+def _selftest():
+    tmp = tempfile.mkdtemp(prefix="stem-sessions-selftest-")
+    # The `legacy-token=1` opt-in is ignored after FB.LEGACY_TOKEN_SUNSET (UTC); the cases that
+    # exercise it pin the sunset far ahead so they test the opt-in, not today's date (the security review on
+    # c5961be7: they would go red on the day after the cutoff). Restored in the finally.
+    keep_sunset, FB.LEGACY_TOKEN_SUNSET = FB.LEGACY_TOKEN_SUNSET, "9999-12-31"
+    try:
+        ev = os.path.join(tmp, "events.jsonl")
+        idx = os.path.join(tmp, "idx.json")
+        now = 1_800_000_000
+
+        def write(lines, mode="a"):
+            with open(ev, mode, encoding="utf-8", newline="") as f:
+                for l in lines:
+                    f.write(l + "\n")
+
+        def view(index, **kw):
+            return {r["id"]: r for r in S.rows(index, now=now + 100, **kw)}
+
+        # 1) STARTED / ENDED.
+        write([_ev(now, "session-started", "host-a", "tv-debloat", origin="host-a",
+                   labels={"project": "tv"}),
+               _ev(now + 1, "session-started", "laptop", "calsync", origin="laptop"),
+               _ev(now + 2, "session-ended", "laptop", "calsync", origin="laptop"),
+               "not json", '{"state": "working"}'], "w")
+        i = S.refresh(idx, events=ev)
+        v = view(i)
+        assert set(v) == {"host-a/tv-debloat"}, v
+        assert v["host-a/tv-debloat"]["live"] == "believed" and v["host-a/tv-debloat"]["project"] == "tv"
+        assert "laptop/calsync" in view(i, include_ended=True)
+        assert view(i, include_ended=True)["laptop/calsync"]["live"] == "ended"
+        # 2) INCREMENTAL: only the appended bytes are folded; a restart after end revives it.
+        off = i["offset"]
+        write([_ev(now + 3, "session-started", "laptop", "calsync", origin="laptop")])
+        i = S.refresh(idx, events=ev)
+        assert i["offset"] > off and view(i)["laptop/calsync"]["live"] == "believed"
+        # an older replayed line cannot undo a newer one
+        S.fold_lines(i, [_ev(now + 2, "session-ended", "laptop", "calsync")])
+        assert view(i)["laptop/calsync"]["state"] == "started"
+        # 3) A HALF-WRITTEN LAST LINE IS NEITHER FOLDED NOR SKIPPED OVER.
+        with open(ev, "a", encoding="utf-8", newline="") as f:
+            f.write(_ev(now + 4, "session-started", "laptop", "late")[:30])
+        i = S.refresh(idx, events=ev)
+        assert "laptop/late" not in view(i)
+        with open(ev, "a", encoding="utf-8", newline="") as f:
+            f.write(_ev(now + 4, "session-started", "laptop", "late")[30:] + "\n")
+        assert "laptop/late" in view(S.refresh(idx, events=ev))
+        # 2b) `pane`: an ADDITIVE field of sessions-index/1, on every row. The class comes from the
+        #     map given for THIS machine's sessions; a remote runner's row, and a call with no
+        #     map, carry "" (never absent, never an error).
+        v2 = view(i)
+        here_id = [k for k in v2 if k.endswith("/tv-debloat")][0]
+        there_id = [k for k in v2 if k.endswith("/calsync")][0]
+        here, there = here_id.split("/")[0], there_id.split("/")[0]
+        i["self"] = here
+        d = S.document(i, now=now + 100, panes={"tv-debloat": "prompt-idle", "calsync": "working"})
+        by = {r["id"]: r for r in d["sessions"]}
+        assert by[here_id]["pane"] == "prompt-idle", by
+        assert by[there_id]["pane"] == "", "another runner's session is not read here: %r" % by
+        assert all("pane" in r for r in S.document(i, now=now + 100)["sessions"]), "no map: still a key"
+        assert all(r["pane"] == "" for r in S.document(i, now=now + 100)["sessions"])
+        i["self"] = ""
+        # 3b) SNOOZED (project snooze): `snoozed` lists every session of a
+        #     snoozed project. A snooze older than the cold-start tail window is
+        #     still found (the one full lifecycle scan), a wake clears it, and an
+        #     index written before `projects` existed is scanned once.
+        ev2, idx2 = os.path.join(tmp, "ev2.jsonl"), os.path.join(tmp, "idx2.json")
+        nohome = os.path.join(tmp, "no-registry")             # never the live registry
+
+        def proj(ts, state, pid, names):
+            return json.dumps({"ts": ts, "session": pid, "state": state, "source": "stem-project",
+                               "project": {"id": pid, "sessions": [{"name": n} for n in names]}})
+        with open(ev2, "w") as f:
+            f.write(proj(now, "project-snoozed", "recyclarr", ["recyclarr"]) + "\n")
+            for k in range(400):
+                f.write(json.dumps({"ts": now + 1, "session": "x", "state": "noise",
+                                    "pad": "y" * 100}) + "\n")
+        i2 = S.refresh(idx2, tail=2000, events=ev2)          # cold: the tail misses the snooze
+        assert S.document(i2, home=nohome)["snoozed"] == ["recyclarr"], S.document(i2, home=nohome)["snoozed"]
+        with open(ev2, "a", encoding="utf-8", newline="") as f:
+            f.write(proj(now + 5, "project-snoozed", "scroller", ["scroller", "scroller-anim"]) + "\n")
+            f.write(proj(now + 6, "project-woken", "recyclarr", ["recyclarr"]) + "\n")
+        i2 = S.refresh(idx2, tail=2000, events=ev2)          # warm: folded from the appended lines
+        assert S.document(i2, home=nohome)["snoozed"] == ["scroller", "scroller-anim"], S.document(i2, home=nohome)["snoozed"]
+        old = S.load(idx2)
+        old.pop("projects")                                  # an index from before this change
+        S.save(old, idx2)
+        assert S.load(idx2)["projects"] is None
+        i2 = S.refresh(idx2, tail=2000, events=ev2)
+        assert S.document(i2, home=nohome)["snoozed"] == ["scroller", "scroller-anim"], "scanned once on upgrade"
+        # A LINE APPENDED DURING THE SCAN is past this pass's offset: it is not
+        # in this pass's lifecycle state, and the next refresh folds it.
+        import _stem_project as P
+        _real = P.read_projects
+        def _scan_racing(path=None, limit=None):
+            with open(ev2, "a", encoding="utf-8", newline="") as f:
+                f.write(proj(now + 7, "project-snoozed", "late", ["late"]) + "\n")
+            return _real(path, limit=limit)
+        st = S.load(idx2)
+        st["projects_at"] = -1                               # force the scan
+        S.save(st, idx2)
+        P.read_projects = _scan_racing
+        try:
+            i2 = S.refresh(idx2, tail=2000, events=ev2)
+        finally:
+            P.read_projects = _real
+        assert "late" not in S.document(i2, home=nohome)["snoozed"], \
+            "a line past this pass's offset is not folded by it"
+        i2 = S.refresh(idx2, tail=2000, events=ev2)
+        assert "late" in S.document(i2, home=nohome)["snoozed"], "the next refresh folds it"
+        with open(ev2, "a", encoding="utf-8", newline="") as f:
+            f.write(proj(now + 7, "project-woken", "late", ["late"]) + "\n")
+        i2 = S.refresh(idx2, tail=2000, events=ev2)
+        # An OLDER WRITER advanced the offset and left `projects` untouched (a
+        # rollback): projects_at no longer matches, so the next refresh rescans.
+        st = S.load(idx2)
+        with open(ev2, "a", encoding="utf-8", newline="") as f:
+            f.write(proj(now + 8, "project-woken", "scroller", ["scroller"]) + "\n")
+        st["offset"] = os.path.getsize(ev2)                  # as the old code would have
+        S.save(st, idx2)
+        i2 = S.refresh(idx2, tail=2000, events=ev2)
+        assert S.document(i2, home=nohome)["snoozed"] == [], "stale projects were rescanned"
+        # ...and a cold start on an index that HAS projects (a rewritten bus)
+        # rescans: the old lifecycle state is replaced, not carried over.
+        with open(ev2, "w") as f:
+            f.write(proj(now + 9, "project-snoozed", "pac", ["pac"]) + "\n")
+            for k in range(400):
+                f.write(json.dumps({"ts": now + 10, "session": "x", "state": "noise",
+                                    "pad": "z" * 100}) + "\n")
+        i2 = S.refresh(idx2, tail=2000, events=ev2)
+        assert S.document(i2, home=nohome)["snoozed"] == ["pac"], S.document(i2, home=nohome)
+        os.makedirs(os.path.join(tmp, "briefs"), exist_ok=True)
+        with open(os.path.join(tmp, "briefs", "conductor-holds.yml"), "w") as f:
+            f.write("projects:\n  pac:\n    owner: pac\n    members: [pac, pac-dashboard]\n")
+        assert S.snoozed_names(i2, home=tmp) == ["pac", "pac-dashboard"], \
+            S.snoozed_names(i2, home=tmp)
+        assert S.document(S.empty(), home=nohome)["snoozed"] == []
+
+        # 4) MISSED EVENT: died without session-ended -> believed until reconcile,
+        #    then unconfirmed-gone (hidden, never deleted). Unreachable changes nothing.
+        i = S.load(idx)
+        S.reconcile(i, {"host-a": None, "laptop": ["calsync"]}, now + 50)
+        v = view(i)
+        assert v["host-a/tv-debloat"]["live"] == "believed", "unreachable runner must not demote"
+        assert v["laptop/calsync"]["live"] == "confirmed"
+        assert "laptop/late" not in v and view(i, include_gone=True)["laptop/late"]["live"] == "unconfirmed-gone"
+        # 5) RECONCILE ADDS A SESSION THE BUS NEVER SAW (started while we were offline),
+        #    and a fresh session-started resets confirmed -> believed.
+        S.reconcile(i, {"host-a": ["tv-debloat", "new-one"]}, now + 60)
+        assert view(i)["host-a/new-one"]["live"] == "confirmed"
+        S.fold_lines(i, [_ev(now + 70, "session-started", "host-a", "tv-debloat")])
+        assert view(i)["host-a/tv-debloat"]["live"] == "believed"
+        # 6) PLAIN TMUX ACTIVITY: seen on the bus by origin, kept a day, never reconciled away.
+        S.fold_lines(i, [json.dumps({"ts": now, "session": "plainbox", "state": "idle",
+                                     "origin": "host-a"}),
+                         json.dumps({"ts": now, "session": "x", "state": "session-attached",
+                                     "origin": "host-a"}),
+                         json.dumps({"ts": now, "session": "y", "state": "send-recheck",
+                                     "source": "stemd", "outcome": "went", "origin": "host-a"})])
+        assert view(i)["host-a/plainbox"]["source"] == "activity" and "host-a/x" not in view(i)
+        assert "host-a/y" not in view(i), "a recheck line is stemd's bookkeeping, not activity"
+        S.reconcile(i, {"host-a": []}, now + 80)
+        assert "host-a/plainbox" in view(i)
+        assert "host-a/plainbox" not in {r["id"] for r in S.rows(i, now=now + 2 * 86400)}
+        #    ...but one a listing CONFIRMED (a runner's own session, mirrored back as
+        #    activity and confirmed by fold_local) is demoted when the listing drops it.
+        S.fold_local(i, ["plainbox"], "host-a", now=now + 81)
+        assert view(i)["host-a/plainbox"]["live"] == "confirmed"
+        S.fold_local(i, [], "host-a", now=now + 82)
+        assert "host-a/plainbox" not in view(i), "an ended confirmed session stays listed"
+        assert view(i, include_gone=True)["host-a/plainbox"]["live"] == "unconfirmed-gone"
+        # 7) THE BUS WAS REWRITTEN SHORTER: the stale offset is not trusted.
+        write([_ev(now + 9, "session-started", "laptop", "after-rewrite")], "w")
+        assert "laptop/after-rewrite" in view(S.refresh(idx, events=ev))
+        # 7b) POISON LINES (a reviewer's review of c1a91fb): well-formed JSON with the
+        #     wrong types must cost that line only. Before the fix the first of
+        #     these raised outside refresh's error handling, save never ran,
+        #     and the cursor never advanced.
+        write([json.dumps({"state": "x", "ts": "abc"}),
+               json.dumps({"state": ["session-started"], "ts": now,
+                           "session": "fsession/laptop/p1"}),
+               json.dumps({"state": "idle", "ts": now, "session": {"a": 1},
+                           "origin": "laptop"}),
+               json.dumps({"state": "session-started", "ts": True,
+                           "session": "fsession/laptop/p2"}),
+               _ev(now + 20, "session-started", "laptop", "after-poison")])
+        i = S.refresh(idx, events=ev)
+        assert "laptop/after-poison" in view(i), "a good line after poison must fold"
+        assert i["offset"] == os.path.getsize(ev), "the cursor must pass the poison"
+        assert not {"laptop/p1", "laptop/p2"} & set(view(i, include_gone=True,
+                                                         include_ended=True))
+        # 7c) A STALE WARM CURSOR IS CAPPED like a cold one: the gap is skipped
+        #     (reconcile repairs it), never read whole. The bus is first grown
+        #     past S.HEAD and the cursor set there, so the head signature is
+        #     stable and ONLY the cap can make the jump (a smaller file changes
+        #     its head on append and jumps for that reason instead, which is
+        #     how this test first passed with the cap removed).
+        write([json.dumps({"ts": now, "state": "noise", "pad": "x" * 200})
+               for _ in range(S.HEAD // 200 + 2)])
+        i = S.refresh(idx, events=ev)
+        assert i["offset"] == os.path.getsize(ev) > S.HEAD
+        write([_ev(now + 30 + k, "session-started", "laptop", "gap%d" % k)
+               for k in range(40)])
+        recent = _ev(now + 99, "session-started", "laptop", "past-the-gap")
+        write([recent])
+        i = S.refresh(idx, events=ev, tail=len(recent) + 40)
+        v = view(i)
+        assert "laptop/past-the-gap" in v and not any(k.startswith("laptop/gap") for k in v), \
+            "a cursor more than `tail` behind must jump, not read the gap"
+        assert i["offset"] == os.path.getsize(ev)
+        # 8) listed_names / gather: ended sessions do not vouch; a dead fetch is None.
+        assert S.listed_names({"sessions": [{"name": "a", "live": True},
+                                            {"name": "b", "live": False, "ended_at": 1}]}) == ["a"]
+        assert S.listed_names(None) is None and S.listed_names({"sessions": "x"}) is None
+        got = S.gather([{"name": "r1"}, {"name": "r2"}],
+                       lambda r, p: ({"sessions": [{"name": "s", "live": True}]}, "") if r["name"] == "r1"
+                       else (None, "timeout"), self_name="me", local=["t"])
+        assert got == {"r1": ["s"], "r2": None, "me": ["t"]}, got
+        # 9) THE CLI: JSON shape, and a hot read touches no network.
+        env = dict(os.environ, CC_COCKPIT_STATE=tmp, GB_STATE=os.path.join(tmp, "no-gb"),
+                   COCKPIT_TMUX="false")             # no tmux server: nothing local to fold
+        write([_ev(now, "session-started", "laptop", "cli-one")], "w")
+        import subprocess
+        r = subprocess.run([sys.executable, os.path.realpath(__file__), "--json"], env=env,
+                           capture_output=True, text=True)
+        doc = json.loads(r.stdout)
+        assert doc["schema"] == S.SCHEMA and [s["id"] for s in doc["sessions"]] == ["laptop/cli-one"], r
+        assert set(doc["sessions"][0]) == {"id", "name", "runner", "state", "live", "ts", "kind",
+                                           "project", "source", "pane", "observed",
+                                           "harness"}, doc["sessions"][0]
+        assert os.path.isfile(os.path.join(tmp, "sessions-index.json"))
+        # 9b) THIS MACHINE'S OWN SESSIONS (2026-10-21: the conductor's jump list
+        #     showed every peer and none of fabric's own). They emit no
+        #     session-started and no origin, so the reader lists local tmux.
+        with open(os.path.join(tmp, "runner-name"), "w") as f:
+            f.write("falcon\n")
+        # the fake tmux: a /bin/sh script on POSIX; Windows cannot execute a shebang script, so there
+        # it is a .cmd (C.tmux runs a COCKPIT_TMUX ending .cmd through cmd), written in binary for CRLF
+        if os.name == "nt":
+            fake = os.path.join(tmp, "fake-tmux.cmd")
+            with open(fake, "wb") as f:
+                f.write(b"@echo off\r\necho conductor\r\necho operator-b-commercial-steward\r\n")
+        else:
+            fake = os.path.join(tmp, "fake-tmux")
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\nprintf 'conductor\\noperator-b-commercial-steward\\n'\n")
+            os.chmod(fake, 0o755)
+        write([_ev(now, "session-started", "laptop", "cli-one"),
+               json.dumps({"ts": now, "session": "conductor", "state": "queued",
+                           "source": "stemd"})], "w")
+        r = subprocess.run([sys.executable, os.path.realpath(__file__), "--json"],
+                           env=dict(env, COCKPIT_TMUX=fake), capture_output=True, text=True)
+        doc = json.loads(r.stdout)
+        got = {s["id"]: s["live"] for s in doc["sessions"]}
+        assert got == {"laptop/cli-one": "believed", "falcon/conductor": "confirmed",
+                       "falcon/operator-b-commercial-steward": "confirmed"}, (got, r.stderr)
+        assert doc["self"] == "falcon"
+        # a local session that is gone from tmux drops out; a fleet reconcile is not claimed
+        i = S.load(os.path.join(tmp, "sessions-index.json"))
+        S.fold_local(i, ["conductor"], "falcon", now=now + 5)
+        v = view(i, include_gone=True)
+        assert v["falcon/operator-b-commercial-steward"]["live"] == "unconfirmed-gone"
+        assert v["falcon/conductor"]["live"] == "confirmed" and i["reconciled_at"] == 0
+        assert S.fold_local(i, None, "falcon") is i and v == view(i, include_gone=True), \
+            "no tmux server must change nothing"
+        os.remove(os.path.join(tmp, "runner-name"))
+        # 10) ROLE: no conductor.json = the conductor (or no fabric): nothing is fetched.
+        gbs = os.path.join(tmp, "gb-state")
+        os.makedirs(gbs)
+        assert S.conductor_record(gbs) is None
+        os.environ["GB_STATE"] = gbs
+        try:
+            assert S.sync(S.empty(), force=True, get=lambda *a: 1 / 0) is False, \
+                "the conductor has no conductor.json and must fetch nothing"
+        finally:
+            os.environ.pop("GB_STATE", None)
+        # a runner record: usable only on a private address, with a token
+        def rec(**kw):
+            with open(os.path.join(gbs, "conductor.json"), "w") as f:
+                json.dump(dict({"host": "10.255.1.5", "port": 8787, "token": "tok"}, **kw), f)
+        rec()
+        assert S.conductor_record(gbs) is None, "#4b: legacy off and no per-node cred: no token"
+        # #4b: with the conductor's fingerprint in the record and this runner's per-node secret
+        # for it in peer-creds/, that secret is the token, legacy off, and the record's own token
+        # is never used
+        cfp = "SHA256:" + "Cd" * 22
+        import _stem_winacl as WACL
+        rec(fingerprint=cfp)
+        os.makedirs(os.path.join(gbs, FB.PEER_CREDS_DIR), exist_ok=True)
+        cpath = os.path.join(gbs, FB.PEER_CREDS_DIR, FB.creds_filename(cfp))
+        with open(cpath, "w") as f:
+            f.write("cd" * 32 + "\n")
+        os.chmod(cpath, 0o600)
+        WACL.fixture_owner_only(cpath)          # Windows: a secret is read only when strictly owner-only
+        assert S.conductor_record(gbs)["token"] == "cd" * 32, "per-node secret, legacy off"
+        os.unlink(cpath)
+        rec()
+        # the shared token only under the explicit opt-in on the conductor's own runners line
+        FB._write_runners_fixture(os.path.join(gbs, "runners"),
+                                  ["fp1 falcon host=10.255.1.5,bearer=lan-http"])
+        assert S.conductor_record(gbs) is None, "#4b: a line without legacy-token=1: no shared token"
+        FB._write_runners_fixture(os.path.join(gbs, "runners"),
+                                  ["fp1 falcon host=10.255.1.5,bearer=lan-http,legacy-token=1"])
+        r = S.conductor_record(gbs)
+        assert r == {"host": "10.255.1.5", "port": 8787, "token": "tok"}, r
+        # The address no longer decides alone (OSS blocker #4): the record is read,
+        # and the ROUTE refuses — not-listed with no runners line, not-private with one.
+        # (Here the token is the per-node secret: with no runners line there is no opt-in.)
+        with open(cpath, "w") as f:
+            f.write("cd" * 32 + "\n")
+        os.chmod(cpath, 0o600)
+        WACL.fixture_owner_only(cpath)          # Windows: a secret is read only when strictly owner-only
+        rec(host="8.8.8.8", fingerprint=cfp)
+        os.unlink(os.path.join(gbs, "runners"))
+        assert S.conductor_route(S.conductor_record(gbs), gbs)["reason"] == "not-listed"
+        os.unlink(cpath)
+        rec(host="8.8.8.8")
+        FB._write_runners_fixture(os.path.join(gbs, "runners"),
+                                  ["fp1 falcon host=8.8.8.8,bearer=lan-http,legacy-token=1"])
+        assert S.conductor_route(S.conductor_record(gbs), gbs)["reason"] == "not-private", \
+            "a token must not leave the LAN"
+        FB._write_runners_fixture(os.path.join(gbs, "runners"),
+                                  ["fp1 falcon host=10.255.1.5,bearer=lan-http,legacy-token=1"])
+        rec(token="")
+        assert S.conductor_record(gbs) is None
+        rec()
+        r = S.conductor_record(gbs)
+        assert S.is_conductor(os.path.join(tmp, "no-gb")) and not S.is_conductor(gbs)
+        os.environ["GB_CONDUCTOR"] = os.path.join(tmp, "elsewhere.json")     # §16.22 override
+        try:
+            assert S.conductor_record(gbs) is None, "GB_CONDUCTOR points at nothing: a conductor"
+        finally:
+            os.environ.pop("GB_CONDUCTOR", None)
+
+        # 11) RUNNER PATH against a fake conductor: cold start reads the TAIL, not the bus.
+        class Resp(object):
+            def __init__(self, body, headers=None):
+                self.body, self.headers = body, headers or {}
+            def read(self, n=-1):
+                return self.body if n < 0 else self.body[:n]
+            def close(self):
+                pass
+
+        class Conductor(object):
+            def __init__(self, data):
+                self.data, self.calls, self.down = data, [], False
+            def __call__(self, url, token, timeout):
+                self.calls.append(url)
+                assert token == "tok"
+                if self.down:
+                    raise OSError("no route")
+                if url.endswith("/api/health"):
+                    return Resp(json.dumps({"bus": {"size": len(self.data)}}).encode())
+                start = int(url.split("from=")[1])
+                return Resp(self.data[start:], {S.OFFSET_HEADER: str(start)})
+
+        old = ("\n".join(_ev(now - 5000 + k, "session-started", "host-a", "old%d" % k)
+                         for k in range(40)) + "\n").encode()
+        recent = ("\n".join([_ev(now, "session-started", "host-a", "tv-debloat", origin="host-a"),
+                             _ev(now + 1, "session-started", "laptop", "calsync", origin="laptop")])
+                  + "\n").encode()
+        cond = Conductor(old + recent)
+        idx2 = S.empty()
+        assert S.sync_remote(idx2, r, tail=len(recent) + 50, get=cond, now=now)
+        assert "host-a/tv-debloat" in view(idx2) and "host-a/old0" not in view(idx2), \
+            "a cold start must read the tail, never the whole bus"
+        assert idx2["remote_offset"] == len(old + recent) and cond.calls[0].endswith("/api/health")
+        # incremental: only the new bytes are asked for, from the stored cursor
+        cond.data += (_ev(now + 9, "session-ended", "host-a", "tv-debloat") + "\n").encode()
+        cond.calls.clear()
+        assert S.sync_remote(idx2, r, tail=10 ** 6, get=cond, now=now + 10)
+        assert cond.calls[1].endswith("from=%d" % len(old + recent)), cond.calls
+        assert "host-a/tv-debloat" not in view(idx2)
+        # a half-written last line waits for the next sync
+        cond.data += _ev(now + 11, "session-started", "host-a", "half").encode()[:25]
+        assert S.sync_remote(idx2, r, tail=10 ** 6, get=cond, now=now + 11)
+        assert "host-a/half" not in view(idx2)
+        # unreachable: False, index untouched, cursor kept
+        keep = idx2["remote_offset"]
+        cond.down = True
+        assert S.sync_remote(idx2, r, get=cond) is False and idx2["remote_offset"] == keep
+        cond.down = False
+        # the conductor's bus was REPLACED (served offset != asked): body discarded, restart
+        def replaced(url, token, timeout):
+            if url.endswith("/api/health"):
+                return Resp(json.dumps({"bus": {"size": keep + 5}}).encode())
+            return Resp(b"x" * 100, {S.OFFSET_HEADER: "0"})
+        assert S.sync_remote(idx2, r, get=replaced) is False and idx2["remote_offset"] == 0
+        # 12) the reader only syncs inline when the last sync is stale.
+        os.environ["GB_STATE"] = gbs
+        try:
+            fresh = dict(S.empty(), remote_at=now)
+            assert S.sync(fresh, now=now + 1, get=cond) is True
+            calls_before = len(cond.calls)
+            S.sync(fresh, now=now + 2, get=cond)
+            assert len(cond.calls) == calls_before, "a fresh index must not touch the network"
+            S.sync(fresh, now=now + 100, get=cond)
+            assert len(cond.calls) > calls_before
+        finally:
+            os.environ.pop("GB_STATE", None)
+
+        # 13) PATH B's BEARER (OSS blocker #4) against a real local conductor.
+        _selftest_bearer_b(tmp, now)
+
+        # 14) HOP-REMOTE: the adapters' panes (fleet-worker VMs, a Windows runner's psmux).
+        _selftest_observed(tmp, now)
+
+        # THE SESSION RECORD (--records, fleet RFC S2): the pure folds, then the
+        # cached refresh end to end against a scratch bus, read incrementally.
+        import _stem_records as R
+        import _stem_hostrecords as H
+        R.selftest()
+        H.selftest()
+        rhome = os.path.join(tmp, "records-home")
+        os.makedirs(rhome)
+        old_state = os.environ.get("CC_COCKPIT_STATE")
+        os.environ["CC_COCKPIT_STATE"] = rhome
+        try:
+            def rline(ts, host, ses, state, origin=None):
+                e = {"ts": ts, "session": ses, "state": "session-state", "source": "stemd",
+                     "liveness": {"id": "%s/%s/%%1@1" % (host, ses), "host": host,
+                                  "session": ses, "state": state, "since": ts}}
+                if origin:
+                    e["origin"] = origin
+                return json.dumps(e) + "\n"
+            with open(os.path.join(rhome, "events.jsonl"), "w") as f:
+                f.write(rline(10, "hostA", "one", "working"))
+                f.write(rline(11, "laptop", "orchard", "idle", origin="laptop"))
+            recs, heard, finds, me = R.refresh(local_host="hostA")
+            assert {(r["host"], r["session"]) for r in recs.values()} == \
+                {("hostA", "one"), ("laptop", "orchard")}, recs
+            with open(os.path.join(rhome, "events.jsonl"), "a", encoding="utf-8", newline="") as f:
+                f.write(rline(12, "hostA", "one", "dialog"))
+            recs, heard, finds, me = R.refresh(local_host="hostA")
+            assert recs["hostA/one/%1@1"]["state"] == "dialog", recs
+            st = json.load(open(os.path.join(rhome, R.STATE_FILE)))
+            assert st["tail"]["offset"] == os.path.getsize(os.path.join(rhome, "events.jsonl"))
+        finally:
+            if old_state is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = old_state
+    finally:
+        FB.LEGACY_TOKEN_SUNSET = keep_sunset
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

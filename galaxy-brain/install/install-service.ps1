@@ -1,0 +1,140 @@
+<#
+    install-service.ps1 - supervise gbd on Windows as a Scheduled Task.
+
+    Run install.ps1 first (this needs the gbd shim + lib it installs), then run this to
+    make the runner come up on its own. Opt-in and separate on purpose: install.ps1's header
+    warns that untested auto-registered supervision is worse than admitted absence, so laying
+    the daemon down and supervising it are two explicit acts, not one silent one.
+
+    NOT an SCM service, and that is a finding rather than a shortcut. A bare python process
+    never answers the Service Control Manager, so `sc create ... python.exe` + `sc start`
+    returns 1053 ("did not respond in a timely fashion"); a real service needs an SCM wrapper
+    (NSSM or pywin32) that this installer will not download. Worse, an SCM service runs in
+    session 0 with NO CONSOLE, and CTRL_BREAK / GenerateConsoleCtrlEvent - the only graceful
+    cancellation win32 has (CONTRACT 17.1) - delivers only within a console. So this uses a
+    Scheduled Task running as the INTERACTIVE user:
+      * it keeps a console, so stage-1 (graceful) cancellation can work - verified on the
+        first Windows box: a cancel there ended the whole tree via CTRL_BREAK, stage=graceful;
+      * it runs jobs in the user's own context (their PATH, node, git), which a workload
+        runner needs;
+      * cost: it (re)starts at logon, not at boot-before-logon. For a desktop that is normally
+        logged in, that is the right trade. If you need boot-start without a login, that is the
+        SCM-service path above, and its cancellations will all be forceful (taskkill /T /F).
+
+    The daemon is launched through a tiny .cmd at a NO-SPACE path so Task Scheduler's
+    `cmd /c "<launcher>"` needs no quoting gymnastics, and the launcher redirects the daemon's
+    stdout+stderr to gbd.log (install.ps1 notes "the console is the log unless you redirect
+    it" - here it is redirected, so a jobs-only box reached only by ssh has a log to read).
+
+    Usage:
+      powershell -ExecutionPolicy Bypass -File install\install-service.ps1
+      powershell -ExecutionPolicy Bypass -File install\install-service.ps1 -Uninstall
+#>
+[CmdletBinding()]
+param(
+    # Address gbd serves on. Default `lan`: loopback plus every address inside
+    # trusted-networks, re-bound as interfaces change. A literal address frozen here is how
+    # a machine went dark when a USB-C dock took a new lease (2026-10-07).
+    [string] $Bind = 'lan',
+    [int]    $Port = 8787,
+    # Runner name; empty => NO --name is passed and the daemon resolves it itself
+    # (inventory entry > $env:GB_RUNNER_NAME > $env:FABRIC_RUNNER_NAME > its pinned last-used name > hostname).
+    # Passing a name here is runner._resolve_name's precedence-1 override and RE-PINS it:
+    # this script's old hostname default silently renamed host-e to a-win-host on a
+    # re-register (measured 2026-08-19), forking its bus history. Explicit or nothing.
+    [string] $RunnerName = '',
+    # Python to run; empty => python.exe on PATH, else C:\Python311\python.exe.
+    [string] $Python = '',
+    # CIDR the firewall allows inbound on $Port (the conductor's health fetch). LAN, never Any.
+    [string] $TrustedNetwork = '192.168.0.0/16',
+    [switch] $Uninstall
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$taskName = 'gbd'
+$fwName   = 'agent-fabric fabricd (LAN)'
+
+if ($Uninstall) {
+    Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+    Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue |
+        Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like '*gbd*' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Write-Host "removed scheduled task '$taskName' and the firewall rule (state untouched)"
+    exit 0
+}
+
+if (-not $Bind) { $Bind = 'lan' }
+if (-not $Python) {
+    $c = Get-Command python.exe -ErrorAction SilentlyContinue
+    $Python = if ($c) { $c.Source } elseif (Test-Path 'C:\Python311\python.exe') { 'C:\Python311\python.exe' } else { '' }
+    if (-not $Python) { throw "no python found; pass -Python <path> explicitly" }
+}
+
+$entry = Join-Path $HOME '.local\lib\galaxybrain\bin\gbd'
+$log   = Join-Path $HOME '.fabric\gbd.log'
+if (-not (Test-Path $entry)) { throw "no gbd at $entry - run install.ps1 first" }
+
+# Launcher .cmd at a no-space path (clean `cmd /c "<launcher>"` from the task action).
+$launchDir = Join-Path $env:ProgramData 'agent-fabric'
+New-Item -ItemType Directory -Force -Path $launchDir | Out-Null
+$launcher = Join-Path $launchDir 'gbd-launch.cmd'
+$nameArg = if ($RunnerName) { ('--name {0} ' -f $RunnerName) } else { '' }
+$body = @(
+    '@echo off',
+    'rem generated by install-service.ps1 - gbd supervisor launcher',
+    ('"{0}" -X utf8 "{1}" --bind {2} --port {3} {4}--foreground >> "{5}" 2>&1' -f `
+        $Python, $entry, $Bind, $Port, $nameArg, $log)
+)
+Set-Content -LiteralPath $launcher -Value $body -Encoding ASCII
+Write-Host ("launcher : {0}  (logs -> {1})" -f $launcher, $log)
+
+Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue |
+    Remove-NetFirewallRule -ErrorAction SilentlyContinue
+New-NetFirewallRule -DisplayName $fwName -Direction Inbound -Action Allow -Protocol TCP `
+    -LocalPort $Port -RemoteAddress $TrustedNetwork -Profile Any | Out-Null
+Write-Host ("firewall : inbound TCP {0} from {1}" -f $Port, $TrustedNetwork)
+
+$who       = "{0}\{1}" -f $env:COMPUTERNAME, $env:USERNAME
+$action    = New-ScheduledTaskAction -Execute 'C:\Windows\System32\cmd.exe' `
+                -Argument ('/c "{0}"' -f $launcher) -WorkingDirectory (Join-Path $HOME '.fabric')
+$trigger   = New-ScheduledTaskTrigger -AtLogOn -User $who
+# Watchdog: RestartCount above only fires when Task Scheduler judges the run FAILED, and a
+# console kill (window closed, Ctrl-C, taskkill) ends the task as "completed" with the exit
+# code merely recorded - measured 2026-08-19, when the host-e daemon died at 20:45 and sat
+# dead until a human noticed. A repeating trigger re-fires Start every 10 minutes; while the
+# daemon is alive the task instance is still running and MultipleInstances IgnoreNew makes
+# the tick a no-op, so the only effect is: a dead daemon stays dead for at most 10 minutes.
+# (A bounded 10-year duration: [TimeSpan]::MaxValue serializes to a Duration the Task
+# Scheduler XML schema rejects on this Windows build - measured 2026-08-19, 0x80041318.)
+$watchdog  = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) `
+                -RepetitionInterval (New-TimeSpan -Minutes 10) `
+                -RepetitionDuration (New-TimeSpan -Days 3650)
+# RunLevel Limited: a job runner must NOT run user workloads elevated.
+$principal = New-ScheduledTaskPrincipal -UserId $who -LogonType Interactive -RunLevel Limited
+$settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+                -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 `
+                -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew `
+                -StartWhenAvailable
+
+Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like '*gbd*' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+Start-Sleep -Seconds 1
+
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($trigger, $watchdog) `
+    -Principal $principal -Settings $settings | Out-Null
+Write-Host ("task     : registered '{0}' as {1} (AtLogOn + 10-min watchdog, interactive, RunLevel Limited)" -f $taskName, $who)
+Start-ScheduledTask -TaskName $taskName
+Start-Sleep -Seconds 4
+Write-Host ("state    : {0}" -f (Get-ScheduledTask -TaskName $taskName).State)
+Write-Host ("action   : cmd /c {0}  ->  gbd --bind {1} --port {2} {3}" -f $launcher, $Bind, $Port, $(if ($RunnerName) { "--name $RunnerName" } else { '(name: daemon-resolved)' }))
+if (Test-Path $log) { Write-Host '--- gbd.log tail ---'; Get-Content -Tail 8 $log | Out-String | Write-Host }
+Write-Host ''
+Write-Host 'CANCELLATION NOTE: because this task has a console, graceful CTRL_BREAK is possible.'
+Write-Host 'Confirm on this machine by cancelling a job and reading kill_stage in job-cancelled;'
+Write-Host 'if it is forceful on every cancel, this task is running windowless here.'

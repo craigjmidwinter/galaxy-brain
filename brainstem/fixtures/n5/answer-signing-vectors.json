@@ -1,0 +1,123 @@
+{
+  "_comment": "Shared N5 answer-signing vectors (Overview server/answer-signing.js + server/jcs.js; brainstem's Python verifier reuses them, F8). The seed below is RFC 8032 section 7.1 TEST 1: a PUBLIC, TEST-ONLY key. It is never a real signing key and must never be pinned.",
+  "jcs": [
+    {
+      "input": {
+        "b": [
+          1,
+          -2,
+          0
+        ],
+        "a": "x\ny\u0001é\"\\",
+        "": 1,
+        "😀": 2,
+        "A": true,
+        "n": null,
+        "z": {
+          "y": 9007199254740991,
+          "x": []
+        }
+      },
+      "canonical": "{\"A\":true,\"a\":\"x\\ny\\u0001é\\\"\\\\\",\"b\":[1,-2,0],\"n\":null,\"z\":{\"x\":[],\"y\":9007199254740991},\"😀\":2,\"\":1}",
+      "canonical_hex": "7b2241223a747275652c2261223a22785c6e795c7530303031c3a95c225c5c222c2262223a5b312c2d322c305d2c226e223a6e756c6c2c227a223a7b2278223a5b5d2c2279223a393030373139393235343734303939317d2c22f09f9880223a322c22ee8080223a317d"
+    }
+  ],
+  "ask_sha256": {
+    "item": {
+      "id": "20261126-abc123",
+      "kind": "choose",
+      "store": "ask",
+      "project": "demo",
+      "text": "Which wallet?",
+      "opened": "2026-11-26T09:00:00Z",
+      "options": [
+        "Wallet A",
+        "Wallet B"
+      ],
+      "version": "0123456789abcdef",
+      "priority": {
+        "level": "high"
+      }
+    },
+    "hashed": {
+      "id": "20261126-abc123",
+      "kind": "choose",
+      "store": "ask",
+      "project": "demo",
+      "text": "Which wallet?",
+      "opened": "2026-11-26T09:00:00Z",
+      "options": [
+        "Wallet A",
+        "Wallet B"
+      ]
+    },
+    "canonical": "{\"id\":\"20261126-abc123\",\"kind\":\"choose\",\"opened\":\"2026-11-26T09:00:00Z\",\"options\":[\"Wallet A\",\"Wallet B\"],\"project\":\"demo\",\"store\":\"ask\",\"text\":\"Which wallet?\"}",
+    "sha256": "163f7f9fab1146476a4e3c63c8fe0b19cf5def45d46354bccec5f2b979c4eed1"
+  },
+  "key": {
+    "test_only": true,
+    "seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    "pub": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+    "pub_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "kid": "21fe31dfa154a261"
+  },
+  "signatures": [
+    {
+      "name": "choose",
+      "object": {
+        "v": 1,
+        "typ": "ask-answer",
+        "kid": "21fe31dfa154a261",
+        "id": "20261126-abc123",
+        "ask_sha256": "163f7f9fab1146476a4e3c63c8fe0b19cf5def45d46354bccec5f2b979c4eed1",
+        "for": "ada",
+        "class": "unclassified",
+        "outcome": "answered",
+        "choice": "Wallet B",
+        "resolver": "board:ada",
+        "answered_at": 1795683600,
+        "seq": 1
+      },
+      "message_hex": "6d696477696e7465722e61736b2d616e737765722e76310a7b22616e7377657265645f6174223a313739353638333630302c2261736b5f736861323536223a2231363366376639666162313134363437366134653363363363386665306231396366356465663435643436333534626363656335663262393739633465656431222c2263686f696365223a2257616c6c65742042222c22636c617373223a22756e636c6173736966696564222c22666f72223a22616461222c226964223a2232303236313132362d616263313233222c226b6964223a2232316665333164666131353461323631222c226f7574636f6d65223a22616e737765726564222c227265736f6c766572223a22626f6172643a616461222c22736571223a312c22747970223a2261736b2d616e73776572222c2276223a317d",
+      "sig": "72Z9OaLgeulzvSc8IDL0bihJAIJqQVg6Xv4jXP3eZ0wVSyynqOTnmyzOI1cjZCVr7UjP-CURMJs_i8SR_-rQCw"
+    },
+    {
+      "name": "approve",
+      "object": {
+        "v": 1,
+        "typ": "ask-answer",
+        "kid": "21fe31dfa154a261",
+        "id": "20261126-abc123",
+        "ask_sha256": "163f7f9fab1146476a4e3c63c8fe0b19cf5def45d46354bccec5f2b979c4eed1",
+        "for": "ada",
+        "class": "unclassified",
+        "outcome": "answered",
+        "verb": "approve",
+        "resolver": "board:ada",
+        "answered_at": 1795683600,
+        "seq": 1
+      },
+      "message_hex": "6d696477696e7465722e61736b2d616e737765722e76310a7b22616e7377657265645f6174223a313739353638333630302c2261736b5f736861323536223a2231363366376639666162313134363437366134653363363363386665306231396366356465663435643436333534626363656335663262393739633465656431222c22636c617373223a22756e636c6173736966696564222c22666f72223a22616461222c226964223a2232303236313132362d616263313233222c226b6964223a2232316665333164666131353461323631222c226f7574636f6d65223a22616e737765726564222c227265736f6c766572223a22626f6172643a616461222c22736571223a312c22747970223a2261736b2d616e73776572222c2276223a312c2276657262223a22617070726f7665227d",
+      "sig": "2JT-5k7SGn-SENsnlfwbdyLhjGiT_II-I3zuU71dAgwIuX8IbmY3VDlfWScWfNYq65zN_rlUDs4lq3oNws1LAA"
+    },
+    {
+      "name": "text with a newline and non-ASCII",
+      "object": {
+        "v": 1,
+        "typ": "ask-answer",
+        "kid": "21fe31dfa154a261",
+        "id": "20261126-abc123",
+        "ask_sha256": "163f7f9fab1146476a4e3c63c8fe0b19cf5def45d46354bccec5f2b979c4eed1",
+        "for": "ada",
+        "class": "unclassified",
+        "outcome": "answered",
+        "text": "yes, go ahead\nbut only on farm-c é 😀",
+        "resolver": "board:ada",
+        "answered_at": 1795683600,
+        "seq": 1
+      },
+      "message_hex": "6d696477696e7465722e61736b2d616e737765722e76310a7b22616e7377657265645f6174223a313739353638333630302c2261736b5f736861323536223a2231363366376639666162313134363437366134653363363363386665306231396366356465663435643436333534626363656335663262393739633465656431222c22636c617373223a22756e636c6173736966696564222c22666f72223a22616461222c226964223a2232303236313132362d616263313233222c226b6964223a2232316665333164666131353461323631222c226f7574636f6d65223a22616e737765726564222c227265736f6c766572223a22626f6172643a616461222c22736571223a312c2274657874223a227965732c20676f2061686561645c6e627574206f6e6c79206f6e206661726d2d6320c3a920f09f9880222c22747970223a2261736b2d616e73776572222c2276223a317d",
+      "sig": "3VWv7udTrjEvxgk2klgqQhlpMAjWVRtzOrfQX9HTNi7iwXf2DudoFzEhz_CtVDS0LTc4xb_gcrBWB_Al-NfNDg"
+    }
+  ]
+}

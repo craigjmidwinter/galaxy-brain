@@ -1,0 +1,23 @@
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ ~/work/demo-2
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own
+ code, a well-known open source project, or work from your team). If not, take a
+ moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ ⚠ Files in this folder have 4 pre-approved permissions in .claude/settings.local.json:
+   Bash(rm -f build/*.tmp), Bash(rm -rf dist/*), Read(~/work/demo/notes/**),
+   Bash(python3 -m pytest:*)
+ These permissions apply as soon as you trust this folder. Review them first.
+
+ Security guide
+
+ ❯ 1. Yes, I trust this folder
+   2. No, exit
+
+ Enter to confirm · Esc to cancel

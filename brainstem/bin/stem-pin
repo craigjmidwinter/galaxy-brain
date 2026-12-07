@@ -1,0 +1,678 @@
+#!/usr/bin/env python3
+"""stem-pin — install a brainstem pin on this host, smoke it, and revert it by itself.
+
+  stem-pin plan    --onto <live-pin-sha> <commit>... [--new-link NAME]...
+  stem-pin install --onto <live-pin-sha> <commit>... [--new-link NAME]... [--no-record]
+  stem-pin revert  [--stamp YYYYmmddHHMM] [--reason manual|suite-regression|smoke] [--no-record]
+  stem-pin status
+  stem-pin --selftest
+
+WHAT IT REPLACES. A pin is a detached worktree of the brainstem repo at
+~/.local/share/brainstem-pins/<prefix><sha> (the prefix is $STEM_PIN_PREFIX, else
+the live pin's own prefix, else "pin-"; set STEM_PIN_PREFIX once, at the first install, or
+leave it unset, so one host's pin dirs share one prefix), and the live tools in ~/.local/bin are
+symlinks into one pin. Until now an install was done by hand from a recipe
+recorded in earlier INSTALLED-<pin>.md notes: cherry-pick the
+reviewed commits with -x onto the live pin, check their patch-ids 1:1, back
+each of the nine links up as <link>.bak-<UTC stamp>, repoint them, restart
+stemd, read the daemon-start line, and move the backups back if anything is
+wrong. Under the operator's review-after rule a lap ships on automated gates,
+and two of the reviewer's gates (smoke after install, auto-revert) need that
+recipe to be a program. This is that program.
+
+  plan      a dry run: the cherry-picks (simulated in the object store with
+            `git merge-tree`; no worktree, no ref, no link is touched), the
+            patch-id check, the links that would move, the selftests that would
+            run, and the stemd build id that would follow.
+  install   refuses on a patch-id mismatch, a conflict, a target pin dir that
+            exists, live links that are not all on the --onto pin, or a dirty
+            --onto pin. Builds the pin, runs the CHANGED tools' --selftest with
+            scratch state (a failure counts only when the --onto pin passes the
+            same selftest: the gate is "0 new failures"), backs up and moves the
+            links, restarts stemd, and smokes: the newest daemon-start names the
+            new build and "after a clean stop", and `stem-status --no-probe`
+            answers. ANY smoke failure reverts at once, restarts, and smokes the
+            reverted state.
+  revert    moves the links back from the last install's backups (or from
+            --stamp's), restarts and smokes. `--reason suite-regression` is the
+            entry point for the 24-hour suite check, which is not built here.
+  status    where each of the nine links points, and the last stem-pin lines.
+
+THE BUS. Each outcome is one line, every field an id, a sha, a stamp or an
+enum: `pin-installed` {pin, from, build, commits, links, new_links,
+backup_stamp, smoke}, `pin-reverted` {pin, to, reason, backup_stamp, links,
+smoke}, `pin-install-refused` {reason}. A failed smoke therefore lands TWO
+lines: pin-installed with smoke=failed (the links did move) and then
+pin-reverted (they moved back).
+
+A real install or revert also writes or extends INSTALLED-<pin>.md in the
+records dir: --records-dir, else $STEM_PIN_RECORDS, else the pins dir
+(a directory that does not exist means no record). `--no-record` and the selftest never do.
+
+Exit status: 0 done, 2 refused, 3 installed then reverted by its smoke,
+4 a revert whose own smoke failed (look at it now).
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_pin as P  # noqa: E402
+
+PROG = "stem-pin"
+
+
+#: stem-pin pins a systemd --user stemd (links in ~/.local/bin, `systemctl --user restart`): Linux only.
+WINDOWS_REFUSAL = ("stem-pin: not supported on Windows: it pins a systemd --user stemd; on Windows "
+                   "stemd runs under the stack supervisor (install-windows-stack.ps1)")
+
+
+def main(argv=None):
+    if os.name == "nt":                         # finding 9: a named refusal, not an import crash
+        sys.stderr.write(WINDOWS_REFUSAL + "\n")
+        return 2
+    ap = argparse.ArgumentParser(
+        prog=PROG,
+        description="install a brainstem pin with a smoke check and an automatic revert")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--repo", default=None,
+                    help="the brainstem repo the pins are worktrees of "
+                         "(default ~/workspace/brainstem)")
+    ap.add_argument("--pins-dir", default=None,
+                    help="default ~/.local/share/brainstem-pins")
+    ap.add_argument("--bin-dir", default=None, help="default ~/.local/bin")
+    ap.add_argument("--records-dir", default=None,
+                    help="where INSTALLED-<pin>.md records go (default $STEM_PIN_RECORDS, "
+                         "else the pins dir)")
+    sub = ap.add_subparsers(dest="cmd")
+    for name, text in (("plan", "dry run: show what install would do"),
+                       ("install", "build, link, restart, smoke; revert on a failed smoke")):
+        sp = sub.add_parser(name, help=text, description=text)
+        sp.add_argument("--onto", required=True, help="the live pin's commit")
+        sp.add_argument("commits", nargs="+", help="commits to cherry-pick, in order")
+        sp.add_argument("--new-link", action="append", default=[], metavar="NAME",
+                        help="also link bin/NAME (a tool not in the nine); only when named")
+        if name == "install":
+            sp.add_argument("--no-record", action="store_true",
+                            help="do not write INSTALLED-<pin>.md")
+    rp = sub.add_parser("revert", help="move the links back from a backup set, restart, smoke",
+                        description="move the links back from a backup set, restart, smoke")
+    rp.add_argument("--stamp", default=None, help="backup stamp (default: the last install's)")
+    rp.add_argument("--reason", default=P.R_MANUAL, choices=P.MANUAL_REASONS)
+    rp.add_argument("--no-record", action="store_true",
+                    help="do not append to INSTALLED-<pin>.md")
+    sub.add_parser("status", help="where the links point, and the last stem-pin lines",
+                   description="where the links point, and the last stem-pin lines")
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return selftest()
+    if not a.cmd:
+        ap.print_help()
+        return 2
+    env = P.Env.default(repo=a.repo, pins_dir=a.pins_dir, bin_dir=a.bin_dir,
+                        records_dir=a.records_dir)
+    if a.cmd == "status":
+        print(P.status_text(env))
+        return 0
+    if a.cmd == "plan":
+        return P.plan_cli(env, a.onto, a.commits, a.new_link)
+    env.write_record = not a.no_record
+    if a.cmd == "install":
+        return P.install(env, a.onto, a.commits, a.new_link)
+    return P.revert(env, stamp=a.stamp, reason=a.reason)
+
+
+# ----- selftest --------------------------------------------------------------
+#
+# EVERYTHING HERE RUNS IN A SCRATCH WORLD: a scratch HOME with its own
+# .local/bin and pins dir, a throwaway git repo, a scratch CC_COCKPIT_STATE,
+# and a fake stemd restart that writes the daemon-start line a real stemd
+# would. In-process bus appends are caught in memory (and land in the scratch
+# bus only after an assert that the path is scratch), because a temp state set
+# only in a subprocess env does not reach this process's own appends.
+
+FAKE_TOOL = """#!/bin/sh
+# a fake brainstem tool. %(tag)s
+if [ "$1" = "--selftest" ]; then
+  case "%(tag)s" in *SELFTEST-FAIL*) echo "selftest FAIL"; exit 1 ;; esac
+  echo "selftest ok"; exit 0
+fi
+echo "%(tag)s"
+"""
+
+FAKE_SYSTEMCTL = """#!/bin/sh
+# fake systemctl for the stem-pin selftest: --user restart stemd only
+[ "$1 $2 $3" = "--user restart stemd" ] || exit 9
+[ "$XDG_RUNTIME_DIR" = "/run/user/$(id -u)" ] || exit 8
+t=$(readlink -f "$HOME/.local/bin/stemd")
+b=$(sha256sum "$t" | cut -c1-12)
+echo "{\\"ts\\": 1, \\"session\\": \\"\\", \\"state\\": \\"daemon-start\\", \\"source\\": \\"stemd\\", \\"build\\": \\"$b\\", \\"after\\": \\"clean-stop\\"}" >> "$CC_COCKPIT_STATE/events.jsonl"
+"""
+
+
+def _sh(cmd, cwd=None, env=None):
+    r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, (cmd, r.stdout, r.stderr)
+    return r.stdout.strip()
+
+
+class World:
+    """A scratch HOME with a brainstem repo, a live pin and nine links."""
+
+    def __init__(self, tmp):
+        self.tmp = tmp
+        self.home = os.path.join(tmp, "home")
+        self.state = os.path.join(tmp, "state")
+        self.repo = os.path.join(self.home, "workspace", "brainstem")
+        self.pins = os.path.join(self.home, ".local", "share", "brainstem-pins")
+        self.bin = os.path.join(self.home, ".local", "bin")
+        self.records = os.path.join(self.home, "records")
+        for d in (self.state, self.repo, self.pins, self.bin, self.records):
+            os.makedirs(d)
+        self.restarts = 0
+        self.status_ok = True
+        self.selftests_run = []
+        self.minute = 0
+        self.clock = [1795780800.0]         # 2026-11-27T12:00:00Z
+
+    def git(self, *args):
+        return _sh(["git", "-C", self.repo, "-c", "commit.gpgsign=false"] + list(args))
+
+    def write(self, rel, text, mode=0o755):
+        p = os.path.join(self.repo, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+        os.chmod(p, mode)
+
+    def commit(self, msg):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", msg)
+        return self.git("rev-parse", "HEAD")
+
+    def build(self):
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        for t in P.LINKS:
+            self.write("bin/" + t, FAKE_TOOL % {"tag": t + " v1"})
+        self.write("bin/_stem.py", "# lib v1\n", 0o644)
+        self.write("f.txt", "".join("line %d\n" % i for i in range(1, 21)), 0o644)
+        self.A = self.commit("base")
+        # the pin line: one commit main does not have (touches f.txt line 3)
+        self.git("checkout", "-q", "-b", "pinline")
+        self.write("f.txt", open(os.path.join(self.repo, "f.txt")).read()
+                   .replace("line 3\n", "LINE THREE\n"), 0o644)
+        self.P = self.commit("pin-line only: line 3")
+        self.git("checkout", "-q", "main")
+        self.write("bin/stemd", FAKE_TOOL % {"tag": "stemd v2"})
+        self.C1 = self.commit("stemd v2")
+        self.write("bin/stem-new", FAKE_TOOL % {"tag": "stem-new v1"})
+        self.C2 = self.commit("add stem-new")
+        self.write("bin/stem-sweep", FAKE_TOOL % {"tag": "stem-sweep v2"})
+        self.C3 = self.commit("stem-sweep v2")
+        # S: the same line-3 change the pin line has, plus line 18. It applies
+        # clean onto P, and the result carries only the line-18 hunk: a
+        # different patch from the one reviewed.
+        txt = open(os.path.join(self.repo, "f.txt")).read()
+        self.write("f.txt", txt.replace("line 3\n", "LINE THREE\n")
+                   .replace("line 18\n", "LINE EIGHTEEN\n"), 0o644)
+        self.S = self.commit("line 3 and line 18")
+        self.git("reset", "-q", "--hard", self.C3)
+        txt = open(os.path.join(self.repo, "f.txt")).read()
+        self.write("f.txt", txt.replace("line 3\n", "line three, differently\n"), 0o644)
+        self.D = self.commit("conflicts with the pin line")
+        self.git("reset", "-q", "--hard", self.C3)
+        self.write("bin/stemd", FAKE_TOOL % {"tag": "stemd CRASH"})
+        self.CR = self.commit("a stemd that never starts")
+        self.git("reset", "-q", "--hard", self.C3)
+        self.write("bin/stem-sweep", FAKE_TOOL % {"tag": "stem-sweep SELFTEST-FAIL"})
+        self.FS = self.commit("a stem-sweep whose selftest fails")
+        self.git("reset", "-q", "--hard", self.C3)
+        # the live pin, and the nine links on it
+        self.live = os.path.join(self.pins, P.PIN_PREFIX + self.P[:7])
+        self.git("worktree", "add", "-q", "--detach", self.live, self.P)
+        for t in P.LINKS:
+            os.symlink(os.path.join(self.live, "bin", t), os.path.join(self.bin, t))
+
+    # --- the injected world ---
+    def restart(self):
+        """What a real stemd restart does to the bus: a daemon-start naming
+        the build of whatever ~/.local/bin/stemd now resolves to. A stemd whose
+        bytes say CRASH never writes one."""
+        self.restarts += 1
+        path = os.path.realpath(os.path.join(self.bin, "stemd"))
+        data = open(path, "rb").read()
+        if b"CRASH" in data:
+            return True
+        ev = {"ts": int(self.clock[0]), "session": "", "state": C.DAEMON_START,
+              "source": "stemd", "build": hashlib.sha256(data).hexdigest()[:12],
+              "after": C.CLEAN_STOP}
+        with open(os.path.join(self.state, "events.jsonl"), "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(ev) + "\n")
+        return True
+
+    def status(self):
+        return self.status_ok
+
+    def selftest_hook(self, path):
+        self.selftests_run.append(path)
+        return P.run_tool_selftest(path)
+
+    def env(self):
+        e = P.Env(repo=self.repo, pins_dir=self.pins, bin_dir=self.bin,
+                  records_dir=self.records)
+        e.restart = self.restart
+        e.status = self.status
+        e.selftest = self.selftest_hook
+        e.now = lambda: self.clock[0]
+        e.sleep = lambda s: None
+        e.smoke_wait = 0.2
+        e.write_record = False
+        e.out = lambda s: None
+        e.err = lambda s: None
+        return e
+
+    def tick(self):
+        """Next minute: a fresh backup stamp and a fresh committer date."""
+        self.minute += 1
+        self.clock[0] += 60
+        os.environ["GIT_COMMITTER_DATE"] = "2026-11-27T13:%02d:00Z" % self.minute
+
+    def targets(self):
+        return {t: os.path.realpath(os.path.join(self.bin, t)) for t in P.LINKS}
+
+    def on_pin(self, pin_dir):
+        return all(v == os.path.realpath(os.path.join(pin_dir, "bin", t))
+                   for t, v in self.targets().items())
+
+    def worktrees(self):
+        return self.git("worktree", "list", "--porcelain").count("worktree ")
+
+
+def _bus_tail(world, state=None):
+    out = []
+    try:
+        with open(os.path.join(world.state, "events.jsonl")) as f:
+            for line in f:
+                ev = json.loads(line)
+                if state is None or ev.get("state") == state:
+                    out.append(ev)
+    except OSError:
+        pass
+    return out
+
+
+def selftest():
+    # the hang guard scales with load per core: 1x idle, capped at SELFTEST_LOAD_CAP x (a pin refused for being busy, 2026-12-01)
+    assert [P.selftest_timeout(1800, l, 4) for l in (0.5, 4, 10, 40)] == [1800, 1800, 4500, 5400]
+    import _stem_winacl as WACL
+    real_home = WACL.real_home()
+    real_records = os.environ.get("STEM_PIN_RECORDS") or \
+        os.path.join(real_home, ".local", "share", "brainstem-pins")
+
+    def installed_records(d):
+        try:
+            return sorted(n for n in os.listdir(d) if n.startswith("INSTALLED-"))
+        except OSError:
+            return []
+
+    real_before = installed_records(real_records)
+    tmp = tempfile.mkdtemp(prefix="stem-pin-test.")
+    keys = ("HOME", "USERPROFILE", "CC_COCKPIT_STATE", "TMUX_TMPDIR", "GIT_CONFIG_NOSYSTEM",
+            "GIT_COMMITTER_DATE", "GIT_AUTHOR_DATE", "PATH", "TMUX", "XDG_RUNTIME_DIR")
+    saved_env = {k: os.environ.get(k) for k in keys}
+    saved_append = C.append_event
+    caught = []
+    w = World(tmp)
+    assert not os.path.realpath(w.bin).startswith(os.path.realpath(real_home) + "/.local")
+    os.environ.update(C.scratch_home(w.home))
+    os.environ.update({"CC_COCKPIT_STATE": w.state, "TMUX_TMPDIR": tmp,
+                       "GIT_CONFIG_NOSYSTEM": "1",
+                       "GIT_AUTHOR_DATE": "2026-11-27T11:00:00Z",
+                       "GIT_COMMITTER_DATE": "2026-11-27T11:00:00Z"})
+    os.environ.pop("TMUX", None)
+
+    def catch(ev):
+        assert os.path.realpath(C.events_path()).startswith(os.path.realpath(tmp)), \
+            "an in-process append must never reach a real bus"
+        caught.append(ev)
+        return saved_append(ev)
+
+    C.append_event = catch
+    try:
+        w.build()
+        _selftest_world(w, caught)
+        _selftest_cli(w)
+        assert installed_records(w.records) == [], "a test run never writes a record"
+        assert installed_records(real_records) == real_before, "nor touches the real one"
+    finally:
+        C.append_event = saved_append
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+def _selftest_world(w, caught):
+    import re
+    env = w.env()
+    old = w.targets()
+    live_name = os.path.basename(w.live)
+
+    # 0. the configurable defaults: an override is honoured, a bad prefix falls back, and
+    #    with nothing set the defaults are the existing installation's own
+    assert P._pin_prefix("") == P.DEFAULT_PIN_PREFIX == "pin-"
+    assert P._pin_prefix("", live="site-") == "site-", "an installation keeps its own naming"
+    assert P._pin_prefix("host-a-", live="site-") == "host-a-", "the variable wins"
+    for bad in ("Host-", "a/b-", "nodash", "-x-"):
+        assert P._pin_prefix(bad) == P.DEFAULT_PIN_PREFIX, bad
+        assert P._pin_prefix(bad, live="site-") == "site-", bad
+    assert P.live_prefix(w.bin, w.pins) == P.PIN_RE.match(live_name).group(1), live_name
+    assert P.live_prefix(w.tmp, w.pins) == "", "no live link, no prefix"
+    assert P.pin_of("/p/site-abcdef0/bin/stemd") == "site-abcdef0" and P.pin_of("/p/x/bin/stemd") == ""
+    saved_rec = os.environ.pop("STEM_PIN_RECORDS", None)
+    saved_pfx = P.PIN_PREFIX
+    try:
+        assert P.Env.default(pins_dir=w.pins, bin_dir=w.bin).records_dir == w.pins
+        os.environ["STEM_PIN_RECORDS"] = os.path.join(w.tmp, "recs")
+        assert P.Env.default().records_dir == os.path.join(w.tmp, "recs")
+        assert P.Env.default(records_dir="/x").records_dir == "/x", "the flag wins"
+    finally:
+        P.PIN_PREFIX = saved_pfx
+        os.environ.pop("STEM_PIN_RECORDS", None)
+        if saved_rec is not None:
+            os.environ["STEM_PIN_RECORDS"] = saved_rec
+
+    # 1. plan: a dry run moves nothing and names the build that would follow
+    wt0 = w.worktrees()
+    plan = P.make_plan(env, w.P[:7], [w.C1[:9], w.C3], [])
+    v2 = (FAKE_TOOL % {"tag": "stemd v2"}).encode()
+    assert plan.build == hashlib.sha256(v2).hexdigest()[:12], plan.build
+    assert [s.ok for s in plan.steps] == [True, True]
+    assert plan.changed == ["stemd", "stem-sweep"], plan.changed
+    assert plan.onto_pin == live_name and plan.links == list(P.LINKS)
+    assert w.worktrees() == wt0 and w.targets() == old and not caught
+    assert P.plan_cli(env, w.P, [w.C1], []) == 0
+    assert w.worktrees() == wt0 and not caught, "plan writes no line and adds no worktree"
+    assert P.plan_cli(env, w.P, [w.S], []) == 2, "plan reports a mismatch as a refusal"
+    assert not caught, "but a plan never writes a bus line"
+
+    # 2. install, the happy path
+    w.tick()
+    stamp1 = time.strftime("%Y%m%d%H%M", time.gmtime(w.clock[0]))
+    assert P.install(env, w.P, [w.C1, w.C3], []) == P.EXIT_OK
+    assert w.restarts == 1
+    ev = caught[-1]
+    assert ev["state"] == P.EV_INSTALLED and ev["source"] == PROG, ev
+    assert ev["from"] == live_name and ev["backup_stamp"] == stamp1, ev
+    assert ev["commits"] == [w.C1, w.C3] and ev["links"] == list(P.LINKS), ev
+    assert ev["new_links"] == [] and ev["smoke"] == P.SMOKE_OK, ev
+    assert ev["build"] == plan.build, "the install builds exactly what the plan showed"
+    pin1 = os.path.join(w.pins, ev["pin"])
+    head = _sh(["git", "-C", pin1, "rev-parse", "HEAD"])
+    assert ev["pin"] == P.PIN_PREFIX + head[:7]
+    log = _sh(["git", "-C", pin1, "log", "--format=%B", "-2"])
+    assert log.count("(cherry picked from commit") == 2, "cherry-picked with -x"
+    assert w.on_pin(pin1)
+    for t in P.LINKS:
+        bak = os.path.join(w.bin, t + ".bak-" + stamp1)
+        assert os.path.islink(bak) and os.path.realpath(bak) == old[t], t
+    assert sorted(os.path.basename(os.path.dirname(os.path.dirname(p)))
+                  for p in w.selftests_run) == [ev["pin"]] * 2
+    assert sorted(os.path.basename(p) for p in w.selftests_run) == ["stem-sweep", "stemd"]
+    _assert_fields(ev, re)
+    assert not os.path.lexists(os.path.join(w.bin, "stem-new"))
+
+    # 3. status names the pin and the line
+    st = P.status_text(env)
+    assert st.count(ev["pin"]) >= len(P.LINKS) and P.EV_INSTALLED in st, st
+
+    # 4. a manual revert, with its own smoke
+    n = len(caught)
+    assert P.revert(env) == P.EXIT_OK
+    assert w.restarts == 2 and w.targets() == old
+    assert not any(os.path.lexists(os.path.join(w.bin, t + ".bak-" + stamp1))
+                   for t in P.LINKS), "a revert moves the backups back"
+    rv = caught[-1]
+    assert len(caught) == n + 1 and rv["state"] == P.EV_REVERTED, rv
+    assert rv["pin"] == ev["pin"] and rv["to"] == live_name, rv
+    assert rv["reason"] == P.R_MANUAL and rv["smoke"] == P.SMOKE_OK, rv
+    _assert_fields(rv, re)
+    assert P.revert(env) == P.EXIT_REFUSED, "the last install is already reverted"
+    assert P.revert(env, stamp="209901010000") == P.EXIT_REFUSED, "no backups, no revert"
+    assert len(caught) == n + 1
+    assert P.revert(env, reason=P.R_SUITE) == P.EXIT_REFUSED   # entry point exists
+
+    # 5. refusals: each one writes one line and touches nothing
+    def refused(onto, commits, reason, new_links=()):
+        before, r0, wt = w.targets(), w.restarts, w.worktrees()
+        k = len(caught)
+        w.tick()
+        assert P.install(env, onto, commits, list(new_links)) == P.EXIT_REFUSED, reason
+        assert len(caught) == k + 1, (reason, caught[k:])
+        got = caught[-1]
+        assert got["state"] == P.EV_REFUSED and got["reason"] == reason, (reason, got)
+        _assert_fields(got, re)
+        assert w.targets() == before and w.restarts == r0, reason
+        assert w.worktrees() == wt, "a refusal leaves no build worktree: " + reason
+        assert not [n for n in os.listdir(w.bin) if ".bak-" in n
+                    and n.endswith(time.strftime("%Y%m%d%H%M", time.gmtime(w.clock[0])))]
+
+    refused(w.P, [w.S], P.R_PATCH_ID)
+    refused(w.P, [w.D], P.R_CONFLICT)
+    refused(w.P, ["deadbeef"], P.R_UNKNOWN_COMMIT)
+    refused(w.A, [w.C1], P.R_ONTO_MISSING)
+    # a dirty --onto pin
+    f = os.path.join(w.live, "bin", "stem-ask")
+    keep = open(f).read()
+    with open(f, "a", encoding="utf-8", newline="") as fh:
+        fh.write("# hand edit\n")
+    refused(w.P, [w.C1], P.R_DIRTY)
+    with open(f, "w") as fh:
+        fh.write(keep)
+    # a link not on the --onto pin
+    link = os.path.join(w.bin, "stem-ask")
+    os.unlink(link)
+    os.symlink(os.path.join(w.tmp, "elsewhere", "stem-ask"), link)
+    refused(w.P, [w.C1], P.R_LINKS)
+    os.unlink(link)
+    os.symlink(os.path.join(w.live, "bin", "stem-ask"), link)
+    # a selftest that newly fails (it passes on the --onto pin)
+    refused(w.P, [w.C3, w.FS], P.R_SELFTEST)
+    # the target pin dir exists: the same pick, the same committer date, the same sha
+    w.tick()
+    os.environ["GIT_COMMITTER_DATE"] = "2026-11-27T15:00:00Z"
+    assert P.install(env, w.P, [w.C1], []) == P.EXIT_OK
+    pin_same = caught[-1]["pin"]
+    assert P.revert(env) == P.EXIT_OK and w.targets() == old
+    k, before, wt = len(caught), w.targets(), w.worktrees()
+    w.clock[0] += 60
+    assert P.install(env, w.P, [w.C1], []) == P.EXIT_REFUSED
+    assert caught[-1]["reason"] == P.R_TARGET_EXISTS and len(caught) == k + 1
+    assert w.targets() == before and w.worktrees() == wt
+    assert os.path.isdir(os.path.join(w.pins, pin_same)), "the existing pin is left alone"
+    # backups already exist at this stamp (two installs in one minute)
+    w.tick()
+    os.symlink("/nonexistent", os.path.join(w.bin, "stemd.bak-" +
+               time.strftime("%Y%m%d%H%M", time.gmtime(w.clock[0]))))
+    k = len(caught)
+    assert P.install(env, w.P, [w.C1], []) == P.EXIT_REFUSED
+    assert caught[-1]["reason"] == P.R_BACKUP_EXISTS and len(caught) == k + 1
+    os.unlink(os.path.join(w.bin, "stemd.bak-" +
+              time.strftime("%Y%m%d%H%M", time.gmtime(w.clock[0]))))
+    assert w.targets() == old
+    # a new link that is not in the pin, or already exists
+    refused(w.P, [w.C1], P.R_NEW_LINK, new_links=["stem-new"])
+    os.symlink("/nonexistent", os.path.join(w.bin, "stem-new"))
+    refused(w.P, [w.C1, w.C2], P.R_NEW_LINK, new_links=["stem-new"])
+    os.unlink(os.path.join(w.bin, "stem-new"))
+
+    # 6. a new link only when named
+    w.tick()
+    assert P.install(env, w.P, [w.C1, w.C2], []) == P.EXIT_OK
+    assert not os.path.lexists(os.path.join(w.bin, "stem-new")), "not named, not linked"
+    assert P.revert(env) == P.EXIT_OK and w.targets() == old
+    w.tick()
+    assert P.install(env, w.P, [w.C1, w.C2], ["stem-new"]) == P.EXIT_OK
+    ev = caught[-1]
+    assert ev["new_links"] == ["stem-new"] and "stem-new" not in ev["links"], ev
+    nl = os.path.join(w.bin, "stem-new")
+    assert os.path.realpath(nl) == os.path.join(os.path.realpath(w.pins), ev["pin"],
+                                                "bin", "stem-new")
+    assert not os.path.lexists(nl + ".bak-" + ev["backup_stamp"]), "a new link has no backup"
+    assert P.revert(env) == P.EXIT_OK
+    assert not os.path.lexists(nl), "a revert removes the link the install added"
+    assert w.targets() == old
+
+    # 7. a smoke failure reverts by itself, and both lines land
+    w.tick()
+    r0, k = w.restarts, len(caught)
+    assert P.install(env, w.P, [w.C1, w.CR], []) == P.EXIT_REVERTED
+    assert w.restarts == r0 + 2, "restart, then restart the reverted state"
+    assert w.targets() == old
+    assert [e["state"] for e in caught[k:]] == [P.EV_INSTALLED, P.EV_REVERTED], caught[k:]
+    inst, rv = caught[k], caught[k + 1]
+    assert inst["smoke"] == P.SMOKE_FAILED
+    assert rv["reason"] == P.R_SMOKE_NO_START and rv["smoke"] == P.SMOKE_OK, rv
+    assert rv["pin"] == inst["pin"] and rv["to"] == live_name
+    assert rv["backup_stamp"] == inst["backup_stamp"]
+    assert not any(os.path.lexists(os.path.join(w.bin, t + ".bak-" + inst["backup_stamp"]))
+                   for t in P.LINKS)
+    assert P.revert(env) == P.EXIT_REFUSED, "already reverted by its own smoke"
+    # stem-status not answering is a smoke failure too
+    w.tick()
+    w.status_ok = False
+    k = len(caught)
+    assert P.install(env, w.P, [w.C1], []) == P.EXIT_REVERT_FAILED, \
+        "status still fails after the revert: say so"
+    assert caught[k + 1]["reason"] == P.R_SMOKE_STATUS
+    assert caught[k + 1]["smoke"] == P.SMOKE_FAILED
+    w.status_ok = True
+    assert w.targets() == old
+    # a daemon-start naming the wrong build
+    w.tick()
+    real_restart = w.restart
+
+    def stale_restart():
+        w.restarts += 1
+        with open(os.path.join(w.state, "events.jsonl"), "a", encoding="utf-8", newline="") as fh:
+            fh.write(json.dumps({"state": C.DAEMON_START, "source": "stemd",
+                                 "build": "0123456789ab", "after": C.CLEAN_STOP}) + "\n")
+        env.restart = real_restart
+        return True
+    env.restart = stale_restart
+    k = len(caught)
+    assert P.install(env, w.P, [w.C1], []) == P.EXIT_REVERTED
+    assert caught[k + 1]["reason"] == P.R_SMOKE_BUILD and w.targets() == old
+    # a restart that fails outright
+    w.tick()
+    env.restart = lambda: (setattr(env, "restart", real_restart), False)[1]
+    k = len(caught)
+    assert P.install(env, w.P, [w.C1], []) == P.EXIT_REVERTED
+    assert caught[k + 1]["reason"] == P.R_RESTART and w.targets() == old
+    env.restart = real_restart
+
+    # 8. the selftest gate counts only NEW failures
+    calls = []
+
+    def runner(results):
+        def run(path):
+            calls.append(path)
+            return results[os.path.basename(os.path.dirname(os.path.dirname(path)))]
+        return run
+    x = os.path.join(w.tmp, "x")
+    for rel in ("new/bin/stemd", "old/bin/stemd", "new/bin/stem-new"):
+        os.makedirs(os.path.dirname(os.path.join(x, rel)), exist_ok=True)
+        open(os.path.join(x, rel), "w").close()
+    xn, xo = os.path.join(x, "new"), os.path.join(x, "old")
+    env.selftest = runner({"new": False, "old": False})
+    assert P.selftest_regressions(env, xn, xo, ["stemd"]) == [], "fails on both: not new"
+    env.selftest = runner({"new": False, "old": True})
+    assert P.selftest_regressions(env, xn, xo, ["stemd"]) == ["stemd"]
+    env.selftest = runner({"new": True, "old": False})
+    assert P.selftest_regressions(env, xn, xo, ["stemd"]) == []
+    env.selftest = runner({"new": False})
+    assert P.selftest_regressions(env, xn, xo, ["stem-new"]) == ["stem-new"], \
+        "a new tool has no baseline: its failure counts"
+
+    # every line this run wrote passes the field rule
+    for e in caught:
+        _assert_fields(e, re)
+
+
+def _assert_fields(ev, re):
+    """No free text: every pin-* field is an id, a sha, a stamp or an enum."""
+    ok = re.compile(r"^[A-Za-z0-9._-]{0,64}$")
+    for k, v in ev.items():
+        if k in ("ts",):
+            assert isinstance(v, int), (k, v)
+            continue
+        if k == "msg":
+            assert ok.match(v.replace(" ", "").replace(":", "")), (k, v)
+            continue
+        vals = v if isinstance(v, list) else [v]
+        for x in vals:
+            assert isinstance(x, str) and ok.match(x), (k, x)
+    if "reason" in ev:
+        assert ev["reason"] in P.REASONS, ev
+
+
+def _selftest_cli(w):
+    """The real CLI, in a subprocess: defaults derived from a scratch HOME, a
+    fake systemctl on PATH, a fake stem-status in the fake bin dir."""
+    fake = os.path.join(w.tmp, "fakebin")
+    os.makedirs(fake)
+    with open(os.path.join(fake, "systemctl"), "w") as f:
+        f.write(FAKE_SYSTEMCTL)
+    os.chmod(os.path.join(fake, "systemctl"), 0o755)
+    with open(os.path.join(w.bin, "stem-status"), "w") as f:
+        f.write("#!/bin/sh\n[ \"$1\" = --no-probe ] && echo ok\n")
+    os.chmod(os.path.join(w.bin, "stem-status"), 0o755)
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("GB_BUS", "FABRIC_BUS", "GB_STATE", "FABRIC_STATE", "TMUX")}
+    env.update(C.scratch_home(w.home))
+    env.update({"CC_COCKPIT_STATE": w.state, "TMUX_TMPDIR": w.tmp,
+                "PATH": fake + os.pathsep + os.environ.get("PATH", ""),
+                "GIT_COMMITTER_DATE": "2026-11-27T16:00:00Z",
+                "STEM_PIN_SMOKE_WAIT": "5"})
+    me = os.path.realpath(__file__)
+
+    def run(*args):
+        return subprocess.run([sys.executable, me] + list(args), env=env,
+                              capture_output=True, text=True, timeout=300)
+
+    old = w.targets()
+    r = run("status")
+    assert r.returncode == 0 and os.path.basename(w.live) in r.stdout, r.stdout + r.stderr
+    r = run("plan", "--onto", w.P, w.C1)
+    assert r.returncode == 0 and "build" in r.stdout, r.stdout + r.stderr
+    n = len(_bus_tail(w))
+    r = run("install", "--no-record", "--onto", w.P, w.C1, w.C3)
+    assert r.returncode == 0, r.stdout + r.stderr
+    inst = _bus_tail(w, P.EV_INSTALLED)[-1]
+    assert inst["smoke"] == P.SMOKE_OK and w.on_pin(os.path.join(w.pins, inst["pin"]))
+    assert len(_bus_tail(w, C.DAEMON_START)) >= 1
+    r = run("revert", "--no-record")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _bus_tail(w)[-1]["state"] == P.EV_REVERTED and w.targets() == old
+    assert len(_bus_tail(w)) == n + 4, "install, daemon-start, daemon-start, revert"
+    r = run("revert", "--no-record", "--reason", "suite-regression")
+    assert r.returncode == 2, "nothing left to revert"
+    r = run("--help")
+    assert r.returncode == 0 and "--selftest" not in r.stdout
+
+
+if __name__ == "__main__":
+    sys.exit(main())

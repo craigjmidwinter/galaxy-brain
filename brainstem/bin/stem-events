@@ -1,0 +1,1654 @@
+#!/usr/bin/env python3
+"""stem-events — drain the event bus the hooks write.
+
+cc-flag.sh appends one JSON object per line to $CC_COCKPIT_STATE/events.jsonl
+(default ~/.cockpit/events.jsonl) on every hook: working / needs_me / idle /
+done / clear. This prints everything past events.cursor; --ack advances the
+cursor to what was just read. Read first, act, ack last — a crash between the
+two replays the batch instead of losing it.
+
+  stem-events                # what's new and worth reading (cursor untouched)
+  stem-events --digest       # the same, grouped: decisions first, rest counted;
+                             # then Overview's flags (stale status, cardless asks)
+  stem-events --all          # every line, including the filtered churn
+  stem-events --why          # what was filtered, and by which rule
+  stem-events --pretty       # one readable line per event
+  stem-events --count        # just the number (of what would be shown)
+  stem-events --ack          # print AND advance the cursor
+  stem-events --wait         # block until the drain is due; print the drain line
+  stem-events --selftest
+
+FILTERED BY DEFAULT, AND IT SAYS SO. `_stem.event_noise` drops the redundant
+by rule, with no model anywhere, and every call prints a footer naming how many
+lines were held back and under which rule. `--all` shows them; the deny-list
+fails toward SHOWING, so an event kind nobody has classified always gets
+through.
+
+WHAT IT DROPS, re-measured 2026-08-25 over 22,472 lines and 19.5 days, because
+the original figures were taken when this bus was a fifth of its present size
+and the shape has moved as much as the volume:
+
+    self-noise      28.3%   the Director reading its own turn endings
+    runner-steady   26.3%   fabric heartbeats — absence is the signal
+    outbound-echo   24.2%   this daemon quoting its own typing
+    lifecycle       10.0%   bare turn-ticks carrying no prose
+    the rest         0.9%   session hygiene, focus, input and attach echo
+
+    1155/day in, 124/day shown        (2026-08-17: 370/day in, 49.1/day out)
+
+The earlier sentence here said "over half this bus is the Director reading its
+own turn endings, and most of the rest is bare ticks and delivery receipts".
+That was true when it was written and is not now: self-noise is the largest
+single rule but is under a third, the fabric's heartbeats have grown into a
+co-equal population that the sentence did not mention at all, and bare ticks are
+a tenth rather than most of the rest. The reduction RATIO improved while the
+description went stale — 7.6x then, 9.3x now.
+
+WHAT IS NEVER FILTERED: a fleet session's `done`, `dead`, `stalled`,
+`never-started` or `needs_me`. Those are how the Director tells done-clean from
+needs-fix from blocked-on-human, and hiding one is the founding complaint with
+this filter's name on it — which is exactly what happened on the first live
+batch. See selftest case 10a.
+
+The cursor still advances past everything, shown or not. There is one cursor
+and it means "read", not "printed"; the footer is what keeps that honest.
+
+The cursor is a byte offset, and the whole thing is defensive on purpose: no
+events.jsonl yet prints nothing and exits 0; an offset past EOF (log truncated
+or rotated) resets to 0 and replays; a half-written trailing line is left for
+the next call rather than consumed in pieces.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-events"
+
+
+def pretty(line):
+    """'1754419200 fitness done — turn complete' style, for reading."""
+    e = C.parse_event(line)
+    if e is None:
+        return "? unparseable: " + line[:160]
+    import time as _t
+    ts = e.get("ts")
+    when = _t.strftime("%H:%M:%S", _t.localtime(ts)) if isinstance(ts, (int, float)) else "--:--:--"
+    bits = ["%s %-14s %-8s" % (when, e.get("session", "?"), e.get("state", "?"))]
+    for key in ("ntype", "source"):
+        if e.get(key):
+            bits.append("[%s]" % e[key])
+    msg = (e.get("msg") or "").strip()
+    if msg:
+        bits.append("— " + msg)
+    last = (e.get("last_msg") or "").strip().replace("\n", " ")
+    if last:
+        bits.append("| last: " + (last[:200] + "…" if len(last) > 200 else last))
+    return " ".join(bits)
+
+
+# ----- Overview's flags in the drain (plan E4) ---------------------------------
+#
+# Overview raises its enforcement flags home-side (a status older than 24 h or
+# missing, open asks with no project). `ask-no-card` is NOT here: it is our own
+# bus event and the digest already shows it. The status-
+# cards push carries them back and status-cards.py writes them to
+# $CC_COCKPIT_STATE/overview-flags.json (the ruling: no new credential). The
+# digest surfaces them ONCE PER DRAIN: the whole list when it changed since the
+# last drain, one count line when it did not. Every line is a TEMPLATE filled
+# with validated identifiers: no text from the file is ever printed, so a field
+# that is not an id, a known word or an integer is dropped and counted.
+
+FLAGS_FILE = "overview-flags.json"
+FLAGS_SEEN = "overview-flags.seen"
+FLAGS_STALE = 15 * 60            # the writer runs every 5 min
+FLAGS_SHOW = 20
+FLAGS_MAX_BYTES = 256 * 1024
+# The shape AS BUILT by Overview's author (Overview 7bdca4c, contract/STATUS-CARDS.md):
+#   {"at": ISO, "flags": [ {template, project?, age_hours?, count?, ask_ids?} ] | null}
+_FLAG_TEMPLATE = re.compile(r"^[a-z][a-z0-9-]{0,40}$")
+_FLAG_PROJECT = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_FLAG_ASK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_FLAG_TS = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+FLAG_TEMPLATES = {
+    "status-stale": "{project}: status is {age_hours} h old",
+    "status-missing": "{project}: no status on Overview",
+}
+
+
+def _flag(raw):
+    """One flag, validated field by field, or None. Unknown templates are kept
+    (shown by their word); `ask-unattributed` is {count, ask_ids[<=20]}."""
+    if not isinstance(raw, dict) or not _FLAG_TEMPLATE.match(str(raw.get("template") or "")):
+        return None
+    f = {"template": raw["template"]}
+    if "project" in raw:
+        if not isinstance(raw["project"], str) or not _FLAG_PROJECT.match(raw["project"]):
+            return None
+        f["project"] = raw["project"]
+    if raw.get("age_hours") is not None:
+        a = raw["age_hours"]
+        if type(a) is not int or not 0 <= a <= 10000:
+            return None
+        f["age_hours"] = a
+    if f["template"] == "ask-unattributed":
+        n, ids = raw.get("count"), raw.get("ask_ids")
+        if type(n) is not int or not 0 <= n <= 100000 or not isinstance(ids, list) \
+                or len(ids) > 20 or not all(isinstance(x, str) and _FLAG_ASK.match(x) for x in ids):
+            return None
+        f["count"], f["ask_ids"] = n, list(ids)
+        return f
+    if "project" not in f:
+        return None
+    return f
+
+
+def _flag_line(f):
+    if f["template"] == "ask-unattributed":
+        more = (" and %d more" % (f["count"] - len(f["ask_ids"]))) if f["count"] > len(f["ask_ids"]) else ""
+        return "%d open ask(s) with no project: %s%s" % (f["count"], ", ".join(f["ask_ids"]) or "-", more)
+    t = FLAG_TEMPLATES.get(f["template"])
+    if t:
+        try:
+            return t.format(**f)
+        except KeyError:
+            pass                       # a known template missing a field: generic form
+    age = (" (%d h)" % f["age_hours"]) if "age_hours" in f else ""
+    return "%s: %s%s" % (f["project"], f["template"], age)
+
+
+def overview_flag_lines(home=None, now=None, remember=True):
+    """The digest's Overview block, as lines ([] when there is no file)."""
+    import calendar
+    import hashlib
+    import stat as _st
+    home = home or C.state_home()
+    path = os.path.join(home, FLAGS_FILE)
+    unreadable = ["Overview flags: the flags file is unreadable"]
+    # O_NOFOLLOW and fstat on the SAME fd (review N1): no lstat-then-open gap
+    # in which a symlink could be swapped in.
+    # Windows has no O_NOFOLLOW (os.O_NOFOLLOW raised AttributeError there, so every --digest
+    # failed: Windows row 23). There the symlink is refused by lstat first: a narrower guarantee
+    # than one fd, and on Windows creating a symlink needs Developer Mode or elevation anyway.
+    if os.name == "nt" and os.path.islink(path):
+        return unreadable
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return unreadable               # ELOOP: a symlink; or unreadable
+    try:
+        st = os.fstat(fd)
+        if not _st.S_ISREG(st.st_mode) or st.st_size > FLAGS_MAX_BYTES:
+            return unreadable
+        with os.fdopen(fd, encoding="utf-8") as fh:
+            fd = None
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return unreadable
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if not isinstance(doc, dict) or "flags" not in doc \
+            or not (doc["flags"] is None or isinstance(doc["flags"], list)):
+        return unreadable
+    out = []
+    at = doc.get("at")
+    now = time.time() if now is None else now
+    t = None
+    if isinstance(at, str) and _FLAG_TS.match(at):
+        try:                            # well-formed is not valid: 2026-13-45T99:99:99Z (review R3)
+            t = calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))
+        except (ValueError, OverflowError):
+            t = None
+    if t is not None:
+        if now - t > FLAGS_STALE:
+            out.append("Overview flags: STALE since %sZ — status-cards.py has stopped writing them"
+                       % at[11:16])
+    else:
+        out.append("Overview flags: no valid `at` time — cannot tell if they are current")
+    if doc["flags"] is None:
+        # Overview's sweep failed: that is NOT all clear, and says so every drain.
+        out.append("Overview flags: Overview could not compute them (its sweep failed) — NOT all clear")
+        return out
+    flags, bad = [], 0
+    for raw in doc["flags"]:
+        f = _flag(raw)
+        if f is None:
+            bad += 1
+        else:
+            flags.append(f)
+    flags.sort(key=lambda f: (f["template"], f.get("project", "")))
+    digest = hashlib.sha256(json.dumps(flags, sort_keys=True).encode()).hexdigest()
+    seen_path = os.path.join(home, FLAGS_SEEN)
+    try:
+        seen = open(seen_path, encoding="utf-8").read().strip()
+    except OSError:
+        seen = ""
+    tail = (", %d unreadable" % bad) if bad else ""
+    if not flags:
+        out.append("Overview flags: none%s" % tail)
+    elif digest == seen:
+        out.append("Overview flags: %d, unchanged since the last drain%s" % (len(flags), tail))
+    else:
+        out.append("Overview flags: %d%s" % (len(flags), tail))
+        out += ["  " + _flag_line(f) for f in flags[:FLAGS_SHOW]]
+        if len(flags) > FLAGS_SHOW:
+            out.append("  ... and %d more on Overview" % (len(flags) - FLAGS_SHOW))
+    if remember and digest != seen:
+        try:
+            tmp = seen_path + ".tmp.%d" % os.getpid()
+            with open(tmp, "w", encoding="utf-8", newline="") as fh:
+                fh.write(digest + "\n")
+            os.replace(tmp, seen_path)
+        except OSError:
+            pass                       # it repeats next drain; nothing is lost
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="print unconsumed bus events")
+    ap.add_argument("--ack", action="store_true",
+                    help="advance the cursor past what was printed")
+    ap.add_argument("--to", type=int, default=None, metavar="OFFSET",
+                    help="with --ack: advance to exactly OFFSET, the byte a "
+                         "previous read printed, never past it")
+    ap.add_argument("--pretty", action="store_true", help="one readable line per event")
+    ap.add_argument("--count", action="store_true", help="print the count only")
+    ap.add_argument("--all", action="store_true",
+                    help="do not filter: print every unread line")
+    ap.add_argument("--why", action="store_true",
+                    help="print the filtered lines too, each tagged with its rule")
+    ap.add_argument("--digest", action="store_true",
+                    help="the residual grouped: decisions first, the rest counted")
+    ap.add_argument("--wait", action="store_true",
+                    help="block until the cursor is behind and an unread line "
+                         "would wake the Conductor, then print `%s` and exit 0 "
+                         "(1 on timeout). Reads only, never acks" % DRAIN_LINE)
+    ap.add_argument("--timeout", type=float, default=None, metavar="S",
+                    help="with --wait: give up after S seconds (exit 1)")
+    ap.add_argument("--min-gap", type=float, default=WAIT_MIN_GAP, metavar="S",
+                    help="with --wait: at least S seconds between two drain "
+                         "lines, across calls (default %d)" % WAIT_MIN_GAP)
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    if a.wait:
+        if a.ack or a.to is not None:
+            C.die(PROG, "--wait reads only: it never acks")
+        return wait_main(a.timeout, a.min_gap)
+    if a.timeout is not None:
+        C.die(PROG, "--timeout only makes sense with --wait")
+
+    # ACK TO WHAT WAS READ, NOT TO WHERE THE BUS HAPPENS TO END NOW. The loop
+    # reads in step 1 and acks in step 5, two calls apart, and a bare --ack
+    # advances to the CURRENT end: anything that landed in between was acked
+    # without ever being read. On 2026-09-28 four send-refused events, the
+    # sign of a dialog, landed mid-turn that way and were never seen. So every
+    # read names its offset, and --ack --to acks exactly that.
+    if a.ack and a.to is not None:
+        return _ack_to(a.to)
+    if a.to is not None:
+        C.die(PROG, "--to only makes sense with --ack")
+    text, new_off = C.unconsumed()
+    # A line written in text mode on Windows ends "\r\n", and split_bus keeps the "\r" (the
+    # real Windows run R23: printed back, "\r" + "\n" read as two line ends). Shown without it;
+    # the read offset comes from unconsumed() and is unchanged.
+    lines = [l[:-1] if l.endswith("\r") else l for l in C.split_bus(text) if l.strip()]
+    # The ctx reaches back before the cursor, so a channel-projection that
+    # repeats counts already read stays quiet on the first line of a drain.
+    # Where the read STARTED, from the cursor and unconsumed()'s own reset
+    # rule (a cursor past EOF reads from 0, so new_off < cursor), never from
+    # re-encoding `text`: an invalid byte decodes to U+FFFD, three bytes, and
+    # that arithmetic lands the look-behind short (katra 2026-10-24).
+    cur = C.read_cursor()
+    start = cur if cur <= new_off else 0
+    shown, hidden = ([l for l in lines], []) if a.all \
+        else C.split_events(lines, C.NoiseCtx(before=start))
+
+    if a.digest:
+        # THE DIGEST IS DETERMINISTIC, and that is a recorded amendment rather
+        # than an omission: the ratified architecture named a cheap model here,
+        # and the shadow replay measured it missing two thirds of real asks
+        # while promoting two thirds of routine ones. Rules do the grouping at
+        # precision 0.988 / recall 1.0 with no token and no failure mode. The
+        # model harness is built and inert — see `stem-router`.
+        import _stem_router as R
+        evs = [e for e in (C.parse_event(l) for l in shown) if e]
+        # The reader's own ask fold, so a peer's finding about an ask resolved
+        # HERE files as moot (C.moot_groom). Folded only when one is unread.
+        asks = C.fold_asks(C.ask_lines()) if any(
+            e.get("state") in C.GROOM_STATES for e in evs) else None
+        decided = [(e,) + tuple(R.rule_verdict(e, asks)) for e in evs]
+        for line in R.digest(decided):
+            print(line)
+        if not decided:
+            print("nothing unread")
+        for line in overview_flag_lines():
+            print(line)
+    elif a.count:
+        print(len(shown))
+    elif a.pretty:
+        for l in shown:
+            print(pretty(l))
+    elif a.all or not hidden:
+        sys.stdout.write("".join(l + "\n" for l in shown))
+    else:
+        sys.stdout.write("".join(l + "\n" for l in shown))
+
+    # THE FOOTER IS NOT OPTIONAL. A filter that hides its own volume is the
+    # ledger bug with a new address: the panel that said nothing was waiting
+    # while three real asks sat inside it. Every call says how much it held
+    # back and why, on stderr so it never pollutes a parsed stdout.
+    if hidden and not a.count:
+        by = {}
+        for rule, _ in hidden:
+            by[rule] = by.get(rule, 0) + 1
+        sys.stderr.write(
+            "%s: %d more line%s filtered as noise (%s) — `--all` to see them\n"
+            % (PROG, len(hidden), "" if len(hidden) == 1 else "s",
+               ", ".join("%s %d" % (k, v) for k, v in sorted(by.items()))))
+    if a.why:
+        for rule, l in hidden:
+            print("[%s] %s" % (rule, pretty(l) if a.pretty else l))
+
+    # The offset this read reached, on stderr so a parsed stdout stays clean.
+    # Step 5 acks exactly this, and nothing that arrives after it.
+    if not a.ack and os.path.exists(C.events_path()):
+        sys.stderr.write("%s: read to byte %d; ack exactly this with: "
+                         "stem-events --ack --to %d\n" % (PROG, new_off, new_off))
+
+    # Only touch the cursor when it actually moves — an --ack against a bus
+    # that does not exist yet must not conjure a state dir.
+    if a.ack and new_off != C.read_cursor():
+        try:
+            C.write_cursor(new_off)
+        except OSError as e:
+            C.die(PROG, "could not write %s: %s" % (C.cursor_path(), e))
+    return 0
+
+
+# ----- --wait: the drain line by PULL, for a Conductor with no composer -------
+#
+# stemd delivers `stem-event: drain` by TYPING it into the Conductor's pane once
+# its composer is free. A Conductor running as a background Claude Code job has
+# no composer in any pane, so that line was held for 512 minutes on 2026-11-27
+# and the Conductor was never woken. `--wait` is the same tap on the shoulder,
+# pulled instead of typed: the Conductor arms it as a Monitor, and each line it
+# prints is the drain.
+#
+# WHEN IT FIRES is this tool's own reading of the bus, never a copy of it: the
+# lines `--digest` would show (split_events), the router's moot rule, and the
+# QUIET-information table (C.quiet_info) that stemd's nudge gate also keys on.
+# Quiet lines ride the next real wake, and the oldest local one wakes by itself
+# at WAIT_QUIET_MAX, as stemd's QUIET_MAX does. A bare turn-tick from a session
+# whose plan grants neither dispatch nor confirm does not wake (charter
+# exemption 4). Anything this cannot read wakes: ambiguity fails toward the
+# Conductor, exactly as the filter does.
+#
+# IT NEVER ACKS. events.cursor is the reader's file; this only reads it. The one
+# thing it writes is its own spacing record (WAIT_STATE), so two lines are at
+# least --min-gap apart across calls, and a line is repeated only for NEW
+# wake-worthy mail, or after WAIT_REWAKE when the old mail is still unread.
+DRAIN_LINE = "stem-event: drain"     # the same fixed, contentless line stemd types
+WAIT_MIN_GAP = 60                    # stemd's NUDGE_GAP
+WAIT_QUIET_MAX = 3600.0              # stemd's QUIET_MAX
+WAIT_REWAKE = 1800.0                 # unread mail, no new mail: say it again after this
+WAIT_POLL = 1.0                      # seconds between two stats of the bus
+WAIT_STATE = "events.wait"
+
+
+def wake_reason(lines, start=None, now=None):
+    """Why these unread bus lines are worth a Conductor turn, or "" if none is.
+
+    Each worthy line is named by its byte offset relative to the read (the
+    caller adds the read's start), so the spacing rule can tell new mail from
+    mail already announced. Returns (reason, first_worthy_index)."""
+    import _stem_router as R
+    now = time.time() if now is None else now
+    shown, _hidden = C.split_events(lines, C.NoiseCtx(before=start))
+    shown_set = set(id(l) for l in shown)
+    asks = None
+    autonomy = {}
+    quiet_oldest = None
+    for i, line in enumerate(lines):
+        if id(line) not in shown_set:
+            continue
+        e = C.parse_event(line)
+        if not isinstance(e, dict):
+            return "unreadable line", i
+        if asks is None and e.get("state") in C.GROOM_STATES:
+            try:
+                asks = C.fold_asks(C.ask_lines())
+            except Exception:
+                asks = {}
+        _verdict, why = R.rule_verdict(e, asks)
+        if why.startswith("moot:"):
+            continue
+        if C.quiet_info(e):
+            # A mirrored quiet line carries its origin's clock, so it never
+            # starts the backstop (review W1 on stemd's Q4).
+            if not e.get("origin"):
+                ts = e.get("ts") if isinstance(e.get("ts"), (int, float)) \
+                    and not isinstance(e.get("ts"), bool) else float("-inf")
+                quiet_oldest = ts if quiet_oldest is None else min(quiet_oldest, ts)
+            continue
+        state = e.get("state")
+        if state in C.LIFECYCLE and not (e.get("last_msg") or "").strip():
+            sess = e.get("session")
+            if state not in C.ALWAYS_SIGNAL:
+                continue
+            if isinstance(sess, str) and sess:
+                if sess not in autonomy:
+                    autonomy[sess] = C.read_plan(sess)["session_autonomy"]
+                if autonomy[sess] not in ("dispatch", "confirm"):
+                    continue
+        return "%s %s" % (e.get("session") or "?", state or "?"), i
+    if quiet_oldest is not None and now - quiet_oldest >= WAIT_QUIET_MAX:
+        return "quiet line waited %ds" % int(now - quiet_oldest), None
+    return "", None
+
+
+def _wait_state_path():
+    return os.path.join(C.state_home(), WAIT_STATE)
+
+
+def _read_wait_state():
+    try:
+        with open(_wait_state_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return float(d.get("at") or 0), int(d.get("upto") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0.0, 0
+
+
+def _write_wait_state(at, upto):
+    path = _wait_state_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            json.dump({"at": int(at), "upto": int(upto)}, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass        # no record: the next call may fire sooner, never later
+
+
+def _unread_with_offsets():
+    """(start, upto, [(offset, line)]) for every whole unread line, offsets in
+    bytes and cut on the raw bytes, as C.unconsumed() does (a decoded U+FFFD
+    re-encodes to three bytes, so text arithmetic drifts)."""
+    path = C.events_path()
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return 0, 0, []
+    cur = C.read_cursor()
+    if cur > size:
+        cur = 0                         # unconsumed()'s own reset rule
+    try:
+        with open(path, "rb") as f:
+            f.seek(cur)
+            raw = f.read(size - cur)
+    except OSError:
+        return cur, cur, []
+    cut = raw.rfind(b"\n")
+    raw = raw[:cut + 1] if cut >= 0 else b""
+    out, off = [], cur
+    for chunk in raw.split(b"\n")[:-1]:
+        line = chunk.decode("utf-8", "replace")
+        if line.strip():
+            out.append((off, line))
+        off += len(chunk) + 1
+    return cur, cur + len(raw), out
+
+
+def drain_due(now, min_gap):
+    """(due, why) for one look at the bus. Reads only; never moves the cursor.
+
+    Spacing across calls: never two lines inside min_gap, and a line already
+    announced (everything below the record's `upto`) is not announced again
+    until WAIT_REWAKE has passed with it still unread. Only NEW wake-worthy
+    mail past `upto` fires sooner."""
+    start, upto, rows = _unread_with_offsets()
+    if upto <= start:
+        return False, "nothing unread" if not rows else "half-written line only"
+    last_at, last_upto = _read_wait_state()
+    if last_upto > upto or last_upto < start:
+        last_upto = 0                   # bus rewritten, or acked past the record
+    if now - last_at < min_gap:
+        return False, "spacing"
+    reason, _ = wake_reason([l for _, l in rows], start=start, now=now)
+    if not reason:
+        return False, "nothing that wakes"
+    if last_upto and now - last_at < WAIT_REWAKE:
+        fresh = [l for off, l in rows if off >= last_upto]
+        reason2 = wake_reason(fresh, start=last_upto, now=now)[0] if fresh else ""
+        if not reason2 or reason2.startswith("quiet line"):
+            return False, "announced; no new mail"
+        reason = reason2
+    _write_wait_state(now, upto)
+    return True, reason
+
+
+def wait_main(timeout=None, min_gap=WAIT_MIN_GAP, sleep=time.sleep, clock=time.time,
+              out=None):
+    """Block until drain_due, print DRAIN_LINE, 0. 1 on timeout. The bus is
+    only stat()ed between looks; a full read happens when its size or the
+    cursor changed, or the spacing/backstop clock may have turned."""
+    out = out or sys.stdout
+    t0 = clock()
+    seen = None
+    last_look = None
+    while True:
+        now = clock()
+        try:
+            st = (os.path.getsize(C.events_path()), C.read_cursor())
+        except OSError:
+            st = (None, None)
+        if st != seen or last_look is None or now - last_look >= min(30.0, max(1.0, min_gap)):
+            seen, last_look = st, now
+            due, _why = drain_due(now, min_gap)
+            if due:
+                out.write(DRAIN_LINE + "\n")
+                out.flush()
+                return 0
+        if timeout is not None and now - t0 >= timeout:
+            return 1
+        sleep(WAIT_POLL)
+
+
+def _ack_to(offset):
+    """Advance the cursor to exactly OFFSET. Refused past the end, behind the
+    cursor, or off a line boundary: each would ack something nobody read, or
+    un-ack something somebody did."""
+    path = C.events_path()
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = 0
+    cur = C.read_cursor()
+    if offset > size:
+        C.die(PROG, "--to %d is past the end of the bus (%d bytes)" % (offset, size))
+    if offset < cur:
+        C.die(PROG, "--to %d is behind the cursor (%d): acking goes forward only"
+              % (offset, cur))
+    if offset > 0:
+        with open(path, "rb") as f:
+            f.seek(offset - 1)
+            if f.read(1) != b"\n":
+                C.die(PROG, "--to %d is not a line boundary — pass the offset a "
+                            "read printed" % offset)
+    if offset != cur:
+        try:
+            C.write_cursor(offset)
+        except OSError as e:
+            C.die(PROG, "could not write %s: %s" % (C.cursor_path(), e))
+    with open(path, "rb") as f:
+        f.seek(offset)
+        late = [l for l in C.split_bus(f.read().decode("utf-8", "replace")) if l.strip()]
+    print("%s: acked to byte %d; %d line%s arrived after it and stay%s unread"
+          % (PROG, offset, len(late), "" if len(late) == 1 else "s",
+             "s" if len(late) == 1 else ""))
+    return 0
+
+
+# ----- selftest --------------------------------------------------------------
+
+
+def _selftest():
+    """A temp $CC_COCKPIT_STATE only — no tmux involved. Covers the cursor
+    round trip, ack idempotence, truncation/rotation reset, a half-written
+    trailing line, and the missing-file degradation."""
+    tmp = tempfile.mkdtemp(prefix="stem-events-selftest-")
+    me = os.path.realpath(__file__)
+    try:
+        home = os.path.join(tmp, "cockpit")
+        env = dict(os.environ)
+        env["CC_COCKPIT_STATE"] = home
+        env.pop("COCKPIT_TMUX", None)
+        log = os.path.join(home, "events.jsonl")
+        cur = os.path.join(home, "events.cursor")
+
+        def ev(session, state, msg=""):
+            return ('{"ts": 1754419200, "session": "%s", "window": "@12", "state": "%s", '
+                    '"msg": "%s", "cwd": "/tmp", "ntype": "", "source": "", "last_msg": ""}\n'
+                    % (session, state, msg))
+
+        # 1) nothing on disk at all: empty output, exit 0, no cursor written.
+        rc, out, err = C.run_tool(me, [], env)
+        assert rc == 0 and out == "" and err == "", (rc, out, err)
+        rc, out, err = C.run_tool(me, ["--ack"], env)
+        assert rc == 0 and out == "", (rc, out)
+        rc, out, err = C.run_tool(me, ["--count"], env)
+        assert out.strip() == "0", out
+        assert not os.path.isdir(home), "an empty --ack must not create the state dir"
+
+        # 2) two events, no --ack: printed twice, cursor never moves.
+        os.makedirs(home, exist_ok=True)
+        with open(log, "w", encoding="utf-8", newline="") as f:
+            f.write(ev("fitness", "done", "turn complete"))
+            f.write(ev("mixtape", "needs_me", "permission"))
+        # --all THROUGHOUT THE CURSOR CASES. These test the cursor, and pinning
+        # them to the unfiltered stream is what stops a future filter rule from
+        # quietly rewriting what "read" means here.
+        rc, out, err = C.run_tool(me, ["--all"], env)
+        assert rc == 0 and out.count("\n") == 2 and "fitness" in out, (rc, repr(out), err)
+        # A BUS WRITTEN WITH CRLF (text mode on Windows, before newline="" was everywhere) prints
+        # LF lines: a "\r" left on a line came back on Windows as a blank line (R23). Measured in
+        # the child's raw bytes, because the parent's text decoding would fold it away here.
+        with open(log, "rb") as f:
+            _lf = f.read()
+        with open(log, "wb") as f:
+            f.write(_lf.replace(b"\n", b"\r\n"))
+        import subprocess
+        _raw = subprocess.run([sys.executable, me, "--all"], capture_output=True, env=env,
+                              timeout=60).stdout
+        assert b"\r" not in _raw.replace(os.linesep.encode(), b"\n") and \
+            _raw.count(b"\n") == 2, repr(_raw)
+        with open(log, "wb") as f:
+            f.write(_lf)
+        rc, out2, err = C.run_tool(me, ["--all"], env)
+        assert out2 == out, "reading must not consume"
+        assert not os.path.exists(cur), "no --ack must not write a cursor"
+
+        # 3) --ack: prints the same batch, then the next read is empty.
+        rc, out3, err = C.run_tool(me, ["--all", "--ack"], env)
+        assert out3 == out, out3
+        assert int(open(cur, encoding="utf-8").read().strip()) == os.path.getsize(log), open(cur, encoding="utf-8").read()
+        rc, out, err = C.run_tool(me, ["--all"], env)
+        assert out == "", out
+        rc, out, err = C.run_tool(me, ["--all", "--ack"], env)
+        assert rc == 0 and out == "", "ack is idempotent"
+
+        # 4) a new event after the ack comes through alone; --pretty reads it.
+        with open(log, "a", encoding="utf-8", newline="") as f:
+            f.write(ev("devlog", "idle", "waiting on you"))
+        rc, out, err = C.run_tool(me, ["--all", "--pretty"], env)
+        assert rc == 0 and out.count("\n") == 1 and "devlog" in out and "idle" in out, out
+        assert "waiting on you" in out, out
+
+        # 5) truncation/rotation: cursor past EOF resets to 0 and replays.
+        with open(log, "w", encoding="utf-8", newline="") as f:
+            f.write(ev("fresh", "clear"))
+        rc, out, err = C.run_tool(me, ["--all"], env)
+        assert "fresh" in out and out.count("\n") == 1, out
+
+        # 6) a half-written trailing line is NOT consumed until it is complete.
+        with open(log, "w", encoding="utf-8", newline="") as f:
+            f.write(ev("whole", "done"))
+            f.write('{"ts": 1754419201, "session": "part')
+        with open(cur, "w", encoding="utf-8", newline="") as f:
+            f.write("0\n")
+        rc, out, err = C.run_tool(me, ["--all", "--ack"], env)
+        assert out.count("\n") == 1 and "whole" in out and "part" not in out, out
+        with open(log, "a", encoding="utf-8", newline="") as f:
+            f.write('ial", "state": "done"}\n')
+        rc, out, err = C.run_tool(me, ["--all"], env)
+        assert "partial" in out and out.count("\n") == 1, out
+
+        # 6b) AN INVALID BYTE MOVES THE OFFSET BY ONE BYTE, not three (katra
+        #     2026-10-24 bus-pump offset). U+FFFD re-encodes to three bytes, so
+        #     an offset taken from the decoded text ran past the real position:
+        #     the ack landed past EOF and the next read replayed the whole bus.
+        bad = ev("badbyte", "done", "x").encode("utf-8").replace(b'"x"', b'"\xff"')
+        nxt = ev("after1", "done").encode("utf-8")
+        with open(log, "wb") as f:
+            f.write(bad + nxt)
+            f.write(b'{"ts": 1754419202, "session": "tail')       # half-written
+        with open(cur, "w", encoding="utf-8", newline="") as f:
+            f.write("0\n")
+        whole = len(bad) + len(nxt)
+        rc, out, err = C.run_tool(me, ["--all"], env)
+        assert rc == 0 and "badbyte" in out and "after1" in out and "tail" not in out, out
+        assert "read to byte %d;" % whole in err, (whole, err)
+        rc, out, err = C.run_tool(me, ["--all", "--ack"], env)
+        assert rc == 0 and "after1" in out, out
+        assert int(open(cur, encoding="utf-8").read().strip()) == whole, (open(cur, encoding="utf-8").read(), whole)
+        with open(log, "ab") as f:
+            f.write(b'", "state": "done"}\n')
+            f.write(ev("after2", "idle").encode("utf-8"))
+        rc, out, err = C.run_tool(me, ["--all"], env)
+        assert rc == 0 and out.count("\n") == 2, out
+        assert "tail" in out and "after2" in out and "badbyte" not in out, out
+
+        # 6c) THE LOOK-BEHIND STARTS AT THE CURSOR, not at new_off minus the
+        #     re-encoded text (review G1-3 on 3ded59c). A channel-projection read
+        #     BEFORE the cursor, the same counts as the first unread line, and a
+        #     bad byte further on: the repeat is steady. Seeded from
+        #     `new_off - len(text.encode())`, the U+FFFD's two extra bytes land
+        #     the seed two bytes short, cut that earlier line, and the repeat
+        #     shows as first sight.
+        def _proj(pending, settled):
+            return (json.dumps({"ts": 1754419203, "session": "channel/conductor",
+                                "state": "channel-projection", "source": "stemd",
+                                "origin": "laptop",
+                                "msg": "gen 9: %d pending, %d settled of 10 offered"
+                                       % (pending, settled)}) + "\n").encode("utf-8")
+        seen = _proj(10, 0)
+        bad = ev("badbyte2", "needs_me", "x").encode("utf-8").replace(b'"x"', b'"\xff"')
+        with open(log, "wb") as f:
+            f.write(seen + _proj(10, 0) + bad)
+        with open(cur, "w", encoding="utf-8", newline="") as f:
+            f.write("%d\n" % len(seen))
+        rc, out, err = C.run_tool(me, [], env)
+        assert rc == 0 and "badbyte2" in out and out.count("\n") == 1, (out, err)
+        assert "channel-projection" not in out, ("the repeat is steady", out, err)
+        assert "projection-steady 1" in err, err
+        rc, out, err = C.run_tool(me, ["--why"], env)
+        assert "[projection-steady]" in out and "channel-projection" in out, out
+
+        # 6d) ONE EVENT PER "\n", NOT PER str.splitlines() BREAK (review G1-4 on
+        #     3ded59c). The bus is written with ensure_ascii=False, so U+2028 or
+        #     U+0085 sits raw inside a JSON string; splitlines() cut each such
+        #     event into two unparseable halves, shown as four raw lines.
+        _msgs = ["a%sb" % chr(0x2028), "a%sb" % chr(0x85)]
+        with open(log, "w", encoding="utf-8", newline="") as f:
+            for _i, _m in enumerate(_msgs):
+                f.write(json.dumps({"ts": 1754419204, "session": "sep%d" % _i,
+                                    "state": "needs_me", "msg": _m},
+                                   ensure_ascii=False) + "\n")
+        with open(cur, "w", encoding="utf-8", newline="") as f:
+            f.write("0\n")
+        rc, out, err = C.run_tool(me, ["--all"], env)
+        _rows = [l for l in out.split("\n") if l]
+        assert rc == 0 and len(_rows) == 2, (out, err)
+        assert [json.loads(l)["msg"] for l in _rows] == _msgs, _rows
+        rc, out, err = C.run_tool(me, ["--count"], env)
+        assert out.strip() == "2", (out, err)
+        #     ...and --ack --to counts a late one as ONE line arrived after it.
+        _to = os.path.getsize(log)
+        with open(log, "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps({"ts": 1754419205, "session": "sep-late",
+                                "state": "needs_me", "msg": _msgs[0]},
+                               ensure_ascii=False) + "\n")
+        rc, out, err = C.run_tool(me, ["--ack", "--to", str(_to)], env)
+        assert rc == 0 and "1 line arrived after it" in out, (out, err)
+
+        # 7) THE READ/ACK RACE (2026-09-28). Read, let an event land, ack the
+        #    offset the READ printed: the late event must survive for the next
+        #    read. A bare --ack would have swallowed it — the negative control.
+        with open(log, "w", encoding="utf-8", newline="") as f:
+            f.write(ev("seen", "needs_me", "read this"))
+        with open(cur, "w", encoding="utf-8", newline="") as f:
+            f.write("0\n")
+        rc, out, err = C.run_tool(me, ["--all"], env)
+        m = re.search(r"read to byte (\d+)", err)
+        assert rc == 0 and "seen" in out and m, (out, err)
+        read_to = int(m.group(1))
+        with open(log, "a", encoding="utf-8", newline="") as f:
+            f.write(ev("late", "send-refused", "a dialog is on screen"))
+        rc, out, err = C.run_tool(me, ["--ack", "--to", str(read_to)], env)
+        assert rc == 0 and "1 line arrived after it" in out, (out, err)
+        assert int(open(cur, encoding="utf-8").read().strip()) == read_to
+        rc, out, err = C.run_tool(me, ["--all"], env)
+        assert "late" in out and "seen" not in out, "the late event survives --ack --to"
+        # refusals: past EOF, behind the cursor, off a line boundary
+        size = os.path.getsize(log)
+        for bad, why in ((size + 10, "past the end"), (read_to - 1, "behind the cursor"),
+                         (read_to + 3, "not a line boundary")):
+            rc, out, err = C.run_tool(me, ["--ack", "--to", str(bad)], env)
+            assert rc != 0 and why in err, (bad, rc, err)
+        assert int(open(cur, encoding="utf-8").read().strip()) == read_to, "a refused --to moves nothing"
+        # the negative control: a bare --ack WOULD have acked the late event
+        with open(cur, "w", encoding="utf-8", newline="") as f:
+            f.write("0\n")
+        C.run_tool(me, ["--all"], env)
+        with open(log, "a", encoding="utf-8", newline="") as f:
+            f.write(ev("later", "send-refused", "another"))
+        C.run_tool(me, ["--all", "--ack"], env)
+        rc, out, err = C.run_tool(me, ["--all"], env)
+        assert "later" not in out, "bare --ack advances to the end: the race --to closes"
+
+        # 8) THE DETERMINISTIC FILTER. 76.2% of the live bus is three literal
+        #    state values ticking and another 16.7% is the Director reading
+        #    echoes of its own sends; this is what takes 364/day to ~14/day
+        #    with no model in the loop.
+        with open(log, "w", encoding="utf-8", newline="") as f:
+            f.write(ev("a", "working"))                  # bare tick: noise
+            f.write(ev("c", "idle"))                     # bare tick: noise
+            f.write(ev("conductor", "done"))             # its own: self-noise
+            f.write(ev("b", "done"))                     # a FLEET turn ending
+            f.write(ev("d", "needs_me", "asking whether to force-push"))
+        with open(cur, "w", encoding="utf-8", newline="") as f:
+            f.write("0\n")
+        rc, out, err = C.run_tool(me, [], env)
+        assert rc == 0 and out.count("\n") == 2, out
+        assert "needs_me" in out and '"session": "b"' in out, out
+        assert "working" not in out and '"session": "conductor"' not in out, out
+        # THE FOOTER IS THE HONESTY. A filter that hides its own volume is the
+        # ledger bug with a new address — the panel that asserted nothing was
+        # waiting while three real asks sat inside it. It names the count AND
+        # the rule, on stderr so a parsed stdout stays clean.
+        assert "3 more lines filtered" in err, err
+        assert "lifecycle 2" in err and "self-noise 1" in err, err
+        assert "--all" in err, "the footer must say how to see them"
+        rc, out, err = C.run_tool(me, ["--all"], env)
+        # stderr carries only the read offset (2026-09-28), never a filter footer
+        assert out.count("\n") == 5 and re.fullmatch(
+            r"stem-events: read to byte \d+; ack exactly this with: "
+            r"stem-events --ack --to \d+\n", err), (out, err)
+        rc, out, err = C.run_tool(me, ["--why"], env)
+        assert out.count("\n") == 5 and "[lifecycle]" in out, out
+        assert "[self-noise]" in out, out
+        rc, out, err = C.run_tool(me, ["--count"], env)
+        assert out.strip() == "2", ("--count counts what it would show", out)
+
+        # ...and THE CURSOR STILL MEANS READ, NOT PRINTED. One cursor, and the
+        # footer is what keeps that defensible: an --ack advances past the
+        # filtered lines too, because they were considered and dismissed.
+        rc, out, err = C.run_tool(me, ["--ack"], env)
+        assert int(open(cur, encoding="utf-8").read().strip()) == os.path.getsize(log), open(cur, encoding="utf-8").read()
+
+        # 8a) THE DIGEST, which is what shipped in place of the ratified
+        #     Haiku router. Deterministic, and the amendment is recorded in
+        #     `_stem_router` beside the measurement that forced it.
+        with open(log, "w", encoding="utf-8", newline="") as f:
+            f.write(ev("orchard", "needs_me", "asking whether to force-push"))
+            f.write(ev("getvect", "dead", "API Error: Login expired"))
+            f.write(ev("falcon", "job-done"))
+            f.write(ev("falcon", "job-queued"))
+            f.write(ev("quiet", "done"))
+            f.write(ev("quiet", "done"))
+        with open(cur, "w", encoding="utf-8", newline="") as f:
+            f.write("0\n")
+        rc, out, err = C.run_tool(me, ["--digest"], env)
+        assert rc == 0, (rc, err)
+        lines = [l for l in out.splitlines() if l.strip()]
+        # DECISIONS ARE NEVER COLLAPSED. Two escalations, two lines, each
+        # carrying its own words — a count where an ask should be is the
+        # ledger bug this project already fixed once.
+        esc = [l for l in lines if l.startswith("!")]
+        assert len(esc) == 2, lines
+        assert "force-push" in esc[0] and "Login expired" in esc[1], esc
+        # ...the informational tier groups, because that is what a digest is for
+        grouped = [l for l in lines if "falcon" in l]
+        assert len(grouped) == 1 and "2 events" in grouped[0], lines
+        # ...and the remainder is STATED, never silently dropped. A digest that
+        # hides its own leftovers is indistinguishable from a quiet fleet.
+        tail = [l for l in lines if "noise" in l]
+        assert len(tail) == 1 and "2 turns ended clean" in tail[0], lines
+
+        # ...and the digest reads the SAME filtered set as every other mode, so
+        # it can never quietly widen or narrow what the Director is looking at.
+        rc, out2, err = C.run_tool(me, ["--count"], env)
+        assert out2.strip() == "6", out2
+
+        # 8b) A PEER'S FINDING ABOUT AN ASK RESOLVED HERE IS MOOT in the digest
+        #     (ask 20261104-ef0b64): the reader's own fold files it as noise,
+        #     and the same finding about an open ask is still a decision.
+        def grm(aid):
+            return json.dumps({"ts": 1, "session": "maple", "state": "ask-aging",
+                               "source": "sweep", "origin": "laptop",
+                               "msg": "ask %s (maple) aging" % aid,
+                               "groom": {"id": aid, "target": "ask"}}) + "\n"
+        with open(log, "w", encoding="utf-8", newline="") as f:
+            f.write(json.dumps({"ts": 1, "session": "maple", "state": "ask-opened",
+                                "source": "stem-ask", "origin": "laptop", "ask": {
+                                    "id": "20991104-ef0b64", "project": "maple",
+                                    "text": "rotate it"}}) + "\n")
+            f.write(json.dumps({"ts": 2, "session": "maple", "state": "ask-resolved",
+                                "source": "stem-ask",
+                                "ask": {"id": "20991104-ef0b64"}}) + "\n")
+        with open(cur, "w", encoding="utf-8", newline="") as f:
+            f.write("%d\n" % os.path.getsize(log))
+        with open(log, "a", encoding="utf-8", newline="") as f:
+            f.write(grm("20991104-ef0b64"))
+            f.write(grm("20991104-a0a0a0"))
+        rc, out, err = C.run_tool(me, ["--digest"], env)
+        assert rc == 0, (rc, err)
+        esc = [l for l in out.splitlines() if l.startswith("!")]
+        assert len(esc) == 1 and "a0a0a0" in esc[0] and "ef0b64" not in out.split("noise")[0], out
+
+        # 9) THE DENY-LIST FAILS TOWARD THE HUMAN. An event kind nobody has
+        #    classified is SHOWN. The measured asymmetry is ~2 `needs_me` a day
+        #    against ~12 wakeups a day: a false keep costs a line of reading, a
+        #    false drop costs an ask nobody ever sees. Those are not the same
+        #    mistake and this is where that is enforced.
+        for state in ("needs_me", "dead", "stalled", "never-started",
+                      "send-refused", "send-lost", "send-stuck", "send-unsubmitted",
+                      "press-refused",
+                      "job-failed", "runner-offline", "peer-admitted",
+                      "recovered", "invented-tomorrow"):
+            assert C.event_noise({"state": state, "source": "stemd"}) is None, state
+        # a runner source is not a blank cheque either
+        assert C.event_noise({"state": "job-failed",
+                              "source": "runner/vm"}) is None
+
+        #    ...AND A THING THAT IS NOT AN EVENT AT ALL IS SHOWN. The filter's
+        #    first line answers None for a non-dict with the comment "cannot
+        #    classify it: show it", and `split_events` promises the same for an
+        #    unparseable line. A mutation campaign on 2026-08-25 made that
+        #    branch suppress instead, and every suite stayed green.
+        #
+        #    It is the headline claim in docs/ENFORCEMENT.md — "unclassified
+        #    kinds are SHOWN; fails toward the human" — and the case it covers
+        #    is a corrupt or truncated bus line, which is exactly the moment
+        #    somebody needs to look. Suppressing it would be invisible by
+        #    construction: a hidden line and a line that never existed read the
+        #    same from the outside.
+        for _junk in (None, "", "a bare string", 0, [], ["state", "done"],
+                      42, object()):
+            assert C.event_noise(_junk) is None, \
+                "a non-event must be SHOWN, not classified: %r" % (_junk,)
+            assert C.worth_a_turn(_junk) is True, \
+                "worth_a_turn must agree with event_noise on %r" % (_junk,)
+
+        #    THE ECHO RULES ARE ABOUT WHO SAID IT, not what was said, and the
+        #    same campaign found the source half untested on all three. A
+        #    `queued` from the daemon is our own receipt; a `queued` from a peer
+        #    is that peer asking for something, which is news. Drop the source
+        #    check and every one of those goes quiet under a rule written for
+        #    our own paperwork.
+        #    THE CHANNEL PROJECTOR: steady only when its counts repeat for the
+        #    same origin and consumer; the first line, a moved count, another
+        #    origin, and unparseable counts are all SHOWN. No ctx means shown.
+        def _cp(pending, settled, origin="laptop"):
+            return {"state": "channel-projection", "source": "stemd",
+                    "session": "channel/conductor", "origin": origin,
+                    "msg": "gen 9: %d pending, %d settled of 10 offered" % (pending, settled)}
+        assert C.event_noise(_cp(10, 0)) is None, "no ctx: a projection line is shown"
+        _ctx = C.NoiseCtx()
+        assert C.event_noise(_cp(10, 0), _ctx) is None, "first sight is shown"
+        assert C.event_noise(_cp(10, 0), _ctx) == "projection-steady"
+        assert C.event_noise(_cp(9, 1), _ctx) is None, "a moved count is shown"
+        assert C.event_noise(_cp(9, 1), _ctx) == "projection-steady"
+        assert C.event_noise(_cp(9, 1, origin="host-a"), _ctx) is None
+        _bad = _cp(9, 1); _bad["msg"] = "gen 9: stuck"
+        assert C.event_noise(_bad, _ctx) is None, "unparseable counts are shown"
+
+        _PEER = "fsession/laptop/cc-pilot"
+        for _state in C.OUTBOUND_ECHO:
+            assert C.event_noise({"state": _state, "source": "stemd"}) \
+                == "outbound-echo", _state
+            assert C.event_noise({"state": _state, "source": _PEER}) is None, \
+                "a %s from %s is a peer talking, not our receipt" % (_state, _PEER)
+        for _state in C.INPUT_ECHO:
+            assert C.event_noise({"state": _state, "source": "stemd"}) \
+                == "input-echo", _state
+            assert C.event_noise({"state": _state, "source": _PEER}) is None, _state
+        assert C.event_noise({"state": "focus", "source": "stem-focus"}) \
+            == "focus-echo"
+        assert C.event_noise({"state": "focus", "source": _PEER}) is None, \
+            "somebody else moving their mirror is not our echo"
+        for _state in C.RUNNER_STEADY:
+            assert C.event_noise({"state": _state, "source": "runner/vm"}) \
+                == "runner-steady", _state
+            assert C.event_noise({"state": _state, "source": "stemd"}) is None, \
+                "a heartbeat-shaped state from a NON-runner is unclassified"
+
+        #    THE stem-ops BROKER'S TRAFFIC is muted, its FINDINGS are not
+        #    (the spec section 12, "Conductor drain"): a caller holds its
+        #    own result, but an ops-mismatch from reconciliation is news.
+        for _state in ("ops-requested", "ops-result"):
+            assert C.event_noise({"state": _state, "source": "stem-ops"}) == "ops-traffic", _state
+            assert C.event_noise({"state": _state, "source": "stemd"}) is None, \
+                "only the broker's own lines are muted"
+        for _state in ("ops-mismatch", "panel-agent-reply"):
+            assert C.event_noise({"state": _state, "source": "stem-ops"}) is None, \
+                "%s must wake the Conductor" % _state
+
+        #    AND NO ctx MEANS KEEP. `ctx` answers what one event cannot — is
+        #    this peer already up? — and the docstring calls its absence "the
+        #    safe direction and the reason this parameter is optional rather
+        #    than required". Nothing held that: making a missing ctx suppress
+        #    left every suite green, which would have hidden a peer coming
+        #    online from every caller that does not build one.
+        _online = {"state": "runner-online", "source": "runner/vm"}
+        assert C.event_noise(_online) is None, \
+            "with no ctx the question goes unasked and the event is KEPT"
+
+        class _Ctx(object):
+            def __init__(self, up):
+                self.up = up
+
+            def peer_up(self, _src):
+                return self.up
+
+        assert C.event_noise(_online, _Ctx(True)) == "runner-resumption", \
+            "a peer the bus already had up is a resumption"
+        assert C.event_noise(_online, _Ctx(False)) is None, \
+            "a peer appearing for the first time is news"
+
+        # 9b) ONLY THIS COMMAND MOVES THE CURSOR, and docs/ENFORCEMENT.md said
+        #     so with "by construction" in the mechanism column — which is an
+        #     honest way of writing "nothing checks this". The cursor is the
+        #     Director's alone: a process that advances it marks mail read on
+        #     behalf of the one reader who can act, and the fabric's own docs
+        #     state that rule in capitals.
+        #
+        #     Structural, like bin/stem's read-only scan and stemd's Fleet-lock
+        #     scan: the property is about which files contain the call, so read
+        #     the files. Each is split at its own `def _selftest`, because a
+        #     test writing a cursor into a temp state home is not a component
+        #     writing the Director's.
+        _bindir = os.path.dirname(os.path.realpath(__file__))
+        _movers = []
+        for _fn in sorted(os.listdir(_bindir)):
+            _fp = os.path.join(_bindir, _fn)
+            if os.path.islink(_fp) or not os.path.isfile(_fp) \
+                    or _fn.endswith((".pyc", ".md")):
+                continue
+            try:
+                with open(_fp, encoding="utf-8") as _f:
+                    _src = _f.read()
+            except (OSError, UnicodeError):
+                continue
+            _cut = _src.find("def _selftest")
+            _shipped = _src[:_cut] if _cut > 0 else _src
+            _calls = _shipped.count("write_cursor(") \
+                - _shipped.count("def write_cursor(")
+            if _calls and _fn not in (PROG, "_stem.py"):
+                _movers.append("%s (%d)" % (_fn, _calls))
+        assert not _movers, \
+            "these move the Director's cursor and are not %s: %s" \
+            % (PROG, ", ".join(_movers))
+
+        # 10) ACCEPTANCE, REPLAYED OVER REAL HISTORY rather than asserted over
+        #     invented rows. `fixtures/events/one-per-kind.jsonl` is the most
+        #     recent real line of every distinct state the live bus has ever
+        #     carried, captured verbatim; every kind in it that is not named by
+        #     a rule must survive the filter. A fixture that grows a new kind
+        #     therefore fails this until somebody classifies it on purpose.
+        fx = os.path.join(os.path.dirname(me), "..", "fixtures",
+                          "events", "one-per-kind.jsonl")
+        if os.path.exists(fx):
+            kinds, kept_k, dropped_k = 0, [], {}
+            for raw in open(fx, encoding="utf-8"):
+                e = C.parse_event(raw)
+                if e is None:
+                    continue
+                kinds += 1
+                rule = C.event_noise(e)
+                (kept_k.append(e.get("state")) if rule is None
+                 else dropped_k.setdefault(rule, []).append(e.get("state")))
+            assert kinds >= 20, ("the fixture should carry every kind", kinds)
+            for must in ("needs_me", "dead", "stalled", "never-started",
+                         "send-lost", "send-refused", "send-stuck",
+                         "press-refused", "upload", "open"):
+                assert must in kept_k, ("an actionable kind was filtered", must)
+
+            #     ...AND EVERY KIND ON THAT BUS IS DOCUMENTED. `schema/events.md`
+            #     is where a reader goes to find out what their own log means,
+            #     and on 2026-08-25 it was six rows out of twenty-six: it had
+            #     the ask fold and `bus-rewritten` and omitted every state the
+            #     write queue, the key channel, the turn hook and the silent
+            #     reporter emit — which is to say all the ones an operator
+            #     actually meets. Same defect as docs/CLI.md's, in the file
+            #     that documents the bus rather than the commands.
+            #
+            #     Checked against this fixture rather than against a hand-kept
+            #     list, because the fixture IS the real distribution: one
+            #     verbatim line per state the live bus has ever carried. A kind
+            #     that ships without a row fails here.
+            _schema = os.path.join(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__))), "schema", "events.md")
+            if os.path.exists(_schema):
+                with open(_schema, encoding="utf-8") as _f:
+                    _doc = _f.read()
+                import re as _re
+                _documented = set(_re.findall(r"\|\s*`([a-z_-]+)\*?`", _doc))
+                _on_bus = set(kept_k) | {s for v in dropped_k.values()
+                                         for s in v}
+                _undocumented = sorted(s for s in _on_bus
+                                       if s and s not in _documented)
+                assert not _undocumented, (
+                    "on the bus, undocumented in schema/events.md: %s "
+                    "— add the row in the same commit as the kind"
+                    % ", ".join(_undocumented))
+            # `done` is NOT in that loop, and the reason is the whole lesson of
+            # the over-filter: one-per-kind.jsonl's only `done` is the
+            # CONDUCTOR'S OWN, which is still correctly noise. Asserting
+            # "done survives" against this fixture would have been asserting
+            # the wrong thing about the wrong row. The real case is below.
+            assert set(dropped_k) <= {"lifecycle", "self-noise", "outbound-echo",
+                                      "input-echo", "session-hygiene",
+                                      "focus-echo", "runner-steady",
+                                      "runner-resumption", "attach-echo",
+                                      "viewer-liveness"}, dropped_k
+            # The fixture's `done` and `working` are the CONDUCTOR'S OWN, which
+            # is why they land in self-noise and why this file alone could
+            # never have caught the over-filter — see 10a.
+            assert dropped_k.get("self-noise") == ["done", "working"], dropped_k
+
+        # 10a) THE OVER-FILTER, AS THE BATCH THAT CAUGHT IT. a fleet session's
+        #      19:05:18 `done` carried a full commit-and-push report and the
+        #      filter classified it as lifecycle churn and hid it. A fleet
+        #      session's turn ending is the Director's PRIMARY classification
+        #      input — done-clean vs needs-fix vs blocked-on-human — so it must
+        #      reach the default view from every session but the Director
+        #      itself. A synthetic line of exactly that shape (fixtures/events).
+        reg = os.path.join(os.path.dirname(me), "..", "fixtures", "events",
+                           "fleet-done-with-report.jsonl")
+        if os.path.exists(reg):
+            raw = open(reg, encoding="utf-8").read().strip()
+            ev = C.parse_event(raw)
+            assert ev and ev["state"] == "done" and ev["session"] == "alpha"
+            assert len(ev["last_msg"]) > 500, "the fixture must carry the report"
+            assert C.event_noise(ev) is None, \
+                ("a fleet session's done is signal, full stop", C.event_noise(ev))
+            # ...and it reaches the DEFAULT view, not merely the table — the
+            # bug was in what the operator's Director actually saw.
+            with open(log, "w", encoding="utf-8", newline="") as f:
+                f.write(raw + "\n")
+            with open(cur, "w", encoding="utf-8", newline="") as f:
+                f.write("0\n")
+            rc, out, err = C.run_tool(me, ["--pretty"], env)
+            assert rc == 0 and "alpha" in out and "abc1234" in out, (out, err)
+            assert "filtered as noise" not in err, err
+
+            # THE OTHER HALF, held in the same case so neither drifts: the
+            # Director's own `done` is still noise. This distinction is the
+            # entire rule, and testing one side of it is how the first version
+            # passed its own tests while hiding real work.
+            mine = json.loads(raw)
+            mine["session"] = "conductor"
+            assert C.event_noise(mine) == "self-noise", C.event_noise(mine)
+            # ...as is a bare tick from anybody. `last_msg` is where a session's
+            # own prose lands; `msg` on an `idle` is the hook's invariant
+            # boilerplate, 719 of 719 on the live bus.
+            assert C.event_noise({"state": "working", "session": "orchard",
+                                  "last_msg": ""}) == "lifecycle"
+            assert C.event_noise({"state": "idle", "session": "orchard",
+                                  "msg": "Claude is waiting for your input",
+                                  "last_msg": ""}) == "lifecycle"
+            # ...but a tick that ever carries something a human wrote survives,
+            # because assuming the state value settles it is the assumption
+            # that just failed.
+            assert C.event_noise({"state": "idle", "session": "orchard",
+                                  "last_msg": "left a note"}) is None
+            # ...and a fleet `done` with NOTHING in last_msg still survives.
+            # The correction can be read two ways; this takes the one that
+            # fails toward the human.
+            assert C.event_noise({"state": "done", "session": "orchard",
+                                  "last_msg": ""}) is None
+
+        # ...and over the LIVE bus when there is one, which is the only place
+        #    the real distribution lives. Read-only, cursor untouched, skipped
+        #    without complaint on a machine that has never run the cockpit.
+        live = os.path.join(os.path.expanduser("~"), ".cockpit", "events.jsonl")
+        if os.path.exists(live):
+            n = shown_n = classifies_from = ask_shaped_n = 0
+            for raw in open(live, encoding="utf-8", errors="replace"):
+                e = C.parse_event(raw)
+                if e is None:
+                    continue
+                n += 1
+                rule = C.event_noise(e)
+                shown_n += rule is None
+                if e.get("state") in ("needs_me", "dead", "stalled",
+                                      "never-started", "send-lost") or (
+                        e.get("state") == "done"
+                        and e.get("session") != "conductor"):
+                    classifies_from += 1
+                    # ONE NARROW EXCEPTION (2026-10-06): a viewer's liveness —
+                    # perch flapping stalled/recovered through a window onto
+                    # the Conductor. It is a client's clock, not a session's;
+                    # see C.VIEWER_COMMANDS. Nothing else that classifies is
+                    # ever filtered.
+                    assert rule is None or (rule == "viewer-liveness"
+                                            and C.viewer_liveness(e)), (
+                        "an event the Director classifies from was filtered",
+                        rule, e.get("state"), e.get("session"))
+                # THE REAL ask-shaped RATE, which is a different question and
+                # was for a long time printed under this one's name. This is
+                # the pattern match on PROSE — what the router escalates on —
+                # and it fires far more rarely than the actionable-kind count.
+                if rule is None and C.ask_shaped(
+                        ((e.get("last_msg") or "") + " "
+                         + (e.get("msg") or "")).strip()):
+                    ask_shaped_n += 1
+            if n:
+                # NAMED FOR WHAT THEY COUNT. The second figure was printed as
+                # "ask-shaped" and counts nothing of the sort — it is the
+                # actionable KINDS the Director classifies from, and reading it
+                # as a prose-match rate overstates that rate by an order of
+                # magnitude. Measured 2026-08-25: 1754 of 2402 shown are
+                # actionable kinds; 152 carry ask-shaped prose.
+                print("filter: %d live events -> %d shown (%.1f%%), "
+                      "%d actionable kinds, %d ask-shaped prose, none filtered"
+                      % (n, shown_n, 100.0 * shown_n / n,
+                         classifies_from, ask_shaped_n))
+
+            #      AND THE CLAIM THE `idle` RULE RESTS ON, asserted rather than
+            #      counted once. `event_noise` drops a bare `idle` because its
+            #      `msg` is the hook's boilerplate and never a human's words —
+            #      evidenced in that comment as "719 of 719 on this bus", a
+            #      figure from 2026-08-17. Re-measured 2026-08-25 it is 1674 of
+            #      1724, the other 50 carrying no msg at all.
+            #
+            #      A count goes stale the day after it is taken; the INVARIANT
+            #      does not, so this checks the invariant against whatever the
+            #      live bus holds now. If a hook ever starts putting prose in an
+            #      `idle`'s msg, the rule that hides it stops being safe and
+            #      this says so — which is what the original count was really
+            #      claiming.
+            #      `live` is the PATH, not the text — the first draft of this
+            #      wrote `live.splitlines()` and iterated the characters of a
+            #      filename, so the loop saw no events, the set stayed empty and
+            #      the assertion passed on every bus in the world. Caught by
+            #      injecting an idle carrying prose and watching nothing happen.
+            def _idle_prose(path):
+                """Distinct non-boilerplate `idle` msgs on the bus at `path`."""
+                seen = set()
+                with open(path, encoding="utf-8", errors="replace") as bf:
+                    for l in bf:
+                        e = C.parse_event(l)
+                        if e and e.get("state") == "idle":
+                            seen.add((e.get("msg") or "").strip())
+                return sorted(m for m in seen
+                              if m and m != "Claude is waiting for your input")
+
+            #      TESTED ON A COPY, NEVER BY WRITING TO THE LIVE BUS. Proving
+            #      this assertion can fail means putting an `idle` carrying
+            #      prose somewhere it will read — and the first time I did that
+            #      I appended one to ~/.cockpit/events.jsonl, which is an
+            #      append-only record with an integrity guard watching it. It
+            #      had to be cut back out, and the fleet wrote two more lines
+            #      while I was doing it. Taking a path makes the same check
+            #      provable against a temp file and leaves the real bus read-
+            #      only, which is what this whole block promises.
+            _probe = os.path.join(tmp, "idle-probe.jsonl")
+            with open(_probe, "w", encoding="utf-8", newline="") as _pf:
+                _pf.write(json.dumps({"ts": 1, "session": "x", "state": "idle",
+                                      "msg": "Claude is waiting for your input"})
+                          + "\n")
+                _pf.write(json.dumps({"ts": 2, "session": "x",
+                                      "state": "idle", "msg": ""}) + "\n")
+            assert _idle_prose(_probe) == [], _idle_prose(_probe)
+            with open(_probe, "a", encoding="utf-8", newline="") as _pf:
+                _pf.write(json.dumps({"ts": 3, "session": "x", "state": "idle",
+                                      "msg": "I need you to look at this"}) + "\n")
+            assert _idle_prose(_probe) == ["I need you to look at this"], \
+                "the idle-prose check cannot fail: %r" % _idle_prose(_probe)
+
+            #      IS THE KIND FIXTURE STILL THE WHOLE VOCABULARY? Advisory,
+            #      not an assertion, and the distinction is deliberate: the live
+            #      bus is this machine's, so a set of kind names frozen from it
+            #      would fail on anybody else's. What travels is the QUESTION.
+            #
+            #      It matters because three checks in this repo read
+            #      fixtures/events/one-per-kind.jsonl as "every kind the bus has
+            #      carried" — the schema-completeness check, the router's
+            #      rule-coverage check, and the router's does-it-crash check.
+            #      All three are bounded by that file's age, and measured
+            #      2026-08-25 it holds 21 kinds while this bus carries 47. The
+            #      checks are half-blind and say nothing about it.
+            #
+            #      Refreshing is `python3 fixtures/capture.py --events`, and it
+            #      is deliberately NOT done here: that captures real bus lines
+            #      verbatim, prose and all, and the README's claim that fixtures
+            #      are "reviewed for private content before commit" is a human's
+            #      job rather than a suite's.
+            _fx_path = os.path.join(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__))), "fixtures", "events",
+                "one-per-kind.jsonl")
+            if os.path.exists(_fx_path):
+                _fx_kinds, _live_kinds = set(), set()
+                with open(_fx_path, encoding="utf-8") as _f:
+                    for _l in _f:
+                        _e = C.parse_event(_l)
+                        if _e:
+                            _fx_kinds.add(_e.get("state"))
+                with open(live, encoding="utf-8", errors="replace") as _f:
+                    for _l in _f:
+                        _e = C.parse_event(_l)
+                        if _e:
+                            _live_kinds.add(_e.get("state"))
+                _new = sorted(k for k in _live_kinds - _fx_kinds if k)
+                if _new:
+                    print("fixture: one-per-kind.jsonl has %d kinds, this bus "
+                          "carries %d — %d unrecorded (%s%s). The schema and "
+                          "router coverage checks are bounded by this; refresh "
+                          "with `python3 fixtures/capture.py --events` after a "
+                          "privacy review."
+                          % (len(_fx_kinds), len(_live_kinds), len(_new),
+                             ", ".join(_new[:4]),
+                             ", …" if len(_new) > 4 else ""))
+
+            _prose = _idle_prose(live)
+            assert not _prose, \
+                "an `idle` carried a msg that is not the hook's boilerplate, " \
+                "so the rule that hides bare idles is no longer safe: %r" % _prose[:3]
+
+        # 7) a garbage line survives --pretty instead of crashing it.
+        with open(log, "a", encoding="utf-8", newline="") as f:
+            f.write("not json at all\n")
+        rc, out, err = C.run_tool(me, ["--all", "--pretty"], env)
+        assert rc == 0 and "unparseable" in out, (rc, out, err)
+
+        # 8) ONE EVENT IS ONE LINE, WHATEVER IS IN IT — the property the whole
+        #    file format rests on, and the writer that had no direct test.
+        #    `append_event` is the single path onto the bus; everything above
+        #    reads what it produced and nothing checked what it produces.
+        #
+        #    The bus is line-delimited, so an event whose prose contains a
+        #    newline would become TWO lines: the first half parses as a short
+        #    event, the second half is garbage, and every fold downstream —
+        #    asks, board, the cursor arithmetic — is reading a record that was
+        #    never written. `json.dumps` escapes it, which is why this works;
+        #    the point of asserting it is that nothing else says so, and this
+        #    project has already been bitten once by a newline in a payload at
+        #    a different layer.
+        _bhome = os.path.join(tmp, "buswriter")
+        _saved_home = os.environ.get("CC_COCKPIT_STATE")
+        try:
+            os.environ["CC_COCKPIT_STATE"] = _bhome
+            assert C.append_event({"ts": 1, "session": "a", "state": "done",
+                                   "last_msg": "one\ntwo\rthree"}) is True
+            assert C.append_event({"ts": 2, "session": "b", "state": "done",
+                                   "msg": "spinner ✻ composer ❯ café"}) is True
+            _raw = open(os.path.join(_bhome, "events.jsonl"),
+                        encoding="utf-8").read()
+            assert len(_raw.splitlines()) == 2, \
+                "two events became %d lines" % len(_raw.splitlines())
+            #    ...and the newline survives INSIDE the field, so escaping is
+            #    not quietly destroying the prose it protects.
+            _back = json.loads(_raw.splitlines()[0])
+            assert _back["last_msg"] == "one\ntwo\rthree", _back
+            #    Non-ASCII goes through as itself: `ensure_ascii=False` plus a
+            #    utf-8 handle. A bus of \uXXXX escapes is readable by machines
+            #    and not by the person the Conductor quotes it to.
+            assert "✻" in _raw and "❯" in _raw and "café" in _raw, _raw[:120]
+
+            #    AND A BUS IT CANNOT WRITE IS FALSE, NOT AN EXCEPTION. The
+            #    docstring is explicit — "a full disk is a reason to skip the
+            #    wake-up, not to crash" — and every caller depends on it:
+            #    silent_findings treats False as "not recorded, retry next
+            #    pass", which is only safe if False is what it gets.
+            _blocked = os.path.join(tmp, "blocked")
+            os.makedirs(os.path.join(_blocked, "events.jsonl"), exist_ok=True)
+            os.environ["CC_COCKPIT_STATE"] = _blocked
+            assert C.append_event({"ts": 3}) is False, \
+                "an unwritable bus must answer False rather than raise"
+            # 8b) AND THE CURSOR IS WRITTEN ATOMICALLY. It is one small integer
+            #     and the whole delivery model rests on it: a torn write leaves
+            #     an offset that is either a prefix of the real number — mail
+            #     replayed, which is loud — or a longer one, which is mail
+            #     silently skipped. `write_cursor` goes through a .tmp and
+            #     os.replace, and nothing said so.
+            os.environ["CC_COCKPIT_STATE"] = _bhome
+            C.write_cursor(12345)
+            assert C.read_cursor() == 12345, C.read_cursor()
+            assert not os.path.exists(C.cursor_path() + ".tmp"), \
+                "the temp file survived the rename"
+            #     THE ATOMICITY ITSELF IS STRUCTURAL, because the behavioural
+            #     version cannot fail: a writer that never makes a .tmp leaves
+            #     none behind, so "no .tmp survives" passes for the non-atomic
+            #     implementation too. That was the first draft of this check and
+            #     the mutation caught it. What the claim actually says is that
+            #     the write goes through a rename, and that is a fact about the
+            #     source — read it, the way the viewer reads its own.
+            _csrc = open(os.path.realpath(C.__file__), encoding="utf-8").read()
+            _cbody = _csrc[_csrc.index("def write_cursor("):]
+            _cbody = _cbody[:_cbody.index("\ndef ", 1)]
+            assert "os.replace(" in _cbody and ".tmp" in _cbody, \
+                "write_cursor must land through a rename: a torn write leaves " \
+                "an offset that is a prefix of the real one (mail replayed, " \
+                "which is loud) or longer (mail skipped, which is not)"
+            #     ...and a negative offset clamps ON THE WAY IN. Asserted on the
+            #     FILE and not through read_cursor(), because read_cursor clamps
+            #     too — routing this through it would be a check that cannot
+            #     fail, which is how the first draft of it was written. The
+            #     writer's clamp is its own guard: anything else that reads this
+            #     file, including a person, sees a byte offset and not a
+            #     negative number, and bus_size() minus a negative is an unread
+            #     count larger than the bus.
+            C.write_cursor(-5)
+            _onfile = open(C.cursor_path(), encoding="utf-8").read().strip()
+            assert _onfile == "0", \
+                "a negative offset reached the file as %r" % _onfile
+        finally:
+            if _saved_home is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = _saved_home
+
+        # OVERVIEW'S FLAGS IN THE DIGEST (plan E4): once per drain, templates only.
+        _selftest_flags(tmp, me)
+
+        # --wait: THE DRAIN LINE BY PULL (a Conductor with no composer).
+        _selftest_wait(tmp, me)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+def _selftest_flags(tmp, me):
+    import calendar
+    fh = os.path.join(tmp, "flags-home")
+    os.makedirs(fh)
+    fpath = os.path.join(fh, FLAGS_FILE)
+    now = calendar.timegm(time.strptime("2026-11-10T20:00:00Z", "%Y-%m-%dT%H:%M:%SZ"))
+
+    def write(doc):
+        with open(fpath, "w", encoding="utf-8", newline="") as f:
+            f.write(doc if isinstance(doc, str) else json.dumps(doc))
+
+    # no file: nothing at all (the state before the first push)
+    assert overview_flag_lines(fh, now) == []
+    flags = [{"template": "status-stale", "project": "harbor", "age_hours": 31},
+             {"template": "status-missing", "project": "pac", "age_hours": None},
+             {"template": "ask-unattributed", "count": 3, "ask_ids": ["20261110-a1b2c3", "ask:b7"]},
+             {"template": "brand-new", "project": "katra", "age_hours": 1},
+             # each of these is dropped and COUNTED, and none of its text prints
+             {"template": "status-stale", "project": "INJECTED text", "age_hours": 1},
+             {"template": "status-stale", "project": "Upper", "age_hours": 1},
+             {"template": "status-stale", "project": "x", "age_hours": "26"},
+             {"template": "status-stale", "project": "x", "age_hours": True},
+             {"template": "ask-unattributed", "count": 1, "ask_ids": ["rm -rf /"]},
+             {"template": "ask-unattributed", "count": 1, "ask_ids": ["a"] * 21},
+             {"template": "ask-unattributed", "count": "1", "ask_ids": []},
+             {"template": "Bad Template", "project": "x"},
+             {"template": "status-stale"},
+             "a string"]
+    write({"at": "2026-11-10T19:58:00Z", "flags": flags})
+    out = overview_flag_lines(fh, now)
+    assert out[0] == "Overview flags: 4, 10 unreadable", out
+    body = "\n".join(out)
+    for want in ("harbor: status is 31 h old", "pac: no status on Overview",
+                 "3 open ask(s) with no project: 20261110-a1b2c3, ask:b7 and 1 more",
+                 "katra: brand-new (1 h)"):
+        assert "  " + want in out, (want, out)
+    for leak in ("INJECTED", "Upper", "rm -rf", "Bad Template", "a string"):
+        assert leak not in body, leak
+    # ONCE PER DRAIN: the same set again is one count line
+    assert overview_flag_lines(fh, now) == ["Overview flags: 4, unchanged since the last drain, 10 unreadable"]
+    # a change shows the list again; order in the file does not matter
+    write({"at": "2026-11-10T19:59:00Z", "flags": list(reversed(flags[1:4]))})
+    out = overview_flag_lines(fh, now)
+    assert out[0] == "Overview flags: 3" and len(out) == 4, out
+    assert overview_flag_lines(fh, now) == ["Overview flags: 3, unchanged since the last drain"]
+    # NULL flags: the home's sweep failed — NOT all clear, said every drain
+    write({"at": "2026-11-10T19:59:00Z", "flags": None})
+    for _ in range(2):
+        out = overview_flag_lines(fh, now)
+        assert out == ["Overview flags: Overview could not compute them (its sweep failed) — NOT all clear"], out
+    # STALE: the writer stopped. Said first, and the flags still show
+    write({"at": "2026-11-10T19:30:00Z", "flags": flags[:1]})
+    out = overview_flag_lines(fh, now)
+    assert out[0] == "Overview flags: STALE since 19:30Z — status-cards.py has stopped writing them", out
+    write({"flags": flags[:1]})
+    assert "no valid `at`" in overview_flag_lines(fh, now)[0]
+    write({"at": "2026-13-45T99:99:99Z", "flags": flags[:1]})       # well-formed, impossible
+    assert "no valid `at`" in overview_flag_lines(fh, now)[0]
+    # none, and the cap
+    write({"at": "2026-11-10T19:59:00Z", "flags": []})
+    assert overview_flag_lines(fh, now) == ["Overview flags: none"]
+    many = [{"template": "status-missing", "project": "p%02d" % i, "age_hours": None} for i in range(25)]
+    write({"at": "2026-11-10T19:59:00Z", "flags": many})
+    out = overview_flag_lines(fh, now)
+    assert out[0] == "Overview flags: 25" and out[-1] == "  ... and 5 more on Overview" and len(out) == 22, out
+    # unreadable shapes: one fixed line, never the content
+    for junk in ("{not json", json.dumps([1, 2]), json.dumps({"flags": "x"}), json.dumps({"at": "x"})):
+        write(junk)
+        assert overview_flag_lines(fh, now) == ["Overview flags: the flags file is unreadable"], junk
+    os.remove(fpath)
+    # a symlink is refused even when its target is a perfectly good flags file
+    target = os.path.join(tmp, "elsewhere.json")
+    with open(target, "w", encoding="utf-8", newline="") as f:
+        f.write(json.dumps({"at": "2026-11-10T19:59:00Z",
+                            "flags": [{"template": "status-missing", "project": "lured", "age_hours": None}]}))
+    try:
+        os.symlink(target, fpath)
+    except (OSError, NotImplementedError) as exc:
+        if os.name != "nt":
+            raise
+        # Windows without Developer Mode or elevation cannot make one; named, not silent
+        print("stem-events selftest: SKIPPED on Windows: the symlinked flags-file case "
+              "(os.symlink: %s)" % exc)
+    else:
+        assert overview_flag_lines(fh, now) == ["Overview flags: the flags file is unreadable"]
+        os.remove(fpath)
+    # THROUGH THE CLI: --digest prints the block after the bus digest
+    write({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+           "flags": [{"template": "status-missing", "project": "getvect", "age_hours": None}]})
+    env = dict(os.environ, CC_COCKPIT_STATE=fh)
+    env.pop("COCKPIT_TMUX", None)
+    open(os.path.join(fh, "events.jsonl"), "w", encoding="utf-8", newline="").close()
+    rc, out, err = C.run_tool(me, ["--digest"], env)
+    assert rc == 0 and "Overview flags: 1" in out and "getvect: no status on Overview" in out, (rc, out, err)
+
+
+def _selftest_wait(tmp, me):
+    """--wait: fires only on mail the nudge gate would wake for, spaces its
+    lines across calls, never acks, and prints exactly DRAIN_LINE."""
+    wh = os.path.join(tmp, "wait-home")
+    os.makedirs(os.path.join(wh, "plans"))
+    log = os.path.join(wh, "events.jsonl")
+    saved = os.environ.get("CC_COCKPIT_STATE")
+    os.environ["CC_COCKPIT_STATE"] = wh
+    T = 2000000000.0
+
+    def line(**kw):
+        e = {"ts": int(T), "session": "fleet", "state": "done", "source": "",
+             "msg": "", "last_msg": ""}
+        e.update(kw)
+        return json.dumps(e) + "\n"
+
+    def put(*lines, mode="a"):
+        with open(log, mode, encoding="utf-8", newline="") as f:
+            f.write("".join(lines))
+
+    def due(now):
+        return drain_due(now, WAIT_MIN_GAP)
+
+    try:
+        # no bus at all, then an empty bus, then a cursor already at the end
+        assert due(T) == (False, "nothing unread"), due(T)
+        put(mode="w")
+        assert due(T)[0] is False
+        put(line(session="fleet", state="done", last_msg="shipped it"))
+        C.write_cursor(os.path.getsize(log))
+        assert due(T)[0] is False, "cursor at the end: nothing to drain"
+        # EVERY QUIET KIND, together: the Conductor's own ending, a fabric
+        # heartbeat, a daemon echo, a bare tick from a no-plan (watch) session,
+        # a clean job ending and FYI mail. None buys a turn.
+        put(line(session=C.CONDUCTOR_NAME, last_msg="drained"),
+            line(session="runner/fab", state="runner-health", source="runner/fab"),
+            line(session="fleet", state="sent", source="stemd"),
+            line(session="watcher", state="done"),
+            line(session="fab", state="job-done", job={"outcome": "done", "exit_code": 0}),
+            line(session="lane", state=C.FYI_STATE, msg="installed"))
+        assert due(T + 5) == (False, "nothing that wakes"), due(T + 5)
+        # ...but the oldest LOCAL quiet line wakes by itself at WAIT_QUIET_MAX
+        ok, why = due(T + WAIT_QUIET_MAX)
+        assert ok and why.startswith("quiet line"), (ok, why)
+        os.remove(os.path.join(wh, WAIT_STATE))
+        # a MIRRORED quiet line never starts that clock (review W1)
+        C.write_cursor(os.path.getsize(log))
+        put(line(session="fab", state="job-done", origin="laptop", ts=int(T - 99999),
+                 job={"outcome": "done", "exit_code": 0}))
+        assert due(T)[0] is False, "a mirrored quiet line must not trip the backstop"
+        # a BARE tick wakes only from a session granted dispatch or confirm
+        with open(os.path.join(wh, "plans", "driven.yml"), "w", encoding="utf-8", newline="") as f:
+            f.write("goal: x\nautonomy: dispatch\n")
+        C.write_cursor(os.path.getsize(log))
+        put(line(session="driven", state="done"))
+        ok, why = due(T)
+        assert ok and why == "driven done", (ok, why)
+
+        # SPACING ACROSS CALLS, from a fresh record. A prose ending wakes...
+        os.remove(os.path.join(wh, WAIT_STATE))
+        C.write_cursor(os.path.getsize(log))
+        before = C.read_cursor()
+        put(line(session="getvect", state="done", last_msg="tests fail in parser.py"))
+        assert due(T) == (True, "getvect done"), due(T)
+        assert C.read_cursor() == before, "--wait must never move the cursor"
+        assert due(T + 10) == (False, "spacing")
+        assert due(T + WAIT_MIN_GAP + 1) == (False, "announced; no new mail")
+        # quiet mail past the record is not new mail
+        put(line(session="fab", state="job-done", job={"outcome": "done", "exit_code": 0}))
+        assert due(T + WAIT_MIN_GAP + 2) == (False, "announced; no new mail")
+        # new real mail fires at once (outside min-gap)
+        put(line(session="orchard", state="dead", msg="API Error: 529"))
+        assert due(T + WAIT_MIN_GAP + 3) == (True, "orchard dead")
+        # still unread after WAIT_REWAKE: say it again
+        ok, _ = due(T + WAIT_MIN_GAP + 3 + WAIT_REWAKE)
+        assert ok, "unread mail is re-announced after WAIT_REWAKE"
+        # the Conductor acked: cursor at the end, nothing is due
+        C.write_cursor(os.path.getsize(log))
+        assert due(T + 2 * WAIT_REWAKE)[0] is False
+        # a bus rewritten under the record (record past EOF) does not wedge it
+        put(line(session="mixtape", state="needs_me", msg="permission"), mode="w")
+        C.write_cursor(0)
+        assert due(T + 3 * WAIT_REWAKE) == (True, "mixtape needs_me")
+        # an unreadable line wakes: ambiguity fails toward the Conductor
+        os.remove(os.path.join(wh, WAIT_STATE))
+        put("not json at all\n", mode="w")
+        assert due(T)[0] is True
+
+        # wait_main on a fake clock: timeout is exit 1 and prints NOTHING
+        os.remove(os.path.join(wh, WAIT_STATE))
+        C.write_cursor(os.path.getsize(log))
+        clock = [T]
+        def tick(s):
+            clock[0] += s
+        import io
+        buf = io.StringIO()
+        assert wait_main(timeout=5, sleep=tick, clock=lambda: clock[0], out=buf) == 1
+        assert buf.getvalue() == "", buf.getvalue()
+        # ...and mail landing mid-wait is exactly one DRAIN_LINE, exit 0
+        def tick2(s):
+            clock[0] += s
+            if clock[0] >= T + 8 and not os.path.getsize(log) > size0:
+                put(line(session="operator-b", state="idle", last_msg="which price?"))
+        size0 = os.path.getsize(log)
+        buf = io.StringIO()
+        assert wait_main(timeout=60, sleep=tick2, clock=lambda: clock[0], out=buf) == 0
+        assert buf.getvalue() == DRAIN_LINE + "\n", repr(buf.getvalue())
+
+        # THROUGH THE CLI: refuses to ack; times out silent; fires exactly
+        env = dict(os.environ, CC_COCKPIT_STATE=wh)
+        env.pop("COCKPIT_TMUX", None)
+        rc, out, err = C.run_tool(me, ["--wait", "--ack"], env)
+        assert rc != 0 and "never acks" in err, (rc, err)
+        rc, out, err = C.run_tool(me, ["--timeout", "1"], env)
+        assert rc != 0, "--timeout without --wait is refused"
+        C.write_cursor(os.path.getsize(log))
+        rc, out, err = C.run_tool(me, ["--wait", "--timeout", "0"], env)
+        assert rc == 1 and out == "", (rc, out, err)
+        os.remove(os.path.join(wh, WAIT_STATE))
+        put(line(session="operator-c", state="done", last_msg="build is up"))
+        rc, out, err = C.run_tool(me, ["--wait", "--timeout", "5"], env)
+        assert rc == 0 and out == DRAIN_LINE + "\n", (rc, out, err)
+        assert C.read_cursor() < os.path.getsize(log), "the CLI never acks either"
+    finally:
+        if saved is None:
+            os.environ.pop("CC_COCKPIT_STATE", None)
+        else:
+            os.environ["CC_COCKPIT_STATE"] = saved
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

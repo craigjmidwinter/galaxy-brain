@@ -1,0 +1,33 @@
+# TEMPLATE ONLY — NOT INSTALLED (spec section 6; runs as stemops, hourly).
+# Reads each panel's ops-audit/1 through the guard's ops.audit capability
+# (GET /api/ops/audit?since&after_seq&limit), under the broker's own label:
+# one "<panel>.stem-ops.ops" token per panel, whose row lists ONLY ops.audit.
+# At most page_budget calls per panel per run (/etc/stem-ops/reconcile.json,
+# default 10, ceiling 50), under the guard's ops.audit perHour (default 100).
+# See docs/STEM-OPS.md.
+#
+# /etc/systemd/system/stem-ops-reconcile.service
+[Unit]
+Description=stem-ops reconciliation (broker audit vs panel audits, 24 h)
+
+[Service]
+Type=oneshot
+User=stemops
+Group=stemops
+ExecStart=/usr/bin/python3 -I /usr/local/lib/stem-ops/stem-ops reconcile
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/stem-ops-spool
+ReadOnlyPaths=/var/lib/stem-ops
+#LoadCredentialEncrypted=pac.stem-ops.ops:/etc/credstore.encrypted/pac.stem-ops.ops
+
+# /etc/systemd/system/stem-ops-reconcile.timer
+# [Unit]
+# Description=stem-ops reconciliation, hourly
+# [Timer]
+# OnCalendar=hourly
+# Persistent=true
+# [Install]
+# WantedBy=timers.target

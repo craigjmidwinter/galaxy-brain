@@ -1,0 +1,450 @@
+{
+  "fixtures": {
+    "events/fleet-done-with-report.jsonl": {
+      "bytes": 1187,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "done",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. THE REGRESSION FIXTURE for the over-filter: a FLEET session's `done` (session alpha, not the conductor) carrying a long commit-and-push report in last_msg. A filter that classified every `done` as lifecycle churn hid exactly this; the conductor's own `done` in one-per-kind.jsonl is still correctly noise, so the distinction needs this line to exist.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "(placeholder sessions)",
+      "sha256": "8e30d23c1f89894a35a0e495666d461a29fc9afc50226919029dec1dede0fc46",
+      "type": "events"
+    },
+    "events/one-per-kind.jsonl": {
+      "bytes": 5607,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. One line per distinct `state`, 21 kinds: (blank), clear, dead, done, focus, idle, keyboard, needs_me, never-started, open, press-refused, pressed, queued, send-lost, send-refused, send-stuck, send-superseded, sent, stalled, upload, working. The only `done` and `working` are the conductor's own (self-noise); the queue-lifecycle kinds carry a `mid`.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "(placeholder sessions)",
+      "sha256": "6c58a06a8fcdefab0aa1a184b7655e5028e76cf220c6211d2b8b5cf2340e7e07",
+      "type": "events"
+    },
+    "observability/cases.json": {
+      "bytes": 7911,
+      "captured_at": "2026-09-27T03:40:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. The case table `stem-steward --selftest` runs against the five native adapters: setup and expected status/value per metric, including each manifest's positive-control, missing-data and unauthorised case (contract section 7). Written by hand to the plan, not derived from a live store.",
+      "provenance": "composed by hand for steward observability v1 (docs/history/2026-09-26-observability-v1.md, steps 1-2); synthetic names and text, no live store read",
+      "sha256": "7b3f7ff6ad2937c5ad4d56fe9d38ba6ef6383af0a3a5536e79ad2c0ac2389d8c",
+      "type": "observability"
+    },
+    "observability/fleet-reply-stale.json": {
+      "bytes": 118,
+      "captured_at": "2026-09-27T03:40:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. stemd's fleet reply shape with a survey 120s old, past the adapter's 30s budget: the native stale case.",
+      "provenance": "composed by hand for steward observability v1 (docs/history/2026-09-26-observability-v1.md, steps 1-2); synthetic names and text, no live store read",
+      "sha256": "de56b8aad3a1e5ad1987a630d4f4d24756045015b833fdabb904de682f1e367b",
+      "type": "observability"
+    },
+    "observability/fleet-reply.json": {
+      "bytes": 389,
+      "captured_at": "2026-09-27T03:40:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. The shape of stemd's `fleet` reply (bin/stemd handle(), op == \"fleet\": agents, stale, surveys), with invented session names and one pane class nobody classified, to prove it is counted as `other` rather than dropped.",
+      "provenance": "composed by hand for steward observability v1 (docs/history/2026-09-26-observability-v1.md, steps 1-2); synthetic names and text, no live store read",
+      "sha256": "21a68085c14b4fb15b3ed0eb0996f684ce8faf50114fa9a579ea315645761b44",
+      "type": "observability"
+    },
+    "observability/invalid/board.jsonl": {
+      "bytes": 49,
+      "captured_at": "2026-09-27T03:40:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. A board log that holds no JSON record at all: the source answered and failed its contract, so `invalid`, not zero.",
+      "provenance": "composed by hand for steward observability v1 (docs/history/2026-09-26-observability-v1.md, steps 1-2); synthetic names and text, no live store read",
+      "sha256": "b54516705507d28949e0df02e734be4ad838694d3ca8af02f4dda30bd95bec4a",
+      "type": "observability"
+    },
+    "observability/invalid/events.jsonl": {
+      "bytes": 12,
+      "captured_at": "2026-09-27T03:40:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. A bus that holds no JSON record at all, for the ask adapter's `invalid` case.",
+      "provenance": "composed by hand for steward observability v1 (docs/history/2026-09-26-observability-v1.md, steps 1-2); synthetic names and text, no live store read",
+      "sha256": "2eb016018ab395f6d2a9a82ab352cd35a86ad276121167c91e79f8917cd3b4a2",
+      "type": "observability"
+    },
+    "observability/katra/alpha/katra/tasks/2026-09-21-one.md": {
+      "bytes": 94,
+      "captured_at": "2026-09-27T03:40:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. A composed katra task file (front matter only matters: status). The alpha project has two doing and one todo.",
+      "provenance": "composed by hand for steward observability v1 (docs/history/2026-09-26-observability-v1.md, steps 1-2); synthetic names and text, no live store read",
+      "sha256": "512c64fc04e48b02e9f62ca89714c2ea1e6516199f9cd26b2f004c7278df0f34",
+      "type": "observability"
+    },
+    "observability/katra/alpha/katra/tasks/2026-09-21-three.md": {
+      "bytes": 93,
+      "captured_at": "2026-09-27T03:40:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. A composed katra task file (front matter only matters: status). The alpha project has two doing and one todo.",
+      "provenance": "composed by hand for steward observability v1 (docs/history/2026-09-26-observability-v1.md, steps 1-2); synthetic names and text, no live store read",
+      "sha256": "c37455a9d0ecddc06347bded072c00903a1e0740a98ae10427f93511fb723773",
+      "type": "observability"
+    },
+    "observability/katra/alpha/katra/tasks/2026-09-21-two.md": {
+      "bytes": 94,
+      "captured_at": "2026-09-27T03:40:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. A composed katra task file (front matter only matters: status). The alpha project has two doing and one todo.",
+      "provenance": "composed by hand for steward observability v1 (docs/history/2026-09-26-observability-v1.md, steps 1-2); synthetic names and text, no live store read",
+      "sha256": "512c64fc04e48b02e9f62ca89714c2ea1e6516199f9cd26b2f004c7278df0f34",
+      "type": "observability"
+    },
+    "observability/state-home/board.jsonl": {
+      "bytes": 715,
+      "captured_at": "2026-09-27T03:40:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. A composed board log in _stem.board_*_op() shape: one open alert, one dismissed todo, one open decision, one decision answered long enough ago to have dropped off by BOARD_ANSWERED_TTL.",
+      "provenance": "composed by hand for steward observability v1 (docs/history/2026-09-26-observability-v1.md, steps 1-2); synthetic names and text, no live store read",
+      "sha256": "346c74cefcb0c528571ecc0c1e723f6b2c48d82afecfd95331d0b28c995289ee",
+      "type": "observability"
+    },
+    "observability/state-home/events.jsonl": {
+      "bytes": 1131,
+      "captured_at": "2026-09-27T03:40:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. A composed bus: one turn-end, two asks opened, one resolved, one acked (still open), and a torn final line of the kind an interrupted append leaves, which the fold must skip rather than fail on. Ask payloads follow _stem.ask_event().",
+      "provenance": "composed by hand for steward observability v1 (docs/history/2026-09-26-observability-v1.md, steps 1-2); synthetic names and text, no live store read",
+      "sha256": "054512fdee389a81dab662dadc6f708f4d551d73fed4a6e1ff2b16747eb2ea7a",
+      "type": "observability"
+    },
+    "observability/state-home/plans/alpha.yml": {
+      "bytes": 42,
+      "captured_at": "2026-09-27T03:40:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. A plan granting dispatch.",
+      "provenance": "composed by hand for steward observability v1 (docs/history/2026-09-26-observability-v1.md, steps 1-2); synthetic names and text, no live store read",
+      "sha256": "b1ce66cadca6d6ca09dda7aa8ad8937713870c570cd948614ff3559630ab1dd1",
+      "type": "observability"
+    },
+    "observability/state-home/plans/beta.yml": {
+      "bytes": 61,
+      "captured_at": "2026-09-27T03:40:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. A plan with no autonomy line, which read_plan enforces as watch.",
+      "provenance": "composed by hand for steward observability v1 (docs/history/2026-09-26-observability-v1.md, steps 1-2); synthetic names and text, no live store read",
+      "sha256": "e61b1e5557790162d3bd26b3b907e2078905eaa64d76caaa3ad4b0da13c89694",
+      "type": "observability"
+    },
+    "observability/state-home/plans/gamma.yml": {
+      "bytes": 100,
+      "captured_at": "2026-09-27T03:40:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. THE CHARTER'S OWN EXAMPLE LINE, copied literally from AGENTS.md: `autonomy: dispatch   # dispatch | confirm | watch`. Until katra 2026-09-27 _stem.read_plan() kept the comment in the value and enforced it as watch, and the plan adapter reported it `invalid`; both now strip the inline comment through one helper and read it as the dispatch grant it states.",
+      "provenance": "composed by hand for steward observability v1 (docs/history/2026-09-26-observability-v1.md, steps 1-2); synthetic names and text, no live store read",
+      "sha256": "f585c2f6870ab20821282c1570af1aeb27423ed34448d42171965943967119fd",
+      "type": "observability"
+    },
+    "observability/state-home/plans/delta.yml": {
+      "bytes": 54,
+      "captured_at": "2026-11-16T18:23:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. A plan whose autonomy is outside the vocabulary AND carries an inline comment (`autonomy: yolo   # not a grant`): stripping the comment (katra 2026-09-27) must not turn a bogus value into a grant, so read_plan enforces it as watch and the plan adapter reports it `invalid`/not_a_grant.",
+      "provenance": "composed by hand for katra 2026-09-27 (keeps the plan adapter's invalid case after gamma became a valid grant); synthetic names and text, no live store read",
+      "sha256": "d7bf17b6970a1fe88c070e554ce86909be91f100a981deec7e626b644218c804",
+      "type": "observability"
+    },
+    "observability/value-states.json": {
+      "bytes": 2786,
+      "captured_at": "2026-09-27T03:40:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. The seven value states (contract check 3), one measurement each, plus measurements the schema must refuse: a zero standing in for a failure, a reading with no value, a null with no reason, a path as a scope.",
+      "provenance": "composed by hand for steward observability v1 (docs/history/2026-09-26-observability-v1.md, steps 1-2); synthetic names and text, no live store read",
+      "sha256": "5ef6a2265fd18248d2fdb203991a8dca84ec0ff7ec7fab2bf4e07a27270437f2",
+      "type": "observability"
+    },
+    "panes/codex-draft-live-esc.txt": {
+      "bytes": 1217,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "escapes": true,
+      "expect_state": "prompt-idle",
+      "harness": "codex",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. A Codex frame with SGR escapes kept (capture-pane -e shape), holding a genuine typed draft: not dim, so strip_ghost keeps it and gate() holds. Its pair is codex-idle-live-esc.txt; the two differ only in the composer row.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "225ca78d2be1ecc242ad4be0087ae8e5eaa255a1878e17722730e1dee64d938b",
+      "type": "pane"
+    },
+    "panes/codex-idle-live-esc.txt": {
+      "bytes": 1213,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "escapes": true,
+      "expect_state": "prompt-idle",
+      "harness": "codex",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. A Codex frame with SGR escapes kept, empty composer: the placeholder is DIM (ESC[2m), so strip_ghost reduces the composer row to '› ' and gate() answers send.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "821455f5b0cb0db6fb385055e1e210871a04fde3ab025a91a715c63be4ca0c7c",
+      "type": "pane"
+    },
+    "panes/codex-idle-supervisor.txt": {
+      "bytes": 400,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "prompt-idle",
+      "harness": "codex",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. codex-working-supervisor.txt without the transient '• Working (Ns • esc to interrupt)' row: the `›` composer above the `gpt-* <effort> · <cwd>` model line reads prompt-idle. Plain text, so the placeholder-looking composer text reads as typed and the gate holds.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "292cf3965ca91591db08f0e2d7394ff0b81a5ba18dcf88427313868d917a4b8d",
+      "type": "pane"
+    },
+    "panes/codex-trust-prompt.txt": {
+      "bytes": 232,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "escapes": false,
+      "expect_state": "dialog",
+      "harness": "codex",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. The Codex directory trust prompt. The quotable question is 'Do you trust the contents of this directory?', found by scanning UP from the options, because `? for shortcuts` sits higher in the same frame.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "f2eae15acb2b83810d23098366a40fb693834107bb8e2fffe48b824c02e4df71",
+      "type": "pane"
+    },
+    "panes/codex-update-picker.txt": {
+      "bytes": 225,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "escapes": false,
+      "expect_state": "dialog",
+      "harness": "codex",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. The Codex self-upgrade picker: `› 1. Update now` pre-selected above `Press enter to continue`, no model footer. Any Enter would start the upgrade, so it must read dialog. Trailing blank rows trimmed, as C.capture() hands them to the classifier.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "2d3066277a47717d6d22a5214099c29cc55aac3e0d394e03d33e7bfcdd4736ca",
+      "type": "pane"
+    },
+    "panes/codex-working-supervisor.txt": {
+      "bytes": 438,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "working",
+      "harness": "codex",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. A Codex frame mid-turn: '• Working (53s • esc to interrupt)' (_CODEX_WORKING) above the composer and model line. The mixed-harness fixture: it must be read under the Codex grammar.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "2eb86f99dfac629e1dcf770cf42f56c6abcd979ee0f4d04d5d9f449e22d3275c",
+      "type": "pane"
+    },
+    "panes/dead-composed-orchard-frame.txt": {
+      "bytes": 1399,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "dead",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. A fatal turn: '⏺ API Error: Connection closed mid-response.' ABOVE the past-tense '✻ Worked for …' summary and a bare composer, the ordering that once made a dead pane read prompt-idle.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "19d6bf6ae82fb08ea858c43e0265cb3746468aadfe65c4674101963d55b23a33",
+      "type": "pane"
+    },
+    "panes/dead-limit-banner-scheduled-task.txt": {
+      "bytes": 1718,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "dead",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. A scheduled /loop task fired into a usage limit: '✻ Running scheduled task (Nov 29 4:34am)' over '⎿  You've hit your 5-hour limit · resets 5:50am (America/Chicago)' (behind ⎿, not ⏺) and a bare composer, with three earlier prompts each bounced by the same banner. Must classify dead with the banner as the why (LimitClock parses its reset), and the gate must hold.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "d845e99cabe8b75d04e3a117052cf69f9bc20d229d0200d7861e2eb399b42eb9",
+      "type": "pane"
+    },
+    "panes/dialog-trust-folder.txt": {
+      "bytes": 717,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "dialog",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. Claude Code's folder-trust prompt: '❯ 1. Yes, I trust this folder' is the selected choice row. The write gate refuses and every whitelisted key may answer it.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "cc1b41d8d3440c29a9bee36003234252c7c01f3f254c159b2eab5c8866fc961a",
+      "type": "pane"
+    },
+    "panes/dialog-trust-folder-allowlist.txt": {
+      "bytes": 994,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "dialog",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. The same prompt in its second shape, with the pre-approved-permissions warning block quoting a project's .claude/settings.local.json (placeholder rules).",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "3d637fe7186852405294d622d6b2cd77642fdffd009aa6b32ab59ecc8b43a2f0",
+      "type": "pane"
+    },
+    "panes/never-started-shell.txt": {
+      "bytes": 69,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "never-started",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. A shell window where no agent is running: a shell prompt and no composer rule or footer hint.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "db11b75ed0d893c7313d548e16862d35ea60ad9febe87b6a6d09ac330cf36f57",
+      "type": "pane"
+    },
+    "panes/nudge-typed-draft.txt": {
+      "bytes": 1668,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "unknown",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. The token-nudge sample: a `new task? /clear to save 842.6k tokens` status row. It reads unknown, not prompt-idle, because one character is typed into the composer.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "bb76104f90eb38307d05c5246fe953049c735f9f652cf3faf4a0394181e855f6",
+      "type": "pane"
+    },
+    "panes/prompt-idle-orchard.txt": {
+      "bytes": 1849,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "prompt-idle",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. A session that finished cleanly and handed the composer back: past-tense turn summary, bare composer, footer hint.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "f21df9fca53dbb3162d4d5e10499fb4bb2f43dbcffc5de7c813d9d55612e2433",
+      "type": "pane"
+    },
+    "panes/unknown-typed-draft.txt": {
+      "bytes": 2525,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "unknown",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. A pane the classifier will not guess at: a finished turn with a box-drawn table (no question, so not a dialog) and a typed draft in the composer.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "a8a74fdf0d5ca8c86ae4951bf849d522c3a43ea2abcec838f26374134ffc1dda",
+      "type": "pane"
+    },
+    "panes/working-tool-call.txt": {
+      "bytes": 1523,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "escapes": false,
+      "expect_state": "working",
+      "harness": "claude",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. A turn actually running: a live spinner with its live tail ('✳ Compiling… (5m 55s · …)') during a Bash tool call, bare composer below. Takes esc and nothing else.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "b137283d94ce2786d0f66af37af25db14eeca7f1a551775efc23f120991cd2c8",
+      "type": "pane"
+    },
+    "panes/unknown-bg-agents-typed-draft.txt": {
+      "bytes": 1812,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "unknown",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. A finished turn whose launched agents still run ('✻ Waiting for 2 background agents to finish'), with alice's typed line in the composer: classify unknown, gate holds on the draft, no key is accepted (nothing for esc to interrupt).",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "8b2301ce6f3e7bba984c5cff9ac38ca6717fc6f6808b87f6d37b527949692640",
+      "type": "pane"
+    },
+    "transcripts/main-synthetic.jsonl": {
+      "bytes": 95447,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. A main-session transcript for transcript_report: more than one 64 kB page, user/assistant turns with text, thinking and tool blocks, plus summary, file-history-snapshot, system and queue-operation records, every one isSidechain false.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "4fbaee9684b280dc832e5a38e9f3b0d163f9566ea411ae2baa7bd2610cafb784",
+      "type": "transcript"
+    },
+    "transcripts/subagent-head.jsonl": {
+      "bytes": 16724,
+      "captured_at": "2026-08-17T00:25:56-0500",
+      "expect_state": "",
+      "kind": "composed",
+      "note": "COMPOSED (synthetic, nothing captured from a real session). SYNTHETIC (shapes of a real subagent trace, every string value replaced; no test replays it). First 8 records of a subagent trace. In the current format sidechains are NOT interleaved into the main transcript — they live in <session-uuid>/subagents/agent-*.jsonl, and every record here carries isSidechain:true. The sibling agent-*.meta.json carries toolUseId, which is the linkage back to the parent turn WS4 needs.",
+      "provenance": "derived structurally from a real transcript, values replaced; not captured text",
+      "session": "",
+      "sha256": "b170cf081143ea3fd8fbe76d750036797d8cb49d6b38fbec227c60a211528b15",
+      "type": "jsonl"
+    },
+    "transcripts/subagent-meta.json": {
+      "bytes": 131,
+      "captured_at": "2026-08-17T00:25:57-0500",
+      "expect_state": "",
+      "kind": "composed",
+      "note": "COMPOSED (synthetic, nothing captured from a real session). SYNTHETIC: the same keys and types as a real subagent sidecar (agentType, description, toolUseId, spawnDepth), placeholder values; the sidecar for subagent-head.jsonl",
+      "provenance": "written by hand to the real sidecar's shape; not captured text",
+      "session": "",
+      "sha256": "8ce50f0aeeea15ea57d399f626a720590da4b3e132f349cbb26f54212500e8ad",
+      "type": "jsonl"
+    },
+    "panes/prompt-idle-bg-agent.txt": {
+      "bytes": 1965,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "prompt-idle",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. A FINISHED turn whose launched agent still runs: '✻ Waiting for 1 background agent to finish' over an empty composer (_BG_WAIT is not working evidence). Must classify prompt-idle and the gate must send. Plain text, no escapes.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "6c5818d863ddea8ef21b2bc85b8d35ce06ecd4f8ddfc61310fef3ccee6d9ac38",
+      "type": "pane"
+    },
+    "panes/prompt-idle-workflow-wait-harbor.txt": {
+      "bytes": 1123,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "prompt-idle",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. A FINISHED turn while a dynamic Workflow it launched still runs: '✻ Waiting for 1 dynamic workflow to finish' over a bare composer (NBSP after ❯), with the workflow progress row at the bottom. Must classify prompt-idle and the gate must send.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "1e5e47492d97a94e46e341c37e7d0aa547dc7df934781ee7d824b95a00cae1bf",
+      "type": "pane"
+    },
+    "n5/answer-signing-vectors.json": {
+      "bytes": 5976,
+      "captured_at": "2026-11-28T14:45:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. The N5 answer-signing test vectors as written in the Overview repo, signed with the public RFC 8032 TEST 1 key, so brainstem's verifier and Overview's signer are checked against the same bytes. Nothing in it comes from a live answer.",
+      "provenance": "copied byte for byte from the Overview repo at 9210e54 (vectors regenerated with a neutral operator, for: ada / resolver: board:ada, same test seed and kid; previously a8cc253c2acd7edebe15c1a6189094b7ed8b95d8), test/fixtures/answer-signing-vectors.json (git show, read-only, from the panel repository): the shared N5 answer-signing vectors. Its key is RFC 8032 section 7.1 TEST 1, public and test-only, never pinned",
+      "sha256": "15fc1a036b7eeaaab7657fcb0df8504961d01fb0d4298d24e4e537ea6c453b0d",
+      "type": "n5-vectors"
+    },
+    "s3-grants/registry-seed.jsonl": {
+      "bytes": 38195,
+      "captured_at": "2026-11-27T12:47:55+0000",
+      "kind": "composed",
+      "note": "COMPOSED, regenerated 2026-11-28 from the shape of a real RFC-S3 grant registry at its 86th line (18 voided v1 lines, 23 live, 13 revoked, 1 blocked). Identities are neutral and every text field is synthetic; the derived grant ids are re-derived. Nothing in it is a real grant, and it is unsigned.",
+      "provenance": "regenerated with neutral identities and synthetic text (security review ruling, 2026-11-28); format and states preserved",
+      "sha256": "51934ab9c524da78c34fa5d1006d6e73d5b6ccf3e55275b49bd209bf1f04dee5",
+      "type": "s3-grants"
+    },
+    "s3-grants/frozen-v2.jsonl": {
+      "bytes": 14499,
+      "captured_at": "2026-11-27T12:49:13+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. The FROZEN v2 grant fixtures for RFC-S3 (SPEC-RFC-S3 Amendment 3): 24 good and bad grant cases covering probes 13-17, section 1C and Amendments 1-2, shared with the panel's fleet-grant test. stem-grant --selftest pins its sha256. REVIEWED FOR PRIVATE CONTENT 2026-11-27: fixture ids, session and capability names, two absolute file paths and the words 'yes give the key'; no key, token or secret value.",
+      "provenance": "the OSS steward's FROZEN v2 grant fixtures (RFC-S3 Amendment 3), regenerated 2026-11-28 with neutral identities (security review ruling); cases, events and verdicts otherwise unchanged",
+      "sha256": "8ede76f945b9807551763b41c639a910d50af5754b0e571567877606120e7639",
+      "type": "s3-grants"
+    },
+    "s6/ledger-v0.jsonl": {
+      "bytes": 16075,
+      "captured_at": "2026-11-27T13:30:00+0000",
+      "kind": "composed",
+      "note": "COMPOSED, not captured. The fleet RFC S6 v0 wire schema as a bus: every task-* and lease-* kind, with accepted lines and one line for each accept rule's refusal (origin-mismatch, bad-transition, source-not-allowed, unknown-task, beat-too-short, limit, next-required, unknown-box), covering the reviewer's S6 probes 1, 3, 7, 8, 10, 11, 12, 13, 14 and 16 at the fold. Lease lines are in the lease gate's shape (lease id, rung holder, reason, session = holder). The lease gate's owner develops fleet-box and the lease-live stub against it. Ids, fixed phrases and invented titles only; nothing from a live bus.",
+      "provenance": "python3 -c 'import sys; sys.path.insert(0, \"bin\"); import _stem_task as K; open(\"fixtures/s6/ledger-v0.jsonl\", \"w\").write(K.fixture_text())' (stem-task --selftest asserts the file equals fixture_text() byte for byte)",
+      "sha256": "31188bfa6278b6de7ea912c811b1e84c59bc03d4e2da299a2a33f30dfc125297",
+      "type": "bus"
+    },
+    "panes/scheduled-task-line-above-idle-composer.txt": {
+      "bytes": 1464,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "prompt-idle",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. '✻ Running scheduled task (…)' lines sit ABOVE finished '✻ Churned for 5s' turns and a bare composer: a clean idle turn end (the non-limit twin of panes/dead-limit-banner-scheduled-task.txt).",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "fdaa74ace1b5e1cf150d2b461621bdc5a8a599d4e222e3205083ba938b46c5ec",
+      "type": "pane"
+    }
+  }
+}

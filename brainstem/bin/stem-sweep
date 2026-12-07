@@ -1,0 +1,3111 @@
+#!/usr/bin/env python3
+"""stem-sweep — find the sessions that will never announce themselves.
+
+Every other event on the bus is pushed by a hook: a turn ends, a permission
+prompt appears, a session is cleared. That works for every state a session can
+*reach*, and for exactly none of the states a session can *stop* in. A session
+that lost the API, wedged mid-turn, or crashed out to a shell runs no more
+hooks, so it emits nothing, so nothing ever rings. It is findable — its pane
+says so plainly — but only if something looks.
+
+On 2026-08-15 nothing looked for two hours and forty minutes.
+
+So: a timer looks. This is the whole job — classify every session, and for the
+three classes the bus structurally cannot report (`dead`, `stalled`,
+`never-started`), write the finding to events.jsonl.
+
+  stem-sweep                 # one pass; what launchd runs
+  stem-sweep --dry-run       # classify and say what it would do, touch nothing
+  stem-sweep --no-notify     # write the bus, never notify (see rule 4)
+  stem-sweep --no-groom      # skip the ask/board re-check (rule 5)
+  stem-sweep --list-unflagged-gone   # read-only; run ONCE after installing
+                             # the session-seen gate (review C2 on 9bdbb64)
+  stem-sweep --selftest
+
+Four rules, in order of how much damage breaking them does:
+
+1. THE BUS FIRST, ALWAYS. events.jsonl is the durable record and must be right
+   even if nothing downstream of it happens. A finding that failed to reach the
+   bus is not recorded as seen, so the next sweep retries.
+
+2. THIS NEVER TYPES. It used to ring the Conductor's composer with `send-keys`,
+   which is unguarded keystroke IPC — indistinguishable from the operator typing, and
+   it had cut them off mid-sentence and once answered a dialog. That whole path
+   is gone (D-1). The wake-up is now stemd's contentless drain nudge, fired
+   at Conductor `prompt-idle` from the cursor-vs-size check, and the finding
+   this writes to the bus is what that nudge makes it read. There is one writer
+   to that composer and this is not it.
+
+3. ONCE PER FINDING. A session still dead on the next pass is not news. The
+   event fires only on a *transition* into a silent class, so the interval does
+   not drive how often anything downstream is disturbed — deaths do. Recovery
+   clears the record, so a session that dies, restarts and dies again is news
+   twice, correctly.
+
+4. IT NOTIFIES THE OPERATOR ABOUT EXACTLY ONE THING (D-21). Normally it tells nobody:
+   it classifies, it records, and who gets told is the Conductor's decision —
+   that filter is what stops false alarms. The single exception is the
+   Conductor *itself* measured `stalled` or `dead`. Rule 2's wake-up runs
+   through the Conductor's own idle gate, so a wedged Conductor can never be
+   woken by it, and typing into a wedged Conductor is forbidden anyway. Nothing
+   automated can recover that state. The decision is `_stem.silent_notice`,
+   shared with stemd's Watch so whichever detector is running is the one that
+   tells them; the ceiling is stated there rather than mitigated away.
+
+5. IT GROOMS, AND GROOMING ONLY EVER FLAGS (2026-08-20). The same pass that
+   classifies the fleet re-checks the OPEN asks and board pins whose condition
+   it can measure — the session is gone, the text the item quotes is no longer
+   on that pane, the disk a pin worries about is no longer that full — and puts
+   an `ask-stale` / `pin-stale` line on the bus with the rule and the evidence.
+   Every open ask past a day also gets one `ask-aging` line per day it
+   survives, which needs no fleet and is the rule that would actually have
+   caught the two-day job-search rot. It resolves NOTHING and dismisses
+   NOTHING: auto-resolution by pattern-match is how a real ask gets eaten, and
+   an eaten ask is worse than a rotting one because it leaves nothing behind to
+   notice. The Conductor reads the flag and decides. The rules live in
+   `_stem`'s grooming section; `groom()` below is the gathering.
+
+   Grooming does NOT stand down for stemd (rule 3's stand-down is about
+   double-detecting deaths, and nothing else in the system re-checks the inbox
+   at all) — see the comment on that branch in main().
+
+Config: cron gives no environment, so stem-sweep also reads $CC_COCKPIT_STATE/sweep.env (plain KEY=VALUE
+lines, the STEM_* names, owner-only, never a shell). A variable in the environment wins over the file.
+
+State: $CC_COCKPIT_STATE/sweep.json, {session: {pane, since, rung}}, and
+$CC_COCKPIT_STATE/groom.json, {finding: {ts, rule}} for once-per-flag and the
+session-seen / quote-seen sightings. Losing groom.json is NOT cheap: it forgets
+every sighting, and session-gone needs one, so an ask whose session is already
+gone would never be flagged. So an existing groom.json that will not read is
+announced with one `groom-memory-lost` line, and that pass runs session-gone
+without the seen gate (review C1 on 9bdbb64). A missing file is a first run.
+Both files are written atomically and never guarded with a lock. (`rung` is vestigial — it belonged to the deleted ring and
+is still written by `_stem.silent_findings`, which stemd shares.)
+
+Exit is 0 whenever the sweep ran, including when it found nothing and including
+when there is no tmux server — this runs unattended on a timer and a non-zero
+exit would only fill a log nobody reads.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_project as P  # noqa: E402
+import _stem_skill as SK  # noqa: E402
+import _stem_sweepenv as SE  # noqa: E402
+
+PROG = "stem-sweep"
+
+# The classes no hook will ever report, because reaching them stops the process
+# that would have run the hook. `dialog` is absent, but NOT because a dialog
+# always reports itself: on 2026-11-04 a plugin hook-confirmation dialog held
+# operator-c-games-steward 36+ minutes with no needs_me on the bus. A dialog is
+# covered by stemd instead (Watch.dialogs, S1 D1(b)): a pane its classifier
+# reads as `dialog` for DIALOG_ASK_AFTER seconds becomes one ask. The sweep
+# stays out of it so the same dialog is not raised twice.
+# These now live in _stem so stemd applies the identical rules; kept as
+# names here because the module docstring and the selftest speak of them.
+SILENT = C.SILENT
+GRACE = C.SILENT_GRACE
+
+# ----- D-21: the one narrow exception to "this notifies nobody" --------------
+#
+# The decision, the two command lines and the AppleScript escaping all live in
+# _stem now (T1.2b) — read the block above `silent_notice` for why a wedged
+# Conductor is the one thing nothing automated can recover from, and for the
+# ceiling that follows. They started here (T1.2) and moved for one reason:
+#
+# main() stands down whenever stemd answers a health check, and stemd runs
+# under launchd with KeepAlive; measured on the operator's machine, ~/.cockpit/sweep.log
+# has read "stemd up (pid …) — it owns detection; standing by" every five
+# minutes for its whole history. So in production this file's notify does not
+# fire — it fires only when stemd is ALSO down, or under `--no-daemon`. And a
+# wedged Conductor does not stop stemd, the two being separate processes, so
+# the exact case D-21 exists for was the case the stand-down suppressed.
+#
+# WHOEVER DETECTS, NOTIFIES. stemd's Watch now calls the same
+# `C.silent_notice` on its own findings, and once-per-transition holds across
+# both of them because both read and write the one sweep.json — a daemon flap
+# mid-transition cannot produce a Watch notification and then a sweep repeat.
+CONDUCTOR = C.CONDUCTOR
+
+
+def state_path():
+    return C.sweep_state_path()
+
+
+def load_state():
+    return C.load_sweep_state()
+
+
+def save_state(state):
+    return C.save_sweep_state(state)
+
+
+def evidence(row):
+    return C.silent_evidence(row)
+
+
+def event_for(row, now):
+    return C.silent_event(row, now, "sweep")
+
+
+def groom(rows, now, dry=False, usage=None, capture=None):
+    """Re-check the open inbox and board against the machine. Returns the bus
+    events written, newest last.
+
+    The rules and the once-per-finding memory live in `_stem` with every
+    other shared decision; what lives HERE is the gathering — which panes to
+    read, and the refusal to read any pane that no open item is about.
+
+    IT FLAGS AND NEVER RESOLVES. No `stem-ask --resolve` and no board
+    `dismiss` is reachable from this function, and that is the feature, not a
+    limitation of it: the Conductor reads the flag, peeks if it wants, and
+    decides. See the grooming section in `_stem` for why a regex is not
+    allowed to close somebody's ask."""
+    asks = C.open_asks()
+    pins = C.open_board()
+    if not asks and not pins:
+        return []                        # nothing open: nothing to re-check
+
+    fleet = {r["session"]: r.get("pane") for r in rows or ()}
+    wid = {r["session"]: r.get("wid") for r in rows or ()}
+    # ONLY THE PANES SOME OPEN ITEM IS ABOUT. A capture per session per five
+    # minutes for a fleet of twelve would be work done for nothing in the
+    # overwhelmingly common case where no ask quotes anything at all.
+    wanted = set()
+    for rec in asks:
+        sess = C.groom_ask_session(rec)     # "" for a remote or project-filed ask
+        if sess in fleet and C.groom_quotes(rec.get("text")):
+            wanted.add(sess)
+    for rec in pins:
+        if not C.groom_quotes(rec.get("text")):
+            continue
+        named = C.groom_named_session(rec.get("text"), fleet)
+        if named:
+            wanted.add(named)
+
+    panes = {}
+    for name in wanted:
+        target = wid.get(name)
+        if not target:
+            continue
+        try:
+            panes[name] = (capture or C.capture)(target, C.CAPTURE_GROOM)
+        except Exception:
+            continue                     # unreadable pane: no evidence, no flag
+
+    # LOST MEMORY FAILS LOUD (review C1 on 9bdbb64). An existing groom.json
+    # that will not read used to cost one duplicate flag; with the session-seen
+    # gate it would silently hide every ask whose session is already gone. So
+    # this pass says so on the bus, once, and runs session-gone without the
+    # gate. Saving below rewrites a good file, so the next pass is normal.
+    state, lost = C.load_groom_state(report=True)
+    announced = []
+    if lost:
+        ev = C.groom_memory_lost_event(lost, now)
+        if dry or C.append_event(ev):
+            announced.append(ev)
+    events = C.groom_findings(asks, pins, fleet, panes, state, now,
+                              source="sweep", dry=dry, usage=usage,
+                              snoozed=P.quieter(fleet_names=fleet),
+                              memory_lost=bool(lost))
+    if not dry:
+        C.save_groom_state(state)
+    return announced + events
+
+
+def list_unflagged_gone(asks, fleet, state, now):
+    """The install migration for the session-seen gate (review C2 on 9bdbb64).
+
+    An ask whose session died BEFORE the first pass of the gated code was never
+    marked seen and is no longer in the fleet to be marked, so it will never
+    be flagged session-gone. This names those asks for a human to read: open,
+    with a local groom session (`groom_ask_session`), that session absent from
+    a non-empty fleet, and neither a session-gone nor a session-seen key in
+    groom state. Returns one line per ask, `id  project  age`. Pure: it reads
+    what it is given and writes nothing."""
+    if not fleet:
+        return []                        # no tmux server: absence means nothing
+    out = []
+    for rec in asks or ():
+        aid = rec.get("id")
+        sess = C.groom_ask_session(rec)
+        if not aid or not sess or sess in fleet:
+            continue
+        if state.get("%s:%s:session-gone" % (C.GROOM_ASK_STALE, aid)) or \
+                state.get(C.groom_session_seen_key(aid)):
+            continue
+        out.append("%s  %s  %s" % (aid, rec.get("project") or sess,
+                                   C.fmt_age(rec.get("opened"), now)))
+    return out
+
+
+def sweep(rows, state, now, dry=False, notifier=None):
+    """The whole decision. Returns (findings, notified) where findings is the
+    list of rows that are new this pass and notified is the list of
+    (session, class, message) tuples handed to the notifier.
+
+    Split out from main() so the selftest can drive it with hand-built rows and
+    assert on the transition logic without a tmux server anywhere in sight.
+    `notifier` is (title, message) -> anything; the selftest injects a recorder,
+    so no test run ever fires a real notification.
+
+    IT ENQUEUES NOTHING. There is no `C.daemon` call in this function and there
+    must not be one: the sweep's whole output is bus rows, plus the D-21
+    notification when the Conductor is the casualty."""
+    # The transition rules live in _stem, because stemd applies exactly
+    # the same ones when it is the detector. Two copies would eventually
+    # disagree about what counts as news.
+    findings = C.silent_findings(rows, state, now, source="sweep", dry=dry)
+
+    notified = []
+    for row in findings:
+        # WHO GETS TOLD is `_stem.silent_notice`, shared with stemd's
+        # Watch — one decision, so the detector that happens to be running
+        # cannot have a different idea of what is worth the operator's attention. It is
+        # pure; `notify` is the only thing here that runs a subprocess.
+        notice = C.silent_notice(row)
+        if notice is None:
+            continue
+        title, msg = notice
+        if not dry:
+            (notifier or C.notify)(title, msg)
+        notified.append((row["session"], row["pane"], msg))
+    return findings, notified
+
+
+# ----- the split-bus detector ------------------------------------------------
+#
+# ONE HOST, TWO BUSES, AND NOTHING NOTICED FOR TWELVE DAYS. On fabric, stemd read
+# ~/.fabric/events.jsonl while galaxy-brain's bus_path() sent any writer without
+# CC_COCKPIT_STATE to ~/.cockpit/events.jsonl: 2,856 events landed there between
+# 2026-09-16 and 2026-09-28, including 3 runner-offline and the operator's peer-admitted
+# (brainstem receipt 2026-09-27-host-b-containment-remeasured.md). The
+# environment was fixed (~/.cockpit is now a symlink to ~/.fabric), but that
+# closes the cause, not the class: any second bus that GROWS on this host is news.
+#
+# Candidates are compared by RESOLVED path, so the symlink is one bus, not a split.
+# A candidate's first sighting is a baseline, never an event. Growth emits ONE
+# `bus-split` per episode (an episode ends at a sweep that sees no growth).
+# Paths and byte counts only: the other bus's content is never read.
+SPLIT_STATE = "split-bus.json"
+
+
+def _bus_candidates():
+    import glob
+    home = os.path.expanduser("~")
+    c = [os.path.join(home, ".cockpit", "events.jsonl"),
+         os.path.join(home, ".fabric", "events.jsonl")]
+    for env in ("GB_BUS", "FABRIC_BUS"):
+        if os.environ.get(env):
+            c.append(os.path.expanduser(os.environ[env]))
+    c += sorted(glob.glob(os.path.join(home, ".cockpit.split-*", "events.jsonl")))
+    return c
+
+
+def split_bus_check(now, dry=False, candidates=None):
+    """[{path, bytes_added, size}] for every OTHER bus that started growing."""
+    ours = os.path.realpath(C.events_path())
+    path = os.path.join(C.state_home(), SPLIT_STATE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+    fired, seen = [], set()
+    for cand in (candidates if candidates is not None else _bus_candidates()):
+        if not os.path.isfile(cand):
+            continue
+        real = os.path.realpath(cand)
+        if real == ours or real in seen:
+            continue
+        seen.add(real)
+        size = os.path.getsize(real)
+        prev = state.get(real)
+        if prev is None:
+            state[real] = {"size": size, "growing": False, "since": int(now)}
+            continue
+        if size > prev["size"]:
+            if not prev.get("growing"):
+                ev = {"ts": int(now), "session": "", "window": "", "state": "bus-split",
+                      "msg": "another event bus on this host is growing: %s (+%d bytes); "
+                             "stemd reads %s — events written there are never seen"
+                             % (real, size - prev["size"], ours),
+                      "cwd": "", "ntype": "", "source": "sweep", "last_msg": "",
+                      "bus": {"path": real, "bytes_added": size - prev["size"],
+                              "size": size, "ours": ours}}
+                if not dry:
+                    C.append_event(ev)
+                fired.append({"path": real, "bytes_added": size - prev["size"], "size": size})
+            state[real] = {"size": size, "growing": True, "since": prev.get("since", int(now))}
+        else:
+            state[real] = {"size": size, "growing": False, "since": prev.get("since", int(now))}
+    if not dry:
+        os.makedirs(C.state_home(), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=1, sort_keys=True)
+        os.replace(tmp, path)
+    return fired
+
+
+# ----- the gate-run collector (review's, 2026-11-25) --------------------------
+# Container runs on the farm-b/farm-c gates were invisible to the fleet: no record,
+# no expected duration, nothing when one ended, hit its cap or was OOM-killed.
+# On 2026-11-24 runs sat past the 2-hour cap for 2h10m with nobody watching
+# (the 2026-11-25 stall note). The gate-runs collector reads the
+# boxes' run records and writes run-started / -ended / -capped / -oom /
+# -no-output / -overdue and gate-host-unreachable to the bus itself, once per
+# transition (the 2026-11-25 gate-run-events plan). It schedules nothing;
+# this pass is its only caller, so its cadence is the sweep's five minutes.
+#
+# The sweep runs it and logs its one summary line. It never re-emits its
+# events, and it never lets it fail the sweep: a 25 s timeout (the collector
+# caps itself near 16 s) and any exception become one log line.
+#
+# Three refusals, each logged, none an error:
+#   - --dry-run: the collector would still ssh out, and a dry run touches
+#     nothing.
+#   - a sweep whose bus is not the fleet bus. The collector writes through
+#     galaxybrain to $GB_BUS / $FABRIC_BUS / ~/.fabric/events.jsonl and keeps
+#     ONE seen-state for the fleet, so a sweep on a scratch CC_COCKPIT_STATE
+#     (every selftest, every dev run) would put real events on the live bus,
+#     or mark them seen where nobody reads them. Compared by resolved path, so
+#     ~/.cockpit -> ~/.fabric is one bus.
+#   - a file this user does not own, or one group/world can write. This
+#     runs every five minutes from cron; a tool anyone else can replace is
+#     not one it executes.
+def _cfg_path(env):
+    """A fleet-integration path comes from the ENVIRONMENT and has NO default (config, like the Windows
+    hosts, _stem_workerpanes.win_hosts): unset means that step is not installed here, and it is skipped
+    in silence. A built-in path would be one fleet's directory layout shipped to everyone else.
+    examples/our-fleet/sweep.env is one fleet's."""
+    value = os.environ.get(env, "")
+    return os.path.expanduser(value) if value else ""
+
+
+def load_sweep_env(home=None):
+    """cron gives stem-sweep no environment: apply <state>/sweep.env (_stem_sweepenv: plain KEY=VALUE,
+    STEM_* names only, owner-only, env wins), then re-read the path settings. Returns the names set."""
+    global GATE_RUNS, WORKER_PANES, WORKER_SESSIONS, PERSONAL_SESSIONS, WIN_PANES
+    applied = SE.load(home, PROG)
+    GATE_RUNS = _cfg_path("STEM_GATE_RUNS")
+    WORKER_PANES = _cfg_path("STEM_WORKER_PANES")
+    WORKER_SESSIONS = _cfg_path("STEM_WORKER_SESSIONS")
+    PERSONAL_SESSIONS = _cfg_path("STEM_PERSONAL_SESSIONS")
+    WIN_PANES = _cfg_path("STEM_WIN_PANES")
+    return applied
+
+
+GATE_RUNS = _cfg_path("STEM_GATE_RUNS")                   # the gate-run collector (a program)
+GATE_RUNS_TIMEOUT = 25
+
+
+GB_DEFAULT_STATE = "~/.fabric"         # galaxybrain.DEFAULT_STATE
+
+
+def _fleet_bus():
+    """Where galaxybrain.bus.append writes: galaxybrain.bus.bus_path()'s whole
+    precedence, restated rather than imported, since the sweep must not depend
+    on that package being installed (review L-G1 on 121ad72). An explicit
+    GB_BUS / FABRIC_BUS first; then a NON-default GB_STATE / FABRIC_STATE keeps
+    the bus inside itself; then CC_COCKPIT_STATE or ~/.cockpit when it is a
+    directory; then the state dir's own file."""
+    explicit = os.environ.get("GB_BUS") or os.environ.get("FABRIC_BUS")
+    if explicit:
+        return os.path.abspath(os.path.expanduser(explicit))
+    home = os.path.expanduser(os.environ.get("GB_STATE") or os.environ.get("FABRIC_STATE")
+                              or GB_DEFAULT_STATE)
+    if os.path.realpath(home) != os.path.realpath(os.path.expanduser(GB_DEFAULT_STATE)):
+        return os.path.join(home, "events.jsonl")
+    for d in [os.environ.get("CC_COCKPIT_STATE") or "", "~/.cockpit"]:
+        d = os.path.expanduser(d)
+        if d and os.path.isdir(d):
+            return os.path.join(os.path.abspath(d), "events.jsonl")
+    return os.path.join(home, "events.jsonl")
+
+
+def gate_runs_step(dry=False, path=None, fleet_bus=None, live_bus=None):
+    """Run the gate-run collector once. Returns (ran, line): the log line, never raises."""
+    path = path or GATE_RUNS
+    if not os.path.exists(path):
+        return False, None                      # not installed here: say nothing
+    if dry:
+        return False, "skipped (dry-run)"
+    # TWO TESTS, because the collector's seen-state is ONE file for the fleet:
+    # its bus must be ours (it writes there), AND ours must be the live fleet
+    # bus. galaxybrain follows CC_COCKPIT_STATE, so a scratch sweep passes the
+    # first alone, and its collector would mark real runs seen on a scratch bus.
+    ours = os.path.realpath(C.events_path())
+    if ours != os.path.realpath(fleet_bus or _fleet_bus()) or ours != os.path.realpath(
+            live_bus or os.path.join(os.path.expanduser(GB_DEFAULT_STATE), "events.jsonl")):
+        return False, "skipped: this sweep's bus (%s) is not the fleet bus" % ours
+    try:
+        st = os.stat(path)
+    except OSError as e:
+        return False, "skipped: %s" % type(e).__name__
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != getattr(os, "getuid", lambda: st.st_uid)() \
+            or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) or not os.access(path, os.X_OK):
+        return False, "skipped: %s is not a regular executable owned by this user " \
+                      "and writable only by it" % path
+    # Its own process group, so a timeout takes the collector's ssh children
+    # with it (review N-G2). With stdout empty, the last stderr line says why
+    # (N-G1): a crashed collector's traceback ends in its exception.
+    try:
+        p = subprocess.Popen([path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                             start_new_session=True)
+    except Exception as e:              # noqa: BLE001 — never kill the sweep
+        return True, "FAILED: %s" % type(e).__name__
+    try:
+        out, err = p.communicate(timeout=GATE_RUNS_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        _killpg(p)
+        return True, "FAILED: timed out after %ds" % GATE_RUNS_TIMEOUT
+    except Exception as e:              # noqa: BLE001
+        _killpg(p)
+        return True, "FAILED: %s" % type(e).__name__
+    lines = (out or "").strip().splitlines()
+    if lines:
+        last = lines[-1]
+    else:
+        errs = (err or "").strip().splitlines()
+        last = "(no output)" + (" stderr: %s" % errs[-1] if errs else "")
+    return True, last[:300] + ("" if p.returncode == 0 else " (rc %d)" % p.returncode)
+
+
+WORKER_PANES = _cfg_path("STEM_WORKER_PANES")               # the worker-panes poller (a program)
+WORKER_PANES_TIMEOUT = 25
+WORKER_PANES_STATE = "worker-panes.json"
+# the review's placement record, read ONLY to seed `session-placed` once per
+# session (the fleet RFC's S1 condition: placement comes from the bus fold,
+# which S3's stem-place also feeds). VM worker sessions are loops.
+WORKER_SESSIONS = _cfg_path("STEM_WORKER_SESSIONS")         # the fleet's placement record (json)
+# the review's fixed list of the operator's own sessions, the ONLY place kind `personal` is
+# accepted from (RFC v1.2): {"sessions": [{"host": ..., "session": ...}, ...]}.
+PERSONAL_SESSIONS = _cfg_path("STEM_PERSONAL_SESSIONS")     # the fleet's list of the operator's own sessions (json)
+WORKER_PANES_MAX_OUT = 4 * 1024 * 1024
+WORKER_PANES_MAX_RECS = 600
+
+
+def _fleet_bus_is_ours(fleet_bus=None, live_bus=None):
+    """The gate-run step's test: this sweep's bus is the live fleet bus."""
+    ours = os.path.realpath(C.events_path())
+    return ours == os.path.realpath(fleet_bus or _fleet_bus()) and ours == os.path.realpath(
+        live_bus or os.path.join(os.path.expanduser(GB_DEFAULT_STATE), "events.jsonl"))
+
+
+def _owner_only_dir(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return (stat.S_ISDIR(st.st_mode) and st.st_uid == getattr(os, "getuid", lambda: st.st_uid)()
+            and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+
+
+def _small_json(path, cap=65536):
+    """A JSON file of at most `cap` bytes, or None."""
+    try:
+        if os.path.getsize(path) > cap:
+            return None
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _owner_only_exe(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return (stat.S_ISREG(st.st_mode) and st.st_uid == getattr(os, "getuid", lambda: st.st_uid)()
+            and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and os.access(path, os.X_OK))
+
+
+def _placement_lines(state):
+    """(tail, placements, new_lines, reset) for a placement-folding step: the saved
+    fold from `state`, plus the session-placed / session-unplaced lines appended
+    since (a saved BusTail, so a pass never rescans the whole bus). `reset` is
+    non-empty when the bus was rewritten. Raises OSError when the bus cannot be read."""
+    tail = C.BusTail()
+    bt = state.get("placed_tail") or {}
+    if bt.get("path"):
+        tail.path, tail.ino, tail.offset = bt["path"], bt.get("ino"), int(bt.get("offset") or 0)
+        tail.head, tail.tail = bytes.fromhex(bt.get("head") or ""), bt.get("tail") or ""
+    placements = {tuple(k.split("|", 1)): v for k, v in (state.get("placed") or {}).items()}
+    new_lines, reset = [], []
+
+    def on_reset():
+        # review H4: a rewritten bus loses every placement line, so the seed
+        # record must go with them, or nothing is seeded again and every placed
+        # session goes silent for good.
+        placements.clear()
+        reset.append(True)
+    tail.read(C.events_path(), lambda line: new_lines.append(line)
+              if (b'"session-placed"' in line or b'"session-unplaced"' in line) else None,
+              on_reset)
+    return tail, placements, new_lines, reset
+
+
+def _save_placements(state, tail, placements):
+    state["placed"] = {"%s|%s" % k: v for k, v in placements.items()}
+    state["placed_tail"] = {"path": tail.path, "ino": tail.ino, "offset": tail.offset,
+                            "head": tail.head.hex(), "tail": tail.tail}
+
+
+def _personal_ok():
+    """the review's fixed list of the operator's own sessions, the only place kind `personal` is
+    accepted from; no list (or a bad one) means personal is refused everywhere."""
+    try:
+        if os.path.getsize(PERSONAL_SESSIONS) > 65536:
+            raise ValueError("too large")
+        with open(PERSONAL_SESSIONS, encoding="utf-8") as f:
+            plist = json.load(f).get("sessions") or []
+        return {(x["host"], x["session"]) for x in plist
+                if isinstance(x, dict) and isinstance(x.get("host"), str)
+                and isinstance(x.get("session"), str)}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return set()
+
+
+def _refused_event(now, refused, source):
+    """A refused placement is a finding, never silent: an agent placing a loop
+    `personal`, or a peer placing another machine's session (RFC v1.2, 4.1)."""
+    return {"ts": int(now), "session": "", "window": "", "state": "session-placement-refused",
+            "msg": "refused %d session placement(s): %s" % (
+                sum(refused.values()), ", ".join("%s %d" % kv for kv in sorted(refused.items()))),
+            "cwd": "", "ntype": "", "source": source, "last_msg": "",
+            "liveness": {"refused": dict(sorted(refused.items())), "source": source}}
+
+
+def worker_panes_step(now, dry=False, path=None, fleet_bus=None, live_bus=None):
+    """The fix B adapter (fleet RFC S1): the fleet-worker VMs' panes into the
+    session record, classified with stemd's classifier, under the project the
+    placement fold names (_stem_workerpanes, _stem_liveness). (ran, line);
+    never raises.
+
+    the review's read-only poller prints one JSON record per pane; it runs as the
+    gate-run collector does: owner-only executable, its own process group, a
+    hard timeout. Its stdout is held in memory only and never logged: pane
+    text never reaches the bus or a file. Only on the live fleet bus, never dry.
+    State is saved only after every event reached the bus, so a failed append
+    is retried next pass."""
+    import _stem_workerpanes as W
+    import _stem_liveness as L
+    path = path or WORKER_PANES
+    if not os.path.exists(path):
+        return False, None                      # not installed here: say nothing
+    if dry:
+        return False, "skipped (dry-run)"
+    if not _fleet_bus_is_ours(fleet_bus, live_bus):
+        return False, "skipped: this sweep's bus is not the fleet bus"
+    if not _owner_only_exe(path):
+        return False, "skipped: %s is not a regular executable owned by this user " \
+                      "and writable only by it" % path
+    if not _owner_only_dir(os.path.dirname(os.path.realpath(path))):
+        # review A2: a directory others can write lets them swap the file
+        return False, "skipped: the poller's directory is not owned by this user " \
+                      "and writable only by it"
+    # review A1: the poller gets only what it needs, never the sweep's agent
+    # sockets or tokens (a hand-run sweep inherits a pane's environment).
+    env = dict(C.scratch_home(os.path.expanduser("~")),
+               PATH=os.environ.get("PATH") or "/usr/bin:/bin", LANG="C.UTF-8")
+    try:
+        p = subprocess.Popen([path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, start_new_session=True, env=env)
+    except Exception as e:              # noqa: BLE001 — never kill the sweep
+        return True, "FAILED: %s" % type(e).__name__
+    try:
+        out, _ = p.communicate(timeout=WORKER_PANES_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        _killpg(p)
+        return True, "FAILED: timed out after %ds" % WORKER_PANES_TIMEOUT
+    except Exception as e:              # noqa: BLE001
+        _killpg(p)
+        return True, "FAILED: %s" % type(e).__name__
+    if p.returncode != 0 or len(out) > WORKER_PANES_MAX_OUT:
+        return True, "FAILED: the poller exited %d with %d bytes" % (p.returncode, len(out))
+    recs = []
+    for raw in out.splitlines()[:WORKER_PANES_MAX_RECS]:
+        try:
+            recs.append(json.loads(raw.decode("utf-8")))
+        except ValueError:
+            continue
+    home = C.state_home()
+    spath = os.path.join(home, WORKER_PANES_STATE)
+    try:
+        with open(spath, encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+    try:
+        tail, placements, new_lines, reset = _placement_lines(state)
+    except OSError as e:
+        return True, "FAILED: the bus could not be read (%s)" % type(e).__name__
+    registry = _small_json(WORKER_SESSIONS) or {}       # review A4: size-capped
+    personal_ok = _personal_ok()
+    # R-3: a local placement line counts only for a host this adapter serves: this
+    # host and the VMs the poller reports. NOT every registry key (review S3 gap 2,
+    # ruling 2): a laptop row in fabric's registry must not make fabric claim the laptop.
+    import socket
+    self_host = socket.gethostname().split(".")[0].lower()
+    local_hosts = {self_host}
+    polled = {r["vm"] for r in recs if isinstance(r, dict) and isinstance(r.get("vm"), str)
+              and W.VM_RE.match(r["vm"])}
+    local_hosts |= polled
+    # the Windows runners are served too, by win_panes_step (RFC S7): a placement line for
+    # one of them is not a refusal here (it would wake the Conductor for a correct placement)
+    local_hosts |= set(W.win_hosts())
+    refused, changes = {}, []
+    L.fold_placements(new_lines, placements, personal_ok=personal_ok, local_hosts=local_hosts,
+                      refused=refused, changes=changes)
+    # A PLACEMENT CHANGED (the review's probe 12), for any writer: one quiet line each. The
+    # VMs' only: this host's own changes are its stemd's to report (it folds them too).
+    # Not on a reset: a rebuild from byte 0 replays history, which is not news.
+    # Nor a change whose writer reports its own (stem-place): one line per change, never two.
+    changed = [] if reset else [L.changed_event(now, ch, W.SOURCE)
+                                for ch in L.consumer_reports(changes) if ch["host"] != self_host]
+    # Seed once from the review's record: one session-placed per session the fold does not
+    # have yet, for a VM the poller reports (each host seeds only its own rows). A string
+    # row is a loop; an object row {"project", "kind"} names its kind (review S3
+    # placement registry). A row that cannot be seeded is refused and counted ONCE per
+    # row, never seeded; the record is never consulted again for a seeded session.
+    seeded = set() if reset else set(state.get("seeded") or [])
+    told_bad = set() if reset else set(state.get("seed_refused") or [])
+    for vm, sessions in (registry.items() if isinstance(registry, dict) else []):
+        if not isinstance(sessions, dict) or not W.VM_RE.match(vm or "") or vm not in polled:
+            continue
+        for ses, row in sessions.items():
+            key = "%s|%s" % (vm, ses)
+            if key in seeded or (vm, ses) in placements:
+                continue
+            proj, kind, why = L.registry_row(row)
+            if why is None and not L._NAME_RE.match(ses or ""):
+                why = "seed-malformed-row"
+            if why is None and kind == "personal" and (vm, ses) not in personal_ok:
+                why = "seed-personal-not-on-list"
+            if why is not None:
+                if key not in told_bad:
+                    told_bad.add(key)
+                    refused[why] = refused.get(why, 0) + 1
+                continue
+            ev = L.placed_event(now, vm, ses, proj, kind, L.SEED_REGISTRY_SOURCE)
+            if not C.append_event(ev):
+                return True, "FAILED: the bus could not be written; state not saved"
+            L.fold_placements([json.dumps(ev)], placements, personal_ok=personal_ok,
+                              local_hosts=local_hosts)
+            seeded.add(key)
+    if refused:
+        if not C.append_event(_refused_event(now, refused, W.SOURCE)):
+            return True, "FAILED: the bus could not be written; state not saved"
+    events, state = W.step(recs, state, now, placements)
+    events = changed + events
+    # The VMs this adapter serves on this pass: stem-place's local_hosts reads it, so a
+    # laptop row in the registry never lets fabric place the laptop (the review's gap 2)
+    state["served"] = sorted(polled)
+    _save_placements(state, tail, placements)
+    state["seeded"] = sorted(seeded)
+    state["seed_refused"] = sorted(told_bad)
+    for ev in events:
+        if not C.append_event(ev):
+            return True, "FAILED: the bus could not be written; state not saved"
+    try:
+        os.makedirs(home, exist_ok=True)
+        tmp = spath + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        os.replace(tmp, spath)
+    except OSError as e:
+        return True, "FAILED: state not saved (%s)" % type(e).__name__
+    n_panes = sum(1 for r in recs if W.valid(r))
+    stuck = sum(1 for e in events if e["state"] == L.KIND_STUCK)
+    return True, "%d pane(s), %d event(s), %d stuck; classifier %s" % (
+        n_panes, len(events), stuck, C.classifier_sha(full=True))
+
+
+# THE WINDOWS RUNNERS (fleet RFC S7, design 7; SPEC-RFC-S7 Delta 3, erratum 2). The watcher
+# job on each runner prints WATCH v1 lines (enums only) to its gbd job log; fleet-bridge,
+# review's, reads the log on its every-minute pass and writes this file with the host taken
+# from its WATCH_RUNNERS key. This step folds it through S1's step() on fabric. Absent: nothing.
+WIN_PANES = _cfg_path("STEM_WIN_PANES")                      # the Windows watcher's record (json)
+WIN_PANES_STATE = "win-panes-state.json"
+WIN_PANES_MAX = 1024 * 1024
+# An outage, layered (review Q2 answer on the S7 design): a host's records go unknown after
+# 5 consecutive failed runner-API connects (fleet-bridge connects once a minute, so about
+# 5 min), with clocks frozen from the first failure, and host-unreachable pages review ONCE
+# per episode 30 min after the first failure (the RFC table), so a network blip never pages.
+WIN_UNKNOWN_AFTER_CONNECTS = 5
+WIN_PAGE_AFTER_S = {}                  # per-host overrides; the default below is the one every host gets
+WIN_PAGE_AFTER_DEFAULT_S = 30 * 60
+
+
+def _owned_not_world_writable(path, want_dir, nt=None, runner=None):
+    """The pane bridge's trust test, for win-panes.json and its directory. POSIX: the right kind,
+    owned by this user, not world-writable (group write is allowed: the bridge dir is
+    group-writable). WINDOWS: the right kind, and the owner plus ACL test of _stem_winacl
+    (owner me / SYSTEM / Administrators; no write-class right for any other principal, unknown
+    SIDs included: stricter than POSIX's group-write allowance, by the owner-only ruling of
+    2026-12-01), because st_mode reports 0o666 there and the mode test refused the
+    bridge on the one OS it serves (the real Windows run R22, and the infra owner's note).
+    `nt` and `runner` are test seams."""
+    nt = (os.name == "nt") if nt is None else nt
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    kind = stat.S_ISDIR(st.st_mode) if want_dir else stat.S_ISREG(st.st_mode)
+    if nt:
+        # the ONE owner-only test's Windows branch (_stem_winacl.trust_problem), as the trust files use
+        import _stem_winacl as WACL
+        return kind and WACL.trust_problem(st, path, nt=True, runner=runner) is None
+    return (kind and st.st_uid == getattr(os, "getuid", lambda: st.st_uid)()
+            and not st.st_mode & stat.S_IWOTH)
+
+
+def win_panes_step(now, dry=False, path=None, fleet_bus=None, live_bus=None):
+    """The Windows runners' panes into the session record (fleet RFC S7). (ran, line);
+    never raises. The file is DATA, validated as untrusted by
+    _stem_workerpanes.from_win_panes (ids, enums and times only; a payload's own host is
+    never believed); it is read size-capped, only when this user owns it and its
+    directory and nobody else may write either. Only on the live fleet bus, never dry.
+    State is saved only after every event reached the bus."""
+    import _stem_workerpanes as W
+    import _stem_liveness as L
+    path = path or WIN_PANES
+    if not os.path.exists(path):
+        return False, None                      # fleet-bridge does not write it yet: say nothing
+    if dry:
+        return False, "skipped (dry-run)"
+    if not _fleet_bus_is_ours(fleet_bus, live_bus):
+        return False, "skipped: this sweep's bus is not the fleet bus"
+    if not _owned_not_world_writable(path, False) or \
+            not _owned_not_world_writable(os.path.dirname(os.path.realpath(path)), True):
+        return False, "skipped: %s or its directory is not owned by this user, " \
+                      "or anyone may write it" % path
+    doc = _small_json(path, WIN_PANES_MAX)
+    if doc is None:
+        return True, "FAILED: the file is unreadable, not JSON, or over %d bytes" % WIN_PANES_MAX
+    allowed = (C.classifier_sha(full=True),)    # the fold's own classifier, all 64 hex, is the only pin
+    recs, counts = W.from_win_panes(doc, now, allowed)
+    home = C.state_home()
+    spath = os.path.join(home, WIN_PANES_STATE)
+    try:
+        with open(spath, encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+    try:
+        tail, placements, new_lines, _reset = _placement_lines(state)
+    except OSError as e:
+        return True, "FAILED: the bus could not be read (%s)" % type(e).__name__
+    hosts = list(W.win_hosts())
+    # only these hosts' placement lines: the VMs' lines are worker_panes_step's, and folding
+    # them here would count every correct VM placement as refused
+    mine = []
+    for line in new_lines:
+        ev = C.parse_event(line.decode("utf-8", "replace") if isinstance(line, bytes) else line)
+        place = (ev or {}).get("place")
+        if isinstance(place, dict) and place.get("host") in hosts:
+            mine.append(line)
+    refused = {}
+    L.fold_placements(mine, placements, personal_ok=_personal_ok(), local_hosts=set(hosts),
+                      refused=refused)
+    if refused and not C.append_event(_refused_event(now, refused, W.WIN_SOURCE)):
+        return True, "FAILED: the bus could not be written; state not saved"
+    thresholds = {h: {"unknown_after": WIN_UNKNOWN_AFTER_CONNECTS,
+                      "page_after_s": WIN_PAGE_AFTER_S.get(h, WIN_PAGE_AFTER_DEFAULT_S)} for h in hosts}
+    events, state = W.step(recs, state, now, placements, thresholds=thresholds,
+                           allowed_shas=allowed, source=W.WIN_SOURCE)
+    _save_placements(state, tail, placements)
+    for k, v in state.pop("refused", {}).items():
+        counts[k] = counts.get(k, 0) + v
+    total = dict(state.get("counted") or {})
+    for k, v in counts.items():
+        total[k] = total.get(k, 0) + v
+    state["counted"] = total                    # cumulative, never silent
+    for ev in events:
+        if not C.append_event(ev):
+            return True, "FAILED: the bus could not be written; state not saved"
+    try:
+        os.makedirs(home, exist_ok=True)
+        tmp = spath + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        os.replace(tmp, spath)
+    except OSError as e:
+        return True, "FAILED: state not saved (%s)" % type(e).__name__
+    how = {}
+    for r in recs:
+        h = r.get("vm")
+        if r.get("complete") is True:
+            how[h] = "read"
+        elif r.get("gated") is True:
+            how[h] = "idle (gated)"
+        elif r.get("unreachable") is True:
+            how[h] = "unreachable"
+        elif r.get("watch_stale") is True:
+            how[h] = "partial (%s)" % r.get("why")
+    n_panes = sum(1 for r in recs if W.valid(r, allowed))
+    stuck = sum(1 for e in events if e["state"] == L.KIND_STUCK)
+    return True, "%d pane(s), %d event(s), %d stuck; %s%s; classifier %s" % (
+        n_panes, len(events), stuck,
+        ", ".join("%s %s" % (h, how[h]) for h in sorted(how)) or "no hosts",
+        "; counted " + ", ".join("%s %d" % kv for kv in sorted(counts.items())) if counts else "",
+        C.classifier_sha(full=True))
+
+
+LEDGER_STATE = "tasks.json"
+
+
+def ledger_step(now, dry=False, ladder=None):
+    """The work ledger's enforcer (fleet RFC S6): rung 1 for the tasks homed on this host, and
+    rungs 2 and 3, in the EXISTING sweep pass (no schedule of its own). (ran, line); never raises.
+
+    The fold is read incrementally (_stem_task.TaskTail, one BusTail), the ladder decided by the
+    pure _stem_task.enforce, and each line it returns appended. THIS PROGRAM NEVER TYPES (the
+    selftest traps C.daemon), so no nudger is passed: a missed clock goes straight to rung 1, and
+    the one fixed nudge of RFC 4.4 waits for stemd to host the enforcer (plan OQ-9). State is saved
+    only after every line reached the bus, so a failed append is retried next pass."""
+    import _stem_task as K
+    import _stem_sessions as S
+    host = S.self_name()
+    spath = os.path.join(C.state_home(), LEDGER_STATE)
+    try:
+        with open(spath, encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+    tt = K.TaskTail.load(state.get("tail"), host)
+    try:
+        tt.read(C.events_path())
+    except OSError as e:
+        return True, "FAILED: the bus could not be read (%s)" % type(e).__name__
+    f = tt.fold
+    open_here = sum(1 for r in f["tasks"].values() if r["home"] == host and r["state"] in K.OPEN_STATES)
+    if dry:
+        return False, "skipped (dry-run): %d open here" % open_here
+    events, pending, unenforced = K.enforce(f, now, host, ladder, None, None, state.get("pending"))
+    for ev in events:
+        if not C.append_event(ev):
+            return True, "FAILED: the bus could not be written; state not saved"
+    try:
+        os.makedirs(C.state_home(), exist_ok=True)
+        tmp = spath + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"tail": tt.dump(), "pending": pending}, fh)
+        os.replace(tmp, spath)
+    except OSError as e:
+        return True, "FAILED: state not saved (%s)" % type(e).__name__
+    late = [e for e in events if e["state"] == K.LATE]
+    rej = sum(1 for e in events if e["state"] == K.REJECTED)
+    return True, "%d open here, %d unenforced, %d event(s): %d late%s%s" % (
+        open_here, unenforced, len(events), len(late),
+        " (rung 3: %d)" % sum(1 for e in late if e["task"]["rung"] == 3) if late else "",
+        ", %d rejected line(s) reported" % rej if rej else "")
+
+
+ANSWER_KEYS_STATE = "answer-keys.checked"
+ANSWER_KEYS_EVERY = 86400
+ANSWER_KEYS_TIMEOUT = 30
+_ERR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,40}\Z")
+
+
+class KeyFetchFailed(Exception):
+    def __init__(self, name):
+        Exception.__init__(self, name)
+        self.fetch_error = name if _ERR_NAME.match(name or "") else "FetchError"
+
+
+def fetch_keys_in_child(cmd=None, timeout=None, url=None):
+    """The keys_url document, fetched by a CHILD under a hard wall-clock
+    timeout (review K1), as gate_runs_step runs its collector: DNS, connect
+    and a trickled body all end at the timeout, and the child's process group
+    is killed. The child reports a failure by exception type name only. The
+    URL is answer-keys.json's keys_url; the child refuses anything not https."""
+    import _stem_answersig as A
+    cmd = cmd or [sys.executable, "-I", os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                                                     "_stem_answersig.py"), "--fetch-wellknown",
+                  url or ""]
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout or ANSWER_KEYS_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        _killpg(p)
+        raise KeyFetchFailed("Timeout")
+    if p.returncode != 0:
+        last = (err or b"").decode("utf-8", "replace").strip().splitlines()
+        raise KeyFetchFailed(last[-1] if last else "")
+    if len(out) > 2 * A.WELLKNOWN_MAX:
+        raise KeyFetchFailed("TooLarge")
+    return json.loads(out.decode("utf-8"))
+
+
+def answer_keys_step(now, dry=False, fetch=None, fleet_bus=None, live_bus=None):
+    """N5 F6, once a day: the keys Overview serves at answer-keys.json's
+    `keys_url` must equal the pin in that file. (ran, line); never raises.
+
+    No keys_url (or no usable answer-keys.json) means nothing is compared:
+    the step stamps the day and returns ONE quiet log line,
+    `answer-keys-unchecked: no keys_url (...)`, and writes no bus line, so a
+    fleet without a keys_url is told once a day in the sweep log and never
+    woken for it (C6). /api/health says the same about the file itself.
+
+    A difference is `answer-keys-mismatch`, and a failed fetch is
+    `answer-keys-unchecked`. Both are bus findings that wake the Conductor
+    (no quiet rule names them), for review, who owns Overview. Their text is
+    kids and fixed phrases only: pin_matches admits only a kid matching
+    [0-9a-f]{16}, and a fetch error is named by its type. A match is a log
+    line only. The attempt is stamped BEFORE the fetch, so a hang or crash
+    costs one try a day, not one every five minutes; a failed fetch is
+    therefore retried the next day, after its own alert (the review's note on
+    d6a0b3a). Like the gate-run step,
+    it runs only on the live fleet bus: a scratch sweep never fetches."""
+    import _stem_answersig as A
+    if dry:
+        return False, None
+    ours = os.path.realpath(C.events_path())
+    if ours != os.path.realpath(fleet_bus or _fleet_bus()) or ours != os.path.realpath(
+            live_bus or os.path.join(os.path.expanduser(GB_DEFAULT_STATE), "events.jsonl")):
+        return False, None
+    path = os.path.join(C.state_home(), ANSWER_KEYS_STATE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            last = int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        last = 0
+    if 0 <= now - last < ANSWER_KEYS_EVERY:
+        return False, None
+    try:
+        os.makedirs(C.state_home(), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("%d\n" % int(now))
+        os.replace(tmp, path)
+    except OSError as e:
+        return False, "skipped: cannot stamp the check (%s)" % type(e).__name__
+    import _stem_operator as O
+    ak = O.answer_keys()
+    url = ak["keys_url"]
+    if not url:
+        why = "; ".join(ak.get("problems") or []) or "answer-keys.json %s" % ak["status"]
+        return True, "answer-keys-unchecked: no keys_url (%s); nothing compared today" % why
+    try:
+        problems = A.pin_matches((fetch or (lambda: fetch_keys_in_child(url=url)))(), ak["keys"])
+        state, why = "answer-keys-mismatch", problems
+    except Exception as e:              # noqa: BLE001 — never kill the sweep
+        problems, state = None, "answer-keys-unchecked"
+        why = [getattr(e, "fetch_error", None) or type(e).__name__]
+    if problems == []:
+        return True, "answer keys served = pin (%d pinned)" % len(ak["keys"])
+    msg = ("the answer-signing keys Overview serves differ from brainstem's pin: %s"
+           % "; ".join(why) if problems else
+           "the answer-signing keys could not be fetched to compare with the pin: %s" % why[0])
+    ev = {"ts": int(now), "session": "", "window": "", "state": state, "msg": msg[:400],
+          "cwd": "", "ntype": "", "source": "sweep", "last_msg": "",
+          "keys": {"url": url, "problems": why[:8]}}
+    C.append_event(ev)
+    return True, msg[:300]
+
+
+def _killpg(p, nt=None, run=None):
+    """Kill a timed-out child AND its children, then reap it. Never raises.
+
+    POSIX: the child leads its own process group (start_new_session), so os.killpg takes
+    its ssh children too (review N-G2). Windows has no process groups here (os.killpg is
+    absent: AttributeError, not OSError, so a timed-out collector crashed the sweep, row
+    22), so the TREE is killed by `taskkill /F /T /PID`. If taskkill cannot run, the child
+    itself is killed, and its children may outlive it. `nt` and `run` are test seams."""
+    nt = (os.name == "nt") if nt is None else nt
+    run = run or subprocess.run
+    try:
+        if not nt and hasattr(os, "killpg"):
+            os.killpg(p.pid, 9)
+        elif nt:
+            try:
+                # BY FULL PATH (review on 05e3992): a bare name is searched for in the app dir
+                # and the cwd before System32, so a planted taskkill.exe would run instead.
+                import ntpath                   # a Windows path, whatever this host is
+                tk = ntpath.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32",
+                                 "taskkill.exe")
+                r = run([tk, "/F", "/T", "/PID", str(p.pid)], stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                if r.returncode != 0:
+                    p.kill()
+            except (OSError, subprocess.SubprocessError):
+                p.kill()
+        else:
+            p.kill()
+    except OSError:
+        pass
+    try:
+        p.communicate(timeout=5)
+    except Exception:                   # noqa: BLE001
+        pass
+
+
+# ----- lane-waiting-unwatched (ask 3, 2026-11-25) ----------------------------
+# willow-dev ended a turn at 18:31Z on 2026-11-24 saying it was watching
+# gate runs. Its Monitor had expired, so nothing would wake it, and it sat idle
+# for 2h10m while the runs passed their cap (the 2026-11-25 stall note,
+# ask 3). A lane that SAID it is waiting, with nothing left running
+# that would wake it, is a stop no hook reports: the sweep looks.
+#
+# All four must hold, and the event fires once per idle episode (keyed on that
+# turn end's ts, kept in waiting-unwatched.json):
+#   1. the session's last prose turn end on the LOCAL bus carries the hook's
+#      `waiting` token (stem-codex-hook WAITING_RULES: read from the tail of
+#      the whole message, waiting on a person excluded);
+#   2. no `working` / `clear` for it since, and that end is WAIT_IDLE old;
+#   3. its pane classifies `prompt-idle` now, and is not a viewer;
+#   4. its footer shows no live background work: `N shells`, `N monitors`,
+#      `N agents` (not the `← N agent` pill, see LIVE_WORK), `N background
+#      tasks`, N >= 1 (review Q2: "0 shells" is no live work). A marker this does not know reads as no live work, so a
+#      wrong guess costs an extra event, never a miss.
+# The event carries the session, the idle minutes and the token, never the
+# lane's words. A mirrored line (`origin`) is skipped: its pane is not ours to
+# read. The Conductor is skipped: the drain is what wakes it.
+WAIT_IDLE = 20 * 60
+WAIT_STATE = "waiting-unwatched.json"
+WAIT_READ = 8 << 20                     # the bus tail read; a turn end older than this is not news
+WAITING_UNWATCHED = "lane-waiting-unwatched"
+# `← N agent` is NOT live work: measured 2026-11-25, 11 of 14 Claude footers on
+# fabric carried `← 1 agent`, idle ones included (a navigator pill). Counting
+# it would silence this rule fleet-wide, the expensive direction.
+LIVE_WORK = re.compile(r"(?<!← )\b[1-9]\d* (?:shells?|monitors?|agents?|background tasks?)\b", re.I)
+# The hook's CLOSED set (stem-codex-hook WAITING_TOKENS, pinned equal in the
+# selftest): a token from anywhere else on the bus is not one, and never
+# reaches this event's text.
+WAIT_TOKENS = frozenset(("watching", "monitoring", "polling", "background", "when-done",
+                         "check-back", "notified", "resume-when", "waiting-on"))
+
+
+def _bus_tail(limit=WAIT_READ):
+    try:
+        with open(C.events_path(), "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - limit))
+            data = f.read()
+    except OSError:
+        return []
+    lines = data.decode("utf-8", "replace").splitlines()
+    return lines[1:] if size > limit else lines     # the first may be a partial line
+
+
+def waiting_candidates(lines, now, idle=WAIT_IDLE):
+    """{session: (turn_end_ts, token)} for rules 1 and 2.
+
+    BY BUS ORDER, not by ts (review L-W1): a `working` / `clear` line AFTER a
+    turn end resets it, whatever the two whole-second stamps say, so a turn
+    shorter than a second is not lost. A turn end is a done / idle from either
+    hook: stem-hook writes `source` "" (its payload has none), stem-codex-hook
+    writes "hook" (review B-W1). A later prose turn end replaces the last; a
+    bare idle (the composer-back notification) is not a turn end and keeps it."""
+    ends = {}
+    for ln in lines:
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or e.get("origin"):
+            continue
+        sess, st, ts = e.get("session"), e.get("state"), e.get("ts")
+        if not isinstance(sess, str) or not sess or "/" in sess or sess == C.CONDUCTOR_NAME:
+            continue
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            continue
+        if st in ("working", "clear"):
+            ends.pop(sess, None)
+        elif st in ("done", "idle") and e.get("source") in ("", "hook") and \
+                (e.get("last_msg") or e.get("waiting")):
+            tok = e.get("waiting")
+            ends[sess] = (int(ts), tok if isinstance(tok, str) and tok in WAIT_TOKENS else "")
+    return {s: v for s, v in ends.items() if v[1] and now - v[0] > idle}
+
+
+def waiting_unwatched_check(now, dry=False, rows=None, capture=None, lines=None):
+    """The lane-waiting-unwatched events this pass raised (or would, dry)."""
+    cands = waiting_candidates(_bus_tail() if lines is None else lines, now)
+    if not cands:
+        return []
+    rows = C.survey(C.CAPTURE_FOOTER, False) if rows is None else rows
+    capture = capture or (lambda wid: C.capture(wid, C.CAPTURE_FOOTER))
+    path = os.path.join(C.state_home(), WAIT_STATE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            seen = json.load(f)
+        seen = seen if isinstance(seen, dict) else {}
+    except (OSError, ValueError):
+        seen = {}
+    fired = []
+    for sess, (end_ts, tok) in sorted(cands.items()):
+        if seen.get(sess) == end_ts:
+            continue
+        row = next((r for r in rows if r.get("session") == sess), None)
+        if not row or row.get("pane") != "prompt-idle" or row.get("viewer") or not row.get("wid"):
+            continue
+        # The status line is the pane's last; the composer sits above it. Two
+        # lines, so a lane's own prose about shells is never read as one.
+        foot = [l for l in (capture(row["wid"]) or []) if l.strip()][-2:]
+        if LIVE_WORK.search(" ".join(foot)):
+            continue
+        mins = int((now - end_ts) // 60)
+        ev = {"ts": int(now), "session": sess, "window": row.get("wid") or "",
+              "state": WAITING_UNWATCHED,
+              "msg": "%s %s: idle %dm after a turn that said %s, nothing running to wake it"
+                     % (WAITING_UNWATCHED, sess, mins, tok),
+              "cwd": "", "ntype": "", "source": "sweep", "last_msg": "",
+              "unwatched": {"token": tok, "idle_secs": int(now - end_ts), "turn_ts": end_ts}}
+        if dry:
+            fired.append(ev)
+        elif C.append_event(ev):                # the bus first: marked seen only once it is there
+            seen[sess] = end_ts
+            fired.append(ev)
+    if not dry and fired:
+        os.makedirs(C.state_home(), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(seen, f, sort_keys=True)
+        os.replace(tmp, path)
+    return fired
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="find silently dead sessions")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="classify and report; write nothing, type nothing")
+    ap.add_argument("--no-notify", dest="notify", action="store_false",
+                    help="write the bus but never fire the D-21 conductor "
+                         "notification")
+    ap.add_argument("--no-daemon", dest="daemon", action="store_false",
+                    help="sweep even if stemd is up (it normally stands down)")
+    ap.add_argument("--no-groom", dest="groom", action="store_false",
+                    help="skip the ask/board re-check (it never resolves "
+                         "anything; this is for isolating a bad flag)")
+    ap.add_argument("--no-skills", dest="skills", action="store_false",
+                    help="skip the skill detector (unadmitted or drifted "
+                         "harness skills)")
+    ap.add_argument("--list-unflagged-gone", action="store_true",
+                    help="read-only: list open asks whose local session is "
+                         "gone and was never seen or flagged; run this once "
+                         "after installing the session-seen gate")
+    ap.add_argument("-n", "--lines", type=int, default=C.CAPTURE_FOOTER,
+                    help=argparse.SUPPRESS)
+    ap.add_argument("--stall-gap", type=float, default=C.STALL_GAP,
+                    help=argparse.SUPPRESS)
+    ap.add_argument("--stall-rounds", type=int, default=C.STALL_ROUNDS,
+                    help=argparse.SUPPRESS)
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    load_sweep_env()
+
+    if a.list_unflagged_gone:
+        # READ-ONLY, before every branch that writes: no skill check, no tick,
+        # no groom, no save. Survey, fold, read groom.json, print.
+        now = time.time()
+        fleet = {r["session"] for r in C.survey(max(1, a.lines), False) or ()}
+        state, lost = C.load_groom_state(report=True)
+        if lost:
+            sys.stderr.write("%s: groom.json unreadable (%s); listing as if empty\n"
+                             % (PROG, lost))
+        if not fleet:
+            sys.stderr.write("%s: no tmux server; cannot tell gone from absent\n"
+                             % PROG)
+        for line in list_unflagged_gone(C.open_asks(), fleet, state, now):
+            print(line)
+        return 0
+
+    now = time.time()
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+
+    # THE SKILL DETECTOR RUNS BEFORE EVERY BRANCH BELOW, the stand-down
+    # included, for the same reason grooming does not stand down: nothing else
+    # runs it. stemd does not look at skill directories, so there is no second
+    # detector to defer to. It is the detector half of "authoring is not
+    # admission" (docs/SKILLS-AND-MEMORY.md) and a detector nothing runs is a
+    # sentence. Contained: a fault here is logged and the sweep carries on.
+    skill_new = []
+    if a.skills:
+        try:
+            skill_new = SK.sweep_check(now, dry=a.dry_run)
+            for f in skill_new:
+                print("%s  SKILL%s %s %s" % (stamp, " (dry-run)" if a.dry_run else "",
+                                             f["kind"], f["path"]))
+        except Exception as e:          # noqa: BLE001 — never kill the sweep
+            print("%s  SKILL CHECK FAILED: %s: %s" % (stamp, type(e).__name__, e))
+
+    # THE SPLIT-BUS DETECTOR runs before the stand-down too, for the same reason
+    # the skill check does: nothing else looks. See split_bus_check().
+    splits = []
+    try:
+        splits = split_bus_check(now, dry=a.dry_run)
+        for f in splits:
+            print("%s  BUS-SPLIT%s %s +%d bytes" % (stamp, " (dry-run)" if a.dry_run else "",
+                                                    f["path"], f["bytes_added"]))
+    except Exception as e:              # noqa: BLE001 — never kill the sweep
+        print("%s  BUS-SPLIT CHECK FAILED: %s: %s" % (stamp, type(e).__name__, e))
+
+    # THE GATE-RUN COLLECTOR runs before the stand-down too: stemd does not do
+    # this job, so there is nothing to defer to. See gate_runs_step().
+    _ran, _line = gate_runs_step(dry=a.dry_run)
+    if _line:
+        print("%s  GATE-RUNS %s" % (stamp, _line))
+    # THE ANSWER-KEY CHECK (N5 F6), once a day, before the stand-down: stemd
+    # does not do it. See answer_keys_step().
+    # THE WORKER PANES (the operator's fix B), every pass, before the stand-down:
+    # stemd does not watch the VMs. See worker_panes_step().
+    _ran, _line = worker_panes_step(now, dry=a.dry_run)
+    if _line:
+        print("%s  WORKER-PANES %s" % (stamp, _line))
+    # THE WINDOWS RUNNERS (RFC S7), every pass, before the stand-down: stemd does
+    # not run there. See win_panes_step().
+    _ran, _line = win_panes_step(now, dry=a.dry_run)
+    if _line:
+        print("%s  WIN-PANES %s" % (stamp, _line))
+    _ran, _line = answer_keys_step(now, dry=a.dry_run)
+    if _line:
+        print("%s  ANSWER-KEYS %s" % (stamp, _line))
+    # THE WORK LEDGER (fleet RFC S6), every pass, before the stand-down: stemd does not enforce
+    # it yet. See ledger_step().
+    try:
+        _ran, _line = ledger_step(now, dry=a.dry_run)
+    except Exception as e:              # noqa: BLE001 — never kill the sweep
+        _line = "FAILED: %s" % type(e).__name__
+    if _line:
+        print("%s  LEDGER %s" % (stamp, _line))
+
+    # LANE-WAITING-UNWATCHED runs before the stand-down too: stemd does not
+    # look for it. See waiting_unwatched_check().
+    try:
+        for ev in waiting_unwatched_check(now, dry=a.dry_run):
+            print("%s  WAITING-UNWATCHED%s %s" % (stamp, " (dry-run)" if a.dry_run else "",
+                                                  ev["msg"][:160]))
+    except Exception as e:              # noqa: BLE001 — never kill the sweep
+        print("%s  WAITING-UNWATCHED CHECK FAILED: %s: %s" % (stamp, type(e).__name__, e))
+
+    # THE SWEEP'S OWN HEARTBEAT, on the bus, every non-dry run (review, 2026-09-28:
+    # "proven running" means it FIRED, unattended, observably OFF-HOST, not that
+    # a crontab line exists). Classified steady noise, so it never wakes the
+    # Director; its ABSENCE is the signal, as with runner-health. It carries
+    # what the detectors found, so a tick is a record, not a pulse.
+    # WITHHELD WHILE THE RUNNING stemd PREDATES ITS EXEMPTION. stemd's wake gate
+    # (unread_all_noise) exempts sweep-tick only from 2026-09-28; a stemd started
+    # on older code would treat every tick as mail and nudge the Director every
+    # five minutes. `code_stale` is stemd's own report that its source changed
+    # after it started; until it restarts, the tick is logged here, not appended.
+    _h, _ = C.daemon({"op": "health"}) if a.daemon else (None, None)
+    tick_withheld = bool(_h and _h.get("ok") and _h.get("code_stale"))
+    if tick_withheld:
+        print("%s  TICK WITHHELD: stemd (pid %s) runs code older than its sweep-tick "
+              "exemption; restart it and ticks resume" % (stamp, _h.get("pid")))
+    if not a.dry_run and not tick_withheld:
+        C.append_event({"ts": int(now), "session": "", "window": "", "state": "sweep-tick",
+                        "msg": "sweep ran: skills %d new, bus-splits %d"
+                               % (len(skill_new), len(splits)),
+                        "cwd": "", "ntype": "", "source": "sweep", "last_msg": "",
+                        "sweep": {"skill_findings": len(skill_new), "bus_splits": len(splits),
+                                  "pid": os.getpid()}})
+
+    # STAND DOWN WHEN stemd IS UP. It surveys every 2s against a live byte
+    # stream and applies the identical transition rules from the identical
+    # state file, so a 5-minute timer running alongside it is a second detector
+    # of the same fact — which is how a fleet gets reported twice. Whichever is
+    # RUNNING is the one that reports; this stays installed as the fallback for
+    # when the daemon is not.
+    #
+    # GROOMING DOES NOT STAND DOWN, and this is the one place that distinction
+    # is load-bearing. The stand-down exists because stemd does the SAME job
+    # from the same state file. Nothing else re-checks the inbox and the board —
+    # not stemd, not a hook, not any timer — so there is no second detector
+    # to defer to, and a groom behind this early return would be a groom that
+    # never ran in production even once. Measured: on the operator's machine this
+    # branch has been taken every five minutes for the log's whole history.
+    # What it does skip is the STALL PROBE, which is the daemon's job and costs
+    # 4.5s of sleep; the classes are read from a single frame instead.
+    if a.daemon:
+        health, _ = C.daemon({"op": "health"})
+        if health and health.get("ok"):
+            groomed = []
+            if a.groom:
+                rows = C.survey(max(1, a.lines), False)
+                groomed = groom(rows, now, dry=a.dry_run)
+            print("%s  stemd up (pid %s) — it owns detection; standing by%s"
+                  % (stamp, health.get("pid"),
+                     " (groomed: %d flagged)" % len(groomed) if groomed else ""))
+            for ev in groomed:
+                print("%s  GROOM%s %s" % (stamp, " (dry-run)" if a.dry_run else "",
+                                          ev["msg"][:160]))
+            return 0
+
+    rows = C.survey(max(1, a.lines), True, max(0.0, a.stall_gap),
+                    max(1, a.stall_rounds))
+    if not rows:
+        # STILL WORTH GROOMING. Aging needs no tmux at all, and an inbox does
+        # not stop rotting because the fleet went down — if anything the
+        # opposite. `groom` reads the bus and the board, which are files.
+        groomed = groom([], now, dry=a.dry_run) if a.groom else []
+        print("%s  no tmux server — nothing to sweep%s"
+              % (stamp, " (groomed: %d flagged)" % len(groomed) if groomed else ""))
+        for ev in groomed:
+            print("%s  GROOM%s %s" % (stamp, " (dry-run)" if a.dry_run else "",
+                                      ev["msg"][:160]))
+        return 0
+
+    state = load_state()
+    findings, notified = sweep(rows, state, now, dry=a.dry_run,
+                               notifier=None if a.notify else (lambda *_: None))
+    if not a.dry_run:
+        save_state(state)
+    groomed = groom(rows, now, dry=a.dry_run) if a.groom else []
+
+    if findings:
+        print("%s  %d new: %s" % (stamp, len(findings),
+                                  "; ".join("%s %s — %s" % (r["session"], r["pane"],
+                                                            evidence(r)[:120])
+                                            for r in findings)))
+    else:
+        watched = ", ".join(sorted(state)) or "none"
+        print("%s  %d sessions, nothing new (still silent: %s)"
+              % (stamp, len(rows), watched))
+    # Logged as well as fired, because the notification itself leaves no trace
+    # once it is dismissed and "did it actually go out?" is the first question
+    # anyone asks about the one alert in the system (D-21).
+    for sess, cls, msg in notified:
+        print("%s  NOTIFY %s%s — %s"
+              % (stamp, sess, " (dry-run, not sent)" if a.dry_run else "", msg))
+    # A grooming flag is a line in this log as well as on the bus, for the same
+    # reason the notification is: "did it actually fire?" is the first question
+    # anyone asks, and the bus line will have scrolled past by the time they do.
+    for ev in groomed:
+        print("%s  GROOM%s %s" % (stamp, " (dry-run)" if a.dry_run else "",
+                                  ev["msg"][:160]))
+    return 0
+
+
+# ----- selftest --------------------------------------------------------------
+
+
+def _ledger_selftest(tmp_home):
+    import _stem_task as K
+    # whatever scratch home the selftest has moved to by now; never the live one
+    home = C.state_home()
+    assert os.path.realpath(home).startswith(os.path.realpath(os.path.dirname(tmp_home))), home
+    os.makedirs(home, exist_ok=True)
+    bus = os.path.join(home, "events.jsonl")
+    with open(os.path.join(home, "runner-name"), "w", encoding="utf-8") as fh:
+        fh.write("falcon\n")
+    spath = os.path.join(home, LEDGER_STATE)
+    if os.path.exists(spath):
+        os.remove(spath)
+    caught, fail = [], []
+    real_append = C.append_event
+
+    def fake_append(ev):
+        assert os.path.realpath(C.events_path()).startswith(os.path.realpath(home)), "not scratch"
+        if fail:
+            return False
+        caught.append(ev)
+        with open(bus, "a", encoding="utf-8", newline="") as fh:
+            fh.write(json.dumps(ev) + "\n")
+        return True
+    LAD = {"grace": 5, "rung2_after": 30, "rung3_after": 60}
+    T = 1_900_200_000
+    X = "T-falcon-20301130-f00001"
+    with open(bus, "a", encoding="utf-8", newline="") as fh:
+        for e in (K.task_event(K.OPENED, T, "brainstem", {"id": X, "title": "t", "owner": "brainstem",
+                                                          "project": "brainstem", "next": "n"}),
+                  K.task_event(K.MOVED, T + 1, "brainstem", {"id": X, "to": "doing", "beat_every": 900}),
+                  dict(K.task_event(K.BEAT, T + 2, "brainstem", {"id": X, "next": "forged"}), origin="winbox")):
+            fh.write(json.dumps(e) + "\n")
+    C.append_event = fake_append
+    try:
+        clk = T + 901
+        r = ledger_step(clk - 100, dry=True, ladder=LAD)
+        assert r == (False, "skipped (dry-run): 1 open here") and not caught and not os.path.exists(spath), r
+        r = ledger_step(clk - 100, ladder=LAD)
+        assert r[0] and [e["state"] for e in caught] == [K.REJECTED] and os.path.exists(spath), (r, caught)
+        assert caught[0]["task"]["reason"] == "origin-mismatch" and "1 rejected line(s) reported" in r[1], r
+        del caught[:]
+        # a failed append saves no state, and the next pass retries the same rung
+        fail.append(True)
+        saved = open(spath, encoding="utf-8").read()
+        r = ledger_step(clk + 5, ladder=LAD)
+        assert r == (True, "FAILED: the bus could not be written; state not saved") \
+            and open(spath, encoding="utf-8").read() == saved, r
+        fail.pop()
+        seen = []
+        for now in range(clk, clk + 120):
+            del caught[:]
+            ledger_step(now, ladder=LAD)
+            seen += [(now, e["task"]["rung"]) for e in caught if e["state"] == K.LATE]
+        assert seen == [(clk + 5, 1), (clk + 35, 2), (clk + 95, 3)], seen
+        # the saved fold equals a fresh fold of the bus (the tail resumes, nothing double-folded)
+        items, off = [], 0
+        for line in open(bus, "rb"):
+            items.append((off, line))
+            off += len(line)
+        st = json.load(open(spath, encoding="utf-8"))
+        assert K.digest(st["tail"]["fold"]) == K.digest(K.fold(items, None, "falcon")), "saved fold"
+        assert st["tail"]["folds"] == 1, st["tail"]["folds"]
+        # the sweep never types: C.daemon is trapped for this whole selftest, and the step ran
+        # with tasks late on every rung without touching it
+    finally:
+        C.append_event = real_append
+        if os.path.exists(spath):
+            os.remove(spath)
+
+
+def _selftest():
+    """Three halves, since one of them arrived with D-21.
+
+    The transition logic runs against hand-built rows with no tmux at all,
+    because that is where the once-per-finding rule lives. The D-21 notify
+    decision runs the same way, through an INJECTED notifier — no test run ever
+    fires a real notification, and the two command lines are asserted by
+    building them (`C.notify_argv` — the one implementation, which stemd's
+    Watch reaches for too) rather than running them. And the whole thing runs
+    once against a fake tmux holding a live-looking Conductor composer, to prove
+    the property the deleted ring used to need eight cases to defend: this
+    program never types."""
+    tmp = tempfile.mkdtemp(prefix="stem-sweep-selftest-")
+    me = os.path.realpath(__file__)
+    RULE = "─" * 20
+    real_daemon = C.daemon
+    # THIS MACHINE IS NOT A FIXTURE HOST. worker_panes_step leaves its own host's placement
+    # changes to its stemd, by socket.gethostname(); the fixtures use worker names, and on a
+    # machine actually named like one (farm-a) probe 12's change vanished and the
+    # selftest failed there alone. Pinned to a name no fixture or VM uses, for the run only.
+    import socket as _socket
+    real_gethostname = _socket.gethostname
+    _socket.gethostname = lambda: "sweep-selftest-host"
+    try:
+        home = os.path.join(tmp, "cockpit")
+        os.environ["CC_COCKPIT_STATE"] = home
+        bus = os.path.join(home, "events.jsonl")
+
+        # NO ENQUEUE, TRAPPED RATHER THAN ASSERTED IN PROSE. The sweep used to
+        # push a doorbell line into stemd's write queue. The only way to be
+        # sure that path is gone — and stays gone when someone adds a feature
+        # here — is to make any use of it fail loudly for the whole file.
+        daemon_calls = []
+
+        def no_daemon(req, **kw):
+            daemon_calls.append(req)
+            raise AssertionError("stem-sweep talked to stemd: %r" % (req,))
+        C.daemon = no_daemon
+
+        notified = []
+
+        def sw(rows, state, now, **kw):
+            """sweep() with the notifier replaced by a recorder. Every case
+            below reads `notified`; nothing in this file can put a real
+            notification on the operator's screen."""
+            kw.setdefault("notifier",
+                          lambda title, msg: notified.append((title, msg)))
+            return sweep(rows, state, now, **kw)
+
+        def row(name, pane, why="", activity=0, note=""):
+            return {"session": name, "state": "-", "activity": activity,
+                    "pane": pane, "note": note, "why": why, "wid": "@1"}
+
+        def events():
+            try:
+                return [json.loads(l) for l in open(bus, encoding="utf-8") if l.strip()]
+            except OSError:
+                return []
+
+        NOW = 1_800_000_000
+        dead = row("orchard", "dead",
+                   "⏺ API Error: Can't reach the API server — … (ENOTFOUND)")
+
+        # 1) a death is written to the bus, once, with the error as its message.
+        st = {}
+        found, _ = sw([dead, row("fitness", "prompt-idle")], st, NOW)
+        assert [r["session"] for r in found] == ["orchard"], found
+        evs = events()
+        assert len(evs) == 1 and evs[0]["state"] == "dead", evs
+        assert evs[0]["source"] == "sweep" and "ENOTFOUND" in evs[0]["msg"], evs
+
+        # 2) STILL DEAD IS NOT NEWS. The rule the crying-wolf failure lives in:
+        #    re-running must add nothing to the bus and find nothing new.
+        found, _ = sw([dead], st, NOW + 300)
+        assert found == [] and len(events()) == 1, (found, events())
+
+        # 3) recovery clears the record, so the NEXT death is news again — and
+        #    it now SAYS so, carrying how long the silent class held. Both
+        #    detectors share this, which is why it is asserted here as well as
+        #    in stemd: the bus must read the same whichever one was running.
+        found, _ = sw([row("orchard", "prompt-idle")], st, NOW + 600)
+        assert found == [] and "orchard" not in st, st
+        evs = events()
+        assert len(evs) == 2 and evs[1]["state"] == "recovered", evs
+        assert evs[1]["msg"].startswith("dead for 10m00s"), evs[1]
+        # NOT a finding: `found` is what reaches silent_notice, and a recovery
+        # must never become a second notification for the same incident.
+        assert found == [], found
+        found, _ = sw([dead], st, NOW + 900)
+        assert [r["session"] for r in found] == ["orchard"], found
+        assert len(events()) == 3, events()
+
+        # 4) a session still booting is not a session that never started.
+        st2 = {}
+        fresh = row("newproj", "never-started", "you@Mac ~ %", activity=NOW - 5)
+        found, _ = sw([fresh], st2, NOW)
+        assert found == [] and st2 == {}, (found, st2)
+        old = row("newproj", "never-started", "you@Mac ~ %", activity=NOW - 3600)
+        found, _ = sw([old], st2, NOW)
+        assert [r["session"] for r in found] == ["newproj"], found
+
+        # everything above is a project session, and not one of them may have
+        # produced a notification. This is the negative direction of D-21 held
+        # over the whole transition battery, not just the one case below.
+        assert notified == [], notified
+
+        # ----- D-21: the Conductor is the one exception -----------------------
+
+        # 5) CONDUCTOR STALLED. `stalled` is a two-frame measurement — the pane
+        #    still SAYS working — so the measured class has to lead the message;
+        #    it is the part the operator cannot read off the screen themselves.
+        st_c = {}
+        cond_stalled = row(CONDUCTOR, "stalled",
+                           why="⏺ Crunched for 2m 59s",
+                           note="no repaint in 3s — turn never ended")
+        found, note_out = sw([cond_stalled], st_c, NOW)
+        assert [r["session"] for r in found] == [CONDUCTOR], found
+        assert len(notified) == 1, notified
+        title, msg = notified[0]
+        assert title == "cockpit: conductor", title
+        assert msg.startswith("stalled: "), msg
+        assert "no repaint" in msg, msg
+        assert note_out == [(CONDUCTOR, "stalled", msg)], note_out
+        # ...and the bus got it too. The notification is an ADDITION to rule 1,
+        # never a substitute: a dismissed notification leaves no record.
+        assert events()[-1]["session"] == CONDUCTOR, events()[-1]
+
+        # 6) ONCE. A Conductor still stalled on the next pass is not news, and
+        #    a notification that repeats every five minutes is the crying-wolf
+        #    disease with a new address.
+        found, note_out = sw([cond_stalled], st_c, NOW + 300)
+        assert found == [] and note_out == [], (found, note_out)
+        assert len(notified) == 1, notified
+
+        # 7) CONDUCTOR DEAD counts too — same channel, and the message carries
+        #    the actual error, which is what tells a network blip from an
+        #    expired login before the operator has walked to the machine.
+        st_d = {}
+        found, note_out = sw([row(CONDUCTOR, "dead",
+                                  "⏺ API Error: Login expired · /login")], st_d, NOW)
+        assert len(notified) == 2, notified
+        assert notified[1][1].startswith("dead: "), notified[1]
+        assert "Login expired" in notified[1][1], notified[1]
+
+        # 8) NOT never-started. A Conductor window sitting at a shell is a
+        #    session the operator or stem-open restarts; it is not a wedged judge,
+        #    and NOTIFY_STATES is the whole list on purpose.
+        st_n = {}
+        found, note_out = sw([row(CONDUCTOR, "never-started", "you@Mac ~ %",
+                                  activity=NOW - 3600)], st_n, NOW)
+        assert [r["session"] for r in found] == [CONDUCTOR], found
+        assert note_out == [] and len(notified) == 2, (note_out, notified)
+
+        # 9) THE NEGATIVE DIRECTION, STATED ALONE. A project session in the
+        #    identical stalled state produces a bus row and NOTHING else. Every
+        #    other death is the Conductor's to judge; this list is one long.
+        st_w = {}
+        banked = len(events())
+        found, note_out = sw([row("wayfinder", "stalled", "wedged",
+                                  note="no repaint in 3s — turn never ended")],
+                             st_w, NOW)
+        assert [r["session"] for r in found] == ["wayfinder"], found
+        assert len(events()) == banked + 1, events()
+        assert note_out == [] and len(notified) == 2, (note_out, notified)
+
+        # 10) both command lines, built and inspected but never run. The
+        #     fallback is not decoration: `terminal-notifier` is a brew install
+        #     and a fresh machine does not have it.
+        argv = C.notify_argv("cockpit: conductor", "stalled: x", which=lambda p: "/x/" + p)
+        assert argv[0] == "terminal-notifier", argv
+        assert argv[1:] == ["-title", "cockpit: conductor",
+                            "-message", "stalled: x", "-sound", "default"], argv
+        argv = C.notify_argv("cockpit: conductor", "stalled: x", which=lambda p: None)
+        assert argv[0] == "osascript" and argv[1] == "-e", argv
+        assert argv[2] == ('display notification "stalled: x" '
+                           'with title "cockpit: conductor"'), argv
+        # ...and pane text that contains a quote must not become AppleScript.
+        # This is the injection, not a style point: an unescaped `"` closes the
+        # literal and everything after it is parsed as code.
+        argv = C.notify_argv("cockpit: conductor",
+                             'dead: he said "run \\ it"', which=lambda p: None)
+        assert argv[2] == ('display notification "dead: he said \\"run \\\\ it\\"" '
+                           'with title "cockpit: conductor"'), argv
+
+        # ----- the property the deleted ring needed eight cases to defend -----
+
+        # 11) THIS PROGRAM NEVER TYPES. Against a fake tmux whose Conductor
+        #     composer is bare and inviting — the exact state the old doorbell
+        #     was waiting for — a pass that finds a death must produce zero
+        #     send-keys. The `no_daemon` trap above covers the other half: it
+        #     cannot reach the write queue either.
+        idle = RULE + "\n❯ \n" + RULE + "\n  ⏵⏵ bypass permissions on (shift+tab)"
+        d = os.path.join(tmp, "fake-idle")
+        env = C.fake_tmux(d, [("conductor", 1, "@2", "agent", "", NOW)],
+                          {"%1": idle}, pane_rows=["%1 conductor"])
+        os.environ["COCKPIT_TMUX"] = env["COCKPIT_TMUX"]
+        os.environ["COCKPIT_FAKE_DIR"] = d
+        os.environ["COCKPIT_FAKE_FAIL"] = "0"
+        st_t = {}
+        was = len(notified)
+        found, note_out = sw([dead, cond_stalled], st_t, NOW)
+        assert len(found) == 2, found
+        typed = [c for c in C.fake_log(d) if c and c[0] == "send-keys"]
+        assert typed == [], typed
+        assert daemon_calls == [], daemon_calls
+        # the desktop notification is the ONLY thing that came out of the
+        # conductor finding — one notify, zero keystrokes, zero enqueues
+        assert len(notified) == was + 1, notified
+
+        # 12) --dry-run touches nothing at all, notification included. A dry run
+        #     that fired the one real alert in the system would be worse than
+        #     useless.
+        before, was = len(events()), len(notified)
+        st_dry = {}
+        found, note_out = sw([cond_stalled], st_dry, NOW, dry=True)
+        assert len(found) == 1 and len(events()) == before, (found, events())
+        assert note_out == [(CONDUCTOR, "stalled", note_out[0][2])], note_out
+        assert len(notified) == was, notified          # said, not sent
+
+        # 13) MINIMUM SPACING, enforced rather than assumed. Back-to-back writes
+        #     jam the TUI: the second lands while the first is still being
+        #     consumed and the two fuse into one line. The sweep no longer
+        #     writes anything, but this is the only assertion anywhere on
+        #     `_stem`'s spacing, which stem-send and stemd both use.
+        slept = []
+        C.stamp_send("@spacing", now=NOW)
+        waited = C.space_sends("@spacing", gap=4.5, sleep=slept.append)
+        assert 4.0 < waited <= 4.5, waited          # nothing sent since NOW
+        assert slept and 4.0 < slept[0] <= 4.5, slept
+        C.stamp_send("@spacing")                     # ...now
+        assert C.space_sends("@spacing", gap=0, sleep=slept.append) == 0.0
+        assert C.space_sends("@never-written", gap=4.5, sleep=slept.append) == 0.0
+
+        # ----- grooming: it flags, and it never resolves ----------------------
+        #
+        # Every case below asserts the flag AND, at the end, that nothing was
+        # closed. The second half is the one that matters: a groomer that
+        # resolves is the failure this design is shaped around, so it is
+        # checked as a property of the whole battery rather than case by case.
+
+        import _stem_router as R                                # noqa: E402
+
+        G0 = 1_800_100_000
+        GRACE = C.GROOM_GRACE
+        askmap = {}
+
+        def mint(sess, text, when):
+            aid = "%d-%06x" % (20260820, len(askmap) + 0xa1)
+            askmap[aid] = sess
+            C.append_event(C.ask_event(aid, C.ASK_OPEN, sess, text, now=when))
+            return aid
+
+        def pin(text, when, priority=0):
+            op = C.board_pin_op(C.new_board_id(when), C.BOARD_ALERT, text,
+                                priority, now=when)
+            C.append_board(op)
+            return op["id"]
+
+        def gs(name, cls, wid="@1"):
+            return {"session": name, "state": "-", "activity": 0, "pane": cls,
+                    "note": "", "why": "", "wid": wid}
+
+        def groom_pass(rows, when, panes=None, usage=None, dry=False):
+            """`groom()` with the pane capture and the disk injected. No tmux
+            is consulted and no real filesystem is measured, so the rules are
+            what is under test rather than the machine the test runs on."""
+            return groom(rows, when, dry=dry, usage=usage,
+                         capture=lambda target, n: (panes or {}).get(target, ""))
+
+        DIALOG = 'Do you want to proceed with rm -rf build/?'
+        FLEET = [gs("fitness", "dialog", "@11"), gs("orchard", "prompt-idle", "@12")]
+
+        # G1) THE QUOTED CONDITION IS STILL ON SCREEN — the case that must stay
+        #     silent, and the reason the quotation outranks the vocabulary. The
+        #     ask reads exactly like a dialog ask because it IS one, and it is
+        #     still true, so a rule that fired on the wording alone would flag a
+        #     dialog the operator has not answered yet.
+        a_live = mint("fitness", 'dialog: "%s" — needs a yes/no' % DIALOG,
+                      G0 - GRACE - 60)
+        banked = len(events())
+        out = groom_pass(FLEET, G0, panes={"@11": "some output\n" + DIALOG + "\n"})
+        assert out == [] and len(events()) == banked, (out, events()[banked:])
+
+        # ...even when the pane WRAPPED it. A terminal breaks the line at
+        # whatever column it has, and the break can land mid-word, so the
+        # comparison deletes whitespace rather than collapsing it. Getting this
+        # wrong reports a live dialog as moot, which is the one direction that
+        # must not fail.
+        wrapped = "Do you want to pro\nceed with rm -rf bu\nild/?"
+        out = groom_pass(FLEET, G0, panes={"@11": wrapped})
+        assert out == [], out
+
+        # ...and a SINGLE-quoted fragment counts, which the first live inbox
+        # this met is the reason for: `click '1. Yes, I trust this folder'` is
+        # about as quotable as a fragment gets. The guard is that an apostrophe
+        # after a letter is a contraction, so ordinary prose cannot pair up
+        # into a fake quotation and suppress a rule that should have fired.
+        assert C.groom_quotes("click '1. Yes, I trust this folder' in the pane") \
+            == ["1. Yes, I trust this folder"]
+        assert C.groom_quotes("don't assume it isn't ready for the parser") == []
+        assert C.groom_quotes('he said "run the whole battery" first') \
+            == ["run the whole battery"]
+        assert C.groom_quotes('"short"') == [], "under the minimum length"
+
+        # ...and the pane arrives as `capture` ACTUALLY returns one — a list of
+        # rows, not a string. The first live run of this code crashed on
+        # exactly that, because every case here had handed it a string; the
+        # wrapping case above is run again through the real shape so the rule
+        # and its caller cannot disagree about what a pane is.
+        rows_shape = ["Do you want to pro", "ceed with rm -rf bu", "ild/?"]
+        out = groom_pass(FLEET, G0, panes={"@11": rows_shape})
+        assert [e for e in out if e["groom"]["id"] == a_live] == [], out
+
+        # G2) THE QUOTED CONDITION IS GONE. One `ask-stale` line, carrying the
+        #     rule and the fragment, and the ask itself is untouched.
+        out = groom_pass(FLEET, G0, panes={"@11": "❯ \n"})
+        assert len(out) == 1, out
+        ev = out[0]
+        assert ev["state"] == C.GROOM_ASK_STALE and ev["source"] == "sweep", ev
+        assert ev["groom"]["id"] == a_live and ev["groom"]["rule"] == "quote-gone", ev
+        assert "rm -rf build" in ev["groom"]["evidence"], ev
+        assert events()[-1]["state"] == C.GROOM_ASK_STALE, events()[-1]
+
+        # G2b) A QUOTE NO PASS EVER SAW CANNOT GO MISSING. This is the whole of
+        #      the 2026-08-25 correction, and the live record is the argument:
+        #      ask-stale/quote-gone fired 3 times and was right 3 times, while
+        #      pin-stale/quote-gone fired 12 times across 6 pins and was right
+        #      NONE. Those twelve quoted a charter sentence, three shell
+        #      commands and two string literals out of `_stem.py` — text no
+        #      terminal ever painted. "I cannot find it" is not "it went away".
+        _cite = ('alert: orchard still needs `stem-send --no-daemon` because '
+                 '"the delivery gate holds on background agents"')
+        assert C.groom_quotes(_cite) == \
+            ["the delivery gate holds on background agents"], C.groom_quotes(_cite)
+        p_cite = pin(_cite, G0 - GRACE - 60)
+        for _pane in ("❯ \n", "some unrelated output\n"):
+            assert [e for e in groom_pass(FLEET, G0, panes={"@12": _pane})
+                    if e["groom"]["id"] == p_cite] == [], \
+                "a citation is not a vanished pane row"
+        #      ...and the ask case is untouched: G1 has already shown this
+        #      dialog on the pane, so G2 below still fires on the same rule.
+
+        # G3) ONCE PER FINDING. Still gone five minutes later is not news, and a
+        #     flag that repeats every five minutes is the crying-wolf disease
+        #     with a new address.
+        banked = len(events())
+        out = groom_pass(FLEET, G0 + 300, panes={"@11": "❯ \n"})
+        assert out == [] and len(events()) == banked, out
+
+        # G4) TOO FRESH TO CALL. An ask minted inside the grace window is never
+        #     stale, however empty the pane looks — the mint races this pass,
+        #     and a flag arriving a minute after the Conductor wrote the ask is
+        #     noise by construction.
+        a_fresh = mint("fitness", 'dialog: "%s"' % DIALOG, G0 - 60)
+        out = groom_pass(FLEET, G0, panes={"@11": "❯ \n"})
+        assert [e["groom"]["id"] for e in out] == [], out
+
+        # G5) THE SESSION IS GONE — the strongest evidence there is, and the
+        #     only rule that fires on an ask with nothing quotable in it.
+        #     It must have BEEN here (katra task 2026-11-12): the pass that sees
+        #     job-search in the local fleet marks it, and only then can its
+        #     absence be news. This is the regression for a local pane that
+        #     really ended.
+        a_gone = mint("job-search", "needs the 1Password proxy token", G0 - GRACE - 60)
+        out = groom_pass(FLEET + [gs("job-search", "prompt-idle", "@13")], G0,
+                         panes={"@11": DIALOG})
+        assert [e for e in out if e["groom"]["id"] == a_gone] == [], "still here"
+        out = groom_pass(FLEET, G0, panes={"@11": DIALOG})
+        assert len(out) == 1 and out[0]["groom"]["id"] == a_gone, out
+        assert out[0]["groom"]["rule"] == "session-gone", out[0]
+        assert "job-search" in out[0]["groom"]["evidence"], out[0]
+
+        # ...but NOT when the fleet is empty. No tmux server means the survey
+        # found nothing, not that twelve sessions vanished at once, and reading
+        # it the other way would flag every open ask in the inbox at once.
+        C.save_groom_state({})
+        out = groom_pass([], G0)
+        assert [e for e in out if e["groom"]["rule"] == "session-gone"] == [], out
+
+        # G5b) NO LOCAL PANE, NO STALE RULE (katra task 2026-11-12). The three
+        #      false flags of 2026-11-11 (bea159, 1b812d, 19640e) replayed by
+        #      SHAPE, since the task names ids and not lines: an ask filed
+        #      under a project by the Conductor (`--project`, so `by` is set),
+        #      one the Conductor minted as `stem-ask PROJECT` (no `by`, and the
+        #      project never had a pane), and one mirrored from a peer (it has
+        #      an `origin`, and a local session of the same name comes and
+        #      goes). None is ever ask-stale. ask-aging still covers all three.
+        def mint_as(sess, text, when, by=None, origin=None):
+            aid = "%d-%06x" % (20261111, len(askmap) + 0xb1)
+            askmap[aid] = sess
+            ev = C.ask_event(aid, C.ASK_OPEN, sess, text, now=when)
+            if by:
+                ev["ask"]["by"] = by
+            if origin:
+                ev["origin"], ev["origin_offset"] = origin, 42
+            C.append_event(ev)
+            return aid
+
+        C.save_groom_state({})
+        QUOTE = "Do you trust the files in this folder?"
+        a_proj = mint_as("timesheets", 'month-end: "%s"' % QUOTE,
+                         G0 - GRACE - 60, by="conductor")
+        a_bare = mint_as("homelab", "needs the router admin password", G0 - GRACE - 60)
+        a_peer = mint_as("maple", 'dialog: "%s"' % QUOTE, G0 - GRACE - 60,
+                         origin="laptop")
+        assert C.fold_asks(C.ask_lines())[a_peer]["origin"] == "laptop"
+        assert "origin" not in C.fold_asks(C.ask_lines())[a_bare], "local: unchanged"
+        assert [C.groom_ask_session(r) for r in C.open_asks()
+                if r["id"] in (a_proj, a_bare, a_peer)] == ["", "homelab", ""]
+        mine = (a_proj, a_bare, a_peer)
+        here = FLEET + [gs("conductor", "prompt-idle", "@14"),
+                        gs("maple", "prompt-idle", "@15")]
+        # the quote IS on the minter's pane and on the same-named local pane...
+        out = groom_pass(here, G0, panes={"@11": DIALOG, "@14": "$ stem-ask " + QUOTE,
+                                          "@15": QUOTE})
+        assert [e for e in out if e["groom"]["id"] in mine] == [], out
+        # ...and then both are gone, and so is the local lane
+        out = groom_pass(FLEET + [gs("conductor", "prompt-idle", "@14")], G0 + 300,
+                         panes={"@11": DIALOG, "@14": "❯ \n"})
+        assert [e for e in out if e["groom"]["id"] in mine] == [], \
+            ("no local pane minted these: no session-gone, no quote-gone", out)
+        out = groom_pass(FLEET, G0 + 600, panes={"@11": DIALOG})
+        assert [e for e in out if e["groom"]["id"] in mine] == [], out
+        aged = {e["groom"]["id"] for e in groom_pass(FLEET, G0 + 25 * 3600,
+                                                      panes={"@11": DIALOG})
+                if e["state"] == C.GROOM_ASK_AGING}
+        assert set(mine) <= aged, ("ask-aging still fires for all three", aged)
+        for _aid in mine:
+            C.append_event(C.ask_event(_aid, C.ASK_RESOLVED, askmap[_aid], "", now=G0))
+
+        # G5c) LOST MEMORY FAILS LOUD (review C1 on 9bdbb64). groom.json
+        #      exists and will not parse, so every session-seen mark is gone.
+        #      The ask's session (never seen by this memory) is absent: that
+        #      pass writes exactly one groom-memory-lost line AND flags the ask
+        #      session-gone under the old, ungated rule. The line carries no
+        #      ask text, and it reaches the Conductor.
+        C.save_groom_state({})
+        with open(C.groom_state_path(), "w", encoding="utf-8") as f:
+            f.write('{"ask-stale:x:session-seen": {"ts": 1,')   # torn write
+        assert C.load_groom_state(report=True) == ({}, "JSONDecodeError"), \
+            C.load_groom_state(report=True)
+        a_lost = mint("caststudio", "needs the render key", G0 - GRACE - 60)
+        banked = len(events())
+        out = groom_pass(FLEET, G0, panes={"@11": DIALOG})
+        lost = [e for e in out if e["state"] == C.GROOM_MEMORY_LOST]
+        assert len(lost) == 1, out
+        # the bus line is the returned dict plus the C4 envelope stamp ("schema": 1)
+        assert [e for e in events()[banked:]
+                if e["state"] == C.GROOM_MEMORY_LOST] == [C.stamp_event(e) for e in lost], events()[banked:]
+        assert lost[0]["source"] == "sweep" and \
+            lost[0]["groom_memory"]["error"] == "JSONDecodeError", lost[0]
+        assert "render key" not in json.dumps(lost[0]), "no ask text in the line"
+        gone = [e for e in out if e.get("groom", {}).get("id") == a_lost]
+        assert [e["groom"]["rule"] for e in gone] == ["session-gone"], out
+        assert C.event_noise(lost[0]) is None and \
+            R.rule_verdict(lost[0])[0] == R.ESCALATE, R.rule_verdict(lost[0])
+        # ...the pass rewrote a good file, so the next one is ordinary: no
+        # second announcement and no repeat flag.
+        out = groom_pass(FLEET, G0 + 300, panes={"@11": DIALOG})
+        assert [e for e in out if e["state"] == C.GROOM_MEMORY_LOST
+                or e.get("groom", {}).get("id") == a_lost] == [], out
+        # CONTROL: a MISSING groom.json is a first run, not lost memory. No
+        # announcement, and the seen gate holds for an unseen session.
+        os.remove(C.groom_state_path())
+        assert C.load_groom_state(report=True) == ({}, "")
+        out = groom_pass(FLEET, G0 + 600, panes={"@11": DIALOG})
+        assert [e for e in out if e["state"] == C.GROOM_MEMORY_LOST] == [], out
+        assert [e for e in out if e.get("groom", {}).get("id") == a_lost] == [], \
+            ("a first run keeps the seen gate", out)
+        C.append_event(C.ask_event(a_lost, C.ASK_RESOLVED, "caststudio", "", now=G0))
+
+        # G5d) THE INSTALL MIGRATION LISTS WHAT THE GATE WOULD HIDE (review's
+        #      C2 on 9bdbb64). An old-format groom.json (no seen keys), an open
+        #      ask whose session is gone: listed. A second gone-session ask
+        #      that was already flagged session-gone: not listed. Run through
+        #      main() with the survey injected, and it writes nothing.
+        import contextlib                                       # noqa: E402
+        import io                                               # noqa: E402
+        a_mig = mint("podcast", "needs the feed password", G0 - 3 * 86400)
+        a_flag = mint("homelab", "needs the router reboot", G0 - 3 * 86400)
+        with open(C.groom_state_path(), "w", encoding="utf-8") as f:
+            json.dump({"%s:%s:1d" % (C.GROOM_ASK_AGING, a_mig): {"ts": 1, "rule": "aging"},
+                       "%s:%s:session-gone" % (C.GROOM_ASK_STALE, a_flag):
+                           {"ts": 1, "rule": "session-gone"}}, f)
+        bus_before = open(bus, "rb").read()
+        groom_before = open(C.groom_state_path(), "rb").read()
+        real_survey, buf = C.survey, io.StringIO()
+        C.survey = lambda *a, **k: list(FLEET)
+        try:
+            with contextlib.redirect_stdout(buf):
+                rc = main(["--list-unflagged-gone"])
+        finally:
+            C.survey = real_survey
+        assert rc == 0, rc
+        lines = buf.getvalue().splitlines()
+        assert all(len(l.split()) == 3 for l in lines), lines
+        mine = [l for l in lines if l.split()[0] in (a_mig, a_flag)]
+        assert [l.split()[:2] for l in mine] == [[a_mig, "podcast"]], lines
+        assert open(bus, "rb").read() == bus_before, "the listing wrote the bus"
+        assert open(C.groom_state_path(), "rb").read() == groom_before, \
+            "the listing wrote groom state"
+        # (main() ages against the wall clock; the age itself, at G0:)
+        assert "%s  podcast  3d" % a_mig in list_unflagged_gone(
+            C.open_asks(), {g["session"] for g in FLEET},
+            C.load_groom_state(), G0), "id, project, age"
+        # ...and with the session seen, or no fleet at all, nothing of ours.
+        assert [l for l in list_unflagged_gone(
+            C.open_asks(), {g["session"] for g in FLEET},
+            {C.groom_session_seen_key(a_mig): {"ts": 1}}, G0)
+            if l.split()[0] == a_mig] == []
+        assert list_unflagged_gone(C.open_asks(), set(), {}, G0) == []
+        for _aid, _s in ((a_mig, "podcast"), (a_flag, "homelab")):
+            C.append_event(C.ask_event(_aid, C.ASK_RESOLVED, _s, "", now=G0))
+
+        # G6) AGING NEEDS NO FLEET, NO PANE AND NO DISK — which is exactly why
+        #     it is here: none of the rules above would have caught the
+        #     job-search ask, because the session was up and the pane was
+        #     unremarkable. What was wrong with it was that it was two days old.
+        C.save_groom_state({})
+        aging = [e for e in groom_pass([], G0) if e["state"] == C.GROOM_ASK_AGING]
+        assert aging == [], "nothing is a day old yet"
+        old = mint("devlog", "needs the operator to plug the drive in", G0 - 25 * 3600)
+        out = [e for e in groom_pass([], G0) if e["state"] == C.GROOM_ASK_AGING]
+        assert len(out) == 1 and out[0]["groom"]["id"] == old, out
+        assert "1 day" in out[0]["groom"]["evidence"], out[0]
+        # ...once per day, not once ever. A signal that fires at 24h and then
+        # goes quiet for good is how the SECOND day passes unremarked, which is
+        # the complaint verbatim.
+        assert [e for e in groom_pass([], G0 + 3600)
+                if e["state"] == C.GROOM_ASK_AGING] == []
+        #     (a day later every other open ask has crossed a day too, so this
+        #     picks out the one under test — the others aging is the rule
+        #     working, not noise in the assertion.)
+        out = [e for e in groom_pass([], G0 + 25 * 3600)
+               if e["state"] == C.GROOM_ASK_AGING and e["groom"]["id"] == old]
+        assert len(out) == 1 and "2 days" in out[0]["groom"]["evidence"], out
+
+        # G7) A PIN THAT QUOTES A DISK THRESHOLD. `shutil.disk_usage` is
+        #     injected, so this measures the RULE and not the machine the test
+        #     happens to run on.
+        class U(object):
+            def __init__(self, pct):
+                self.total, self.used = 100, pct
+
+        C.save_groom_state({})
+        p_disk = pin("alert: disk at 91% on /", G0 - GRACE - 60)
+        assert [e for e in groom_pass([], G0, usage=lambda p: U(94))
+                if e["state"] == C.GROOM_PIN_STALE] == [], "still that full"
+        out = [e for e in groom_pass([], G0, usage=lambda p: U(63))
+               if e["state"] == C.GROOM_PIN_STALE]
+        assert len(out) == 1 and out[0]["groom"]["id"] == p_disk, out
+        assert out[0]["groom"]["rule"] == "disk-ok", out[0]
+        assert "63%" in out[0]["groom"]["evidence"], out[0]
+
+        # ...and a percentage with no disk word in front of it is not a disk
+        #    claim. "cpu at 91%" is not something this code can check.
+        C.save_groom_state({})
+        p_cpu = pin("alert: cpu pinned at 91% since noon", G0 - GRACE - 60)
+        assert [e for e in groom_pass([], G0, usage=lambda p: U(2))
+                if e["groom"]["id"] == p_cpu] == [], "not a disk claim"
+
+        # G8) A PIN ABOUT A SESSION'S DIALOG, checked the same way an ask is —
+        #     the session comes out of the pin's text, since a pin has no owner.
+        C.save_groom_state({})
+        p_dlg = pin('alert: fitness is sitting on "%s"' % DIALOG, G0 - GRACE - 60)
+        assert [e for e in groom_pass(FLEET, G0, panes={"@11": DIALOG})
+                if e["groom"]["id"] == p_dlg] == [], "still true"
+        out = [e for e in groom_pass(FLEET, G0, panes={"@11": "❯ \n"})
+               if e["groom"]["id"] == p_dlg]
+        assert len(out) == 1 and out[0]["state"] == C.GROOM_PIN_STALE, out
+
+        # G9) --dry-run SAYS AND WRITES NOTHING, bus and memory alike, so a dry
+        #     run cannot silence the real pass that follows it.
+        C.save_groom_state({})
+        banked, before = len(events()), C.load_groom_state()
+        out = groom_pass(FLEET, G0, panes={"@11": "❯ \n"}, dry=True)
+        assert out and len(events()) == banked, (len(out), len(events()) - banked)
+        assert C.load_groom_state() == before, C.load_groom_state()
+
+        # ...INCLUDING THE SIGHTING, and this needed its own case because the
+        #    one above cannot reach it: its pane is EMPTY, so nothing is there
+        #    to be seen and the marking path never runs whether it is guarded or
+        #    not. A dry run that recorded a sighting would ARM a later real pass
+        #    to flag something this one only pretended to look at — the mirror
+        #    image of the rule above, and the same violation. The pane here
+        #    shows the dialog for that reason.
+        #
+        #    Written after a mutation test survived: `cdf02d6` claimed in its
+        #    own commit message that G9 asserted this. It did not.
+        C.save_groom_state({})
+        before = C.load_groom_state()
+        groom_pass(FLEET, G0, panes={"@11": DIALOG}, dry=True)
+        assert C.load_groom_state() == before, \
+            "a dry run recorded a sighting: %r" % C.load_groom_state()
+        #    ...and the identical pass, not dry, DOES record one — otherwise the
+        #    assertion above would pass for the trivial reason that nothing ever
+        #    marks anything.
+        groom_pass(FLEET, G0, panes={"@11": DIALOG})
+        assert C.load_groom_state() != before, "the real pass marked nothing"
+
+        # G9b) TWO GUARDS, TWO DIFFERENT THINGS, and only one of them is visible
+        #      through the CLI. `groom()` declines to SAVE on a dry run, which
+        #      protects the file — that is what G9 and the case above measure.
+        #      But `groom_findings` mutates the caller's dict in place, so a dry
+        #      pass with no second guard would leave sightings in the MEMORY the
+        #      caller holds, armed for whatever it does next. Today there is one
+        #      caller and it drops the dict, which is why removing the guard
+        #      inside groom_mark_quote() changes no CLI behaviour at all and
+        #      survived a mutation test cleanly.
+        #
+        #      That is not a reason to drop it; it is a reason to test it where
+        #      it lives. A second caller is exactly the sort of thing that gets
+        #      added without re-deriving why the first one was safe.
+        _st = {}
+        C.groom_findings(C.open_asks(), C.open_board(now=G0),
+                         {"fitness": "dialog"}, {"fitness": DIALOG},
+                         _st, G0, dry=True)
+        assert _st == {}, "a dry pass armed the caller's own memory: %r" % _st
+
+        # G10) THE MEMORY IS PRUNED TO WHAT IS STILL OPEN, so the file cannot
+        #      grow forever and a new id cannot inherit an old one's silence.
+        C.save_groom_state({})
+        #      The priming pass is not decoration: `quote-gone` fires only on a
+        #      quote some pass actually SAW on that pane, so a wiped memory has
+        #      to be shown the dialog before it can notice it leaving. Without
+        #      it this test flags nothing and has no key to prune.
+        groom_pass(FLEET, G0, panes={"@11": DIALOG})
+        groom_pass(FLEET, G0, panes={"@11": "❯ \n"})
+        assert any(a_live in k for k in C.load_groom_state()), C.load_groom_state()
+        C.append_event(C.ask_event(a_live, C.ASK_RESOLVED, "fitness", now=G0))
+        groom_pass(FLEET, G0 + 1, panes={"@11": "❯ \n"})
+        assert not any(a_live in k for k in C.load_groom_state()), C.load_groom_state()
+
+        # G11) IT RESOLVED NOTHING AND DISMISSED NOTHING. The property the
+        #      whole design rests on, asserted over the whole battery: every ask
+        #      minted above except the one this test resolved by hand is STILL
+        #      open, and the board still holds every pin.
+        still = {r["id"] for r in C.open_asks()}
+        assert {a_fresh, a_gone, old} <= still, (still, askmap)
+        assert a_live not in still, "the only closure came from the test itself"
+        assert {p_disk, p_dlg} <= {r["id"] for r in C.open_board(now=G0)}
+        # ...and no ask-resolved line on the bus carries the sweep's name.
+        assert [e for e in events() if e.get("state") == C.ASK_RESOLVED
+                and e.get("source") == "sweep"] == [], "the sweep closed an ask"
+
+        # G12) THE FLAGS REACH THE CONDUCTOR — both halves of the path, because
+        #      a flag the filter hides or the digest folds into a count is a
+        #      flag nobody acts on, and the ask goes on sitting there.
+        for st in C.GROOM_STATES:
+            ev = {"state": st, "source": "sweep", "session": "fitness",
+                  "msg": "x", "last_msg": ""}
+            assert C.event_noise(ev) is None, st
+            assert R.rule_verdict(ev)[0] == R.ESCALATE, (st, R.rule_verdict(ev))
+
+        # G13) AN ANSWERED DECISION STILL DROPS OFF BY ITSELF at the TTL — the
+        #      fold that was already there, re-asserted here because grooming
+        #      now shares the surface with it and a regression would look like
+        #      "the groomer ate my decision" rather than what it is.
+        did = C.new_board_id(G0)
+        C.append_board(C.board_decide_op(did, "burn 41 tonight or hold?",
+                                         ["burn tonight", "hold"], now=G0))
+        assert did in {r["id"] for r in C.open_board(now=G0 + 10)}, "open"
+        C.append_board(C.board_answer_op(did, 0, now=G0 + 20))
+        held = [r for r in C.open_board(now=G0 + 30) if r["id"] == did]
+        assert held and C.board_chosen(held[0]) == "burn tonight", held
+        assert did not in {r["id"] for r in
+                           C.open_board(now=G0 + 30 + C.BOARD_ANSWERED_TTL)}, \
+            "an answered decision must drop off at the TTL"
+        # ...and the ruling is still readable afterwards, which is what the
+        #    Conductor reads on a `board-answer` wake.
+        ans = C.answered_board(now=G0 + 30 + C.BOARD_ANSWERED_TTL)
+        assert [r["id"] for r in ans] == [did], ans
+        # ...and grooming leaves decisions alone ON PURPOSE, asserted with one
+        #    that would otherwise flag on every rule it has: it names a fleet
+        #    session and quotes a fragment that is not on that pane. A decision
+        #    closes when the operator clicks and drops at the TTL if they do not, so
+        #    there is no rot here to catch and the question is theirs to answer.
+        C.save_groom_state({})
+        d2 = C.new_board_id(G0 - GRACE - 60)
+        C.append_board(C.board_decide_op(
+            d2, 'fitness is sitting on "%s" — answer it or kill it?' % DIALOG,
+            ["answer it", "kill it"], now=G0 - GRACE - 60))
+        out = groom_pass(FLEET, G0 + 40, panes={"@11": "❯ \n"})
+        assert d2 not in [e["groom"]["id"] for e in out], out
+        assert did not in [e["groom"]["id"] for e in out], out
+        # ...while the same words as a PIN are flagged, which is what makes the
+        #    line above a rule and not an accident of the test data.
+        p_same = pin('fitness is sitting on "%s"' % DIALOG, G0 - GRACE - 60)
+        #    One pass with the dialog still up first, because `quote-gone`
+        #    fires only on a quote a pass actually saw — this pin quotes a real
+        #    pane row, which is exactly the case the rule is FOR, and showing it
+        #    is what separates it from a pin quoting a command or a charter.
+        groom_pass(FLEET, G0 + 41, panes={"@11": DIALOG})
+        out = groom_pass(FLEET, G0 + 42, panes={"@11": "❯ \n"})
+        assert p_same in [e["groom"]["id"] for e in out], out
+
+        # 14) the CLI runs end to end against a live-shaped fake and exits 0.
+        #     A subprocess, so it runs the REAL notifier wiring — hence
+        #     --dry-run, which is asserted above to send nothing.
+        env = dict(os.environ)
+        env["CC_COCKPIT_STATE"] = home
+        rc, out, err = C.run_tool(me, ["--dry-run", "--stall-gap", "0"], env)
+        assert rc == 0, (rc, out, err)
+
+        # 15) THE SPLIT-BUS DETECTOR (2026-09-28). Our bus is the state home's;
+        #     a second one growing on the host is news, once per episode.
+        sb = os.path.join(tmp, "splitbus")
+        os.makedirs(os.path.join(sb, "state"))
+        os.environ["CC_COCKPIT_STATE"] = os.path.join(sb, "state")
+        ours = C.events_path()
+        open(ours, "w", encoding="utf-8").write("{}\n")
+        other = os.path.join(sb, "other-events.jsonl")
+        quiet = os.path.join(sb, "quiet-events.jsonl")
+        alias = os.path.join(sb, "alias-events.jsonl")
+        open(other, "w", encoding="utf-8").write("{}\n")
+        open(quiet, "w", encoding="utf-8").write("{}\n")
+        def _alias(target, link):
+            """A symlink to `target`; on Windows without the privilege to make one, `target`
+            itself (named, never silent): the cases below then run without the alias."""
+            try:
+                os.symlink(target, link)
+                return link
+            except (OSError, NotImplementedError) as exc:
+                if os.name != "nt":
+                    raise
+                print("stem-sweep selftest: SKIPPED on Windows: the symlinked-bus alias "
+                      "(os.symlink: %s); using the bus path itself" % exc)
+                return target
+        alias = _alias(ours, alias)                  # ~/.cockpit -> ~/.fabric, in miniature
+        cands = [ours, alias, other, quiet] if alias != ours else [ours, other, quiet]
+        def bus_splits():
+            return [json.loads(l) for l in open(ours, encoding="utf-8") if '"bus-split"' in l]
+        assert split_bus_check(1000, candidates=cands) == [], "first sighting is a baseline"
+        open(other, "a", encoding="utf-8", newline="").write('{"state": "peer-admitted"}\n')
+        open(ours, "a", encoding="utf-8", newline="").write("{}\n")               # OUR bus growing is not a split
+        f1 = split_bus_check(1300, candidates=cands)
+        assert [x["path"] for x in f1] == [os.path.realpath(other)], f1
+        assert len(bus_splits()) == 1 and bus_splits()[0]["source"] == "sweep"
+        assert "peer-admitted" not in open(ours, encoding="utf-8").read().split('"bus-split"')[1], \
+            "the other bus's CONTENT is never copied — paths and byte counts only"
+        open(other, "a", encoding="utf-8", newline="").write('{"x": 1}\n')
+        assert split_bus_check(1600, candidates=cands) == [], "one event per growth episode"
+        assert split_bus_check(1900, candidates=cands) == [], "a sweep with no growth ends it"
+        open(other, "a", encoding="utf-8", newline="").write('{"x": 2}\n')
+        assert len(split_bus_check(2200, candidates=cands)) == 1, "a new episode fires again"
+        assert all(os.path.realpath(quiet) != e["bus"]["path"] for e in bus_splits()), \
+            "negative control: a second bus that exists but never grows emits nothing"
+        assert all(os.path.realpath(alias) != e["bus"]["path"] for e in bus_splits()), \
+            "a symlink to our own bus is one bus, never a split"
+        assert split_bus_check(2500, dry=True, candidates=cands) == []
+
+        # 16) THE GATE-RUN COLLECTOR STEP (2026-11-25). The sweep runs it, logs
+        #     its last line, and never lets it fail the pass. Fakes only: each
+        #     one leaves a marker, so "did it run" is measured, not inferred.
+        global GATE_RUNS_TIMEOUT, GATE_RUNS, WORKER_PANES_TIMEOUT, WORKER_SESSIONS
+        gdir = os.path.join(tmp, "gate")
+        os.makedirs(gdir)
+        os.chmod(gdir, 0o755)                        # owner-only, as a real poller dir (A2)
+        mark = os.path.join(gdir, "ran")
+        def fake(name, body, mode=0o755):
+            fp = os.path.join(gdir, name)
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n: > '%s'\n%s\n" % (mark, body))
+            os.chmod(fp, mode)
+            return fp
+        def ran():
+            r = os.path.exists(mark)
+            if r:
+                os.remove(mark)
+            return r
+        bus_before = os.path.getsize(ours)
+        fleet = os.path.join(sb, "fleet-alias.jsonl")
+        fleet = _alias(ours, fleet)                  # ~/.cockpit -> ~/.fabric again
+        # _killpg ON WINDOWS kills the TREE (taskkill /F /T), falls back to the child, never raises
+        class _P(object):
+            pid = 4242
+
+            def __init__(self):
+                self.killed = self.reaped = 0
+
+            def kill(self):
+                self.killed += 1
+
+            def communicate(self, timeout=None):
+                self.reaped += 1
+        _seen = []
+
+        class _R(object):
+            def __init__(self, rc):
+                self.returncode = rc
+        _pp = _P()
+        _killpg(_pp, nt=True, run=lambda argv, **k: _seen.append(argv) or _R(0))
+        assert len(_seen) == 1 and _seen[0][1:] == ["/F", "/T", "/PID", "4242"] \
+            and __import__("ntpath").isabs(_seen[0][0]) \
+            and _seen[0][0].lower().endswith("\\system32\\taskkill.exe") \
+            and _pp.killed == 0 and _pp.reaped == 1, (_seen, _pp.killed)
+        _pp = _P()
+        _killpg(_pp, nt=True, run=lambda argv, **k: _R(128))
+        assert _pp.killed == 1 and _pp.reaped == 1, "taskkill failed: the child itself"
+
+        def _boom(argv, **k):
+            raise OSError("no taskkill")
+        _pp = _P()
+        _killpg(_pp, nt=True, run=_boom)
+        assert _pp.killed == 1 and _pp.reaped == 1, "no taskkill: the child itself, no raise"
+        # a REAL process tree, not a fake: _killpg on a timed-out collector must take its GRANDCHILD too. The control
+        # (p.kill() alone, what Popen.kill and subprocess.run's timeout do) leaves the grandchild running.
+        import _stem_accounts as _A
+        _gp = os.path.join(sb, "grandchild.pid")
+
+        def _tree():
+            code = ("import subprocess, sys, time\n"
+                    "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
+                    "open(sys.argv[1], 'w').write(str(g.pid))\n"
+                    "time.sleep(300)\n")
+            if os.path.exists(_gp):
+                os.remove(_gp)
+            child = subprocess.Popen([sys.executable, "-c", code, _gp], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     start_new_session=True)      # as every collector is started here
+            for _ in range(100):
+                if os.path.exists(_gp) and open(_gp).read().strip():
+                    return child, int(open(_gp).read())
+                time.sleep(0.1)
+            child.kill()
+            raise AssertionError("the grandchild never started")
+
+        def _gone(pid):
+            for _ in range(60):
+                if not _A.pid_alive(pid):
+                    return True
+                time.sleep(0.1)
+            return False
+        child, grand = _tree()
+        try:
+            child.kill()
+            child.wait(timeout=10)
+            time.sleep(0.5)                      # let a (wrong) tree kill show itself
+            control_left_it = _A.pid_alive(grand)
+        finally:
+            _killpg(child)
+            if _A.pid_alive(grand):
+                try:
+                    os.kill(grand, 9) if os.name != "nt" else subprocess.run(
+                        ["taskkill", "/F", "/PID", str(grand)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except OSError:
+                    pass
+        assert control_left_it, "control: killing only the child leaves its grandchild running (else this test proves nothing)"
+        child, grand = _tree()
+        _killpg(child)
+        assert child.poll() is not None, "_killpg reaped the timed-out collector"
+        assert _gone(grand), "_killpg took the GRANDCHILD down with the collector (pid %d)" % grand
+        if os.name != "nt":
+            # the collector cases exec /bin/sh scripts and check POSIX mode bits: POSIX only
+            good = fake("good", "echo noise; echo 'gate-runs-poll: farm-b ok 3 recs 1 open; events 2; bus ok'")
+            assert gate_runs_step(path=os.path.join(gdir, "absent"), fleet_bus=fleet, live_bus=fleet) == (False, None), \
+                "not installed: nothing run, nothing logged"
+            assert gate_runs_step(dry=True, path=good, fleet_bus=fleet, live_bus=fleet) == (False, "skipped (dry-run)")
+            assert not ran(), "a dry run never calls it: the collector would ssh out"
+            r = gate_runs_step(path=good, fleet_bus=os.path.join(sb, "elsewhere.jsonl"), live_bus=fleet)
+            assert not r[0] and "not the fleet bus" in r[1] and not ran(), \
+                "a sweep on a scratch state home never feeds the live bus or its seen-state"
+            assert gate_runs_step(path=good, fleet_bus=fleet, live_bus=fleet) == \
+                (True, "gate-runs-poll: farm-b ok 3 recs 1 open; events 2; bus ok"), \
+                "the same bus by resolved path: it runs, and its LAST line is the log line"
+            assert ran()
+            assert os.path.getsize(ours) == bus_before, \
+                "the sweep never re-emits the collector's events: it writes the bus itself"
+            os.chmod(good, 0o775)
+            r = gate_runs_step(path=good, fleet_bus=fleet, live_bus=fleet)
+            assert not r[0] and "writable only by it" in r[1] and not ran(), \
+                "a group-writable collector is not executed from cron"
+            os.chmod(good, 0o644)
+            r = gate_runs_step(path=good, fleet_bus=fleet, live_bus=fleet)
+            assert not r[0] and not ran(), "not executable: skipped"
+            os.chmod(good, 0o755)
+            assert gate_runs_step(path=fake("mute", "exit 3"), fleet_bus=fleet, live_bus=fleet) == \
+                (True, "(no output) (rc 3)") and ran()
+            assert gate_runs_step(path=fake("long", "printf 'x%.0s' $(seq 400)"),
+                                  fleet_bus=fleet, live_bus=fleet)[1] == "x" * 300, "the log line is capped"
+            ran()
+            assert gate_runs_step(path=fake("crash", "echo 'Traceback' >&2; echo 'KeyError: x' >&2; exit 1"),
+                                  fleet_bus=fleet, live_bus=fleet) == (True, "(no output) stderr: KeyError: x (rc 1)"), \
+                "review N-G1: a crash with no stdout says why"
+            ran()
+            GATE_RUNS_TIMEOUT = 1
+            t0 = time.time()
+            child = os.path.join(gdir, "child-alive")
+            hung = fake("hung", "(sleep 3; : > '%s') & sleep 5" % child)
+            assert gate_runs_step(path=hung, fleet_bus=fleet, live_bus=fleet) == \
+                (True, "FAILED: timed out after 1s"), "a hung collector costs the sweep its timeout, no more"
+            assert time.time() - t0 < 4
+            time.sleep(3)
+            assert not os.path.exists(child), \
+                "review N-G2: a timeout kills the collector's whole process group, its children too"
+            GATE_RUNS_TIMEOUT = 25
+        else:
+            print("stem-sweep selftest: SKIPPED on Windows: the gate-run collector cases "
+                  "(they exec /bin/sh scripts and check POSIX mode bits)")
+        # N5 F6: the daily answer-key check, with the fetch injected (never the network)
+        import _stem_answersig as A
+        import _stem_operator as O
+        # the pin is operator config now: an explicit stand-in (the public RFC 8032
+        # TEST 3 key) and a keys_url, passed through the override, never a file
+        _spk = bytes.fromhex(A.RFC8032[2][0])
+        PIN = {A.kid_of(_spk): {"alg": "ed25519", "status": "active", "pub": A._b64url(_spk)}}
+        KURL = "https://overview.example.test/.well-known/answer-keys.json"
+        O.OVERRIDE_KEYS = {"keys": PIN, "keys_url": KURL}
+        served = {"keys": [{"kid": k, "alg": "ed25519", "pub": e["pub"]}
+                           for k, e in PIN.items()]}
+        kstamp = os.path.join(C.state_home(), ANSWER_KEYS_STATE)
+        calls = []
+
+        def fetcher(doc):
+            def f():
+                calls.append(1)
+                if isinstance(doc, Exception):
+                    raise doc
+                return doc
+            return f
+        K0 = 1_900_000_000
+        n0 = os.path.getsize(ours)
+        assert answer_keys_step(K0, dry=True, fetch=fetcher(served), fleet_bus=fleet,
+                                live_bus=fleet) == (False, None) and not calls, "dry: no fetch"
+        assert answer_keys_step(K0, fetch=fetcher(served), fleet_bus=os.path.join(sb, "elsewhere.jsonl"),
+                                live_bus=fleet) == (False, None) and not calls, "scratch bus: no fetch"
+        r = answer_keys_step(K0, fetch=fetcher(served), fleet_bus=fleet, live_bus=fleet)
+        assert r[0] and "= pin" in r[1] and len(calls) == 1, r
+        assert os.path.getsize(ours) == n0, "a match is a log line, not a bus line"
+        assert answer_keys_step(K0 + 3600, fetch=fetcher(served), fleet_bus=fleet,
+                                live_bus=fleet) == (False, None) and len(calls) == 1, "once a day"
+        evil = {"keys": served["keys"] + [{"kid": "ab" * 8, "alg": "ed25519", "pub": "x"},
+                                          {"kid": "NOT A KID <script>", "alg": "ed25519"}]}
+        r = answer_keys_step(K0 + 86400, fetch=fetcher(evil), fleet_bus=fleet, live_bus=fleet)
+        ev = json.loads(open(ours, encoding="utf-8").read().splitlines()[-1])
+        assert r[0] and ev["state"] == "answer-keys-mismatch" and ev["source"] == "sweep", ev
+        assert "abababababababab is served but not pinned" in ev["msg"] and "a malformed key entry" \
+            in ev["msg"] and "script" not in json.dumps(ev), "kids and fixed phrases only"
+        assert ev["keys"]["url"] == KURL, "the URL compared is answer-keys.json's keys_url"
+        assert C.event_noise(ev) is None, "a key mismatch wakes the Conductor"
+        r = answer_keys_step(K0 + 2 * 86400, fetch=fetcher(OSError("secret detail")),
+                             fleet_bus=fleet, live_bus=fleet)
+        ev = json.loads(open(ours, encoding="utf-8").read().splitlines()[-1])
+        assert ev["state"] == "answer-keys-unchecked" and ev["msg"].endswith(": OSError") \
+            and "secret detail" not in json.dumps(ev), ev
+        assert C.event_noise(ev) is None, "an unchecked pin wakes the Conductor too"
+        assert open(kstamp, encoding="utf-8").read().strip() == str(K0 + 2 * 86400), "stamped before the fetch"
+        assert answer_keys_step(K0 + 2 * 86400 + 300, fetch=fetcher(served), fleet_bus=fleet,
+                                live_bus=fleet) == (False, None), "a failed fetch is not retried at once"
+        open(kstamp, "w", encoding="utf-8").write("garbage")
+        assert answer_keys_step(K0 + 3 * 86400, fetch=fetcher(served), fleet_bus=fleet,
+                                live_bus=fleet)[0], "an unreadable stamp means check now"
+        try:
+            A.fetch_wellknown("http://me.example.com/x")
+            raise AssertionError("http fetched")
+        except ValueError:
+            pass
+        # K1: the child under a hard timeout; a hang is `Timeout`, not a silenced alarm
+        t0 = time.time()
+        r = answer_keys_step(K0 + 4 * 86400, fetch=lambda: fetch_keys_in_child(
+            [sys.executable, "-c", "import time; time.sleep(20)"], timeout=1),
+            fleet_bus=fleet, live_bus=fleet)
+        ev = json.loads(open(ours, encoding="utf-8").read().splitlines()[-1])
+        assert time.time() - t0 < 6 and ev["state"] == "answer-keys-unchecked" \
+            and ev["keys"]["problems"] == ["Timeout"], ev
+        for script, want in (("import sys; sys.stderr.write('URLError\\n'); sys.exit(1)", "URLError"),
+                             ("import sys; sys.stderr.write('<b>x y</b>\\n'); sys.exit(1)", "FetchError"),
+                             ("import sys; sys.exit(1)", "FetchError")):
+            try:
+                fetch_keys_in_child([sys.executable, "-c", script], timeout=5)
+                raise AssertionError(script)
+            except KeyFetchFailed as e:
+                assert e.fetch_error == want, (script, e.fetch_error)
+        assert fetch_keys_in_child([sys.executable, "-c", "import json; print(json.dumps(%r))"
+                                    % (served,)], timeout=5) == served
+        # K3: the real opener and reader against a loopback server: a redirect
+        # is not followed, the size cap holds, a trickle meets the wall clock
+        import http.server
+        import threading
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:%d/ok" % srv.server_port)
+                    self.end_headers()
+                elif self.path == "/ok":
+                    hits.append(self.path)
+                    body = json.dumps(served).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/big":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps(dict(served, pad="x" * A.WELLKNOWN_MAX)).encode())
+                else:                                   # /trickle
+                    self.send_response(200)
+                    self.end_headers()
+                    try:
+                        for _ in range(30):
+                            self.wfile.write(b" ")
+                            self.wfile.flush()
+                            time.sleep(0.3)
+                    except OSError:
+                        pass
+        hits = []
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base_url = "http://127.0.0.1:%d" % srv.server_port
+        try:
+            assert A._fetch(base_url + "/ok", 5, 5) == served and hits == ["/ok"]
+            del hits[:]
+            import urllib.error
+            try:
+                A._fetch(base_url + "/redirect", 5, 5)
+                raise AssertionError("a redirect was followed")
+            except urllib.error.HTTPError as e:
+                assert e.code == 302 and not hits, "a 3xx is an error, never a second fetch"
+            try:
+                A._fetch(base_url + "/big", 5, 5)
+                raise AssertionError("a valid document over the cap was read")
+            except ValueError as e:
+                assert "over %d bytes" % A.WELLKNOWN_MAX in str(e), e
+            t0 = time.time()
+            try:
+                A._fetch(base_url + "/trickle", 2, 1)
+                raise AssertionError("the trickle was read to the end")
+            except TimeoutError:
+                assert time.time() - t0 < 4, "the wall clock, not the socket timeout, ends it"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        # C6: the child is handed keys_url and refuses anything not https, by type name only
+        try:
+            fetch_keys_in_child(url="http://overview.example.test/k.json", timeout=10)
+            raise AssertionError("http fetched")
+        except KeyFetchFailed as e:
+            assert e.fetch_error == "ValueError", e.fetch_error
+        # no keys_url: nothing compared, one quiet log line a day, no bus line, no fetch
+        O.OVERRIDE_KEYS = {"keys": PIN, "keys_url": None}
+        try:
+            del calls[:]
+            n0 = os.path.getsize(ours)
+            r = answer_keys_step(K0 + 9 * 86400, fetch=fetcher(served), fleet_bus=fleet, live_bus=fleet)
+            assert r[0] and r[1].startswith("answer-keys-unchecked: no keys_url") and not calls, r
+            assert os.path.getsize(ours) == n0, "quiet: a log line, never a bus line"
+            assert answer_keys_step(K0 + 9 * 86400 + 600, fetch=fetcher(served), fleet_bus=fleet,
+                                    live_bus=fleet) == (False, None), "once a day"
+        finally:
+            O.OVERRIDE_KEYS = None
+        # FIX B: the worker panes, through a fake poller over stemd's own fixtures
+        import _stem_workerpanes as WP
+        import _stem_liveness as LV
+        fxd = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "fixtures")
+        assert WP.selftest(fxd) > 0
+
+        def pane_lines(name):
+            return open(os.path.join(fxd, "panes", name), encoding="utf-8").read().split("\n")
+        recs_file = os.path.join(gdir, "panes.jsonl")
+
+        def serve(*lines_list):
+            with open(recs_file, "w", encoding="utf-8") as f:
+                for i, lines in enumerate(lines_list):
+                    f.write(json.dumps({"vm": "farm-a", "session": "demo-L%d" % i,
+                                        "session_created": 1795700000, "window": "@1", "pane": "0",
+                                        "pane_id": "%%%d" % (i + 1), "pane_pid": 4100 + i,
+                                        "cmd": "bash", "dead": False, "claude": True,
+                                        "lines": ["PANE-SECRET-91c2"] + lines}) + "\n")
+        if os.name != "nt":
+            # the poller is a /bin/sh script and the checks are POSIX mode bits: POSIX only
+            poll = fake("worker-panes-poll", "cat '%s'" % recs_file)
+            ran()                                        # clear an earlier step's mark
+            # the review's placement record seeds session-placed once; the fold is what counts
+            real_ws, WORKER_SESSIONS = WORKER_SESSIONS, os.path.join(gdir, "worker-sessions.json")
+            with open(WORKER_SESSIONS, "w", encoding="utf-8") as f:
+                json.dump({"_doc": "ignored",
+                           "farm-a": {"demo-L0": "orchard", "bad name!": "x",
+                                              # review S3 object rows: a kind, validated
+                                              "jobroom": {"project": "jobroom", "kind": "job"},
+                                              "odd-kind": {"project": "x", "kind": "boss"},
+                                              "odd-keys": {"project": "x", "kind": "job", "by": "me"},
+                                              "no-proj": {"kind": "job"},
+                                              "listy": ["x"],
+                                              "Harbor-row": "Harbor",         # review A11
+                                              "nl-row": "conductor\n",              # review A10
+                                              "selfie": {"project": "x", "kind": "personal"}},
+                           # each host seeds only its own rows (the review's probe 3)
+                           "laptop": {"cc-x": "orchard"}}, f)
+            wstate = os.path.join(C.state_home(), WORKER_PANES_STATE)
+            W0 = 1_900_100_000
+            serve(pane_lines("working-tool-call.txt"))
+            assert worker_panes_step(W0, path=os.path.join(gdir, "absent"), fleet_bus=fleet,
+                                     live_bus=fleet) == (False, None)
+            assert worker_panes_step(W0, dry=True, path=poll, fleet_bus=fleet, live_bus=fleet) == \
+                (False, "skipped (dry-run)") and not ran()
+            r = worker_panes_step(W0, path=poll, fleet_bus=os.path.join(sb, "elsewhere.jsonl"), live_bus=fleet)
+            assert not r[0] and "not the fleet bus" in r[1] and not ran(), "a scratch sweep never polls"
+            n0 = len(open(ours, encoding="utf-8").read().splitlines())
+            r = worker_panes_step(W0, path=poll, fleet_bus=fleet, live_bus=fleet)
+            assert r == (True, "1 pane(s), 0 event(s), 0 stuck; classifier %s" % C.classifier_sha(full=True)) \
+                and ran() and os.path.exists(wstate), r
+            new = [json.loads(x) for x in open(ours, encoding="utf-8").read().splitlines()[n0:]]
+            assert [e["state"] for e in new] == ["session-placed", "session-placed",
+                                                 "session-placement-refused"], new
+            assert new[0]["place"] == {
+                "host": "farm-a", "session": "demo-L0", "project": "orchard",
+                "logical": "orchard/demo-L0", "kind": "loop",
+                "by": LV.SEED_REGISTRY_SOURCE}, new          # the seed is its own author
+            assert new[1]["place"]["session"] == "jobroom" and new[1]["place"]["kind"] == "job" \
+                and new[1]["source"] == LV.SEED_REGISTRY_SOURCE, "an object row seeds its kind"
+            assert new[2]["liveness"]["refused"] == {"seed-malformed-row": 4, "seed-malformed-project": 3,
+                                                     "seed-personal-not-on-list": 1}, new[2]
+            bus_now = open(ours, encoding="utf-8").read()
+            assert "bad name" not in bus_now and "Harbor" not in bus_now and "cc-x" not in bus_now \
+                and "odd-kind" not in bus_now, "a refused row never reaches the bus; the laptop row is not ours"
+            assert "laptop" not in json.load(open(wstate, encoding="utf-8"))["placed_tail"]["path"] and \
+                all(not k.startswith("laptop|") for k in json.load(open(wstate, encoding="utf-8"))["placed"]), "not seeded"
+            n1 = len(open(ours, encoding="utf-8").read().splitlines())
+            serve(pane_lines("prompt-idle-orchard.txt"))
+            r = worker_panes_step(W0 + 300, path=poll, fleet_bus=fleet, live_bus=fleet)
+            new = [json.loads(x) for x in open(ours, encoding="utf-8").read().splitlines()[n1:]]
+            assert [e["state"] for e in new] == ["session-state"], \
+                "seeded once, never again; each refused row reported once"
+            ev = new[0]
+            assert ev["session"] == "orchard" and ev["liveness"]["state"] == "idle" \
+                and C.quiet_info(ev) == "session-state", ev
+            r = worker_panes_step(W0 + 1200, path=poll, fleet_bus=fleet, live_bus=fleet)
+            ev = json.loads(open(ours, encoding="utf-8").read().splitlines()[-1])
+            assert ", 1 stuck; classifier " in r[1] and ev["state"] == "session-stuck" \
+                and ev["msg"] == "session farm-a:demo-L0 %1@1795700000 stuck 15 min (idle)", (r, ev)
+            assert C.event_noise(ev) is None and C.quiet_info(ev) == "", "a stuck pane wakes"
+            # R-5 through the step: a loop that places itself `personal` is refused,
+            # the refusal is a finding, and the loop still counts as a loop
+            C.append_event(LV.placed_event(W0 + 1300, "farm-a", "demo-L0", "orchard",
+                                           "personal", "stem-place"))     # an allowed writer, self-declaring
+            nb = len(open(ours, encoding="utf-8").read().splitlines())
+            r = worker_panes_step(W0 + 1400, path=poll, fleet_bus=fleet, live_bus=fleet)
+            new = [json.loads(x) for x in open(ours, encoding="utf-8").read().splitlines()[nb:]]
+            refs = [e for e in new if e["state"] == "session-placement-refused"]
+            assert len(refs) == 1 and refs[0]["liveness"]["refused"] == {"personal-not-on-list": 1} \
+                and C.quiet_info(refs[0]) == "" and C.event_noise(refs[0]) is None, (r, new)
+            saved_pl = json.load(open(wstate, encoding="utf-8"))["placed"]["farm-a|demo-L0"]
+            assert saved_pl["kind"] == "loop", "the refused line was dropped; the loop stands"
+            assert json.load(open(wstate, encoding="utf-8"))["served"] == ["farm-a"], "served = polled only"
+            # PROBE 12: a valid re-kind folds and is reported once, quietly, naming its writer
+            _rk = LV.placed_event(W0 + 1410, "farm-a", "demo-L0", "harbor",
+                                  "interactive", "stemd", actor="conductor")
+            C.append_event(_rk)
+            nb = len(open(ours, encoding="utf-8").read().splitlines())
+            worker_panes_step(W0 + 1420, path=poll, fleet_bus=fleet, live_bus=fleet)
+            new = [json.loads(x) for x in open(ours, encoding="utf-8").read().splitlines()[nb:]]
+            chg = [e for e in new if e["state"] == "session-placement-changed"]
+            assert len(chg) == 1 and chg[0]["place_change"] == {
+                "host": "farm-a", "session": "demo-L0",
+                "from": {"project": "orchard", "kind": "loop"},
+                "to": {"project": "harbor", "kind": "interactive"},
+                "source": "stemd", "by": "conductor"} and C.quiet_info(chg[0]), new
+            nb = len(open(ours, encoding="utf-8").read().splitlines())
+            worker_panes_step(W0 + 1430, path=poll, fleet_bus=fleet, live_bus=fleet)
+            assert not [l for l in open(ours, encoding="utf-8").read().splitlines()[nb:]
+                        if "session-placement-changed" in l], "reported once"
+            # ONE LINE PER CHANGE: stem-place writes its own change line, so the sweep adds none
+            C.append_event(LV.placed_event(W0 + 1435, "farm-a", "demo-L0", "orchard",
+                                           "loop", "stem-place"))          # back as it was
+            nb = len(open(ours, encoding="utf-8").read().splitlines())
+            worker_panes_step(W0 + 1440, path=poll, fleet_bus=fleet, live_bus=fleet)
+            assert json.load(open(wstate, encoding="utf-8"))["placed"]["farm-a|demo-L0"]["kind"] == "loop"
+            assert not [l for l in open(ours, encoding="utf-8").read().splitlines()[nb:]
+                        if "session-placement-changed" in l], "a stem-place change is the tool's line"
+            assert "PANE-SECRET-91c2" not in open(ours, encoding="utf-8").read() and \
+                "PANE-SECRET-91c2" not in open(wstate, encoding="utf-8").read(), "pane text never reaches the bus or a file"
+            # A1: the poller's environment is scrubbed; A2: a writable directory is refused
+            envdump = os.path.join(gdir, "poller-env")
+            os.environ["SSH_AUTH_SOCK"] = "/tmp/agent.secret-sock"
+            try:
+                envp = fake("worker-panes-env", "env > '%s'; cat '%s'" % (envdump, recs_file))
+                worker_panes_step(W0 + 1450, path=envp, fleet_bus=fleet, live_bus=fleet)
+                seen_env = open(envdump, encoding="utf-8").read()
+                assert "SSH_AUTH_SOCK" not in seen_env and "HOME=" in seen_env, seen_env
+            finally:
+                os.environ.pop("SSH_AUTH_SOCK", None)
+            ran()
+            os.chmod(gdir, 0o775)
+            r = worker_panes_step(W0 + 1460, path=envp, fleet_bus=fleet, live_bus=fleet)
+            os.chmod(gdir, 0o755)
+            assert not r[0] and "directory" in r[1] and not ran(), r
+            saved = open(wstate, encoding="utf-8").read()
+            ran()
+            os.chmod(poll, 0o775)
+            r = worker_panes_step(W0 + 1500, path=poll, fleet_bus=fleet, live_bus=fleet)
+            assert not r[0] and "writable only by it" in r[1] and not ran()
+            os.chmod(poll, 0o755)
+            bad = fake("worker-panes-bad", "echo '{}'; exit 3")
+            r = worker_panes_step(W0 + 1500, path=bad, fleet_bus=fleet, live_bus=fleet)
+            assert r == (True, "FAILED: the poller exited 3 with 3 bytes") and open(wstate, encoding="utf-8").read() == saved, r
+            ran()
+            WORKER_PANES_TIMEOUT = 1
+            t0 = time.time()
+            r = worker_panes_step(W0 + 1500, path=fake("worker-panes-hung", "sleep 5"),
+                                  fleet_bus=fleet, live_bus=fleet)
+            assert r == (True, "FAILED: timed out after 1s") and time.time() - t0 < 4, r
+            WORKER_PANES_TIMEOUT = 25
+            ran()
+            WORKER_SESSIONS = real_ws
+        else:
+            print("stem-sweep selftest: SKIPPED on Windows: the worker-panes poller cases "
+                  "(the fake poller is a /bin/sh script; the checks are POSIX mode bits)")
+        assert SE.selftest() == 0                 # the shared reader's own cases (owner-only, no shell)
+        # <state>/sweep.env: what cron (no environment) reads; an exported variable wins; only STEM_* count
+        _saved = {k: os.environ.pop(k, None) for k in ("STEM_GATE_RUNS", "STEM_WORKER_PANES", "STEM_WIN_HOSTS",
+                                                       "STEM_PERSONAL_SESSIONS", "STEM_NOT_OURS_X")}
+        _G = ("GATE_RUNS", "WORKER_PANES", "WORKER_SESSIONS", "PERSONAL_SESSIONS", "WIN_PANES")
+        _g = {n: globals()[n] for n in _G}
+        sdir = os.path.join(tmp, "sweepenv")
+        os.makedirs(sdir)
+        with open(os.path.join(sdir, SE.FILE), "w") as f:
+            f.write("# comment\nSTEM_GATE_RUNS=/opt/x/gate-runs  # trailing\n"
+                    "STEM_WORKER_PANES=/opt/x/wp y\nSTEM_WIN_HOSTS=h1 h2\n"
+                    "STEM_PERSONAL_SESSIONS=~/ps.json\nPATH=/evil\nSTEM_bad=1\nnonsense\n")
+        os.chmod(os.path.join(sdir, SE.FILE), 0o600)
+        # Windows: owner-only as an operator's own file is; a temp dir's inherited ACL (an unresolved
+        # SID's Modify) is refused by the reader (the real-Windows re-measure 8)
+        import _stem_winacl as WACL
+        WACL.fixture_owner_only(os.path.join(sdir, SE.FILE))
+        os.environ["STEM_PERSONAL_SESSIONS"] = "/exported/ps.json"       # wins over the file
+        before_path = os.environ["PATH"]
+        got = load_sweep_env(sdir)
+        assert sorted(got) == ["STEM_GATE_RUNS", "STEM_WIN_HOSTS", "STEM_WORKER_PANES"], got
+        gl = globals()
+        assert gl["GATE_RUNS"] == "/opt/x/gate-runs" and gl["WORKER_PANES"] == "/opt/x/wp y"
+        assert gl["PERSONAL_SESSIONS"] == "/exported/ps.json" and os.environ["PATH"] == before_path
+        assert WP.win_hosts(sdir) == ("h1", "h2") and gl["WORKER_SESSIONS"] == _g["WORKER_SESSIONS"]
+        assert load_sweep_env(os.path.join(tmp, "no-such-dir")) == [] and gl["GATE_RUNS"] == "/opt/x/gate-runs"
+        for k, v in _saved.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+        globals().update(_g)
+        ran()
+        # the Windows hosts are CONFIG (default empty): this section serves host-a and winbox
+        os.environ[WP.WIN_HOSTS_ENV] = "host-a winbox"
+        # RFC S7: the Windows runners, from fleet-bridge's win-panes.json, through the
+        # REAL stem-watch-job on a recorded backend, folded by S1's step on fabric
+        assert WP.selftest_win() > 0
+        sha = C.classifier_sha(full=True)
+        wdir = os.path.join(tmp, "bridge")
+        os.makedirs(wdir)
+        os.chmod(wdir, 0o775)                     # the review's bridge dir is group-writable today
+        wfile = os.path.join(wdir, "win-panes.json")
+        wst = os.path.join(C.state_home(), WIN_PANES_STATE)
+        LPF = ("#{window_index}|#{pane_index}|#{pane_id}|#{pane_pid}|#{pane_dead}"
+               "|#{session_created}|#{window_activity}")
+
+        def job_watch(text, secret="WIN-PANE-SECRET-5b", act=1_900_200_000):
+            fakef = os.path.join(gdir, "win-fake.json")
+            with open(fakef, "w", encoding="utf-8") as f:
+                json.dump({"tmux": {
+                    "-V": "psmux 3.3.8", "list-sessions -F #{session_name}": "loop-w\n",
+                    "list-clients -t =loop-w -F #{session_name}": "",
+                    "list-panes -s -t =loop-w -F " + LPF: "0|0|%%1|11|0|1795700000|%d\n" % act,
+                    "capture-pane -p -S -30 -t =loop-w:0.0": secret + "\n" + "\n".join(text)},
+                    "procs": [{"pid": 11, "ppid": 1, "name": "pwsh.exe", "created": 1},
+                              {"pid": 12, "ppid": 11, "name": "claude.exe", "created": 2}]}, f)
+            here = os.path.dirname(os.path.realpath(__file__))
+            pr = subprocess.run([sys.executable, "-I", "-X", "utf8", os.path.join(here, "stem-watch-job"),
+                                 "--once", "--expect-classifier", sha, "--backend", "fake=" + fakef],
+                                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=60, cwd=gdir)
+            assert pr.returncode == 0 and secret not in pr.stdout + pr.stderr, (pr.returncode, pr.stderr)
+            return json.loads(pr.stdout.strip().split(" ", 1)[1])
+
+        def bridge(t, watch, **h):
+            hostrec = {"fetched_ok_at": t, "connect_fails_since": None, "watch_at": t - 20,
+                       "job_state": "running", "gated": None, "watch": watch}
+            hostrec.update(h)
+            first = not os.path.exists(wfile)
+            with open(wfile, "w", encoding="utf-8") as f:
+                json.dump({"v": 1, "at": t, "hosts": {"host-a": hostrec}}, f)
+            os.chmod(wfile, 0o664)
+            if first:
+                # Windows: the bridge file and (restrict protects the parent first) its directory are
+                # owner-only, as the bridge's own would be; rewrites keep the ACL (re-measure 8)
+                import _stem_winacl as WACL
+                WACL.fixture_owner_only(wfile)
+        WN = 1_900_200_000
+        assert win_panes_step(WN, path=wfile, fleet_bus=fleet, live_bus=fleet) == (False, None), "absent: silent"
+        C.append_event(LV.placed_event(WN - 10, "host-a", "loop-w", "orchard", "loop", "stem-place"))
+        bridge(WN, job_watch(pane_lines("working-tool-call.txt")))
+        assert win_panes_step(WN, dry=True, path=wfile, fleet_bus=fleet, live_bus=fleet) == \
+            (False, "skipped (dry-run)")
+        r = win_panes_step(WN, path=wfile, fleet_bus=os.path.join(sb, "elsewhere.jsonl"), live_bus=fleet)
+        assert not r[0] and "not the fleet bus" in r[1], r
+        if os.name != "nt":                      # chmod cannot grant others write on Windows
+            os.chmod(wfile, 0o666)
+            r = win_panes_step(WN, path=wfile, fleet_bus=fleet, live_bus=fleet)
+            assert not r[0] and "anyone may write" in r[1], r
+            os.chmod(wfile, 0o664)
+        # THE WINDOWS TRUST TEST through its seam: owner me and no broad writer reads it, a
+        # write right for Users refuses it, another owner refuses it, an unreadable ACL refuses it
+        class _R(object):
+            def __init__(self, rc, out=""):
+                self.returncode, self.stdout = rc, out
+        _me = "S-1-5-21-1-2-3-1001"
+
+        def _acl(owner, *aces):
+            out = "ME %s\nOWNER %s\n" % (_me, owner) + "".join("ACE %s %d\n" % x for x in aces)
+            return lambda *a, **k: _R(0, out)
+        assert _owned_not_world_writable(wfile, False, nt=True, runner=_acl(_me, (_me, 2032127)))
+        assert not _owned_not_world_writable(wfile, False, nt=True,
+                                             runner=_acl(_me, ("S-1-5-32-545", 0x2)))
+        assert not _owned_not_world_writable(wfile, False, nt=True,
+                                             runner=_acl("S-1-5-21-9-9-9-500", (_me, 2032127)))
+        assert not _owned_not_world_writable(wfile, False, nt=True,
+                                             runner=_acl(_me, ("S-1-5-21-9-9-9-4242", 0x2))), "an orphaned SID's write refuses"
+        assert _owned_not_world_writable(wfile, False, nt=True,
+                                         runner=_acl(_me, ("S-1-5-21-1-2-3-1003", 1179817))), "another account's read is fine"
+        assert not _owned_not_world_writable(wfile, False, nt=True, runner=lambda *a, **k: _R(1))
+        assert not _owned_not_world_writable(os.path.dirname(wfile), False, nt=True,
+                                             runner=_acl(_me, (_me, 2032127))), "a dir is not the file"
+        nw = len(open(ours, encoding="utf-8").read().splitlines())
+        r = win_panes_step(WN, path=wfile, fleet_bus=fleet, live_bus=fleet)
+        assert r == (True, "1 pane(s), 0 event(s), 0 stuck; host-a read; classifier %s" % sha) \
+            and os.path.exists(wst), r
+        assert len(open(ours, encoding="utf-8").read().splitlines()) == nw, "the first pass is a silent baseline"
+        bridge(WN + 300, job_watch(pane_lines("dialog-trust-folder.txt")))
+        r = win_panes_step(WN + 300, path=wfile, fleet_bus=fleet, live_bus=fleet)
+        new = [json.loads(x) for x in open(ours, encoding="utf-8").read().splitlines()[nw:]]
+        assert [(e["state"], e["source"], e["liveness"]["state"], e["liveness"]["host"], e["session"])
+                for e in new] == [("session-state", "adapter:win-watch", "dialog", "host-a", "orchard")], new
+        bridge(WN + 1200, job_watch(pane_lines("dialog-trust-folder.txt")))
+        r = win_panes_step(WN + 1200, path=wfile, fleet_bus=fleet, live_bus=fleet)
+        ev = json.loads(open(ours, encoding="utf-8").read().splitlines()[-1])
+        assert ", 1 stuck;" in r[1] and ev["state"] == "session-stuck" and ev["liveness"]["stuck"] == "dialog" \
+            and C.quiet_info(ev) == "" and C.event_noise(ev) is None, (r, ev)
+        # a payload pinned to another classifier: refused, counted, a partial pass
+        wbad = job_watch(pane_lines("prompt-idle-orchard.txt"))
+        wbad["classifier_sha"] = "0" * 64
+        bridge(WN + 1500, wbad)
+        nw = len(open(ours, encoding="utf-8").read().splitlines())
+        r = win_panes_step(WN + 1500, path=wfile, fleet_bus=fleet, live_bus=fleet)
+        assert "host-a partial (classifier-sha); counted classifier-sha 1" in r[1] \
+            and len(open(ours, encoding="utf-8").read().splitlines()) == nw \
+            and json.load(open(wst, encoding="utf-8"))["counted"] == {"classifier-sha": 1}, r
+        # ... and 15 min of partial passes is one watcher-down, which wakes
+        for t in (WN + 1800, WN + 2100, WN + 2400):
+            bridge(t, wbad)
+            r = win_panes_step(t, path=wfile, fleet_bus=fleet, live_bus=fleet)
+        ev = json.loads(open(ours, encoding="utf-8").read().splitlines()[-1])
+        assert ev["state"] == "watcher-down" and ev["liveness"]["host"] == "host-a" \
+            and C.event_noise(ev) is None and C.quiet_info(ev) == "", ev
+        # a pane carrying text is refused, and no pane text reaches the bus or the state file
+        wtxt = job_watch(pane_lines("prompt-idle-orchard.txt"))
+        wtxt["panes"][0]["lines"] = ["WIN-PANE-SECRET-5b"]
+        bridge(WN + 2700, wtxt)
+        r = win_panes_step(WN + 2700, path=wfile, fleet_bus=fleet, live_bus=fleet)
+        assert "counted bad-pane 1" in r[1] and "WIN-PANE-SECRET-5b" not in open(ours, encoding="utf-8").read() \
+            and "WIN-PANE-SECRET-5b" not in open(wst, encoding="utf-8").read(), r
+        # a peer's line placing a Windows runner's session is refused, and counted, by this step
+        forged = LV.placed_event(WN + 2750, "host-a", "loop-w", "conductor", "personal", "stem-place")
+        forged["origin"] = "laptop"
+        C.append_event(forged)
+        nw = len(open(ours, encoding="utf-8").read().splitlines())
+        win_panes_step(WN + 2800, path=wfile, fleet_bus=fleet, live_bus=fleet)
+        new = [json.loads(x) for x in open(ours, encoding="utf-8").read().splitlines()[nw:]]
+        assert [e["liveness"]["refused"] for e in new if e["state"] == "session-placement-refused"] == \
+            [{"mirrored-for-another-host": 1}], new
+        # ...and S1's step does not count a correct Windows placement as refused (through the
+        # POSIX fake poller, so skipped with the worker-panes cases on Windows)
+        if os.name != "nt":
+            nw = len(open(ours, encoding="utf-8").read().splitlines())
+            worker_panes_step(WN + 2800, path=poll, fleet_bus=fleet, live_bus=fleet)
+            refs = [json.loads(x)["liveness"]["refused"]
+                    for x in open(ours, encoding="utf-8").read().splitlines()[nw:]
+                    if "session-placement-refused" in x]
+            assert refs == [{"mirrored-for-another-host": 1}], refs     # the forgery only, never the stem-place line
+        # Q2, layered, end to end through fleet-bridge's file: unknown at 5 consecutive failed
+        # connects (quiet), host-unreachable once, 30 min after the first failure (wakes)
+        bridge(WN + 2850, job_watch(pane_lines("dialog-trust-folder.txt")))
+        win_panes_step(WN + 2850, path=wfile, fleet_bus=fleet, live_bus=fleet)
+        CF = WN + 2860
+        got = []
+        for t, k in ((WN + 3000, 3), (WN + 3150, 5), (CF + 1799, 30), (CF + 1800, 31), (CF + 2100, 36)):
+            nw = len(open(ours, encoding="utf-8").read().splitlines())
+            bridge(t, None, fetched_ok_at=WN + 2850, connect_fails_since=CF, connect_fails=k,
+                   watch_at=WN + 2830)
+            win_panes_step(t, path=wfile, fleet_bus=fleet, live_bus=fleet)
+            got += [(t, e["state"], e["liveness"].get("state"), C.event_noise(e) is None and not C.quiet_info(e))
+                    for e in (json.loads(x) for x in open(ours, encoding="utf-8").read().splitlines()[nw:])]
+        assert got == [(WN + 3150, "session-state", "unknown", False),
+                       (CF + 1800, "host-unreachable", None, True)], got
+        with open(wfile, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        r = win_panes_step(WN + 3000, path=wfile, fleet_bus=fleet, live_bus=fleet)
+        assert r[0] and r[1].startswith("FAILED: the file is unreadable"), r
+        if os.name != "nt":
+            # the collector runs here too (a /bin/sh script): POSIX only, like section 16
+            # Production defaults: the sweep's own bus against galaxybrain's
+            # precedence, so GB_BUS pointing at our bus is the fleet bus...
+            os.environ["GB_BUS"] = fleet
+            assert gate_runs_step(path=good, live_bus=fleet)[0] and ran()
+            # ...and with it unset, a scratch home is never ~/.fabric's bus.
+            os.environ.pop("GB_BUS")
+            os.environ.pop("FABRIC_BUS", None)
+            saved_gb = {k: os.environ.pop(k, None) for k in ("GB_STATE", "FABRIC_STATE")}
+            assert not gate_runs_step(path=good)[0] and not ran()
+            # review L-G1: galaxybrain's WHOLE precedence. A non-default GB_STATE /
+            # FABRIC_STATE keeps the collector's bus inside that dir, so a sweep on
+            # the fleet bus run beside one is refused; and the state dir AS the
+            # sweep's home is the same bus, so it runs.
+            gbs = os.path.join(sb, "gbstate")
+            os.makedirs(gbs)
+            os.environ["GB_STATE"] = gbs
+            assert _fleet_bus() == os.path.join(gbs, "events.jsonl")
+            r = gate_runs_step(path=good, live_bus=fleet)
+            assert not r[0] and "not the fleet bus" in r[1] and not ran(), r
+            os.environ.pop("GB_STATE")
+            os.environ["FABRIC_STATE"] = gbs
+            assert not gate_runs_step(path=good, live_bus=fleet)[0] and not ran(), \
+                "FABRIC_STATE is the fallback"
+            os.environ.pop("FABRIC_STATE")
+            os.environ["GB_STATE"] = os.path.dirname(ours)
+            assert gate_runs_step(path=good, live_bus=fleet)[0] and ran(), \
+                "its own state dir's bus is ours"
+            os.environ.pop("GB_STATE")
+            # default state dir: CC_COCKPIT_STATE when it is a directory wins
+            os.environ["GB_STATE"] = GB_DEFAULT_STATE
+            assert _fleet_bus() == os.path.join(os.path.abspath(os.environ["CC_COCKPIT_STATE"]),
+                                                "events.jsonl")
+            assert gate_runs_step(path=good, live_bus=fleet)[0] and ran()
+            r = gate_runs_step(path=good)
+            assert not r[0] and not ran(), \
+                "galaxybrain follows CC_COCKPIT_STATE, so the collector WOULD write a scratch " \
+                "sweep's bus, but its seen-state is the fleet's: only the live bus runs it"
+            os.environ.pop("GB_STATE")
+            for k, v in saved_gb.items():
+                if v is not None:
+                    os.environ[k] = v
+        else:
+            print("stem-sweep selftest: SKIPPED on Windows: the collector bus-precedence cases "
+                  "(the collector is a /bin/sh script)")
+        import contextlib
+        import io
+        # 17) LANE-WAITING-UNWATCHED (ask 3). A scratch bus, given rows and
+        #     a fake capture, so the pane half is measured without tmux.
+        NW = 2_000_000
+        def turn(sess, st, ts, **kw):
+            e = {"ts": ts, "session": sess, "window": "@1", "state": st, "msg": "",
+                 "cwd": "", "ntype": "", "source": "hook", "last_msg": "SECRET-PROSE"}
+            e.update(kw)
+            return json.dumps(e)
+        rows_w = [{"session": "lane", "pane": "prompt-idle", "wid": "@1", "viewer": False}]
+        foot_w = {"@1": ["", "❯ ", "  ⏵⏵ auto mode on"]}
+        cap_w = lambda wid: foot_w.get(wid, [])
+        def wu(lines, now=NW, rows=None, dry=False):
+            return waiting_unwatched_check(now, dry=dry, rows=rows_w if rows is None else rows,
+                                           capture=cap_w, lines=lines)
+        base = [turn("lane", "working", NW - 3000), turn("lane", "done", NW - 1300, waiting="watching")]
+        if os.path.exists(os.path.join(C.state_home(), WAIT_STATE)):
+            os.remove(os.path.join(C.state_home(), WAIT_STATE))
+        b0 = os.path.getsize(C.events_path())
+        assert len(wu(base, dry=True)) == 1 and os.path.getsize(C.events_path()) == b0, \
+            "dry: reported, nothing written"
+        got = wu(base)
+        assert len(got) == 1 and got[0]["state"] == WAITING_UNWATCHED and got[0]["session"] == "lane"
+        assert got[0]["unwatched"] == {"token": "watching", "idle_secs": 1300, "turn_ts": NW - 1300}
+        assert "waiting" not in got[0], "review L-W3: one shape per key; the event's is `unwatched`"
+        assert "SECRET-PROSE" not in json.dumps(got[0]), "the lane's words never reach the event"
+        assert '"lane-waiting-unwatched"' in open(C.events_path(), encoding="utf-8").read()[b0:], "the bus first"
+        assert wu(base) == [], "once per idle episode"
+        later = base + [turn("lane", "working", NW - 1250),
+                        turn("lane", "done", NW - 1210, waiting="monitoring")]
+        assert [e["unwatched"]["token"] for e in wu(later)] == ["monitoring"], "a new episode fires"
+        fresh = [turn("lane", "done", NW - 600, waiting="watching")]
+        assert wu(fresh) == [], "idle under 20 min"
+        assert wu([turn("lane2", "done", NW - 1300, waiting="watching"),
+                   turn("lane2", "working", NW - 100)],
+                  rows=[dict(rows_w[0], session="lane2")]) == [], "a turn started since"
+        assert wu([turn("lane3", "done", NW - 1300)],
+                  rows=[dict(rows_w[0], session="lane3")]) == [], "no waiting token"
+        assert wu([turn("lane4", "done", NW - 1300, waiting="watching", origin="laptop")],
+                  rows=[dict(rows_w[0], session="lane4")]) == [], "a mirrored line: not our pane"
+        assert wu([turn("conductor", "done", NW - 1300, waiting="watching")],
+                  rows=[dict(rows_w[0], session="conductor")]) == [], "the drain wakes the Conductor"
+        # review L-W1: line ORDER decides. A working then a done in the same
+        # second is a turn end; a done then a working in the same second is not.
+        same = NW - 1300
+        assert wu([turn("lw11", "working", same), turn("lw11", "done", same, waiting="watching")],
+                  rows=[dict(rows_w[0], session="lw11")]), "a sub-second turn still counts"
+        assert wu([turn("lw12", "done", same, waiting="watching"), turn("lw12", "working", same)],
+                  rows=[dict(rows_w[0], session="lw12")]) == [], "a turn started after it"
+        assert wu([turn("lw13", "done", same, waiting="watching"),
+                   turn("lw13", "idle", same + 60, last_msg="", msg="Claude is waiting")],
+                  rows=[dict(rows_w[0], session="lw13")]), "a bare idle keeps the turn end"
+        assert wu([turn("lw14", "done", same - 100, waiting="watching"),
+                   turn("lw14", "done", same, last_msg="All merged.")],
+                  rows=[dict(rows_w[0], session="lw14")]) == [], "a later prose end replaces it"
+        # review B-W1: the REAL shapes, built by each hook's own builder, not
+        # by hand. stem-hook's Stop line carries source "", stem-codex-hook's
+        # carries "hook"; both must count.
+        import importlib.machinery
+        import importlib.util
+        def _load(name):
+            hp = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+            ld = importlib.machinery.SourceFileLoader("_sweep_" + name.replace("-", "_"), hp)
+            m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+            ld.exec_module(m)
+            return m
+        _hk, _cx = _load("stem-hook"), _load("stem-codex-hook")
+        msg_w = "Started the gate run on farm-c. Watching it."
+        _, _, hev = _hk.build_event({"hook_event_name": "Stop", "last_assistant_message": msg_w},
+                                    "done", "", "lw15", "@1", "/w", same)
+        assert hev["source"] == "" and hev["waiting"] == "watching", hev
+        assert wu([json.dumps(hev)], rows=[dict(rows_w[0], session="lw15")]), \
+            "a Claude lane's real turn end (source \"\") is seen"
+        cev = _cx.build_event({"hook_event_name": "Stop", "last_assistant_message": msg_w},
+                              env={"STEM_CODEX_HOOK_SESSION": "lw16", "STEM_CODEX_HOOK_WINDOW": "@1",
+                                   "STEM_CODEX_HOOK_PANE": "%1", "PWD": "/w"}, now=same)
+        assert cev["source"] == "hook" and cev["waiting"] == "watching", cev
+        assert wu([json.dumps(cev)], rows=[dict(rows_w[0], session="lw16")]), \
+            "a Codex lane's real turn end (source \"hook\") is seen"
+        assert wu([json.dumps(dict(hev, session="lw17", source="stemd"))],
+                  rows=[dict(rows_w[0], session="lw17")]) == [], "not a hook's line"
+        for odd in ("<b>", "waiting", "free-text"):
+            assert wu([turn("lane5", "done", NW - 1300, waiting=odd)],
+                      rows=[dict(rows_w[0], session="lane5")]) == [], "only the hook's closed set"
+        assert set(_cx.WAITING_TOKENS) == WAIT_TOKENS, "the sweep's set IS the hook's"
+        for pane, viewer in (("working", False), ("dialog", False), ("prompt-idle", True)):
+            assert wu([turn("lane6", "done", NW - 1300, waiting="watching")],
+                      rows=[dict(rows_w[0], session="lane6", pane=pane, viewer=viewer)]) == [], pane
+        n = 7
+        for marker, fires in (("· 2 shells · ← 1 agent", False), ("· 1 monitor", False),
+                              ("· ← 1 agent", True), ("· install gh for PR status · ← 1 agent", True),
+                              ("· 3 background tasks", False), ("· 1 shell", False),
+                              ("· 0 shells", True), ("2 shellsx", True)):
+            foot_w["@%d" % n] = ["❯ ", "  ⏵⏵ auto mode on " + marker]
+            r = wu([turn("lane%d" % n, "done", NW - 1300, waiting="watching")],
+                   rows=[{"session": "lane%d" % n, "pane": "prompt-idle", "wid": "@%d" % n}])
+            assert bool(r) is fires, (marker, r)
+            n += 1
+        foot_w["@%d" % n] = ["Started 2 shells earlier", "", "", "", "❯ ", "  ⏵⏵ auto mode on"]
+        assert wu([turn("lane%d" % n, "done", NW - 1300, waiting="watching")],
+                  rows=[{"session": "lane%d" % n, "pane": "prompt-idle", "wid": "@%d" % n}]), \
+            "the marker is read in the footer, not in prose above it"
+        # ...and main() runs it on every pass, before the stand-down.
+        real_wu, calls = waiting_unwatched_check, []
+        globals()["waiting_unwatched_check"] = lambda now, dry=False: calls.append(dry) or []
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert main(["--dry-run", "--stall-gap", "0", "--no-skills", "--no-daemon"]) == 0
+            assert calls == [True], calls
+        finally:
+            globals()["waiting_unwatched_check"] = real_wu
+
+        # ...and main() calls it on every pass, stemd up or not: the step sits
+        #    before the stand-down, because stemd does not do this job.
+        # a dry run only needs the collector to EXIST (it never execs it): on Windows, where the
+        # /bin/sh collector cases are skipped, any existing file stands in
+        # (main() re-reads the settings, so the stand-in goes in the ENVIRONMENT, where cron would put it)
+        real_gate, GATE_RUNS = GATE_RUNS, (good if os.name != "nt" else me)
+        real_gate_env = os.environ.get("STEM_GATE_RUNS")
+        os.environ["STEM_GATE_RUNS"] = GATE_RUNS
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                assert main(["--dry-run", "--stall-gap", "0", "--no-skills", "--no-daemon"]) == 0
+            assert "GATE-RUNS skipped (dry-run)" in buf.getvalue(), buf.getvalue()
+        finally:
+            GATE_RUNS = real_gate
+            os.environ.pop("STEM_GATE_RUNS", None)
+            if real_gate_env is not None:
+                os.environ["STEM_GATE_RUNS"] = real_gate_env
+        # THE LEDGER STEP (fleet RFC S6): rung 1 and up for this host's tasks, from the bus fold.
+        # In-process appends are caught in memory (and mirrored to the scratch bus so the next
+        # pass reads them back), never written by C.append_event itself.
+        _ledger_selftest(home)
+        # ...and the worker-pane step: main() calls it on every pass, dry with the pass
+        real_wp, wp_calls = worker_panes_step, []
+        globals()["worker_panes_step"] = lambda now, dry=False: wp_calls.append(dry) or \
+            (False, "skipped (dry-run)")
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                assert main(["--dry-run", "--stall-gap", "0", "--no-skills", "--no-daemon"]) == 0
+            assert wp_calls == [True] and "WORKER-PANES skipped (dry-run)" in buf.getvalue(), wp_calls
+        finally:
+            globals()["worker_panes_step"] = real_wp
+        # ...and the Windows runners' step (RFC S7), the same way
+        real_win, win_calls = win_panes_step, []
+        globals()["win_panes_step"] = lambda now, dry=False: win_calls.append(dry) or \
+            (False, "skipped (dry-run)")
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                assert main(["--dry-run", "--stall-gap", "0", "--no-skills", "--no-daemon"]) == 0
+            assert win_calls == [True] and "WIN-PANES skipped (dry-run)" in buf.getvalue(), win_calls
+        finally:
+            globals()["win_panes_step"] = real_win
+        # ...and the ledger step, dry with the pass
+        real_ls, ls_calls = ledger_step, []
+        globals()["ledger_step"] = lambda now, dry=False: ls_calls.append(dry) or (False, "skipped (dry-run)")
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                assert main(["--dry-run", "--stall-gap", "0", "--no-skills", "--no-daemon"]) == 0
+            assert ls_calls == [True] and "LEDGER skipped (dry-run)" in buf.getvalue(), ls_calls
+        finally:
+            globals()["ledger_step"] = real_ls
+        # ...and the daily answer-key check (review T-2 on d6a0b3a): main()
+        #    calls it on every pass, with the pass's dry flag and clock.
+        real_ak, ak_calls = answer_keys_step, []
+        globals()["answer_keys_step"] = lambda now, dry=False: ak_calls.append((now, dry)) or \
+            (True, "answer keys served = pin (1 pinned)")
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                assert main(["--dry-run", "--stall-gap", "0", "--no-skills", "--no-daemon"]) == 0
+            assert len(ak_calls) == 1 and ak_calls[0][1] is True, ak_calls
+            assert "ANSWER-KEYS answer keys served = pin" in buf.getvalue(), buf.getvalue()
+        finally:
+            globals()["answer_keys_step"] = real_ak
+    finally:
+        C.daemon = real_daemon
+        _socket.gethostname = real_gethostname
+        shutil.rmtree(tmp, ignore_errors=True)
+        for k in ("CC_COCKPIT_STATE", "GB_BUS", "GB_STATE", "FABRIC_STATE", "COCKPIT_TMUX", "COCKPIT_FAKE_DIR",
+                  "COCKPIT_FAKE_FAIL", "COCKPIT_FAKE_FAIL_CMD",
+                  "COCKPIT_FAKE_FAIL_AFTER"):
+            os.environ.pop(k, None)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

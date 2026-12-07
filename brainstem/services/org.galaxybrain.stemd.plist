@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.galaxybrain.stemd</string>
+
+  <!-- THE COCKPIT HAS TO BE THERE WHEN THE OPERATOR OPENS THE TAB.
+       Everything through Phase 3 assumed a daemon that was started by hand,
+       which means: close the laptop, come back tomorrow, and the first thing
+       you learn about the new GUI is that it is down. A fleet console you have
+       to remember to start is a fleet console you stop trusting.
+
+       __HOME__ / __BIN__ / __STATE__ are substituted by install.sh; the file
+       is kept in the repo because the schedule is part of the design, not a
+       local machine detail.
+
+       Install:  ./install.sh   (or, by hand:)
+                 sed -e 's|__BIN__|'"$HOME"'/.local/bin|g' \
+                     -e 's|__STATE__|'"$HOME"'/.cockpit|g' \
+                     services/org.galaxybrain.stemd.plist \
+                   > ~/Library/LaunchAgents/org.galaxybrain.stemd.plist
+                 launchctl bootstrap gui/$(id -u) \
+                   ~/Library/LaunchAgents/org.galaxybrain.stemd.plist -->
+
+  <!-- caffeinate -s holds off system sleep for as long as cockpitd runs, which
+       is what a hostname-served cockpit needs: the hostname resolves to a proxy
+       box, but the box only proxies — the fleet is in this process, so a
+       sleeping laptop is a dark site.
+
+       THE CEILING, SAID PLAINLY: `-s` asserts only on AC power. On battery the
+       Mac still sleeps and the cockpit goes with it, and no status copy
+       anywhere should imply otherwise. This changes nothing in practice today,
+       because another always-on agent already holds the same
+       assertion — but it should not depend on that job continuing to exist. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/caffeinate</string>
+    <string>-s</string>
+    <string>__BIN__/stemd</string>
+  </array>
+
+  <!-- launchd starts with a minimal PATH. Two things need it: the
+       `#!/usr/bin/env python3` shebang, and tmux, which every capture and
+       every keystroke goes through. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+  <!-- KEEPALIVE IS LOAD-BEARING, NOT BELT-AND-BRACES.
+       The case for a browser over Electron was that the daemon survives the UI
+       dying — reload the tab and everything is still there. That argument is
+       only true if something restarts the daemon when the DAEMON dies. Without
+       this, "it survives its own crash" was a claim about a process nobody was
+       watching.
+
+       Unconditional rather than a dict of conditions: there is no failure mode
+       where the right answer is to leave the fleet unobserved. It exits 0 only
+       on SIGTERM/SIGINT (launchd's own stop), and launchd does not restart a
+       job it stopped deliberately. -->
+  <key>KeepAlive</key>
+  <true/>
+
+  <!-- Start with the machine, not with a terminal. -->
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!-- Back off if it ever crash-loops, so a broken build cannot spin. -->
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <!-- NOTE FOR WHOEVER EDITS THIS NEXT: there is still deliberately no way to
+       change the bind address from here, and the reason has changed.
+
+       It used to be that cockpitd hardcoded 127.0.0.1 and the surface stayed
+       safe by never being reachable. The operator has since asked for the cockpit on
+       a hostname, so it is reachable, and what protects it now is a
+       token. The bind address follows from that token existing — see cockpitd's
+       docstring and §10 Q2 — so there is nothing to set here in either
+       direction: `cockpitd --grant-lan` opens it, `--revoke-lan` closes it, and
+       both take effect on the next start.
+
+       THE TOKEN IS NOT IN THIS FILE, and that is on purpose. The pattern this
+       copies, another always-on agent, carries ACT_TOKEN inline —
+       readable by anything that can read ~/Library/LaunchAgents, and present in
+       the daemon's environment for its whole life. cockpitd reads
+       __STATE__/lan-token at mode 0600 instead. Do not "helpfully" move it here.
+
+       The port is 7431. web/server.py — a DIFFERENT app — owns 7421. -->
+
+  <key>StandardOutPath</key>
+  <string>__STATE__/cockpitd.log</string>
+  <key>StandardErrorPath</key>
+  <string>__STATE__/cockpitd.log</string>
+</dict>
+</plist>

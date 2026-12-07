@@ -1,0 +1,7 @@
+{
+  "schema": "panel-agent-reply/1",
+  "request_id": "bosun-msg-0001",
+  "panel": "pac",
+  "text": "Two events still have a receipt pending:\n\t- school trip\n\t- swimming kit",
+  "at": "2026-10-21T15:00:00Z"
+}

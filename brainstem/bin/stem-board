@@ -1,0 +1,787 @@
+#!/usr/bin/env python3
+"""stem-board — pin the things the operator should be looking at, and take them down.
+
+    stem-board pin --kind alert --owner media "the M200 is at 97% and the render will fail"
+    stem-board pin --kind answer "episode 40 is on disc 7, not disc 6"
+    stem-board pin --kind todo --owner operator --reason "a disc in the drive" \\
+                  --max-age 3d "swap the BD-R spindle before Thursday"
+    stem-board pin --priority 2 --owner media "the BD-R burn dies at 02:00 without a disc"
+    stem-board decide "burn episode 41 tonight or hold for the batch?" \\
+                  --option "burn tonight" --option "hold for the batch"
+    stem-board dismiss 20260819-9f3c1a
+    stem-board --list                  # what is standing, most urgent first
+    stem-board --check                 # fails on a standing alert/todo with no owner or past its age
+    stem-board --answers               # decisions the operator has clicked
+    stem-board --json                  # the same, machine-readable
+    stem-board --selftest
+
+WHAT A PIN IS FOR. `stem-ask` covers the things only the operator's hands can do.
+This covers the other half of what the chat scroll eats: the ANSWER to a
+question they just asked, and the standing item neither of you should have to
+remember. An answer they have to ask for twice was not delivered.
+
+AN ALERT IS SOMEBODY'S JOB, WITH A DEADLINE. `--kind alert` and `--kind todo` need
+`--owner SESSION`: the lane that fixes it, not the operator. `--owner operator` is
+for what only the operator's hands can do, and needs `--reason`. `--max-age`
+(default 48h for an alert, 7d for a todo) is how long it may stand: past it the
+sweep writes one `board-stale` line under the owner's name, the readers show it
+as stale in the owner's lane, and `--check` fails. A finding a lane can fix is
+that lane's alert or todo, never a decision.
+
+WHAT A DECISION IS FOR, and it is not an ask. An ask is a thing out in the
+world that only the operator's hands can do, and it closes when they have done it. A
+decision is a question with the answers already enumerated: it closes the
+moment they pick one, and picking is a single click in the pane they already have
+open beside the chat. Post one when the operator is away or the question can wait —
+the click appends the ruling and puts one `board-answer` line on the bus, so
+the Conductor wakes and finds out what they chose.
+
+PRIORITY IS THE SORT KEY, NOT A LABEL. Higher is more urgent, default 0, and
+the readers render it as a mark (`!!`, `!`) rather than the number: an urgency
+that has to be looked up on a scale is not an urgency. It sorts above the
+newest-first rule, so a standing alert can stay on top of the day's chatter.
+
+THE CONDUCTOR OWNS THIS. The operator dismisses by telling the Conductor in chat and
+the Conductor runs `dismiss` — or by clicking the `✕` in the pane, which
+appends exactly the same op. There is no third path, because a board with two
+writers that disagree is worse than no board.
+
+THE STATE IS A FOLD over `board.jsonl` — see `_stem`'s board section for why
+it is a separate log from the bus and not a field anybody mutates.
+
+KEEP IT UNDER TEN. Nothing here refuses the eleventh pin: a write-time cap
+would drop the thing that was worth pinning rather than the thing that was not.
+`--list` says when the board is over the line; pruning is the Conductor's job
+and it is a judgement, not an eviction policy.
+"""
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-board"
+
+#: One column of glyph per kind. Distinct at a glance and one cell wide, which
+#: is the whole bar an indicator in a narrow pane has to clear.
+MARKS = {C.BOARD_ALERT: "!", C.BOARD_ANSWER: ">", C.BOARD_TODO: "·",
+         C.BOARD_DECISION: "?"}
+#: The chosen option, marked. U+2713, East Asian Neutral, one cell — the same
+#: dingbat family as the pane's `✕`, and for the same width reason.
+CHOSEN = "✓"
+
+
+def urgency(priority):
+    """The urgency MARK, never the number — the table this and the pane share.
+
+    The operator's words were that the id column bought them nothing and a priority
+    would; a bare `3` in its place would buy them one question ("three out of
+    what?"). Two levels is what a glance can hold: something loud, and
+    something louder."""
+    p = priority or 0
+    if p >= 2:
+        return "!!"
+    if p == 1:
+        return "!"
+    return ""
+
+
+def age(secs):
+    d = max(0, int(time.time() - (secs or 0)))
+    if d < 3600:
+        return "%dm" % (d // 60)
+    if d < 86400:
+        return "%dh" % (d // 3600)
+    return "%dd" % (d // 86400)
+
+
+def ownership(r, now=None):
+    """`owner media` / `stale · owner media · 3d` / "" for a kind with no owner."""
+    return C.board_label(r, now)
+
+
+def render(recs):
+    if not recs:
+        return "nothing pinned"
+    out = []
+    for r in recs:
+        # THE ID STAYS HERE and nowhere on the operator's screen. This output is the
+        # Conductor's: it is what `dismiss` takes and what a reply quotes.
+        own = ownership(r)
+        out.append("%s %-2s %-16s %-8s %4s  %s%s"
+                   % (MARKS.get(r["kind"], "·"), urgency(r.get("priority")),
+                      r["id"], r["kind"], age(r.get("pinned")),
+                      r["text"] or "(no text)", "  [%s]" % own if own else ""))
+        for i, label in enumerate(r.get("options") or ()):
+            picked = r.get("choice") == i
+            out.append("    %s%d  %s" % (CHOSEN if picked else " ", i + 1, label))
+    if len(recs) > C.BOARD_MAX:
+        # SAID, NOT ENFORCED. The board is curation; an over-full one is a
+        # signal to prune, and the only thing that can prune it is judgement.
+        out.append("")
+        out.append("%d pinned — the board is for about %d. Dismiss what is done."
+                   % (len(recs), C.BOARD_MAX))
+    return "\n".join(out)
+
+
+def render_answers(recs):
+    """What the operator has ruled on, for the Conductor waking to a `board-answer`.
+
+    Age is measured from the ANSWER, not from the posting: the question is what
+    it is asking, and how long ago they clicked is what says whether the turn
+    that acts on it is still timely."""
+    if not recs:
+        return "nothing answered"
+    return "\n".join(
+        "%s %-16s %4s  %s -> %s"
+        % (CHOSEN, r["id"], age(r.get("answered")), r["text"] or "(no question)",
+           C.board_chosen(r) or "(gone)")
+        for r in recs)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="the pinned attention board")
+    ap.add_argument("verb", nargs="?", help="pin | decide | dismiss")
+    ap.add_argument("rest", nargs="*",
+                    help="the text to pin, the question to decide, or the id "
+                         "to dismiss")
+    ap.add_argument("--kind", default=C.BOARD_ALERT, choices=list(C.BOARD_KINDS),
+                    help="what sort of pin (default: alert)")
+    ap.add_argument("--priority", type=int, default=0, metavar="N",
+                    help="sort key, higher is more urgent (default 0); the "
+                         "readers show it as ! / !! and never as the number")
+    ap.add_argument("--option", action="append", default=[], metavar="LABEL",
+                    help="one clickable answer, with `decide` (%d-%d of them)"
+                         % (C.BOARD_MIN_OPTIONS, C.BOARD_MAX_OPTIONS))
+    ap.add_argument("--project", metavar="ID",
+                    help="with `decide`: mint an ask-backed DECISION CARD filed under this "
+                         "project (prints [ask:ID]); the Conductor's ruling 2026-11-10")
+    ap.add_argument("--owner", metavar="SESSION",
+                    help="with an alert or todo (required): the lane that fixes it; "
+                         "`operator` only with --reason")
+    ap.add_argument("--reason", metavar="TEXT",
+                    help="with --owner operator: why only the operator's hands can do it")
+    ap.add_argument("--max-age", dest="max_age", metavar="AGE",
+                    help="how long an alert or todo may stand: 90m, 48h, 7d "
+                         "(default 48h for an alert, 7d for a todo)")
+    ap.add_argument("--check", action="store_true",
+                    help="exit 1 if a standing alert or todo has no owner or is past its age")
+    ap.add_argument("--list", action="store_true", help="show the board")
+    ap.add_argument("--answers", action="store_true",
+                    help="decisions the operator has clicked, most recent first")
+    ap.add_argument("--json", action="store_true", help="machine-readable")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    # INTERMIXED, not parse_args: an optional positional followed by a `*`
+    # one cannot take an option between them on Python 3.12 — the documented
+    # `stem-board pin --flag X "TEXT"` died with "unrecognized arguments".
+    a = ap.parse_intermixed_args(argv)
+    if a.selftest:
+        return _selftest()
+
+    if a.answers:
+        recs = C.answered_board()
+        if a.json:
+            print(json.dumps(recs, ensure_ascii=False, indent=1))
+        else:
+            print(render_answers(recs))
+        return 0
+
+    if a.check:
+        recs = C.open_board()
+        problems = C.board_problems(recs)
+        if a.json:
+            print(json.dumps([{"id": i, "problem": p} for i, p in problems],
+                             ensure_ascii=False, indent=1))
+        elif problems:
+            text = {r["id"]: r.get("text") or "" for r in recs}
+            for pid, problem in problems:
+                print("%s  %s  %s" % (pid, problem, text.get(pid, "")[:100]))
+        else:
+            print("board check: %d standing, every alert and todo owned and within its age"
+                  % len(recs))
+        return 1 if problems else 0
+
+    if a.list or not a.verb:
+        recs = C.open_board()
+        if a.json:
+            print(json.dumps(recs, ensure_ascii=False, indent=1))
+        else:
+            print(render(recs))
+        return 0
+
+    if a.verb == C.BOARD_PIN:
+        text = " ".join(a.rest).strip()
+        if not text:
+            # THE SAME REFUSAL stem-ask makes, for the same reason. A pin
+            # with no words is a marker saying "something", and a board of
+            # those is the crying-wolf disease with a tidier layout.
+            C.die(PROG, "a pin needs the actual line — if you cannot write it "
+                        "down, there is nothing to pin")
+        owner, reason, max_age = None, None, None
+        if a.kind in C.BOARD_OWNED_KINDS:
+            # NOBODY'S IS NOT AN OWNER. The refusal is here, at the one writer, so
+            # an alert cannot reach the board without a lane to fix it.
+            owner = (a.owner or "").strip()
+            if not owner:
+                C.die(PROG, "an %s needs --owner SESSION: the lane that fixes it. "
+                            "Only what needs the operator's own hands is "
+                            "--owner operator --reason \"...\"" % a.kind, 2)
+            if owner == C.BOARD_OWNER_UNASSIGNED or not C.BOARD_OWNER_RE.match(owner):
+                C.die(PROG, "--owner must name a session or lane, got %r" % owner, 2)
+            reason = (a.reason or "").strip() or None
+            if owner == C.BOARD_OWNER_OPERATOR and not reason:
+                C.die(PROG, "--owner operator needs --reason: why only the operator's "
+                            "hands can do it. A lane that can fix it owns it", 2)
+            if a.max_age is not None:
+                max_age = C.parse_max_age(a.max_age)
+                if max_age is None:
+                    C.die(PROG, "--max-age takes 90m, 48h or 7d (1 minute to 400 days), "
+                                "got %r" % a.max_age, 2)
+        elif a.owner or a.reason or a.max_age:
+            C.die(PROG, "--owner, --reason and --max-age are for an alert or a todo", 2)
+        pid = C.new_board_id()
+        # ONE WRITE, and it is the pin. Nothing is printed before the append
+        # lands, so a crash loses the acknowledgement and never the pin.
+        if not C.append_board(C.board_pin_op(pid, a.kind, text, a.priority, owner=owner,
+                                             reason=reason, max_age=max_age)):
+            C.die(PROG, "could not write the board — nothing was pinned")
+        print("[pin:%s]" % pid)
+        return 0
+
+    if a.verb == C.BOARD_DECIDE:
+        question = " ".join(a.rest).strip()
+        if not question:
+            C.die(PROG, "a decision needs the actual question — nothing to decide")
+        options = C.board_options(a.option)
+        if len(options) < C.BOARD_MIN_OPTIONS:
+            # ONE OPTION IS NOT A CHOICE. The operator asked for multiple choice so they
+            # could settle a question with one click; a single button settles
+            # nothing and would teach them that clicking the board is theatre.
+            C.die(PROG, "a decision needs at least %d options — got %d. One "
+                        "button is a pin, not a choice"
+                        % (C.BOARD_MIN_OPTIONS, len(options)))
+        if len(a.option) > C.BOARD_MAX_OPTIONS:
+            C.die(PROG, "at most %d options — %d is a menu, and the keyboard "
+                        "fallback only has number keys 1-%d"
+                        % (C.BOARD_MAX_OPTIONS, len(a.option), C.BOARD_MAX_OPTIONS))
+        if a.project is not None:
+            # A DECISION IS A CARD WITH A PROJECT (the Conductor's ruling on the
+            # Lap 0 compliance finding 4): the same ask-backed choose request
+            # `stem-ask --for <operator> --option` mints, so it shows under the
+            # project's waiting-on section and a click resolves it.
+            import _stem_request as R
+            try:
+                R.check_project(a.project)
+                spec, _ = R.card_spec(a.option)
+                aid = R.raise_ask_request("choose", a.project, question, spec, by=C.actor())
+            except ValueError as e:
+                C.die(PROG, str(e))
+            except OSError:
+                C.die(PROG, "could not write the bus — nothing was posted")
+            print("[ask:%s]" % aid)
+            return 0
+        import _stem_operator as O
+        sys.stderr.write("%s: note: a decision with no --project is a board item with no "
+                         "project; prefer --project ID (or stem-ask --for %s)\n"
+                         % (PROG, O.display_name()))
+        pid = C.new_board_id()
+        if not C.append_board(C.board_decide_op(pid, question, options,
+                                                a.priority)):
+            C.die(PROG, "could not write the board — nothing was posted")
+        print("[pin:%s]" % pid)
+        return 0
+
+    if a.verb == C.BOARD_DISMISS:
+        pid = (a.rest[0] if a.rest else "").strip()
+        if not pid:
+            C.die(PROG, "dismiss needs the pin id — `stem-board --list` has them")
+        known = C.fold_board(C.board_lines())
+        if pid not in known:
+            # NOT A HARD ERROR, exactly as in stem-ask: an id this reader
+            # never saw pinned means a truncated log, not a bad id, and
+            # refusing would leave something on the board nobody can take down.
+            sys.stderr.write("%s: %s is not a pin I have seen — recording the "
+                             "dismissal anyway\n" % (PROG, pid))
+        elif not known[pid]["open"]:
+            print("%s was already dismissed" % pid)
+            return 0
+        if not C.append_board(C.board_dismiss_op(pid)):
+            C.die(PROG, "could not write the board")
+        print("%s dismissed" % pid)
+        return 0
+
+    C.die(PROG, "unknown verb %r — pin, decide or dismiss" % a.verb, 2)
+
+
+# ----- selftest --------------------------------------------------------------
+
+
+def _selftest():
+    tmp = tempfile.mkdtemp(prefix="stem-board-selftest-")
+    me = os.path.realpath(__file__)
+    try:
+        home = os.path.join(tmp, "cockpit")
+        env = dict(os.environ)
+        env["CC_COCKPIT_STATE"] = home
+        env.pop("COCKPIT_TMUX", None)
+        os.makedirs(home, exist_ok=True)
+        board = os.path.join(home, "board.jsonl")
+
+        # 1) AN EMPTY BOARD IS A STATE, not a missing file. Every reader runs
+        #    before the first pin exists.
+        rc, out, err = C.run_tool(me, ["--list"], env)
+        assert rc == 0 and "nothing pinned" in out, (rc, out, err)
+        assert not os.path.exists(board), "listing must not create the log"
+
+        # 2) PIN. One line, and the id comes back in the token the Conductor's
+        #    reply must carry — the same `[pin:ID]` / `[ask:ID]` grammar.
+        rc, out, err = C.run_tool(me, ["pin", "--kind", "answer",
+                                       "episode 40 is on disc 7"], env)
+        assert rc == 0 and out.startswith("[pin:") and out.strip().endswith("]"), (rc, out, err)
+        pid = out.strip()[5:-1]
+        assert len(pid) == 15 and pid[8] == "-", pid
+        ops = open(board).read().splitlines()
+        assert len(ops) == 1, ops
+        op = json.loads(ops[0])
+        assert op["op"] == "pin" and op["id"] == pid and op["kind"] == "answer", op
+        assert "disc 7" in op["text"], op
+        # The bus is NOT touched. The board is a different reader's log; a pin
+        # that woke the drain would be the noise tax this design refuses.
+        assert not os.path.exists(os.path.join(home, "events.jsonl")), \
+            "pinning must not write the bus"
+
+        # 3) IT IS ON THE BOARD, and the board is a FOLD — no field was set.
+        rc, out, err = C.run_tool(me, ["--list"], env)
+        assert rc == 0 and pid in out and "disc 7" in out, out
+        rc, out, err = C.run_tool(me, ["--json"], env)
+        recs = json.loads(out)
+        assert len(recs) == 1 and recs[0]["open"] is True, recs
+
+        # 4) NEWEST FIRST. A pin is current, not overdue — burying today's
+        #    answer under a three-day-old todo is the chat scroll again.
+        rc, out, err = C.run_tool(me, ["pin", "--kind", "todo", "--owner", "lane-a",
+                                       "swap the spindle"], env)
+        second = out.strip()[5:-1]
+        rc, out, err = C.run_tool(me, ["--json"], env)
+        assert [r["id"] for r in json.loads(out)] == [second, pid], out
+
+        # 5) DISMISS is one appended line; the fold is what moves, and the file
+        #    only ever grows.
+        rc, out, err = C.run_tool(me, ["dismiss", pid], env)
+        assert rc == 0 and "dismissed" in out, out
+        rc, out, err = C.run_tool(me, ["--json"], env)
+        assert [r["id"] for r in json.loads(out)] == [second], out
+        assert len(open(board).read().splitlines()) == 3, "append-only, three ops"
+
+        # 6) DISMISSED IS ABSORBING. A pin op replaying after a dismiss — a
+        #    duplicated line, a log concatenated onto itself — must not put the
+        #    item back, or what the operator sees depends on arrival order.
+        with open(board, "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(C.board_pin_op(pid, "answer", "back from the dead")) + "\n")
+        rc, out, err = C.run_tool(me, ["--json"], env)
+        assert [r["id"] for r in json.loads(out)] == [second], out
+        rc, out, err = C.run_tool(me, ["dismiss", pid], env)
+        assert rc == 0 and "already dismissed" in out, out
+
+        # 7) AN UNKNOWN ID IS RECORDED, NOT REFUSED — a dismissal for a pin
+        #    this reader never saw means a truncated log, and refusing would
+        #    leave something standing nobody can take down.
+        rc, out, err = C.run_tool(me, ["dismiss", "20260101-aaaaaa"], env)
+        assert rc == 0 and "not a pin I have seen" in err, (out, err)
+
+        # 8) A PIN NEEDS THE LINE. Same refusal as stem-ask, same reason.
+        rc, out, err = C.run_tool(me, ["pin"], env)
+        assert rc != 0 and "nothing to pin" in err, (rc, out, err)
+        rc, out, err = C.run_tool(me, ["pin", "   "], env)
+        assert rc != 0, (rc, out, err)
+
+        # 9) THE CEILING IS SAID, NOT ENFORCED. A write-time cap would drop the
+        #    eleventh thing the operator needed rather than the first they did not.
+        for i in range(C.BOARD_MAX + 1):
+            rc, out, err = C.run_tool(me, ["pin", "--owner", "lane-a", "filler %d" % i], env)
+            assert rc == 0, (rc, out, err)
+        rc, out, err = C.run_tool(me, ["--list"], env)
+        assert "the board is for about %d" % C.BOARD_MAX in out, out
+
+        # 10) THE FOLD SURVIVES GARBAGE AND A TRUNCATED LOG. A reader that dies
+        #     on one bad byte takes the whole board with it.
+        with open(board, "a", encoding="utf-8", newline="") as f:
+            f.write("not json at all\n")
+            f.write('{"op": "pin"}\n')                 # no id
+            f.write('{"op": "telepathy", "id": "x"}\n')  # unknown op
+            # ...and a priority that is not a number. `--priority` is typed by
+            # a Conductor and a board that dropped the urgent pin because the
+            # urgency was misspelled would have failed at its one job.
+            f.write('{"op": "pin", "id": "20260101-bbbbbb", "ts": 1,'
+                    ' "text": "junk priority", "priority": "very"}\n')
+        rc, out, err = C.run_tool(me, ["--list"], env)
+        assert rc == 0 and "junk priority" in out, (rc, err, out)
+        rc, out, err = C.run_tool(me, ["--json"], env)
+        junk = [r for r in json.loads(out) if r["id"] == "20260101-bbbbbb"][0]
+        assert junk["priority"] == 0, junk
+
+        # 11) PRIORITY IS CARRIED, AND IT SORTS ABOVE NEWEST. The operator's words
+        #     were that the id column bought them nothing and a priority would;
+        #     the whole value of it is this ordering, so this asserts the
+        #     ordering and not the field.
+        rc, out, err = C.run_tool(me, ["pin", "--priority", "3", "--owner", "lane-a",
+                                       "the burn dies at 02:00"], env)
+        urgent = out.strip()[5:-1]
+        op = json.loads(open(board).read().splitlines()[-1])
+        assert op["priority"] == 3, op
+        rc, out, err = C.run_tool(me, ["pin", "--kind", "answer", "--priority", "1",
+                                       "episode 40 is on disc 7"], env)
+        mid = out.strip()[5:-1]
+        rc, out, err = C.run_tool(me, ["pin", "--owner", "lane-a", "just landed, unimportant"], env)
+        plain = out.strip()[5:-1]
+        rc, out, err = C.run_tool(me, ["--json"], env)
+        order = [r["id"] for r in json.loads(out)]
+        assert order[:3] == [urgent, mid, plain], order[:5]
+
+        # ...and it renders as a MARK, never as the number. "3" is a scale
+        # nobody published; "!!" is a glance.
+        rc, out, err = C.run_tool(me, ["--list"], env)
+
+        def urg_col(needle):
+            return [l for l in out.splitlines() if needle in l][0][2:4]
+
+        assert urg_col("02:00") == "!!", out       # priority 3
+        assert urg_col("disc 7") == "! ", out      # priority 1
+        assert urg_col("unimportant") == "  ", out  # the ordinary pin
+
+        # 12) DECIDE MINTS A QUESTION WITH ITS ANSWERS. Same `[pin:ID]` token
+        #     as a pin, because it IS a board item — `dismiss` takes it down
+        #     like any other and nothing above needs a second grammar.
+        rc, out, err = C.run_tool(me, ["decide", "burn episode 41 tonight?",
+                                       "--option", "burn tonight",
+                                       "--option", "hold for the batch"], env)
+        assert rc == 0 and out.startswith("[pin:"), (rc, out, err)
+        did = out.strip()[5:-1]
+        op = json.loads(open(board).read().splitlines()[-1])
+        assert op["op"] == "decide" and op["kind"] == C.BOARD_DECISION, op
+        assert op["options"] == ["burn tonight", "hold for the batch"], op
+        # POSTING A DECISION DOES NOT TOUCH THE BUS. Only ANSWERING one does —
+        # the board writes exactly one bus line and it is the wake-up, not the
+        # question. A question that nudged would be the noise tax again.
+        assert not os.path.exists(os.path.join(home, "events.jsonl")), \
+            "deciding must not write the bus"
+        rc, out, err = C.run_tool(me, ["--list"], env)
+        assert "?" in out and "1  burn tonight" in out, out
+
+        # 12b) decide --project IS A CARD WITH A PROJECT (the Conductor's ruling):
+        #      an ask-backed choose request, nothing on the board.
+        import _stem_request as R
+        bus = os.path.join(home, "events.jsonl")
+        before = open(board).read()
+        rc, out, err = C.run_tool(me, ["decide", "renew the cert now?", "--option", "now",
+                                       "--option", "next week", "--project", "homelab"], env)
+        assert rc == 0 and out.startswith("[ask:"), (rc, out, err)
+        caid = out.strip()[5:-1]
+        assert open(board).read() == before, "a project decision wrote the board"
+        lines = open(bus).read().splitlines()
+        it = {i["id"]: i for i in R.collect(lines=lines, board=[])}[caid]
+        assert it["kind"] == "choose" and it["store"] == "ask" and it["project"] == "homelab", it
+        assert it["options"] == ["now", "next week"], it
+        for bad in (["--project", "Not A Slug"], ["--project", "../x"]):
+            rc, out, err = C.run_tool(me, ["decide", "q?", "--option", "a", "--option", "b"] + bad, env)
+            assert rc != 0 and not out, (bad, rc, out)
+        rc, out, err = C.run_tool(me, ["decide", "q?", "--option", "a", "--option", "a",
+                                       "--project", "homelab"], env)
+        assert rc != 0, "duplicate options on a card"
+        # without --project it is still a board decision, with a reminder
+        rc, out, err = C.run_tool(me, ["decide", "board one?", "--option", "a", "--option", "b"], env)
+        assert rc == 0 and out.startswith("[pin:") and "--project" in err, (rc, out, err)
+
+        # 13) THE REFUSALS. One option is not a choice; a question with no words
+        #     is not a question; seven is a menu the keyboard fallback cannot
+        #     reach.
+        rc, out, err = C.run_tool(me, ["decide", "only one path",
+                                       "--option", "yes"], env)
+        assert rc != 0 and "at least 2" in err, (rc, out, err)
+        rc, out, err = C.run_tool(me, ["decide", "--option", "a",
+                                       "--option", "b"], env)
+        assert rc != 0 and "nothing to decide" in err, (rc, out, err)
+        rc, out, err = C.run_tool(me, ["decide", "   ", "--option", "a",
+                                       "--option", "b"], env)
+        assert rc != 0, (rc, out, err)
+        # A BLANK LABEL IS NOT AN OPTION, so two of which one is empty is one.
+        rc, out, err = C.run_tool(me, ["decide", "q", "--option", "a",
+                                       "--option", "   "], env)
+        assert rc != 0 and "at least 2" in err, (rc, out, err)
+        seven = []
+        for i in range(C.BOARD_MAX_OPTIONS + 1):
+            seven += ["--option", "choice %d" % i]
+        rc, out, err = C.run_tool(me, ["decide", "too many"] + seven, env)
+        assert rc != 0 and "at most %d" % C.BOARD_MAX_OPTIONS in err, (rc, err)
+        # ...and not one of those refusals wrote a line.
+        before = len(open(board).read().splitlines())
+
+        # 14) THE ANSWER FOLD. The op is what the PANE appends when the operator
+        #     clicks; there is no `answer` verb here on purpose, because the
+        #     only thing entitled to answer is the operator's own pointer.
+        with open(board, "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(C.board_answer_op(did, 1)) + "\n")
+        assert len(open(board).read().splitlines()) == before + 1, \
+            "the refusals must not have written anything"
+        rc, out, err = C.run_tool(me, ["--json"], env)
+        rec = [r for r in json.loads(out) if r["id"] == did][0]
+        assert rec["choice"] == 1 and rec["answered"], rec
+        rc, out, err = C.run_tool(me, ["--list"], env)
+        assert "%s2  hold for the batch" % CHOSEN in out, out
+
+        # THE FIRST RULING IS THE RULING. A second `answer` — a double click, a
+        # replayed line, a log concatenated onto itself — must not change what
+        # the operator decided.
+        with open(board, "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(C.board_answer_op(did, 0)) + "\n")
+        rc, out, err = C.run_tool(me, ["--json"], env)
+        assert [r for r in json.loads(out) if r["id"] == did][0]["choice"] == 1, out
+
+        # 15) `--answers` IS WHAT THE CONDUCTOR READS WHEN THE WAKE ARRIVES.
+        rc, out, err = C.run_tool(me, ["--answers"], env)
+        assert did in out and "hold for the batch" in out, out
+        assert "burn episode 41" in out, out
+        rc, out, err = C.run_tool(me, ["--answers", "--json"], env)
+        assert json.loads(out)[0]["id"] == did, out
+
+        # 16) AN ANSWERED DECISION DROPS OFF BY ITSELF, an hour after the
+        #     click and not before. A fold over two timestamps: nothing has to
+        #     be running for a decided question to stop taking up the surface.
+        stale, fresh = C.new_board_id(), C.new_board_id()
+        then = int(time.time()) - C.BOARD_ANSWERED_TTL - 60
+        with open(board, "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(C.board_decide_op(stale, "long settled",
+                                                 ["a", "b"], now=then)) + "\n")
+            f.write(json.dumps(C.board_answer_op(stale, 0, now=then)) + "\n")
+            # ...an equally old question NOBODY answered is still standing.
+            # The drop is about being decided, never about being old.
+            f.write(json.dumps(C.board_decide_op(fresh, "still open",
+                                                 ["a", "b"], now=then)) + "\n")
+        rc, out, err = C.run_tool(me, ["--json"], env)
+        standing = [r["id"] for r in json.loads(out)]
+        assert stale not in standing and fresh in standing, standing
+        rc, out, err = C.run_tool(me, ["--answers"], env)
+        assert stale in out, "the ruling outlives the row"
+
+        #     AND A DECISION IS SPLIT OUT AS A DECISION. `split_board` exists
+        #     "so [the pane] and the CLI cannot disagree about what counts as a
+        #     decision", and a mutation campaign on 2026-08-25 made it return
+        #     no decisions at all with every suite still green. The damage is
+        #     silent and lands on the operator: a question with options renders in the
+        #     pins section, so they see something that reads like a statement
+        #     and has nothing to click, while the Conductor waits on a ruling
+        #     that was never askable.
+        _recs = C.open_board(C.board_lines(board))
+        _decisions, _pins = C.split_board(_recs)
+        assert fresh in [r["id"] for r in _decisions], \
+            "the open decision must land in the decisions half: %r" % _decisions
+        assert fresh not in [r["id"] for r in _pins], _pins
+        assert _pins, "and the board still holds ordinary pins to be split from"
+        assert all(r.get("kind") == C.BOARD_DECISION for r in _decisions), \
+            _decisions
+        assert all(r.get("kind") != C.BOARD_DECISION for r in _pins), _pins
+        #     ...and every record lands in exactly one half, so the split can
+        #     never lose a row rather than merely misfiling one.
+        assert len(_decisions) + len(_pins) == len(_recs), \
+            (len(_decisions), len(_pins), len(_recs))
+
+        # 17) DISMISS RETIRES A DECISION LIKE ANY PIN, and the ruling survives
+        #     it — `--answers` is a record, not a view of the board.
+        rc, out, err = C.run_tool(me, ["dismiss", did], env)
+        assert rc == 0 and "dismissed" in out, out
+        rc, out, err = C.run_tool(me, ["--json"], env)
+        assert did not in [r["id"] for r in json.loads(out)], out
+        rc, out, err = C.run_tool(me, ["--answers"], env)
+        assert did in out, out
+
+        # 18) AN ANSWER TO A QUESTION THIS READER NEVER SAW ASKED IS DROPPED,
+        #     and it is the one op that is. Minting a record for it would put a
+        #     blank, optionless, permanently-open row in front of the operator — the
+        #     opposite of what an unknown `dismiss` does, which is to record
+        #     that something is DOWN.
+        with open(board, "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(C.board_answer_op("20260101-cccccc", 0)) + "\n")
+            # ...and a choice pointing past the end of the options is ignored:
+            # a ruling nobody can read back is worse than an open question.
+            f.write(json.dumps(C.board_answer_op(fresh, 9)) + "\n")
+        rc, out, err = C.run_tool(me, ["--json"], env)
+        recs = json.loads(out)
+        assert "20260101-cccccc" not in [r["id"] for r in recs], recs
+        assert [r for r in recs if r["id"] == fresh][0]["choice"] is None, recs
+
+        # 14) ONE PIN IS ONE LINE, and this board is where it matters most.
+        #     `append_board` is the single writer, with the same contract as the
+        #     bus, and had no direct test. The board log is line-delimited and
+        #     folded exactly as the ask inbox is, so a pin whose text carried a
+        #     raw newline would split into two records: the first a truncated
+        #     pin, the second unparseable. The operator would see half a sentence and
+        #     the Conductor would see a board it could not reconcile.
+        #
+        #     This is not hypothetical for THIS surface. Pins are prose, they
+        #     are written by an agent, and the ones written during 2026-08-25
+        #     ran to several sentences each. json.dumps escapes the newline;
+        #     nothing said so until now.
+        _bh = os.path.join(tmp, "boardwriter")
+        _saved_bh = os.environ.get("CC_COCKPIT_STATE")
+        try:
+            os.environ["CC_COCKPIT_STATE"] = _bh
+            _pid = C.new_board_id()
+            _prose = "first line\nsecond line\rthird — with ✻ and ❯"
+            assert C.append_board(C.board_pin_op(_pid, "alert", _prose)) is True
+            _raw = open(C.board_path(), encoding="utf-8").read()
+            assert len(_raw.splitlines()) == 1, \
+                "one pin became %d lines" % len(_raw.splitlines())
+            _rec = C.fold_board(_raw.splitlines())[_pid]
+            assert _rec["text"] == _prose, \
+                "the prose did not survive the round trip: %r" % _rec["text"]
+            assert "✻" in _raw and "❯" in _raw, "the board escaped its glyphs"
+
+            #     ...and a board it cannot write is False, never an exception.
+            #     `stem-board pin` reports failure to the caller; a crash here
+            #     would lose the pin AND the message about losing it.
+            _blocked = os.path.join(tmp, "blocked-board")
+            os.makedirs(os.path.join(_blocked, "board.jsonl"), exist_ok=True)
+            os.environ["CC_COCKPIT_STATE"] = _blocked
+            assert C.append_board(C.board_pin_op(C.new_board_id(), "alert",
+                                                 "x")) is False, \
+                "an unwritable board must answer False rather than raise"
+        finally:
+            if _saved_bh is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = _saved_bh
+        _owned_selftest(me, tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok — pin, decide, dismiss, priority, fold; every alert owned, with an age")
+    return 0
+
+
+def _owned_selftest(me, tmp):
+    """AN ALERT IS SOMEBODY'S JOB, WITH A DEADLINE: the refusals, the age, the
+    one `board-stale` per episode, the owner's lane, and `--check`. Each rule has
+    a planted fault (the rule switched off) that this battery must catch."""
+    home = os.path.join(tmp, "owned")
+    os.makedirs(home, exist_ok=True)
+    env = dict(os.environ, CC_COCKPIT_STATE=home)
+    env.pop("COCKPIT_TMUX", None)
+
+    # O1) NO OWNER IS REFUSED, for both owned kinds and for the default kind;
+    #     an answer needs none.
+    for argv in (["pin", "the VLANs are not isolated"],
+                 ["pin", "--kind", "todo", "renew the cert"]):
+        rc, out, err = C.run_tool(me, argv, env)
+        assert rc == 2 and "--owner SESSION" in err and not out, (argv, rc, out, err)
+    rc, out, err = C.run_tool(me, ["pin", "--kind", "answer", "disc 7"], env)
+    assert rc == 0, (rc, err)
+    rc, out, err = C.run_tool(me, ["pin", "--kind", "answer", "--owner", "x", "disc 7"], env)
+    assert rc == 2 and "for an alert or a todo" in err, (rc, err)
+    for bad in ("unassigned", "two words", "-flag"):
+        rc, out, err = C.run_tool(me, ["pin", "--owner", bad, "x"], env)
+        assert rc == 2, (bad, rc, out, err)
+
+    # O2) OPERATOR NEEDS A REASON; with one it pins, and the reason is kept.
+    rc, out, err = C.run_tool(me, ["pin", "--owner", "operator", "buy a disc"], env)
+    assert rc == 2 and "--reason" in err, (rc, err)
+    rc, out, err = C.run_tool(me, ["pin", "--kind", "todo", "--owner", "operator",
+                                   "--reason", "a card payment", "buy a disc"], env)
+    assert rc == 0, (rc, err)
+    op_pid = out.strip()[5:-1]
+
+    # O3) --max-age is parsed and bounded.
+    rc, out, err = C.run_tool(me, ["pin", "--owner", "net", "--max-age", "soon", "x"], env)
+    assert rc == 2 and "--max-age" in err, (rc, err)
+    rc, out, err = C.run_tool(me, ["pin", "--owner", "net", "--max-age", "2h",
+                                   "the VLANs are not isolated"], env)
+    assert rc == 0, (rc, err)
+    net_pid = out.strip()[5:-1]
+    lines = open(os.path.join(home, "board.jsonl"), encoding="utf-8").read().splitlines()
+    recs = C.fold_board(lines)
+    assert recs[net_pid]["owner"] == "net" and recs[net_pid]["max_age"] == 7200, recs[net_pid]
+    assert recs[op_pid]["reason"] == "a card payment", recs[op_pid]
+    assert C.parse_max_age("48h") == 172800 and C.parse_max_age("7d") == 604800
+    assert C.parse_max_age("10s") is None and C.parse_max_age("") is None
+
+    # O4) STALE, and only past its age: the alert default is 48 h, the todo 7 d,
+    #     an answer never; a legacy pin with no owner folds as `unassigned`.
+    T = 1_900_000_000
+    legacy = {"op": "pin", "id": "20260101-cccccc", "ts": T, "kind": "alert", "text": "old"}
+    folded = C.fold_board([json.dumps(legacy),
+                           json.dumps(C.board_pin_op("20260101-dddddd", "todo", "t", now=T,
+                                                     owner="lane-a")),
+                           json.dumps(C.board_pin_op("20260101-eeeeee", "answer", "a", now=T))])
+    old, todo, ans = (folded[k] for k in ("20260101-cccccc", "20260101-dddddd", "20260101-eeeeee"))
+    assert C.board_owner(old) == "unassigned" and C.board_owner(ans) is None
+    assert not C.board_stale(old, T + 48 * 3600) and C.board_stale(old, T + 48 * 3600 + 1)
+    assert not C.board_stale(todo, T + 6 * 86400) and C.board_stale(todo, T + 7 * 86400 + 1)
+    assert not C.board_stale(ans, T + 400 * 86400)
+    probs = C.board_problems([old, todo, ans], T + 3600)
+    assert probs == [("20260101-cccccc", "no owner")], probs
+    probs = C.board_problems([old, todo, ans], T + 8 * 86400)
+    assert [p[0] for p in probs] == ["20260101-cccccc", "20260101-cccccc", "20260101-dddddd"], probs
+    # planted fault: a board_stale that ignores the age limit must be caught
+    real = C.board_max_age
+    try:
+        C.board_max_age = lambda rec: 10 ** 9
+        assert not C.board_stale(old, T + 48 * 3600 + 1), "fault not planted"
+    finally:
+        C.board_max_age = real
+    assert C.board_stale(old, T + 48 * 3600 + 1), "the real rule is back"
+
+    # O5) THE OWNER'S LANE: the list shows owner, and stale with owner and age.
+    shown = ownership(dict(todo), T + 8 * 86400)
+    assert shown.startswith("stale · owner lane-a · "), shown
+    assert ownership(dict(todo), T + 3600) == "owner lane-a"
+    assert ownership(dict(ans), T) == ""
+
+    # O6) ONE board-stale LINE PER EPISODE, filed under the OWNER; a re-pin is a
+    #     new episode. Driven through groom_findings with an in-memory bus.
+    sent = []
+    real_append = C.append_event
+    try:
+        C.append_event = lambda ev, *a, **k: sent.append(ev) or True
+        state = {}
+        for when in (T + 49 * 3600, T + 50 * 3600, T + 60 * 3600):
+            C.groom_findings([], [old], {}, {}, state, when, source="sweep")
+        stale = [e for e in sent if e["state"] == C.BOARD_STALE_STATE]
+        assert len(stale) == 1, sent
+        assert stale[0]["session"] == "unassigned" and old["id"] in stale[0]["msg"], stale[0]
+        renewed = dict(old, owner="net", pinned=T + 61 * 3600)
+        C.groom_findings([], [renewed], {}, {}, state, T + 110 * 3600, source="sweep")
+        stale = [e for e in sent if e["state"] == C.BOARD_STALE_STATE]
+        assert len(stale) == 2 and stale[1]["session"] == "net", stale
+        # nothing before the age, however many passes
+        sent[:] = []
+        fresh = dict(todo)
+        for when in (T + 3600, T + 86400, T + 6 * 86400):
+            C.groom_findings([], [fresh], {}, {}, {}, when, source="sweep")
+        assert not [e for e in sent if e["state"] == C.BOARD_STALE_STATE], sent
+    finally:
+        C.append_event = real_append
+
+    # O7) --check: fails on unowned or stale, passes on a clean board.
+    clean = os.path.join(tmp, "clean")
+    os.makedirs(clean, exist_ok=True)
+    cenv = dict(env, CC_COCKPIT_STATE=clean)
+    rc, out, err = C.run_tool(me, ["--check"], cenv)
+    assert rc == 0 and "board check: 0 standing" in out, (rc, out, err)
+    rc, out, err = C.run_tool(me, ["pin", "--owner", "net", "fix the VLANs"], cenv)
+    rc, out, err = C.run_tool(me, ["--check"], cenv)
+    assert rc == 0 and "1 standing" in out, (rc, out, err)
+    with open(os.path.join(clean, "board.jsonl"), "a", encoding="utf-8", newline="") as f:
+        f.write(json.dumps(dict(legacy, ts=1_700_000_000)) + "\n")   # 2023: long past 48 h
+    rc, out, err = C.run_tool(me, ["--check"], cenv)
+    assert rc == 1 and "20260101-cccccc  no owner" in out and "stale" in out, (rc, out, err)
+    rc, out, err = C.run_tool(me, ["--check", "--json"], cenv)
+    assert rc == 1 and {"id": "20260101-cccccc", "problem": "no owner"} in json.loads(out), out
+    rc, out, err = C.run_tool(me, ["--list"], cenv)
+    assert "[owner net]" in out and "[stale · owner unassigned · " in out, out
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

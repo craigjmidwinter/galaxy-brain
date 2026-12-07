@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""stem-mirror — read-only render loop for the Conductor's mirror pane.
+
+Polls $CC_COCKPIT_STATE/focus (written by stem-focus / prefix+f) about once
+a second and paints the focused session's agent pane, captured with
+`capture-pane -e` so colors survive. STRICTLY READ-ONLY: it never sends a key
+to anything — that is why the panel mirrors instead of join-pane'ing, so a bad
+switch cannot break a session and nothing ever moves.
+
+  stem-mirror               # run the loop (Ctrl-C to stop)
+  stem-mirror --once        # render a single frame to stdout and exit
+  stem-mirror --selftest
+
+Run it in a split beside the Conductor:  tmux split-window -h stem-mirror
+
+Anti-flicker: no `watch`, no full clears — autowrap off, cursor hidden, and
+each frame is a home-cursor redraw with per-line erase, skipped entirely when
+nothing changed. Missing/empty focus shows a placeholder; a focused session
+that stops existing is reported and polling continues.
+
+Exit codes: 0 (including Ctrl-C) · 1 bad usage.
+"""
+import argparse
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-mirror"
+INTERVAL = 1.0
+
+HOME = "\x1b[H"          # cursor home — redraw in place instead of clearing
+EOL = "\x1b[K"           # erase to end of line (kills leftovers per line)
+EOS = "\x1b[J"           # erase below the last line of a shorter frame
+SETUP = "\x1b[?25l\x1b[?7l"      # hide cursor, autowrap OFF (wide lines clip,
+RESTORE = "\x1b[?25h\x1b[?7h"    # never wrap-scroll the frame out of place)
+
+
+def read_focus():
+    try:
+        with open(os.path.join(C.state_home(), "focus"), "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def frame():
+    """The mirror's content as a list of lines. Never raises, never exits —
+    every failure mode is a calm one-line answer that keeps polling."""
+    name = read_focus()
+    if not name:
+        return ["stem-mirror — no focus set",
+                "",
+                "  stem-focus <session>   (or prefix+f)"]
+    hdr = "\x1b[7m mirror: %s \x1b[0m" % name
+    wid = C.agent_window(name)
+    if wid is None:
+        return [hdr, "", "  session %r is not running — waiting" % name]
+    rc, out = C.tmux(["capture-pane", "-ep", "-t", wid])
+    if rc != 0:
+        return [hdr, "", "  capture failed — retrying"]
+    body = out.split("\n")
+    while body and not body[-1].strip():
+        body.pop()
+    return [hdr] + body
+
+
+def render_once(out=sys.stdout):
+    out.write("\n".join(frame()) + "\n")
+    return 0
+
+
+def run(interval):
+    out = sys.stdout
+    out.write(SETUP)
+    last = None
+    try:
+        while True:
+            rows = shutil.get_terminal_size((80, 24)).lines
+            lines = frame()[-max(1, rows):]        # keep the footer, drop the top
+            if lines != last:
+                buf = [HOME]
+                for i, line in enumerate(lines):
+                    buf.append(line + EOL)
+                    if i < len(lines) - 1:
+                        buf.append("\r\n")
+                buf.append(EOS)
+                out.write("".join(buf))
+                out.flush()
+                last = lines
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        out.write(RESTORE + "\x1b[0m" + EOS + "\n")
+        out.flush()
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG,
+                                 description="read-only mirror of the focused session's agent pane")
+    ap.add_argument("--once", action="store_true",
+                    help="render a single frame to stdout and exit")
+    ap.add_argument("--interval", type=float, default=INTERVAL, help=argparse.SUPPRESS)
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    if a.once:
+        return render_once()
+    return run(a.interval)
+
+
+# ----- selftest --------------------------------------------------------------
+
+
+def _selftest():
+    """Fake tmux, no live server, all via --once. Covers the placeholder, a
+    live capture (colors intact), a focused-but-gone session, the dead-server
+    degradation — and that NOT ONE send-keys is ever issued."""
+    tmp = tempfile.mkdtemp(prefix="stem-mirror-selftest-")
+    me = os.path.realpath(__file__)
+
+    def fake(windows=(), panes=None, focus=None, fail=False):
+        d = os.path.join(tmp, "fake-%d" % fake.n)
+        fake.n += 1
+        env = C.fake_tmux(d, windows, panes, fail=fail)
+        home = os.path.join(d, "cockpit")
+        env["CC_COCKPIT_STATE"] = home
+        if focus is not None:
+            os.makedirs(home, exist_ok=True)
+            with open(os.path.join(home, "focus"), "w") as f:
+                f.write(focus + "\n")
+        return d, env
+    fake.n = 0
+
+    wins = [("fitness", 1, "@4", "agent", "idle", 1700000000)]
+    pane = "\x1b[34m❯\x1b[0m run the tests\n─────\n❯ "
+    try:
+        # 1) no focus file: placeholder, exit 0, tmux never consulted.
+        d, env = fake(wins)
+        rc, out, err = C.run_tool(me, ["--once"], env)
+        assert rc == 0 and "no focus set" in out and "prefix+f" in out, (rc, out, err)
+        assert C.fake_log(d) == [], C.fake_log(d)
+
+        # 2) focused + running: header, pane content, ANSI colors intact.
+        d, env = fake(wins, {"@4": pane}, focus="fitness")
+        rc, out, err = C.run_tool(me, ["--once"], env)
+        assert rc == 0 and "mirror: fitness" in out, (rc, out, err)
+        assert "run the tests" in out and "\x1b[34m" in out, repr(out)
+        assert ["capture-pane", "-ep", "-t", "@4"] in C.fake_log(d), C.fake_log(d)
+
+        # 3) focused session gone: say so, exit 0 (the loop would keep polling).
+        d, env = fake(wins, focus="ghost")
+        rc, out, err = C.run_tool(me, ["--once"], env)
+        assert rc == 0 and "not running" in out and "ghost" in out, (rc, out)
+
+        # 4) dead server: same calm degradation, exit 0.
+        d, env = fake(wins, focus="fitness", fail=True)
+        rc, out, err = C.run_tool(me, ["--once"], env)
+        assert rc == 0 and "not running" in out, (rc, out, err)
+
+        # 5) READ-ONLY, the property the design rests on: across every case
+        #    above, the shim never saw a send-keys (or anything but reads).
+        for i in range(fake.n):
+            log = C.fake_log(os.path.join(tmp, "fake-%d" % i))
+            bad = [c for c in log if c and c[0] not in ("list-windows", "capture-pane")]
+            assert not bad, ("non-read tmux call", i, bad)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

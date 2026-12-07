@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""`fab` — the Fabric TUI entry point (k9s for the agent fabric).
+
+WHAT THIS BINARY IS. A generic, full-screen terminal client of the fabric's own surface —
+runners, sessions, jobs, peers — coupled to the fabric the way k9s is coupled to Kubernetes:
+to the *API*, not the packaging. It may live in this repo's `bin/`, but that is incidental; it
+knows nothing about directors, managers, or projects (those are one cockpit's words).
+
+WHAT WAVE 1 BUILDS, AND WHY THIS ORDER. Only the non-interactive path: `fab <resource> --once`
+prints an aligned, k9s-ish table and `--json` prints the rows as JSON. The live curses screen
+(wave 2) will render from the SAME `model.py` builders over the SAME `busfold.FoldState`, so a
+piped table and a watched table are one computation and cannot drift — the handoff's hardest
+lesson, and the only way to test a TUI in CI. The interactive screen is a clearly-marked stub
+below; it is NOT built here.
+
+NO NETWORK, NO TOKEN. The tables are folds over the local `events.jsonl` (`busfold`): the
+fabric appends there directly and federation mirrors remote runners into the same file, so the
+fleet is already present locally with no `/api/runners` route (there is none) and no bearer
+token. The GET API and SSE stream are for the live pane and freshness in later waves.
+
+NO EMOJI in the table (handoff §11.4): width-2 glyphs break column arithmetic. Alignment is
+plain ASCII with a one-space gutter, widths recomputed from the data.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+# `realpath`, NOT `abspath` — the same rule bin/fabric and bin/fabricd follow: the installer
+# symlinks this file onto the PATH, and `abspath` would resolve the repo root through the link
+# to the wrong place and break `import galaxybrain` for the installed copy while the checkout
+# worked. Matching the sibling bins keeps one resolution story.
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from galaxybrain import bus                              # noqa: E402
+from galaxybrain import labels as labels_mod            # noqa: E402
+from galaxybrain import transport                       # noqa: E402
+from galaxybrain.tui import app                         # noqa: E402
+from galaxybrain.tui import busfold                     # noqa: E402
+from galaxybrain.tui import busindex                    # noqa: E402
+from galaxybrain.tui import model                       # noqa: E402
+from galaxybrain.tui import observe as observe_mod   # noqa: E402
+from galaxybrain.tui import pins as pins_mod
+from galaxybrain.tui import workspace_cli               # noqa: E402            # noqa: E402
+
+
+USAGE = """\
+fab — the Fabric TUI (k9s for the agent fabric)
+
+usage: fab <resource> [--once] [--json]
+
+resources:
+  runners   (ru)   name, labels, bind, agent-auth state, last-health age
+  sessions  (se)   name, runner, kind, state, age, pinned
+  jobs      (jo)   job-id, assignee, state, artifact, age, duration
+  peers     (pe)   fingerprint, name, admitted
+  projects  (ps)   project, sessions, running, runners, age -- a project's live footprint,
+                   folded from the sessions `gb up` labelled `project=<name>`
+
+workspace:
+  work             build (or re-enter) the persistent multi-panel workspace
+  slots            show the layout
+  slot <id> ...    point a slot at a session, at any command, or set its hop cycle
+  hop [<id>]       move a slot along its cycle
+                   (`fab work --help` for the whole workspace grammar)
+
+flags:
+  --once    print the table once and exit (non-interactive)
+  --json    print the rows as JSON and exit (implies --once)
+
+The tables are a fold over this machine's local event bus — no network, no token.
+
+Run `fab` (or `fab top`) with no resource to launch the live k9s-style screen on the current
+fabric; `fab <resource>` with no flags launches it on that resource. Add --once/--json for the
+non-interactive text/JSON table instead.\
+"""
+
+
+def load_state(now=None):
+    """Read the local bus + inventory + admitted peers and fold them into a `FoldState`.
+
+    The bus through `busindex` (only what was appended since the last run is folded); the
+    inventory and admitted-peers files are read through their own tolerant readers
+    (a malformed line is skipped, never fatal). `now` is threaded through so a test can pin the
+    freshness verdict.
+    """
+    inventory = labels_mod.read_inventory()
+    admitted = transport.read_admitted()
+    # THROUGH THE INDEX, NOT read_from(0) (2026-11-05): the whole bus was 100.9 s and 1.85 GB
+    # per call on fabric, run on every Hop-panel open. The index folds only what was appended
+    # since the last run, and gives the same FoldState (tui/busindex.py).
+    return busindex.load_fold(inventory, admitted, now=now, pins=pins_mod.read_pins(),
+                              observed=observe_mod.observe())
+
+
+def rows_for(resource, now=None):
+    """`(Resource, [Row])` for a resolved resource, folding fresh state. Kept tiny so the
+    screen (wave 2) can call the exact same path the CLI does."""
+    state = load_state(now=now)
+    return resource, resource.build(state)
+
+
+def render_table(resource, rows):
+    """A k9s-ish aligned table: header row then one line per row, columns padded to the widest
+    cell, a single space of gutter, NO emoji or width-2 glyphs (handoff §11.4 — they break the
+    column arithmetic). Widths are recomputed from the actual data every call, so the table
+    breathes with its content rather than sitting at a dead fixed width.
+
+    Rows are ordered by id (the fold already sorts its records), which keeps `--once` output
+    stable and diffable — the property that made every capture in the handoff reproducible.
+    """
+    columns = list(resource.columns)
+    widths = {}
+    for col in columns:
+        widths[col] = len(col)
+    for row in rows:
+        for col in columns:
+            widths[col] = max(widths[col], len(row.cells.get(col, "")))
+
+    lines = []
+    lines.append(_format_line(columns, {c: c for c in columns}, widths))
+    for row in rows:
+        lines.append(_format_line(columns, row.cells, widths))
+    return "\n".join(lines)
+
+
+def _format_line(columns, cells, widths):
+    """One padded line. The final column is not padded — trailing whitespace helps nobody and
+    a right-edge of ragged spaces is what makes a hand-rolled table look unfinished."""
+    parts = []
+    last = len(columns) - 1
+    for i, col in enumerate(columns):
+        value = cells.get(col, "")
+        parts.append(value if i == last else value.ljust(widths[col]))
+    return " ".join(parts).rstrip()
+
+
+def render_json(resource, rows, snoozed=None):
+    """The rows as JSON — the machine-readable twin of the table, the shape the TUI and any
+    downstream tool consume. Each row carries its id, status, freshness epoch, and cells (in
+    column order), plus the resource's column list so a consumer needs no second lookup.
+
+    `snoozed`, when given, is the session names of snoozed projects (brainstem's project
+    snooze), as a top-level list. The jump list hides any session by these names, whether or not
+    it is one of these rows, since most of a host's sessions are plain tmux, not gb sessions."""
+    payload = {
+        "resource": resource.name,
+        "columns": list(resource.columns),
+        "rows": [
+            {
+                "id": row.id,
+                "status": row.status,
+                "fresh_ts": row.fresh_ts,
+                "cells": {col: row.cells.get(col, "") for col in resource.columns},
+            }
+            for row in rows
+        ],
+    }
+    if snoozed is not None:
+        payload["snoozed"] = sorted(snoozed)
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def launch_screen(resource_name=None):
+    """WAVE 2: launch the live curses screen on the current fabric.
+
+    The screen renders from the exact same fold + builders the `--once`/`--json` path above uses
+    (`galaxybrain.tui.screen.load_state` and each `Resource.build`), wrapped in the one-stack
+    (crumbs/title/hints/esc), live tables with the k9s colour grammar, `/` filter, an explicit
+    freshness readout, real reflow, and `ctrl-c` as a no-op (handoff §11.4/§11.6). `resource_name`
+    is the landing view (None -> `runners`). A non-tty is refused with a clear message and a
+    non-zero exit inside the launcher, never a traceback."""
+    return app.run_screen(resource_name)
+
+
+def main(argv=None):
+    """Parse `fab <resource> [--once] [--json]` and dispatch. Returns a process exit code.
+
+    Hand-rolled parsing rather than argparse, because the grammar is one positional plus two
+    boolean flags in any order, and argparse's subcommand machinery would be more scaffolding
+    than the whole command. An unknown resource or no arguments prints usage and exits
+    non-zero — a k9s-style tool answers a typo with the resource list, not a traceback.
+    """
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    # WORKSPACE VERBS, dispatched before the resource grammar. They are commands, not resources,
+    # and they take their own arguments — folding them into the one-positional-plus-flags parser
+    # below would make that parser about three things instead of one.
+    if argv and argv[0] in ("work", "slot", "hop", "slots"):
+        return workspace_cli.main(argv)
+
+    once = False
+    as_json = False
+    positionals = []
+    for arg in argv:
+        if arg in ("--once",):
+            once = True
+        elif arg in ("--json",):
+            as_json = True
+        elif arg in ("-h", "--help"):
+            print(USAGE)
+            return 0
+        elif arg.startswith("-"):
+            sys.stderr.write("fab: unknown flag %r\n\n" % (arg,))
+            print(USAGE)
+            return 2
+        else:
+            positionals.append(arg)
+
+    # Bare `fab` or `fab top` launches the live screen on the landing (`runners`) view. `top` is
+    # the kubectl-adjacent spelling; it is a launch verb, not a resource, so it never resolves as
+    # one. Neither takes --once/--json (there is no table to print without a resource).
+    if not positionals or (len(positionals) == 1 and positionals[0].lower() == "top"):
+        if once or as_json:
+            sys.stderr.write("fab: --once/--json need a resource (e.g. `fab jobs --once`)\n\n")
+            print(USAGE)
+            return 2
+        return launch_screen(None)
+
+    if len(positionals) > 1:
+        sys.stderr.write("fab: expected one resource, got %s\n\n" % (positionals,))
+        print(USAGE)
+        return 2
+
+    resource = model.resource_by_name_or_alias(positionals[0])
+    if resource is None:
+        sys.stderr.write("fab: unknown resource %r\n\n" % (positionals[0],))
+        print(USAGE)
+        return 2
+
+    # --json implies --once: both are the non-interactive, render-once paths. Only the absence
+    # of BOTH means "give me the live screen" on this resource.
+    if as_json:
+        state = load_state()
+        rows = resource.build(state)
+        print(render_json(resource, rows,
+                          snoozed=state.snoozed if resource.name == "sessions" else None))
+        return 0
+    if once:
+        _res, rows = rows_for(resource)
+        print(render_table(resource, rows))
+        return 0
+
+    return launch_screen(resource.name)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

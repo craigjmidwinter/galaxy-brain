@@ -1,0 +1,23 @@
+{
+  "schema": "ops-manifest/1",
+  "panel": "pac",
+  "capabilities": [
+    {
+      "id": "expense.record",
+      "effect": "write",
+      "params": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[\\w&&a-z]{1,10}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "dry_run": true,
+      "summary": "Record one expense line on an event budget"
+    }
+  ]
+}

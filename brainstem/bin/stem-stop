@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""stem-stop — interrupt a session's running turn.
+
+THE THING stem-send CANNOT DO. A send QUEUES: it waits for the pane to come
+free, so a ruling against work already in flight is read only after that work
+has finished. The Conductor watched exactly that happen on 2026-08-27 — the
+instruction to stop arrived, correctly, after the thing it was stopping.
+
+So this is not a higher-priority message. It is a keypress: `esc`, the same
+interrupt a human presses, through the same human-key channel
+(`_stem.key_gate` + `_stem.press_key`) and gated by it.
+
+  stem-stop caststudio
+  stem-stop caststudio --why "the ruling changed; that branch is moot"
+  stem-stop --selftest
+
+SCOPE: THIS STOPS A SESSION'S TURN. IT CANNOT STOP A SUBAGENT, and that is
+UNAVAILABLE rather than unimplemented — there is nothing here to build against.
+A subagent has no pane; stem's entire surface is reading panes and pressing keys
+into them, so the only interrupt in reach is the pane of the session that
+spawned it, which stops that session's own turn as well. Shipping that as
+"stop the subagent" would be a stop-everything primitive wearing a smaller name.
+The management consequence is real and is not a footnote: a manager that
+dispatches a long subagent has COMMITTED to it, which argues for smaller and
+more frequent subagent tasks.
+
+A STOP STOPS WORK. It does not roll anything back, and this never touches a
+session's files or git state — the whole surface is one keystroke.
+
+THERE IS NO --force, deliberately. `stem-send --force` exists for a human
+looking at the pane; the equivalent here would be a stop typed into a dialog,
+which is the one thing this must never do (see the dialog refusal in main()).
+
+Exit codes: 0 esc was pressed · 1 bad usage / no such session / no tmux server ·
+2 refused, nothing was pressed (a dialog is on screen, or there is no turn to
+interrupt).
+"""
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-stop"
+KEY = "esc"
+SETTLE = 0.8      # how long to wait before reading the pane back
+
+
+def record(session, wid, state, msg, why="", target=None):
+    """One bus line per attempt, refusals included.
+
+    A STOP THAT LEAVES NO TRACE IS THE `--no-daemon` DEFECT AGAIN: that flag was
+    documented as giving up "bookkeeping", and what it actually gave up was any
+    record that the action happened at all — a steward searched the bus for
+    three of her own messages on 2026-08-27 and found none of them. A stop is
+    the most consequential action in this fleet, so it is recorded whether it
+    lands or not; the refusals matter most, because a channel that can reach a
+    running pane is exactly the one whose refusals should be as visible as its
+    presses.
+
+    `actor` is ABSENT when nothing can say who acted — never defaulted. See
+    `_stem.actor`: a guess would make the field worth less than nothing on the
+    records where it matters most, and this is that record."""
+    ev = {"ts": int(time.time()), "session": session, "window": wid,
+          "state": state, "msg": msg, "cwd": "", "ntype": "",
+          "source": PROG, "last_msg": why}
+    if target and target != wid:
+        ev["target"] = target           # additive: only where the id was ambiguous, so tmux events are unchanged
+    who = C.actor()
+    if who:
+        ev["actor"] = who
+    try:
+        C.append_event(ev)
+    except OSError as e:
+        sys.stderr.write("%s: event not written to %s: %s\n"
+                         % (PROG, C.events_path(), e))
+    return ev
+
+
+def main(argv=None):
+    # THE SCOPE LINE IS IN THE HELP AND NOT ONLY IN THE DOCSTRING, because
+    # docs/CLI.md is generated from `--help` and a gap nobody has stated reads
+    # as an oversight — which is an invitation to fill it with something unsafe.
+    ap = argparse.ArgumentParser(
+        prog=PROG, description="interrupt a session's running turn (esc)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="scope: a SESSION's turn. It cannot stop a subagent — a subagent "
+               "has no pane, and the only interrupt in reach is the spawning "
+               "session's, which stops that session too; unavailable, not "
+               "unimplemented.\n"
+               "it stops WORK: never a session's files, never its git state, "
+               "and it rolls nothing back.\n"
+               "it refuses on a dialog, where esc would ANSWER the prompt, and "
+               "there is no --force.")
+    ap.add_argument("--why", default="",
+                    help="the reason, recorded on the bus with the stop")
+    ap.add_argument("--settle", type=float, default=SETTLE,
+                    help=argparse.SUPPRESS)
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("session", nargs="?", help="tmux session name")
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+
+    if not a.session:
+        C.die(PROG, "usage: stem-stop [--why TEXT] <session>")
+
+    wins = C.list_windows()
+    if not wins:
+        C.die(PROG, "no tmux server (or tmux not on PATH)")
+    # agent_target, not agent_window: a session whose pane perch borrowed is
+    # still that session — the same resolution stem-send uses.
+    panes = C.list_panes()
+    # ONE RESOLVER (katra: option C): `tgt` is what tmux is told, `wid` the raw id the bus records; the same string on
+    # every tmux server, =SESSION:INDEX.PANE where ids repeat across sessions (psmux).
+    tgt, wid = C.session_target(a.session, wins, panes)
+    if wid is None:
+        C.die(PROG, "no session %r (sessions: %s)"
+              % (a.session, ", ".join(C.sessions(wins)) or "none"))
+    _wins_s, panes_s = C.session_scope(a.session, wins, panes)
+
+    # IDS THAT REPEAT ACROSS SESSIONS (psmux): a bare id names a different pane in every session and resolves in only
+    # one. Esc INTERRUPTS a running turn, so it could stop ANOTHER session's work, and the after-check below reads the
+    # same wrongly-resolved pane, so it could even report "stopped" for a session this never touched. Nothing is
+    # pressed, there is no override (the target is ambiguous, not the pane), and the refusal goes on the bus. LIFTED ONLY
+    # for the qualified forms =SESSION:INDEX and =SESSION:INDEX.PANE (the real runs saw typed keys reach the right session
+    # on a real psmux): that Escape goes to that target. A bare id and a list with no indexes stay refused.
+    if C.ids_collide(wins, panes) and (not C.proven_target(tgt) or C.ambiguous_window(tgt, a.session, panes)):
+        why = ("window or pane ids repeat across sessions on this server (psmux), and no proven qualified target "
+               "(=SESSION:INDEX or =SESSION:INDEX.PANE) could be used for %s (%s), so the id could "
+               "be a different session's pane: nothing was pressed" % (a.session, tgt))
+        record(a.session, "", "stop-refused", "esc refused: " + why, a.why)
+        sys.stderr.write(
+            "%s: refusing — %s\n"
+            "  esc interrupts a turn and this could land in another session; send it from inside that session.\n"
+            % (PROG, why))
+        return 2
+
+    harness = C.target_harness(wid, panes_s)
+    rows = C.capture(tgt, C.CAPTURE_FOOTER, esc=True)
+    f = C.classify(rows, harness)
+
+    # THE DIALOG REFUSAL IS THIS PROGRAM'S OWN, AND IT HAS TO BE. Measured
+    # 2026-08-27 against fixtures/panes/dialog-trust-folder.txt and
+    # dialog-trust-folder-allowlist.txt:
+    #
+    #     key_gate(dialog_rows, 'esc') -> ('press', 'answering the dialog: …')
+    #
+    # key_gate is the HUMAN channel's gate and it is right to allow that: a
+    # person looking at a permission prompt may legitimately press esc to
+    # cancel it. But esc into a dialog ANSWERS the dialog, and answering one is
+    # the single thing the Conductor may never do — a stop that dismisses a
+    # permission prompt has approved nothing and decided something.
+    #
+    # So "do not bypass key_gate" is necessary and NOT sufficient here, and
+    # relying on it alone would have been a rule kept by a gate that does not
+    # keep it. This runs first, and there is no flag past it.
+    if f.state == "dialog":
+        record(a.session, wid, "stop-refused",
+               "esc refused: a dialog is on screen — %s" % f.why, a.why)
+        sys.stderr.write(
+            "%s: refusing — %s has a dialog on screen and esc would ANSWER it.\n"
+            "  saw: %s\n"
+            "  a human decides this. `stem-peek %s` to read it; there is no override.\n"
+            % (PROG, a.session, f.why, a.session))
+        return 2
+
+    verdict, why = C.key_gate(rows, KEY, harness)
+    if verdict != "press":
+        record(a.session, wid, "stop-refused",
+               "esc refused: %s" % why, a.why)
+        sys.stderr.write(
+            "%s: refusing — nothing to interrupt on %s (pane reads %s).\n"
+            "  saw: %s\n"
+            % (PROG, a.session, f.state, why))
+        return 2
+
+    ok, sent_why = C.press_key(tgt, KEY)
+    if not ok:
+        record(a.session, wid, "stop-refused",
+               "esc not delivered: %s" % sent_why, a.why)
+        C.die(PROG, sent_why)
+
+    # WHAT THE PRESS PROVES, AND WHAT IT DOES NOT. `press_key` returning ok
+    # means tmux accepted the keystroke, not that the turn ended — the same
+    # distance as "QUEUED, not sent". So the pane is read back once and the
+    # class it shows is reported AS AN OBSERVATION, with the moment it was
+    # taken. A turn takes a moment to unwind, so a pane still reading `working`
+    # 0.8s later is not a failure and this does not call it one; it is the
+    # honest reading, and the next `done`/`idle` on the bus is the confirmation.
+    time.sleep(max(0.0, a.settle))
+    after = C.classify(C.capture(tgt, C.CAPTURE_FOOTER, esc=True), harness).state
+    msg = "esc pressed: %s — pane read %s %.1fs later" % (why, after, a.settle)
+    record(a.session, wid, "stopped", msg, a.why, target=tgt)
+    print("stopped %s (%s): %s" % (a.session, wid, why))
+    print("  %.1fs later the pane reads `%s`. The press is delivered; the turn "
+          "ending is what the next `done` on the bus says." % (a.settle, after))
+    return 0
+
+
+# ----- selftest --------------------------------------------------------------
+
+
+def _selftest():
+    """Fake tmux, no live server.
+
+    QUIET CASES FIRST, per docs/PROBES.md §5: every pane class this must NOT
+    interrupt is asserted to send nothing, before the one it must. A stop that
+    fires when it should not is worse than one that never fires — an interrupt
+    landing on a dialog answers the dialog, and an interrupt landing on an idle
+    session types an escape at a human's composer."""
+    tmp = tempfile.mkdtemp(prefix="stem-stop-selftest-")
+    me = os.path.realpath(__file__)
+    RULE = "─" * 20
+    idle = (RULE + "\n❯ \n" + RULE + "\n"
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent")
+    busy = ("✻ Thinking… (12s · ↓ 1.2k tokens · esc to interrupt)\n"
+            + RULE + "\n❯ \n" + RULE)
+    dialog = ("│ Do you want to proceed?              │\n"
+              "│ ❯ 1. Yes                             │\n"
+              "│   2. No, and tell Claude what to do  │")
+    died = ("⏺ API Error: Can't reach the API server — check your internet "
+            "or DNS (ENOTFOUND)\n\n✻ Crunched for 2m 59s\n\n" + idle)
+    shell = "alice@host-a orchard ❯ "
+
+    def fake(panes, wins=None, pane_rows=()):
+        d = os.path.join(tmp, "fake-%d" % fake.n)
+        fake.n += 1
+        wins = wins if wins is not None else [
+            ("proj", 1, "@4", "agent", "working", 1700000000)]
+        env = C.fake_tmux(d, wins, panes, pane_rows=pane_rows)
+        # A STATE HOME PER CASE, so a bus assertion is about this run only.
+        env["CC_COCKPIT_STATE"] = os.path.join(d, "cockpit")
+        env.pop(C.AUTHOR_ENV, None)
+        return d, env
+    fake.n = 0
+
+    def keys(d):
+        return [c for c in C.fake_log(d) if c and c[0] == "send-keys"]
+
+    def bus(env):
+        try:
+            with open(os.path.join(env["CC_COCKPIT_STATE"], "events.jsonl"),
+                      encoding="utf-8") as f:
+                return [json.loads(l) for l in f if l.strip()]
+        except OSError:
+            return []
+
+    try:
+        # ----- the quiet cases, first and in this order ----------------------
+
+        # 0) IDS THAT REPEAT ACROSS SESSIONS (psmux): two working sessions that both have @4.
+        #    a) the WINDOW-level qualified form =SESSION:INDEX is the one proven on real psmux (2026-11-29): the
+        #       Escape goes to =alpha:1 and to NOTHING else, the after-check reads the same pane, and the `stopped` line
+        #       keeps window @4 and adds the target.
+        dq = os.path.join(tmp, "fake-qualified")
+        envq = C.fake_tmux(dq, [("alpha", 1, "@4", "agent", "working", 1700000000),
+                                ("beta", 1, "@4", "agent", "working", 1700000000)],
+                           {"=alpha:1": [busy, idle], "=beta:1": busy})
+        envq["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit-q")
+        envq.pop(C.AUTHOR_ENV, None)
+        rc, out, err = C.run_tool(me, ["alpha", "--settle", "0"], envq)
+        sent_to = [c[c.index("-t") + 1] for c in C.fake_log(dq) if c and c[0] == "send-keys"]
+        assert rc == 0 and sent_to == ["=alpha:1"], (rc, err, sent_to)
+        assert [c for c in C.fake_log(dq) if c and c[0] == "send-keys"][0][-1] == "Escape"
+        stopped = [e for e in bus(envq) if e.get("state") == "stopped"]
+        assert len(stopped) == 1 and stopped[0]["window"] == "@4" and stopped[0]["target"] == "=alpha:1", bus(envq)
+        #    b) THE PANE FORM =SESSION:INDEX.PANE is now proven too (the refreshed row 19 run at gb 27b26031): the
+        #       Escape goes to =alpha:1.0 and to NOTHING else, read back from the same pane, the stopped line adds it.
+        prow = lambda sess, tail: "|".join(["%1", sess, "@4", "", "claude", "", "", "", "", "101", "max", "1700000000", ""] + tail)
+        d, env = fake({"=alpha:1.0": [busy, idle], "=beta:1.0": busy},
+                      wins=[("alpha", 1, "@4", "agent", "working", 1700000000),
+                            ("beta", 1, "@4", "agent", "working", 1700000000)],
+                      pane_rows=[prow("alpha", ["1", "0"]), prow("beta", ["1", "0"])])
+        rc, out, err = C.run_tool(me, ["alpha", "--settle", "0"], env)
+        sent_to = [c[c.index("-t") + 1] for c in keys(d)]
+        assert rc == 0 and sent_to == ["=alpha:1.0"], (rc, err, sent_to)
+        stopped = [e for e in bus(env) if e.get("state") == "stopped"]
+        assert len(stopped) == 1 and stopped[0]["target"] == "=alpha:1.0" and stopped[0]["window"] == "%1", bus(env)
+        #    c) NO INDEXES to build a qualified form from: the only target left is the bare %1, refused.
+        d, env = fake({"%1": busy}, wins=[("alpha", 1, "@4", "agent", "working", 1700000000),
+                                            ("beta", 1, "@4", "agent", "working", 1700000000)],
+                      pane_rows=[prow("alpha", []), prow("beta", [])])
+        rc, out, err = C.run_tool(me, ["alpha"], env)
+        assert rc == 2 and keys(d) == [], (rc, err, keys(d))
+
+        #    d) THE FALLBACK WINDOW FORM WITH SEVERAL PANES: no pane reads as claude, so the target is the window form
+        #       =alpha:1, which presses into the window's ACTIVE pane; alpha's window has TWO panes: refused, zero keys.
+        d, env = fake({"=alpha:1": busy, "=beta:1": busy},
+                      wins=[("alpha", 1, "@4", "agent", "working", 1700000000),
+                            ("beta", 1, "@4", "agent", "working", 1700000000)],
+                      pane_rows=[prow("alpha", ["1", "0"]).replace("claude", "bash"),
+                                 prow("alpha", ["1", "1"]).replace("claude", "bash").replace("%1", "%2"),
+                                 prow("beta", ["1", "0"]).replace("claude", "bash")])
+        rc, out, err = C.run_tool(me, ["alpha"], env)
+        assert rc == 2 and keys(d) == [], (rc, err, keys(d))
+
+        # 0b) THE RESOLVER IS IN USE ON A SERVER WITH UNIQUE IDS: Escape goes to the bare id as before and the
+        #     `stopped` line carries NO `target` field (tmux events are byte-identical to before session_target).
+        d, env = fake({"@4": [busy, idle]})
+        rc, out, err = C.run_tool(me, ["proj", "--settle", "0"], env)
+        st2 = [e for e in bus(env) if e.get("state") == "stopped"]
+        assert rc == 0 and keys(d) == [["send-keys", "-t", "@4", "Escape"]], (rc, err, keys(d))
+        assert len(st2) == 1 and "target" not in st2[0] and st2[0]["window"] == "@4", bus(env)
+
+        # 1) A DIALOG IS THE ONE THIS PROGRAM MUST REFUSE ON ITS OWN. key_gate
+        #    returns ('press', 'answering the dialog: …') for esc here — a
+        #    human cancelling a prompt is a legitimate use of the human
+        #    channel — so if this ever inherited that verdict, a stop would
+        #    ANSWER a permission prompt. Asserted with the same fixture text
+        #    key_gate accepts, which is what makes it a test of THIS refusal
+        #    and not of the gate's.
+        assert C.key_gate(dialog.split("\n"), "esc")[0] == "press", \
+            "the premise of this test: key_gate itself allows esc on a dialog"
+        d, env = fake({"@4": dialog})
+        rc, out, err = C.run_tool(me, ["proj"], env)
+        assert rc == 2, (rc, out, err)
+        assert "would ANSWER it" in err and "Do you want to proceed?" in err, err
+        assert "no override" in err, ("the absence of --force is part of the "
+                                      "contract and must be said: %r" % err)
+        assert keys(d) == [], ("NOT ONE KEYSTROKE: %r" % (keys(d),))
+        #    ...and the refusal is on the bus. A refused stop is news.
+        evs = bus(env)
+        assert len(evs) == 1 and evs[0]["state"] == "stop-refused", evs
+        assert "dialog" in evs[0]["msg"], evs
+
+        # 2) An idle pane has no turn to interrupt: refuse, press nothing.
+        for name, body in (("prompt-idle", idle), ("dead", died),
+                           ("never-started", shell)):
+            d, env = fake({"@4": body})
+            rc, out, err = C.run_tool(me, ["proj"], env)
+            assert rc == 2, (name, rc, out, err)
+            assert "nothing to interrupt" in err, (name, err)
+            assert name in err, ("say which class it read: %r" % err)
+            assert keys(d) == [], (name, keys(d))
+            assert [e["state"] for e in bus(env)] == ["stop-refused"], (name, bus(env))
+
+        # 3) An unreadable pane refuses too — `unknown` is the classifier
+        #    declining to answer, and pressing esc on a guess is the same
+        #    mistake as dispatching on one.
+        d, env = fake({"@4": "some output nobody has a grammar for"})
+        rc, out, err = C.run_tool(me, ["proj"], env)
+        assert rc == 2 and keys(d) == [], (rc, err, keys(d))
+
+        # 4) No such session / no server: exit 1, nothing pressed, nothing on
+        #    the bus. A stop recorded against a session that does not exist is
+        #    a false entry in the one log that must not carry any.
+        d, env = fake({"@4": busy})
+        rc, out, err = C.run_tool(me, ["ghost"], env)
+        assert rc == 1 and "no session 'ghost'" in err, (rc, err)
+        assert keys(d) == [] and bus(env) == [], (keys(d), bus(env))
+        d = os.path.join(tmp, "dead-server")
+        env = C.fake_tmux(d, [], fail=True)
+        env["CC_COCKPIT_STATE"] = os.path.join(d, "cockpit")
+        rc, out, err = C.run_tool(me, ["proj"], env)
+        assert rc == 1 and "no tmux server" in err, (rc, err)
+
+        # ----- and only now, that it can speak -------------------------------
+
+        # 5) A WORKING PANE IS INTERRUPTED: exactly one Escape, no Enter, no
+        #    literal text. The `-l` check is not decoration — the whole safety
+        #    argument for this channel is that it cannot carry text, and a
+        #    regression that appended text would still send an Escape and still
+        #    look green without it.
+        d, env = fake({"@4": [busy, idle]})
+        rc, out, err = C.run_tool(me, ["proj", "--settle", "0"], env)
+        assert rc == 0, (rc, out, err)
+        assert keys(d) == [["send-keys", "-t", "@4", "Escape"]], keys(d)
+        assert "stopped proj" in out and "interrupting a working turn" in out, out
+
+        # 6) ...and it is on the bus, with the reason, in the shape every other
+        #    stem event uses.
+        evs = bus(env)
+        assert len(evs) == 1, evs
+        e = evs[0]
+        assert set(e) >= {"ts", "session", "window", "state", "msg", "cwd",
+                          "ntype", "source", "last_msg"}, e
+        assert e["state"] == "stopped" and e["session"] == "proj" \
+            and e["window"] == "@4" and e["source"] == PROG, e
+
+        # 7) THE ACTOR IS RECORDED WHEN ANYTHING CAN SAY WHO ACTED, and is
+        #    ABSENT — not "unknown", not the session name — when nothing can.
+        #    A stop is the most consequential action in this fleet and must not
+        #    be anonymous; a GUESSED actor is worse than none, because this is
+        #    precisely the record somebody would later cite.
+        assert "actor" not in e, ("absent, never defaulted: %r" % e)
+        d, env = fake({"@4": [busy, idle]})
+        env[C.AUTHOR_ENV] = "conductor"
+        rc, out, err = C.run_tool(me, ["proj", "--settle", "0",
+                                       "--why", "the ruling changed"], env)
+        assert rc == 0, (rc, err)
+        e = bus(env)[0]
+        assert e.get("actor") == "conductor", e
+        assert e["last_msg"] == "the ruling changed", e
+
+        # 8) THE PRESS IS NOT THE TURN ENDING, AND THE OUTPUT MUST NOT CLAIM IT
+        #    IS. A pane still `working` when it is read back is reported as
+        #    read, exit 0 — the press was delivered. Saying "stopped" and
+        #    meaning "asked to stop" is how `QUEUED, not sent` was learned.
+        d, env = fake({"@4": [busy, busy]})
+        rc, out, err = C.run_tool(me, ["proj", "--settle", "0"], env)
+        assert rc == 0, (rc, out, err)
+        assert "reads `working`" in out, out
+        assert "next `done`" in out, ("say what would confirm it: %r" % out)
+        assert bus(env)[0]["state"] == "stopped", bus(env)
+
+        # 9) A CODEX PANE GOES THROUGH THE SAME GATE UNDER ITS OWN GRAMMAR.
+        #    Claude's spinner text in a Codex pane is not a working turn, and
+        #    guessing across grammars is how a pane came back `unknown` for a
+        #    minute nobody could explain (see classify()).
+        d = os.path.join(tmp, "codex")
+        env = C.fake_tmux(d, [("proj", 1, "@4", "agent", "working", 1700000000)],
+                          {"%4": busy}, pane_rows=["%4|proj|@4||codex|codex|||"])
+        env["CC_COCKPIT_STATE"] = os.path.join(d, "cockpit")
+        rc, out, err = C.run_tool(me, ["proj"], env)
+        assert rc == 2 and keys(d) == [], (rc, out, err, keys(d))
+        assert "unknown" in err, ("the Codex grammar does not know Claude's "
+                                  "spinner, and a guess is not a reading: %r" % err)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

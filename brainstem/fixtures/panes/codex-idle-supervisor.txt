@@ -1,0 +1,16 @@
+  └ tests/test_queue.py:10: The bench script now handles duplicate rows.
+    The status view reports nested lists without a lock.
+    … +188 lines (ctrl + t to view transcript)
+    The release notes counts nested lists in both modes.
+
+• Explored
+  └ Search
+    Read src/demo/settings.py
+    Read src/demo/queue.py
+
+
+
+
+› Improve documentation in @filename
+
+  gpt-5.6-sol high · ~/work/demo

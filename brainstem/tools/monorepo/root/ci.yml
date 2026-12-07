@@ -1,0 +1,119 @@
+name: ci
+
+# ONE WORKFLOW FOR THE WHOLE STACK (monorepo M3). Every layer runs in every cell,
+# and there are NO path filters on tests: a change passes only if the layers it
+# could break were built. That is the unverified-combination gap the monorepo
+# exists to close. The only path-filtered workflow is pages.yml, a publish
+# trigger, not a test.
+on:
+  push:
+  pull_request:
+  workflow_call:      # release.yml runs this whole matrix before publishing
+
+jobs:
+  suite:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false          # one cell's failure must not hide another's
+      matrix:
+        # Linux carries the version range: 3.8 is galaxy-brain's earned floor
+        # (the oldest runner measured runs 3.8.10), 3.12 is fabric, 3.14 is the newest.
+        #
+        # THE RULE (rewritten 2026-09-28 alongside the macOS trim, a maintainer's
+        # sustained dissent on d0bbeb): cells may be TRIMMED FOR COST,
+        # deliberately and on the record, by a ruling that names the cost. A cell
+        # is NEVER dropped because it fails. A failing cell gets the layer fixed.
+        # The macOS trim below is a cost ruling and is not precedent for removing
+        # a red cell.
+        os: [ubuntu-latest]
+        python: ["3.8", "3.12", "3.14"]
+        # macOS is ONE cell, 3.12 (a maintainer's ruling under the operator's
+        # delegation, [ask:20260927-d0bbeb] option b). A private repo bills a
+        # macOS minute at 10x Linux, and three macOS cells were about 180 of the
+        # matrix's ~200 Linux-equivalent minutes per push. One cell keeps the
+        # platform proven.
+        include:
+          - os: macos-latest
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: install tmux
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then sudo apt-get update && sudo apt-get install -y tmux
+          else brew list tmux >/dev/null 2>&1 || brew install tmux; fi
+      - name: versions
+        run: python3 --version && tmux -V
+      - name: galaxy-brain
+        run: cd galaxy-brain && python3 -m unittest discover -s tests -q
+      - name: brainstem
+        run: cd brainstem && ./run-tests.sh
+      # The Windows control path (keyed tcp), guarded on every push without a
+      # Windows runner. One Linux cell is enough; three would triple its cost.
+      - name: brainstem over the tcp control transport
+        if: runner.os == 'Linux' && matrix.python == '3.12'
+        run: cd brainstem && STEM_TRANSPORT=tcp ./run-tests.sh
+      - name: minds-eye
+        run: cd minds-eye && python3 -m unittest discover -s tests -q
+      - name: boundary gate — proven to fire
+        run: python3 tools/boundaries.py --selftest
+      # THE REAL TREE, AGAINST THE MAP, EVERY PUSH (M2 item 5, moved to
+      # M3). The map is docs/BOUNDARIES.md, repo-owned and hash-pinned (tools/boundaries.json
+      # pins its sha256; an edit to it fails here), so this needs no secret and
+      # fails for one reason only: a boundary or a citation is wrong.
+      - name: boundary gate — the real tree, citations verified against the map
+        run: python3 tools/boundaries.py check . --map docs/BOUNDARIES.md
+
+  # THE PLATFORM host-b RUNS (a maintainer, condition 4 amended 2026-09-27): no
+  # other CI in the fleet exercises Windows. ENABLED under the operator's delegation,
+  # [ask:20260927-d0bbeb] option (b), together with trimming macOS to one cell;
+  # a Windows minute bills at 2x on a private repo.
+  suite-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: versions
+        run: python --version
+      - name: galaxy-brain
+        run: cd galaxy-brain && python -m unittest discover -s tests -q
+      # brainstem on Windows takes the keyed-tcp control transport (no AF_UNIX);
+      # run-tests.sh passes under STEM_TRANSPORT=tcp on Linux (2026-09-27).
+      - name: brainstem
+        run: cd brainstem && ./run-tests.sh
+      - name: minds-eye
+        run: cd minds-eye && python -m unittest discover -s tests -q
+      - name: boundary gate
+        run: python tools/boundaries.py --selftest && python tools/boundaries.py check . --map docs/BOUNDARIES.md
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install ruff
+      - name: ruff — galaxy-brain
+        run: cd galaxy-brain && ruff check --config ruff.toml .
+      - name: ruff — minds-eye
+        run: cd minds-eye && ruff check --config ruff.toml .
+
+  minds-eye-brand:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: contrast ratios
+        run: cd minds-eye && python3 branding/contrast.py --check
+      - name: derived rasters against the mark
+        run: cd minds-eye && python3 branding/build.py --check

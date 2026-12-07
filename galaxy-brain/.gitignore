@@ -1,0 +1,34 @@
+__pycache__/
+*.pyc
+*.pyo
+
+# Never commit runtime state. These names exist under $FABRIC_STATE, but a stray
+# local copy in the repo would be an identity, a token, or a credential in git history —
+# and git history is as unrevokable as the bus.
+peer/
+token
+runner.env
+admitted-peers
+events.jsonl
+*.cursor
+*.claim
+*.done
+jobs/
+
+# Vendor installers staged in install/ for LAN serving to the Windows box.
+# Fetched from the vendor, checksummed into windows-bootstrap-fix2.ps1, not source.
+*.msi
+*.jsonl.lock
+# fab's bus index, written beside whichever bus it folds (a test fixture's too)
+fab-index.json
+
+# Claude Code settings, deliberately NOT shipped. `katra setup` writes
+# .claude/settings.json with hooks that invoke a bare `katra` binary, and the gated
+# variant adds a PreToolUse gate on Bash. Committing that would mean anyone cloning
+# needs a tool this repo does not declare and does not vendor — which contradicts
+# the first promise in AGENTS.md and README: "no build and no pip install", python3
+# + git + tmux and nothing else. Measured across the fleet 2026-08-27: katra's own
+# public repo commits the Bash gate, so you need katra installed to contribute to
+# katra. Ignored here so that cannot happen by accident; `git add -f` if a future
+# maintainer decides sharing settings is worth the dependency.
+.claude/

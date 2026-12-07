@@ -1,0 +1,891 @@
+#!/usr/bin/env python3
+"""stem-hook — Claude Code's lifecycle hook in Python, for hosts where
+~/.claude/cc-flag.sh cannot run (cross-host messaging R1, 2026-11-09).
+
+WHY IT EXISTS. host-b's ~/.claude/settings.json had no hooks at all
+(measured 2026-11-09), so its Claude sessions never put a turn end on its bus,
+and fabric's read mirror had nothing to carry: the Conductor polled those panes
+by hand. cc-flag.sh is bash (ps, awk, jq, tmux) and Windows runs none of it
+natively. This is the same hook, one Python file:
+
+  * the event is cc-flag.sh's own Python emitter (emit_py), field for field,
+    so a reader cannot tell which hook wrote a line (golden test below);
+  * it is appended through galaxybrain.bus.append, the locked, fsynced append
+    the mirror reads from (review R1-a: Windows _O_APPEND is not atomic);
+  * the pane's session and window come from tmux, or psmux on Windows
+    (`--tmux PATH`, baked in by --install), as cc-flag.sh reads them;
+  * a hook fired by a nested process (an SDK run, or a claude below a claude)
+    does nothing, as cc-flag.sh's nested_run.
+
+What it deliberately does NOT do: desktop notifications (cc-flag.sh's are
+macOS-only; stem-notify is the fleet's notifier) and the terminal bell byte.
+On POSIX hosts install.sh keeps installing cc-flag.sh; --install refuses a
+settings file that already runs it, so a host never reports a turn twice.
+
+    stem-hook working|done|notify|clear|delegate [MSG]   (payload on stdin)
+    stem-hook --install [--python EXE] [--tmux PATH] [--settings FILE]
+    stem-hook --prose-check STATE [MSG]                   (payload on stdin)
+    stem-hook --probe-bus                 (exit 0 when events can be written)
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+# UTF-8 on stdout and stderr on every OS, as _stem.utf8_stdio() does for the tools that import _stem at load time
+# (a Windows pipe defaults to cp1252; the real Windows run of rows 24/21). This tool does not import it at load.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
+
+PROG = "stem-hook"
+HERE = Path(__file__).resolve().parent
+
+
+def _codex_hook():
+    """stem-codex-hook as a library: its Windows-proven helpers (hidden
+    consoles, the galaxybrain bus loader, the nested-Claude walk, the atomic
+    settings write) are reused, not copied."""
+    path = HERE / "stem-codex-hook"
+    loader = importlib.machinery.SourceFileLoader("_stem_codex_hook", str(path))
+    spec = importlib.util.spec_from_loader("_stem_codex_hook", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+CX = _codex_hook()
+
+STATES = ("working", "done", "notify", "clear", "delegate")
+
+# The hooks install.sh's merge_hooks writes, event for event and matcher for
+# matcher (the selftest reads install.sh and compares). Only the command
+# differs.
+HOOK_PLAN = (
+    ("UserPromptSubmit", None, "working"),
+    ("Notification", None, "notify"),
+    ("Stop", None, "done"),
+    ("SessionStart", None, "clear"),
+    ("PreToolUse", "Task|Agent", "delegate"),
+)
+
+
+# ---- the event (cc-flag.sh's emit_py, kept identical) -----------------------
+
+def _clean(x):
+    return " ".join(x.split())
+
+
+def _readable(raw):
+    """"" | prose | [non-prose output, N chars] — cc-flag.sh's rule."""
+    if not raw:
+        return ""
+    p = _clean(re.sub(r"```[\s\S]*$", " ", re.sub(r"```[\s\S]*?```", " ", raw)))
+    if not p or p[0] in "{[<":
+        return "[non-prose output, %d chars]" % len(raw)
+    return p
+
+
+def build_event(payload, st, am, sess, win, cwd, ts):
+    """(state, msg, event) exactly as cc-flag.sh's emit_py builds them."""
+    d = payload if isinstance(payload, dict) else {}
+
+    def f(k):
+        v = d.get(k, "")
+        return v if isinstance(v, str) else ("" if v is None else str(v))
+
+    nt, src, pmsg = f("notification_type"), f("source"), f("message")
+    ti = d.get("tool_input")
+    ti = ti if isinstance(ti, dict) else {}
+    tool = f("tool_name")
+    agent = ti.get("subagent_type") or ""
+    what = ti.get("description") or ""
+    agent = agent if isinstance(agent, str) else ""
+    what = what if isinstance(what, str) else ""
+    last = _readable(f("last_assistant_message"))[:2000]
+    wd = f("cwd") or cwd
+    if st == "notify":
+        state = {"permission_prompt": "needs_me", "agent_needs_input": "needs_me",
+                 "idle_prompt": "idle"}.get(nt, "")
+    else:
+        state = st
+    if st == "delegate":
+        msg = _clean("dispatched " + (agent or "a subagent (type absent)")
+                     + ((": " + what) if what else ""))
+    else:
+        msg = _clean(am or pmsg or _clean(last)[:160])
+    ev = {"ts": int(ts), "session": sess, "window": win, "state": state, "msg": msg,
+          "cwd": wd, "ntype": nt, "source": src, "last_msg": last, "schema": 1}
+    if state == "done":
+        tok = CX.waiting_token(f("last_assistant_message"))
+        if tok:
+            ev["waiting"] = tok         # a fixed token (stem-codex-hook WAITING_RULES), never text
+    if st == "delegate":
+        ev.update({"tool": tool, "agent": agent, "what": what[:200]})
+    return state, msg, ev
+
+
+# ---- the pane ---------------------------------------------------------------
+
+def _tmux(tmux, args, timeout=2):
+    try:
+        p = subprocess.run([tmux] + list(args), capture_output=True, text=True,
+                           timeout=timeout, **CX._hidden_win_kwargs())
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def pane_facts(tmux, env=None):
+    """{"session", "window", "pane"} for this hook's pane, or None.
+
+    Session as cc-flag.sh resolves it: the minds-eye home label, then the
+    legacy perch one, then the session the pane sits in (review R1-c: under
+    psmux the same tmux format strings answer)."""
+    env = os.environ if env is None else env
+    pane = env.get("TMUX_PANE", "")
+    if not pane:
+        return None
+    out = _tmux(tmux, ["display-message", "-p", "-t", pane,
+                       "#{window_id}|#{@mindseye-home-session}|#{@perch-home-session}"
+                       "|#{session_name}|#{pane_id}"])
+    parts = (out or "").rstrip("\r\n").split("|")
+    if len(parts) < 5 or not parts[0]:
+        return None
+    win, home, legacy, sess, pane_id = parts[:5]
+    sess = home or legacy or sess
+    return {"session": sess, "window": win, "pane": pane_id or pane} if sess else None
+
+
+def nested(pane, env=None):
+    """cc-flag.sh's nested_run: an SDK entrypoint, or a claude process between
+    this hook and its pane's own process."""
+    env = os.environ if env is None else env
+    ep = env.get("CLAUDE_CODE_ENTRYPOINT", "")
+    if ep == "sdk" or ep.startswith("sdk-"):
+        return True
+    return bool(pane) and CX.nested_under_claude(pane)
+
+
+def stamp(tmux, win, state, msg, now):
+    """@cc_state/@cc_msg/@cc_since, as cc-flag.sh sets them."""
+    if state == "":
+        return
+    if state == "clear":
+        calls = [["set", "-uw", "-t", win, o] for o in ("@cc_state", "@cc_msg", "@cc_since")]
+    else:
+        calls = [["set-window-option", "-t", win, "@cc_state", state],
+                 ["set-window-option", "-t", win, "@cc_msg", msg],
+                 ["set-window-option", "-t", win, "@cc_since", str(int(now))]]
+    if state == "needs_me":
+        calls.append(["set-window-option", "-t", win, "monitor-bell", "on"])
+    for c in calls:
+        _tmux(tmux, c)
+
+
+def append(ev):
+    """Through galaxybrain.bus (locked, fsynced; the file the mirror serves).
+    Without it: one O_APPEND write on POSIX, as cc-flag.sh does, and nothing on
+    Windows, where an unlocked append can interleave inside a line."""
+    bus = CX._load_shared_bus()
+    if bus is not None:
+        return bool(bus.append(ev))
+    if os.name == "nt":
+        return False
+    state = os.environ.get("CC_COCKPIT_STATE") or os.path.expanduser("~/.cockpit")
+    try:
+        os.makedirs(state, exist_ok=True)
+        fd = os.open(os.path.join(state, "events.jsonl"),
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            # The schema marker, inline: this hook does not import _stem (it
+            # mirrors _stem.stamp_event; galaxybrain's bus.append above stamps
+            # its own). STABILITY.md, "Event schema".
+            if "schema" not in ev:
+                ev = dict(ev, schema=1)
+            os.write(fd, (json.dumps(ev, ensure_ascii=False) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        return True
+    except OSError:
+        return False
+
+
+def bus_probe(os_name=None, load=None):
+    """(ok, where): can this interpreter append an event safely? galaxybrain's
+    locked append, or on POSIX the single O_APPEND write. On Windows without
+    galaxybrain every event would be dropped (append() refuses an unlocked
+    write there), so that is NOT ok (review H1 on d16d530)."""
+    os_name = os.name if os_name is None else os_name
+    bus = (load or CX._load_shared_bus)()
+    if bus is not None:
+        try:
+            return True, "galaxybrain: %s" % bus.bus_path()
+        except Exception as e:                # a bus that cannot say where it is
+            return False, "galaxybrain found but bus_path() failed: %s" % e
+    if os_name == "nt":
+        return False, ("no galaxybrain package for this interpreter: on Windows "
+                       "every event would be dropped")
+    return True, "plain append: %s" % os.path.join(
+        os.environ.get("CC_COCKPIT_STATE") or os.path.expanduser("~/.cockpit"),
+        "events.jsonl")
+
+
+def probe_with(python, script, timeout=60):
+    """Run the bus probe under the interpreter the hook command will use,
+    which is not necessarily this one. (ok, message)."""
+    try:
+        p = subprocess.run([str(python), str(script), "--probe-bus"],
+                           capture_output=True, text=True, timeout=timeout,
+                           **CX._hidden_win_kwargs())
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "cannot run %s: %s" % (python, e)
+    msg = (p.stdout.strip() or p.stderr.strip() or "no output").splitlines()[-1]
+    return p.returncode == 0, msg
+
+
+# ---- install ----------------------------------------------------------------
+
+def _q(path):
+    """A path for a hook command line: forward slashes (Windows accepts them,
+    and neither cmd nor Git Bash eats them) inside double quotes (the profile
+    path can hold a space, like C:/Users/you/My Hooks)."""
+    return '"%s"' % str(path).replace("\\", "/")
+
+
+def hook_command(python, script, state, tmux=None):
+    parts = [_q(python), _q(script)]
+    if tmux:
+        parts += ["--tmux", _q(tmux)]
+    return " ".join(parts + [state])
+
+
+def install(settings, python, script, tmux=None, probe=None):
+    """Merge HOOK_PLAN into a Claude Code settings file. Ours (by script path)
+    are replaced; everyone else's are kept; a file that already runs
+    cc-flag.sh is refused; and nothing is written unless the bus probe passes
+    under the interpreter the command names. Returns (added, replaced, where)."""
+    ok, where = (probe or probe_with)(python, script)
+    if not ok:
+        raise RuntimeError("the hook could not write events with %s (%s); nothing "
+                           "was installed" % (python, where))
+    path = Path(settings).expanduser()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, ValueError) as e:
+        raise RuntimeError("cannot parse %s: %s" % (path, e))
+    if not isinstance(data, dict):
+        raise RuntimeError("%s must contain one JSON object" % path)
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise RuntimeError("%s: hooks must be an object" % path)
+    if "cc-flag.sh" in json.dumps(hooks):
+        raise RuntimeError("%s already runs cc-flag.sh: this host reports turns "
+                           "already, and a second hook would report each twice" % path)
+    mine = str(script).replace("\\", "/")
+    added = replaced = 0
+    for event, matcher, state in HOOK_PLAN:
+        groups = hooks.get(event) if isinstance(hooks.get(event), list) else []
+        keep = []
+        for g in groups:
+            if isinstance(g, dict) and isinstance(g.get("hooks"), list):
+                inner = [h for h in g["hooks"]
+                         if not (isinstance(h, dict) and mine in str(h.get("command", "")))]
+                if len(inner) != len(g["hooks"]):
+                    replaced += 1
+                    if not inner:
+                        continue
+                    g = dict(g, hooks=inner)
+            keep.append(g)
+        entry = {"hooks": [{"type": "command",
+                            "command": hook_command(python, script, state, tmux)}]}
+        if matcher:
+            entry = {"matcher": matcher, "hooks": entry["hooks"]}
+        hooks[event] = keep + [entry]
+        added += 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    CX._atomic_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    return added, replaced, where
+
+
+# ---- run ----------------------------------------------------------------------
+
+def _payload():
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        d = json.loads(sys.stdin.read() or "{}")
+        return d if isinstance(d, dict) else {}
+    except (ValueError, OSError):
+        return {}
+
+
+def run(st, am, tmux, env=None, payload=None, now=None):
+    """One hook invocation. Returns the event appended, or None."""
+    env = os.environ if env is None else env
+    facts = pane_facts(tmux, env)
+    if not facts:
+        return None                     # no pane: not a cockpit session
+    if nested(facts["pane"], env):
+        return None
+    now = time.time() if now is None else now
+    payload = _payload() if payload is None else payload
+    cwd = env.get("PWD") or os.getcwd()
+    state, msg, ev = build_event(payload, st, am, facts["session"], facts["window"],
+                                 cwd, now)
+    append(ev)
+    stamp(tmux, facts["window"], state, msg, now)
+    return ev
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--selftest"]:
+        return _selftest()
+    if argv[:1] == ["--selftest-parts"]:
+        print("\n".join(SELFTEST_PARTS))
+        return 0
+    if argv[:1] == ["--selftest-part"]:
+        if len(argv) != 2 or argv[1] not in SELFTEST_PARTS:
+            print("%s: --selftest-part takes one of: %s" % (PROG, " ".join(SELFTEST_PARTS)),
+                  file=sys.stderr)
+            return 2
+        return _selftest([argv[1]])
+    if argv[:1] == ["--probe-bus"]:
+        ok, where = bus_probe()
+        print(where)
+        return 0 if ok else 3
+    if argv[:1] == ["--prose-check"]:
+        st = argv[1] if len(argv) > 1 else "done"
+        am = argv[2] if len(argv) > 2 else ""
+        _, _, ev = build_event(_payload(), st, am, "test", "@0", os.getcwd(), 0)
+        print(json.dumps(ev, ensure_ascii=False))
+        return 0
+    ap = argparse.ArgumentParser(
+        prog=PROG, description="Claude Code lifecycle hook in Python (cc-flag.sh "
+        "for hosts that cannot run bash); the hook payload is read on stdin")
+    ap.add_argument("--install", action="store_true",
+                    help="merge this hook into a Claude Code settings file")
+    ap.add_argument("--python", default=sys.executable,
+                    help="interpreter written into the installed command")
+    ap.add_argument("--settings", default=str(Path.home() / ".claude" / "settings.json"),
+                    help="settings file for --install")
+    ap.add_argument("--tmux", default=os.environ.get("COCKPIT_TMUX") or None,
+                    help="tmux or psmux binary (default: $COCKPIT_TMUX, then tmux)")
+    ap.add_argument("state", nargs="?", choices=STATES, help="the lifecycle state")
+    ap.add_argument("msg", nargs="?", default="", help="an explicit message")
+    a = ap.parse_args(argv)
+    if a.install:
+        tmux = a.tmux or shutil.which("tmux")
+        try:
+            added, replaced, where = install(a.settings, a.python,
+                                             Path(__file__).resolve(),
+                                             tmux and os.path.abspath(tmux))
+        except RuntimeError as e:
+            print("%s: %s" % (PROG, e), file=sys.stderr)
+            return 2
+        print("%s: %d hooks written to %s (%d of ours replaced); events: %s; tmux: %s"
+              % (PROG, added, a.settings, replaced, where, tmux or "tmux on PATH"))
+        return 0
+    if not a.state:
+        ap.error("a state is required")
+    try:
+        run(a.state, a.msg, a.tmux or "tmux")
+    except Exception:                    # a hook never fails the session's turn
+        pass
+    return 0
+
+
+# ---- selftest -------------------------------------------------------------------
+
+def _selftest(parts=None):
+    """Every part, or the named ones. Each part gets its own temp directory, so a
+    part run alone (`--selftest-part NAME`, how run-tests.sh's pool runs them side
+    by side) proves exactly what it proves inside the whole `--selftest`."""
+    import tempfile
+    for name in parts or SELFTEST_PARTS:
+        tmp = Path(tempfile.mkdtemp(prefix="stem-hook-"))
+        try:
+            _SELFTEST_PART_FN[name](tmp)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok" if parts is None else "selftest ok (part %s)" % " ".join(parts))
+    return 0
+
+
+PAYLOADS = [
+    ("done", "", {"last_assistant_message": "Shipped it.\n\nNext: the parser?",
+                  "cwd": "/w/x", "source": ""}),
+    ("done", "", {"last_assistant_message": "```json\n{\"a\": 1}\n```"}),
+    # An UNCLOSED fence (review mutation 1 on d16d530): the strip to end of
+    # text must run, or the code after the prose leaks into last_msg.
+    ("done", "", {"last_assistant_message": "Here is the fix:\n```python\nsecret_ish = 1\n"}),
+    ("done", "", {"last_assistant_message": "{\"raw\": true}"}),
+    ("done", "", {"last_assistant_message": "x" * 2500}),
+    ("done", "", {}),
+    ("notify", "", {"notification_type": "permission_prompt",
+                    "message": "Claude needs your permission to use Bash"}),
+    ("notify", "", {"notification_type": "idle_prompt", "message": "waiting"}),
+    ("notify", "", {"notification_type": "agent_completed"}),
+    ("working", "", {"prompt": "do the thing"}),
+    ("clear", "", {"source": "startup"}),
+    ("delegate", "", {"tool_name": "Agent",
+                      "tool_input": {"subagent_type": "Explore", "description": "find it"}}),
+    ("delegate", "", {"tool_name": "Task", "tool_input": {}}),
+    ("done", "explicit msg", {"last_assistant_message": "ignored for msg"}),
+    ("done", "", {"last_assistant_message": 12, "cwd": None}),
+]
+
+
+def _cc_flag(tmp):
+    """cc-flag.sh as install.sh writes it, or None when it is not beside us."""
+    src = HERE.parent / "install.sh"
+    if not src.is_file() or not shutil.which("bash"):
+        return None
+    m = re.search(r"cat > \"\$FLAG\" <<'FLAGEOF'\n(.*?)\nFLAGEOF\n",
+                  src.read_text(encoding="utf-8"), re.S)
+    if not m:
+        raise AssertionError("install.sh no longer embeds cc-flag.sh where expected")
+    p = tmp / "cc-flag.sh"
+    p.write_text(m.group(1) + "\n", encoding="utf-8")
+    return p
+
+
+#: Functions in bin/ that append JSON to a file that is NOT the bus, so they
+#: carry no schema marker. Every other append-and-encode function must stamp
+#: (`_selftest_schema`): a new bus writer that forgets the marker fails here.
+SCHEMA_EXEMPT = {
+    ("_stem.py", "append_board"): "the board log, not the bus",
+    ("_stem.py", "write_plan_status"): "a lock file; the plan is YAML",
+    ("_stem_ops.py", "write"): "the ops spool and audit rows; the spool reaches the bus "
+                               "through C.append_event, which stamps",
+    ("_stem_secret.py", "audit"): "the secret audit log",
+    ("stem-notify", "_ledger_append"): "the notify ledger",
+}
+
+
+def _schema_writers(bindir):
+    """[(file, function)] for every non-test function in `bindir` that opens a
+    file for append AND encodes JSON, with whether it stamps the marker."""
+    import ast
+    appends = re.compile(r"O_APPEND|open\([^)]*,\s*[\"']a[b+]?[\"']")
+    testy = re.compile(r"selftest|^_t_|^test")
+    found = []
+
+    def walk(node, stack, src, name):
+        for ch in ast.iter_child_nodes(node):
+            if not isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                walk(ch, stack, src, name)
+                continue
+            st = stack + [ch.name]
+            seg = ast.get_source_segment(src, ch) or ""
+            inner = any(c is not ch and isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and appends.search(ast.get_source_segment(src, c) or "")
+                        for c in ast.walk(ch))
+            if (appends.search(seg) and "json.dumps" in seg and not inner
+                    and not any(testy.search(n) for n in st)):
+                found.append((name, ch.name, "stamp_event" in seg or '"schema"' in seg))
+            walk(ch, st, src, name)
+
+    for f in sorted(os.listdir(bindir)):
+        p = os.path.join(bindir, f)
+        if os.path.islink(p) or not os.path.isfile(p) or "__pycache__" in f:
+            continue
+        src = open(p, encoding="utf-8", errors="replace").read()
+        if not (f.endswith(".py") or src.startswith("#!/usr/bin/env python")):
+            continue
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            continue
+        walk(tree, [], src, f)
+    return found
+
+
+def _selftest_schema(tmp):
+    """C4 (STABILITY.md, Event schema): every bus line this layer writes
+    carries top-level "schema": 1, and a reader takes a missing key as 1."""
+    import importlib.machinery
+    sys.path.insert(0, str(HERE))
+    import _stem as C
+    import _stem_grant as G
+    assert (C.EVENT_SCHEMA_KEY, C.EVENT_SCHEMA) == ("schema", 1)
+    base = {"ts": 1, "session": "s", "window": "", "state": "working", "msg": "",
+            "cwd": "", "ntype": "", "source": "t", "last_msg": ""}
+    # readers: missing is 1, garbage is 1, a stated number is kept
+    assert C.event_schema(base) == 1 and C.event_schema({"schema": True}) == 1
+    assert C.event_schema({"schema": 2}) == 2 and C.event_schema("x") == 1
+    # the stamp copies, never mutates, and keeps a writer's own number
+    got = C.stamp_event(base)
+    assert got["schema"] == 1 and "schema" not in base
+    assert C.stamp_event(dict(base, schema=2))["schema"] == 2
+
+    bus = tmp / "schema" / "events.jsonl"
+    bus.parent.mkdir()
+
+    def last():
+        return json.loads(bus.read_text(encoding="utf-8").splitlines()[-1])
+    real_path = C.events_path
+    C.events_path = lambda: str(bus)
+    try:
+        assert C.append_event(dict(base)) and last()["schema"] == 1, "C.append_event"
+        for tool in ("stem-open", "stem-focus"):
+            name = "_schema_" + tool.replace("-", "_")
+            loader = importlib.machinery.SourceFileLoader(name, str(HERE / tool))
+            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+            loader.exec_module(mod)
+            mod.append_event(dict(base, msg=tool))
+            assert last()["msg"] == tool and last()["schema"] == 1, tool
+        # GRANT LINES ARE LEFT EXACTLY AS THEY ARE (the grant owner's ruling).
+        # Their top-level "schema": 2 is the version of the grant line shape,
+        # which is what `schema` means on every line: the version of that
+        # line's shape for its kind. stem-grant's writer is not stamped.
+        line = G.on_bus(G.build_revoke("g", "b", "r", now=1), now=1)
+        assert G.encode_line(line) == (json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8")
+        assert json.loads(G.encode_line(line))["schema"] == G.SCHEMA == 2, "grant lines keep 2"
+    finally:
+        C.events_path = real_path
+    # the hook's own fallback, with galaxybrain out of reach
+    real_load = CX._load_shared_bus
+    CX._load_shared_bus = lambda: None
+    old = os.environ.get("CC_COCKPIT_STATE")
+    os.environ["CC_COCKPIT_STATE"] = str(bus.parent)
+    try:
+        if os.name != "nt":
+            assert append(dict(base, msg="hook")) and last()["schema"] == 1, "stem-hook append"
+    finally:
+        CX._load_shared_bus = real_load
+        if old is None:
+            os.environ.pop("CC_COCKPIT_STATE", None)
+        else:
+            os.environ["CC_COCKPIT_STATE"] = old
+    # NO GENERIC READER REFUSES A NUMBER ABOVE 1: `schema` is the version of
+    # that line's shape for its kind, so a non-grant line at 2 parses, folds
+    # and filters exactly as it does at 1 or with no key at all.
+    def ask_lines(schema):
+        out = []
+        for st in (C.ASK_OPEN, C.ASK_RESOLVED):
+            ev = C.ask_event("20990101-abcdef", st, "proj", "q?", now=5)
+            ev.pop("schema", None)
+            if schema is not None:
+                ev["schema"] = schema
+            out.append(json.dumps(ev))
+        return out
+    old, one, two = ask_lines(None), ask_lines(1), ask_lines(2)
+    assert [C.event_schema(C.parse_event(l)) for l in two] == [2, 2]
+    assert C.fold_asks(old) == C.fold_asks(one) == C.fold_asks(two), "the ask fold ignores the number"
+    assert C.fold_asks(two)["20990101-abcdef"]["state"] == C.ASK_RESOLVED, C.fold_asks(two)
+    assert [C.event_noise(C.parse_event(l)) for l in two] == \
+        [C.event_noise(C.parse_event(l)) for l in old], "the filter ignores the number"
+    # build_event (and so cc-flag.sh, by the golden test) carries it
+    assert build_event({}, "working", "", "t", "@0", str(tmp), 0)[2]["schema"] == 1
+
+    # THE FAULT TEST: a writer that omits the marker is found. Every append-and-
+    # encode function in bin/ stamps, or is a named non-bus file above.
+    writers = _schema_writers(str(HERE))
+    seen = {(f, n) for f, n, _ in writers}
+    assert ("_stem.py", "append_event") in seen and ("stem-hook", "append") in seen, writers
+    bad = [(f, n) for f, n, ok in writers if not ok and (f, n) not in SCHEMA_EXEMPT]
+    assert not bad, "bus writers without the schema marker: %r" % (bad,)
+    stale = [k for k in SCHEMA_EXEMPT if k not in seen]
+    assert not stale, "SCHEMA_EXEMPT names functions that no longer append: %r" % (stale,)
+    probe = tmp / "schema" / "probe"
+    probe.mkdir()
+    (probe / "stem-new").write_text(
+        "#!/usr/bin/env python3\nimport json, os\n"
+        "def append_event(ev):\n"
+        "    with open(os.environ['B'], 'a') as f:\n"
+        "        f.write(json.dumps(ev) + '\\n')\n", encoding="utf-8")
+    assert _schema_writers(str(probe)) == [("stem-new", "append_event", False)], \
+        "the scan must catch an unstamped writer"
+
+
+def _selftest_in(tmp):
+    _selftest_schema(tmp)
+    # 1) GOLDEN: the same event as cc-flag.sh's emitter for every payload shape
+    #    (review: no more prose than cc-flag.sh writes). Its --prose-check runs
+    #    both of its emitters; the python one is the comparison.
+    flag = _cc_flag(tmp)
+    for st, am, pl in PAYLOADS:
+        _, _, mine = build_event(pl, st, am, "test", "@0", str(tmp), 0)
+        if flag is None:
+            continue
+        env = dict(os.environ, PWD=str(tmp))
+        env.pop("CLAUDE_CODE_ENTRYPOINT", None)
+        out = subprocess.run(["bash", str(flag), "--prose-check", st, am],
+                             input=json.dumps(pl), capture_output=True, text=True,
+                             cwd=str(tmp), env=env, timeout=20).stdout
+        py = [l[4:] for l in out.splitlines() if l.startswith("py  ")]
+        assert py, ("cc-flag.sh produced no python line", st, pl, out)
+        theirs = json.loads(py[-1])
+        assert mine == theirs, (st, pl, mine, theirs)
+        # Where jq is installed cc-flag.sh writes with jq, so that line is the
+        # one fabric's bus actually holds: it must agree too.
+        jq = [l[4:] for l in out.splitlines() if l.startswith("jq  ")]
+        if jq:
+            assert mine == json.loads(jq[-1]), (st, pl, mine, jq[-1])
+    assert flag is not None or os.name == "nt", "the golden test must run on POSIX"
+
+    # 2) THE HOOK PLAN IS install.sh's: same events, same matchers.
+    src = (HERE.parent / "install.sh")
+    if src.is_file():
+        text = src.read_text(encoding="utf-8")
+        want = text[text.index("want = {"):text.index("def strip_flag")]
+        theirs = re.findall(r'"(\w+)":\s*\[\{(?:"matcher":\s*"([^"]*)",\s*)?\s*'
+                            r'"hooks":\s*\[cmd\("~/\.claude/cc-flag\.sh (\w+)"\)\]', want)
+        assert sorted((e, m or None, s) for e, m, s in theirs) == sorted(HOOK_PLAN), theirs
+
+    # 3) THE PANE, under a fake tmux/psmux (review R1-c): the home label
+    #    wins, then the legacy one, then the session; no pane, no event.
+    log = tmp / "tmux.log"
+    fake = tmp / "faketmux.py"
+    fake.write_text(
+        "import sys, os, json\n"
+        "a = sys.argv[1:]\n"
+        "open(%r, 'a').write(json.dumps(a) + '\\n')\n"
+        "if a[:1] == ['display-message']:\n"
+        "    print(os.environ.get('FAKE_FMT', '@5||old|game1|%%7'))\n" % str(log),
+        encoding="utf-8")
+    shim = tmp / "faketmux"
+    if os.name == "nt":
+        shim = tmp / "faketmux.cmd"
+        shim.write_text('@"%s" "%s" %%*\n' % (sys.executable, fake), encoding="utf-8")
+    else:
+        shim.write_text('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, fake),
+                        encoding="utf-8")
+        shim.chmod(0o755)
+    env = {"TMUX_PANE": "%7", "PWD": "/w"}
+    assert pane_facts(str(shim), env) == {"session": "old", "window": "@5", "pane": "%7"}
+    os.environ["FAKE_FMT"] = "@5|home1|old|game1|%7"
+    assert pane_facts(str(shim), env)["session"] == "home1"
+    os.environ["FAKE_FMT"] = "@5|||game1|%7"
+    assert pane_facts(str(shim), env)["session"] == "game1"
+    os.environ["FAKE_FMT"] = ""
+    assert pane_facts(str(shim), env) is None, "no window: no event"
+    del os.environ["FAKE_FMT"]
+    assert pane_facts(str(shim), {}) is None, "no TMUX_PANE: not a cockpit session"
+
+    # 4) A RUN: appends the golden event through the bus and stamps the window.
+    got = []
+    real_append, real_nested = globals()["append"], CX.nested_under_claude
+    try:
+        globals()["append"] = lambda ev: got.append(ev) or True
+        CX.nested_under_claude = lambda pane, **k: False
+        os.environ["FAKE_FMT"] = "@5|||game1|%7"
+        log.write_text("")
+        ev = run("done", "", str(shim), env,
+                 payload={"last_assistant_message": "All green. Merge?"}, now=1000)
+        assert got == [ev] and ev["session"] == "game1" and ev["state"] == "done" \
+            and ev["msg"] == "All green. Merge?" and ev["window"] == "@5", ev
+        calls = [json.loads(l) for l in log.read_text().splitlines()]
+        assert ["set-window-option", "-t", "@5", "@cc_state", "done"] in calls, calls
+        assert ["set-window-option", "-t", "@5", "@cc_since", "1000"] in calls, calls
+        # needs_me stamps the bell; clear unsets; an unclassified notify only
+        # writes the event.
+        log.write_text("")
+        run("notify", "", str(shim), env,
+            payload={"notification_type": "permission_prompt", "message": "perm?"}, now=1)
+        calls = [json.loads(l) for l in log.read_text().splitlines()]
+        assert ["set-window-option", "-t", "@5", "monitor-bell", "on"] in calls, calls
+        log.write_text("")
+        run("clear", "", str(shim), env, payload={}, now=1)
+        calls = [json.loads(l) for l in log.read_text().splitlines()]
+        assert ["set", "-uw", "-t", "@5", "@cc_state"] in calls, calls
+        log.write_text("")
+        n = len(got)
+        run("notify", "", str(shim), env, payload={"notification_type": "x"}, now=1)
+        assert len(got) == n + 1 and got[-1]["state"] == ""
+        assert not [c for c in (json.loads(l) for l in log.read_text().splitlines())
+                    if c[0] != "display-message"], "an event-only notify stamps nothing"
+        # No pane (not a cockpit session): no event, no stamp.
+        n = len(got)
+        log.write_text("")
+        assert run("done", "", str(shim), {"PWD": "/w"},
+                   payload={"last_assistant_message": "x"}) is None and len(got) == n
+        os.environ["FAKE_FMT"] = ""
+        assert run("done", "", str(shim), env, payload={}) is None and len(got) == n, \
+            "a pane tmux cannot place emits nothing"
+        os.environ["FAKE_FMT"] = "@5|||game1|%7"
+        # Nested: nothing at all.
+        n = len(got)
+        assert run("done", "", str(shim), dict(env, CLAUDE_CODE_ENTRYPOINT="sdk-py"),
+                   payload={}) is None and len(got) == n
+        CX.nested_under_claude = lambda pane, **k: True
+        assert run("done", "", str(shim), env, payload={}) is None and len(got) == n
+    finally:
+        globals()["append"], CX.nested_under_claude = real_append, real_nested
+        os.environ.pop("FAKE_FMT", None)
+
+    # 5) THE APPEND through galaxybrain.bus is its own part: _selftest_bus.
+
+    # 6) INSTALL: our five hooks, foreign hooks kept, re-install replaces ours,
+    #    a cc-flag.sh host refused, the command quoted for a spaced profile.
+    st = tmp / "settings.json"
+    st.write_text(json.dumps({"env": {"X": "1"}, "hooks": {"Stop": [
+        {"hooks": [{"type": "command", "command": "other-tool stop"}]}]}}))
+    script = "C:\\Users\\you\\My Hooks\\brainstem\\bin\\stem-hook"
+    py = "C:\\Python312\\python.exe"
+    tm = "C:\\Users\\you\\My Hooks\\psmux\\tmux.exe"
+    okp = lambda python, script: (True, "galaxybrain: /x/events.jsonl")
+    assert install(st, py, script, tm, probe=okp) == (5, 0, "galaxybrain: /x/events.jsonl")
+    d = json.loads(st.read_text())
+    assert d["env"] == {"X": "1"}
+    stop = d["hooks"]["Stop"]
+    assert stop[0]["hooks"][0]["command"] == "other-tool stop" and len(stop) == 2
+    assert stop[1]["hooks"][0]["command"] == (
+        '"C:/Python312/python.exe" "C:/Users/you/My Hooks/brainstem/bin/stem-hook" '
+        '--tmux "C:/Users/you/My Hooks/psmux/tmux.exe" done'), stop
+    assert d["hooks"]["PreToolUse"][-1]["matcher"] == "Task|Agent"
+    assert install(st, py, script, tm, probe=okp)[:2] == (5, 5), \
+        "idempotent: ours replaced, not added"
+    assert len(json.loads(st.read_text())["hooks"]["Stop"]) == 2
+    st.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
+        {"type": "command", "command": "~/.claude/cc-flag.sh done"}]}]}}))
+    try:
+        install(st, py, script, probe=okp)
+        raise AssertionError("a cc-flag.sh host must be refused")
+    except RuntimeError as e:
+        assert "cc-flag.sh" in str(e)
+    st.write_text("not json")
+    try:
+        install(st, py, script, probe=okp)
+        raise AssertionError("an unparseable settings file must be refused, not replaced")
+    except RuntimeError:
+        assert st.read_text() == "not json"
+
+    # 7) H1: NO WAY TO WRITE EVENTS, NO INSTALL. Windows without galaxybrain
+    #    would drop every event, so the probe fails there and install writes
+    #    nothing; POSIX without it falls back to the plain append.
+    class _Bus(object):
+        @staticmethod
+        def bus_path():
+            return "/b/events.jsonl"
+    assert bus_probe("nt", lambda: None)[0] is False
+    assert bus_probe("posix", lambda: None)[0] is True
+    assert bus_probe("nt", lambda: _Bus) == (True, "galaxybrain: /b/events.jsonl")
+    st.write_text(json.dumps({"hooks": {}}))
+    try:
+        install(st, py, script, probe=lambda python, script: (False, "no galaxybrain"))
+        raise AssertionError("a failed probe must refuse the install")
+    except RuntimeError as e:
+        assert "nothing was installed" in str(e) and "no galaxybrain" in str(e)
+    assert json.loads(st.read_text()) == {"hooks": {}}, "nothing written"
+    # The probe runs under the NAMED interpreter, not this one: a python that
+    # exits 3 (as --probe-bus does on a Windows host without galaxybrain)
+    # refuses; this interpreter, which has galaxybrain or POSIX, passes.
+    badpy = tmp / ("badpy.cmd" if os.name == "nt" else "badpy")
+    if os.name == "nt":
+        badpy.write_text("@echo no galaxybrain & @exit /b 3\n")
+    else:
+        badpy.write_text("#!/bin/sh\necho 'no galaxybrain package'\nexit 3\n")
+        badpy.chmod(0o755)
+    ok, why = probe_with(badpy, Path(__file__).resolve())
+    assert ok is False and "no galaxybrain" in why, (ok, why)
+    ok, why = probe_with(sys.executable, Path(__file__).resolve())
+    assert ok is True, why
+    assert probe_with(tmp / "no-such-python", Path(__file__).resolve())[0] is False
+    # --probe-bus's own exit code is the probe's verdict (3 when it fails).
+    real_probe = globals()["bus_probe"]
+    try:
+        globals()["bus_probe"] = lambda *a, **k: (False, "no galaxybrain")
+        assert main(["--probe-bus"]) == 3
+        globals()["bus_probe"] = lambda *a, **k: (True, "galaxybrain: /b")
+        assert main(["--probe-bus"]) == 0
+    finally:
+        globals()["bus_probe"] = real_probe
+    real = HERE / "stem-hook"
+    rc = subprocess.run([sys.executable, str(real), "--install", "--python", str(badpy),
+                         "--settings", str(st)], capture_output=True, text=True,
+                        timeout=60).returncode
+    assert rc == 2 and json.loads(st.read_text()) == {"hooks": {}}, \
+        "--install exits 2 and writes nothing when the probe fails"
+
+
+def _selftest_bus(tmp):
+    """Section 5 on its own, because it is most of this file's selftest time: 200
+    fsync'd appends under one exclusive lock are serial by design, so on a loaded
+    disk they take minutes while everything else takes seconds."""
+    # 5) THE APPEND goes through galaxybrain.bus when it can be found, into
+    #    the bus the mirror serves (GB_BUS points it at a scratch file here).
+    bus = CX._load_shared_bus()
+    if bus is not None:
+        prev = os.environ.get("GB_BUS")
+        os.environ["GB_BUS"] = str(tmp / "bus.jsonl")
+        try:
+            assert append({"ts": 1, "session": "s", "state": "done"})
+            assert json.loads((tmp / "bus.jsonl").read_text().splitlines()[-1])["session"] == "s"
+            # review R1-a: concurrent writers never interleave inside a line.
+            # An append may fail ONLY by a lock timeout, galaxybrain's documented soft
+            # failure on a slow disk (measured 2026-11-16 on a loaded runner: fsync p50
+            # 352 ms put waiters past the 10 s lock). Each child counts its successes and
+            # its timeouts; any other False fails the test, and every success is one whole
+            # line (the galaxy-brain tests do the same since its febf514). 4 x 50 appends
+            # of a 3000-byte pad, well past PIPE_BUF so an unlocked write could tear:
+            # 4 x 150 took over 120 s per child at that runner's fsync latency.
+            child = (
+                "import contextlib, sys; sys.path.insert(0, %r)\n"
+                "from galaxybrain import bus\n"
+                "real, t = bus.bus_lock, []\n"
+                "@contextlib.contextmanager\n"
+                "def counting(*a, **k):\n"
+                "    cm = real(*a, **k)\n"
+                "    try:\n"
+                "        v = cm.__enter__()\n"
+                "    except bus.BusLockTimeout:\n"
+                "        t.append(1)\n"
+                "        raise\n"
+                "    try:\n"
+                "        yield v\n"
+                "    except BaseException:\n"
+                "        if not cm.__exit__(*sys.exc_info()):\n"
+                "            raise\n"
+                "    else:\n"
+                "        cm.__exit__(None, None, None)\n"
+                "bus.bus_lock = counting\n"
+                "ok = sum(bool(bus.append({'w': %d, 'i': i, 'pad': 'y' * 3000}))"
+                " for i in range(50))\n"
+                "print(ok, len(t))\n")
+            root = str(Path(bus.__file__).resolve().parents[1])
+            procs = [subprocess.Popen([sys.executable, "-c", child % (root, w)],
+                                      env=dict(os.environ), stdout=subprocess.PIPE,
+                                      universal_newlines=True) for w in range(4)]
+            counts = []
+            for p in procs:
+                out, _ = p.communicate(timeout=300)
+                assert p.returncode == 0
+                counts.append(tuple(int(x) for x in out.split()))
+            ok = sum(c[0] for c in counts)
+            assert ok > 0 and 200 - ok == sum(c[1] for c in counts), counts
+            lines = (tmp / "bus.jsonl").read_text(encoding="utf-8").splitlines()
+            recs = [json.loads(l) for l in lines[1:]]
+            assert len(recs) == ok, ("lines on the bus != appends that returned True",
+                                     len(recs), ok)
+            assert all(r["pad"] == "y" * 3000 for r in recs), "a record lost part of its pad"
+        finally:
+            if prev is None:
+                os.environ.pop("GB_BUS", None)
+            else:
+                os.environ["GB_BUS"] = prev
+    else:
+        # Said out loud (review on f74640e): without galaxybrain in reach, as in a
+        # standalone checkout with no monorepo beside it, section 5 tests nothing.
+        print("stem-hook selftest: section 5 (append through galaxybrain.bus) SKIPPED: "
+              "no galaxybrain package found", file=sys.stderr)
+
+
+#: The selftest's parts, heaviest first (the pool starts them in this order).
+SELFTEST_PARTS = ("bus", "core")
+_SELFTEST_PART_FN = {"bus": _selftest_bus, "core": _selftest_in}
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

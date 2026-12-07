@@ -1,0 +1,65 @@
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "galaxy-brain/site/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pages is DELIBERATELY not enabled on this repository: it is private, and turning Pages
+      # on publishes its contents, which is the owner's publication decision and not a CI
+      # concern (READINESS-REPORT.md records it as a deliberate non-action with its reason).
+      #
+      # Without this check the deploy step fails with `HttpError: Not Found` on every push
+      # that touches site/, so the repository carries a permanently red workflow for a setting
+      # nobody intends to change yet. A workflow that is always red trains its readers to
+      # ignore red, which costs more than the deploy it is not doing.
+      #
+      # This asks GitHub rather than assuming, so the job starts deploying by itself the day
+      # Pages is enabled, and needs no second edit to switch back on.
+      - name: Is GitHub Pages enabled?
+        id: pages_check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/${{ github.repository }}/pages" >/dev/null 2>&1; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "GitHub Pages is not enabled for ${{ github.repository }}."
+            echo "Skipping the deploy — this is a recorded decision, not a failure."
+            echo "Enable it at Settings > Pages and this job deploys on the next push."
+          fi
+
+      - name: Upload site/ as the Pages artifact
+        if: steps.pages_check.outputs.enabled == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          # site/ is self-contained — its brand rasters under assets/brand/ are mirrored there by
+          # `python3 branding/build.py` and committed, so no build step runs here. Same posture
+          # as getvect: plain HTML/CSS, no framework, nothing to compile before deploy.
+          path: galaxy-brain/site
+      - name: Deploy to GitHub Pages
+        id: deployment
+        if: steps.pages_check.outputs.enabled == 'true'
+        uses: actions/deploy-pages@v4

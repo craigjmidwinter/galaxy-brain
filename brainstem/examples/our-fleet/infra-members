@@ -1,0 +1,9 @@
+# Sessions the fleet's own health depends on (one per line). Snoozing a project
+# that has one of these as a member needs `stem-project snooze --infra`.
+# Example names; write your own fleet's sessions here.
+supervisor
+supervisor-clerk
+stack-maintainer
+oss-reviewer
+platform-steward
+security-steward

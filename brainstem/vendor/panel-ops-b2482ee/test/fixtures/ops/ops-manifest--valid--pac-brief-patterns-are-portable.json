@@ -1,0 +1,32 @@
+{
+  "schema": "ops-manifest/1",
+  "panel": "pac",
+  "capabilities": [
+    {
+      "id": "expense.record",
+      "effect": "write",
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "spent_on"
+        ],
+        "properties": {
+          "spent_on": {
+            "type": "string",
+            "maxLength": 10,
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "receipt_file_id": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_-]{8,64}$"
+          }
+        }
+      },
+      "dry_run": true,
+      "summary": "Record one expense line on an event budget",
+      "max_bytes": 8192
+    }
+  ]
+}

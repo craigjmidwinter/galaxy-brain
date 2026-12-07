@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" role="img" aria-label="Mind's Eye">
+  <title>Mind's Eye</title>
+  <!-- The frame: a work surface, open on the right where a pane is coming in.
+       The opening is the idea. A closed box would be a screen. -->
+  <path d="M15.5 8.5 L15.5 5.5 A1.5 1.5 0 0 0 14 4 L4 4 A1.5 1.5 0 0 0 2.5 5.5
+           L2.5 18.5 A1.5 1.5 0 0 0 4 20 L14 20 A1.5 1.5 0 0 0 15.5 18.5 L15.5 15.5"
+        stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none"/>
+  <!-- The carried pane: exactly half inside, half out. It is crossing, not docked,
+       and the half still outside is what says it can go home. -->
+  <rect x="10" y="9.5" width="11" height="5" rx="1" fill="currentColor"/>
+</svg>

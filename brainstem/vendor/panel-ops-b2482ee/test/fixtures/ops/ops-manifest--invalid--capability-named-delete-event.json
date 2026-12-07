@@ -1,0 +1,26 @@
+{
+  "schema": "ops-manifest/1",
+  "panel": "pac",
+  "capabilities": [
+    {
+      "id": "delete_event",
+      "effect": "write",
+      "params": {
+        "type": "object",
+        "required": [
+          "item"
+        ],
+        "properties": {
+          "item": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "additionalProperties": false
+      },
+      "dry_run": true,
+      "summary": "Tidy up an event"
+    }
+  ]
+}

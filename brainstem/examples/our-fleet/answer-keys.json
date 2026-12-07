@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "keys": {
+    "<kid: the first 16 hex of sha256 over the raw 32-byte key>": {
+      "alg": "ed25519",
+      "status": "active",
+      "pub": "<your overview's ed25519 public key, base64url>"
+    }
+  },
+  "keys_url": "https://example.invalid/.well-known/answer-keys.json"
+}

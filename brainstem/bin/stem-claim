@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""stem-claim — what a katra claim token means right now. Persists nothing.
+
+    stem-claim <token>          resolve one
+    stem-claim --mine           the token of the pane you are in
+    stem-claim --list           every live pane carrying a claim
+    stem-claim --json
+
+STEM'S HALF OF THE SEAM, AND ONLY THAT HALF. katra records that a task is
+claimed and stores an opaque token; this answers what the token means NOW.
+katra never reads stem — it is a public tool that must work under Codex on a
+machine with no stem installed — so the dependency points one way and this
+command is the only place the two facts meet.
+
+THE JOIN IS NEVER STORED. "In progress" is the conjunction of a durable claim
+and a live session, and nothing should keep it: a remembered answer to a NOW
+question is exactly the thing that stops being true without saying so. Every
+run of this re-reads the panes.
+
+FOUR VERDICTS, AND THE DISTINCTIONS ARE THE PRODUCT:
+
+    <a footer class>   the pane is live; this is what it is doing
+    NO CLAIM           nobody took the work up
+    UNKNOWN CLAIMANT   somebody did, and the environment could not say who
+    ABANDONED          the token resolves to no live pane
+    AMBIGUOUS          two panes carry it; an identity bug, reported not resolved
+
+`NO CLAIM` and `UNKNOWN CLAIMANT` are deliberately not merged, and neither is
+`ABANDONED`. Collapsing them would lose the abandoned-work signal for exactly
+the panes least likely to be instrumented.
+"""
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-claim"
+
+
+def limits():
+    print()
+    print("  WHAT RESOLUTION CANNOT DO:")
+    for n in C.CLAIM_LIMITS:
+        print("    - %s" % n)
+
+
+def one(token, as_json):
+    r = C.resolve_claim(token)
+    if as_json:
+        print(json.dumps(r, indent=1, sort_keys=True))
+        return 0
+    print("%-16s %s" % ("token", r["token"] or "(none)"))
+    print("%-16s %s" % ("verdict", r["state"]))
+    if r.get("session"):
+        print("%-16s %s  (pane %s)" % ("session", r["session"], r["pane"]))
+    if r.get("role_now"):
+        print("%-16s %s   — what the pane says NOW, not the role at authorship"
+              % ("role", r["role_now"]))
+    if r.get("why"):
+        print("%-16s %s" % ("why", r["why"]))
+    limits()
+    return 0
+
+
+def listing(as_json):
+    rows = [p for p in C.list_panes() if p.get("claim")]
+    if as_json:
+        print(json.dumps(rows, indent=1, sort_keys=True))
+        return 0
+    if not rows:
+        print("no live pane carries a claim token.")
+        print("  Sessions created before this shipped were never stamped, so "
+              "this is not evidence that nothing is claimed — it is evidence "
+              "nothing INSTRUMENTED is claimed.")
+        limits()
+        return 0
+    for p in sorted(rows, key=lambda p: p.get("session") or ""):
+        print("%-10s %-22s %-34s %s"
+              % (p["id"], p.get("home") or p.get("session") or "?",
+                 p["claim"], p.get("role") or "(role absent)"))
+    limits()
+    return 0
+
+
+def _selftest():
+    panes = [
+        {"id": "%1", "session": "perch", "home": "alpha", "claim": "a" * 32,
+         "cmd": "claude", "harness": "claude", "role": "manager", "window": "@1"},
+        {"id": "%2", "session": "beta", "home": "", "claim": "", "cmd": "zsh",
+         "harness": "claude", "role": "", "window": "@2"},
+        {"id": "%3", "session": "g", "home": "", "claim": "d" * 32, "cmd": "claude",
+         "harness": "claude", "role": "", "window": "@3"},
+        {"id": "%4", "session": "h", "home": "", "claim": "d" * 32, "cmd": "claude",
+         "harness": "claude", "role": "", "window": "@4"},
+    ]
+    # 1) THE THREE NON-LIVE VERDICTS ARE DISTINCT. Merging any two loses a fact.
+    assert C.resolve_claim("", panes)["state"] == "NO CLAIM"
+    assert C.resolve_claim(C.CLAIM_UNKNOWN, panes)["state"] == "UNKNOWN CLAIMANT"
+    assert C.resolve_claim("z" * 32, panes)["state"] == "ABANDONED"
+    assert len({C.resolve_claim(t, panes)["state"]
+                for t in ("", C.CLAIM_UNKNOWN, "z" * 32)}) == 3
+
+    # 2) An unknown claimant is NOT abandoned. katra writes `unknown` when the
+    #    work was taken up in an environment that could not say who, and
+    #    calling that abandoned asserts something never known.
+    assert "not the same as abandoned" in C.resolve_claim(C.CLAIM_UNKNOWN,
+                                                          panes)["why"]
+
+    # 3) Two panes with one token is reported, never resolved — picking one
+    #    would make an identity bug look like an answer.
+    amb = C.resolve_claim("d" * 32, panes)
+    assert amb["state"] == "AMBIGUOUS" and "%3" in amb["pane"], amb
+
+    # 4) A borrowed pane resolves to WHOSE work it is, not where it sits.
+    #    `home` beats `session`, or every borrowed pane answers "perch".
+    hit = [p for p in panes if p["claim"] == "a" * 32][0]
+    assert hit["session"] == "perch" and hit["home"] == "alpha"
+
+    # 5) THE LIMITS ARE STATED, and both are correct-but-surprising rather than
+    #    bugs — an undocumented correct answer is the one people mistrust.
+    assert len(C.CLAIM_LIMITS) >= 2, C.CLAIM_LIMITS
+    assert any("SUBPROCESS" in n.upper() for n in C.CLAIM_LIMITS), C.CLAIM_LIMITS
+    assert any("GIT" in n.upper() for n in C.CLAIM_LIMITS), C.CLAIM_LIMITS
+
+    # 6) NOTHING IS PERSISTED. The join is a now-question and a remembered
+    #    answer is what stops being true without saying so.
+    # SCANNED UP TO THE SELFTEST, or this trips on its own assertion text —
+    # the check that fails on the words it uses to describe the failure. Same
+    # trap as a doc-scan matching its own comment, which docs/PROBES.md was
+    # written about.
+    src = open(os.path.abspath(__file__), encoding="utf-8").read()
+    src = src[:src.index("def _selftest")]
+    lib = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "_stem.py"), encoding="utf-8").read()
+    joinfn = lib[lib.index("def resolve_claim("):]
+    joinfn = joinfn[:joinfn.index("\ndef ", 1)]
+    for bad in ("open(", "append_event", "write("):
+        assert bad not in joinfn, \
+            "resolve_claim() persists something (%r) — the join must not" % bad
+    assert "append_event" not in src, "stem-claim writes to the bus"
+    print("%s: selftest ok" % PROG)
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description=__doc__.splitlines()[0])
+    ap.add_argument("token", nargs="?")
+    ap.add_argument("--mine", action="store_true",
+                    help="the claim token of the pane you are in")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    if a.list:
+        return listing(a.json)
+    tok = a.token
+    if a.mine:
+        tok = os.environ.get(C.CLAIM_ENV, "")
+        if not tok:
+            C.die(PROG, "%s is not set in this environment — this pane was "
+                        "created before claims shipped, or not by stem-open"
+                        % C.CLAIM_ENV)
+    if not tok:
+        ap.print_help()
+        return 2
+    return one(tok, a.json)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

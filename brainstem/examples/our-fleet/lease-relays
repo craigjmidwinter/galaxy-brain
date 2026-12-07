@@ -1,0 +1,3 @@
+# <box> <relay-host>: the lease boxes this fleet trusts, and the host whose bus carries each one's lines.
+box-1 relay-host
+box-2 relay-host

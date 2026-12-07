@@ -1,0 +1,1138 @@
+#!/usr/bin/env python3
+"""stem-install — put the cockpit distribution onto a fabric.
+
+    stem-install --check                 preflight only, changes nothing
+    stem-install                         install or upgrade
+    stem-install --drift                 has any live charter drifted?
+
+WHAT A DISTRIBUTION INSTALL IS. The fabric is the mechanism; cockpit is the
+opinion that runs on it — role charters, state conventions, envelope policy,
+and the mechanical layer that refuses things. This renders the opinion onto a
+machine and records what it rendered, so an upgrade is a diff and drift is a
+question with an answer. See `docs/history/PROPOSALS-DISTRIBUTION.md`.
+
+THREE THINGS IT WILL NOT DO, each because the alternative is worse:
+
+  It writes NO policy. An installer that generated a default envelope would be
+  granting authority nobody asked for. The default is the ABSENCE of a file,
+  and the absence means `watch`.
+
+  It touches no existing state. An existing ledger, bus or plan is left exactly
+  as it stands. Installing is not a reason to lose twelve days of history.
+
+  It refuses rather than half-installing. A preflight that fails names what
+  failed and stops.
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+
+PROG = "stem-install"
+def _dist():
+    """The directory holding `charters/`, found rather than assumed.
+
+    LAYOUT-INDEPENDENT ON PURPOSE. The distribution lived at `conductor/dist/`
+    before the extraction and at the repo root after it, and hard-coding either
+    would mean two copies of this file that differ by one line — which is how
+    the wrong one gets fixed. Walking up from the script finds it in both."""
+    here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    for cand in (here, os.path.join(here, "dist")):
+        if os.path.isdir(os.path.join(cand, "charters")):
+            return cand
+    return here
+
+
+DIST = _dist()
+RECORD = "installed.json"
+
+# path under dist/  ->  where it renders, relative to the state home
+#
+# READ THIS BEFORE ADDING `charters/manager.md` HERE. That omission is a known
+# finding — the manager tier is defined and has never been installed — and the
+# obvious fix, another line in this map, WOULD NOT DELIVER IT. A charter reaches
+# a session by being the CLAUDE.md in that session's working directory; there is
+# no other mechanism, which is what cost the Conductor its own charter until
+# 2026-08-25 (see install.sh's cccond_ensure).
+#
+# The director's copy works because the Conductor's session is opened in the
+# state home's `director/`. A MANAGER session is not: `ccp <dir>` and
+# `stem-open <dir>` both pass `-c <the project directory>`, so a manager's cwd
+# is its own repo. Measured 2026-08-25 across the live fleet — eight sessions,
+# every one with its cwd at its own checkout, seven of them already carrying a
+# CLAUDE.md or AGENTS.md of their own. Rendering `manager/CLAUDE.md` here would
+# put a 4KB file in a directory no session ever opens, and `--drift` would
+# report it healthy, exactly as it did for the director's.
+#
+# So the manager tier needs a delivery decision before it needs a render target:
+# into each project repo (where it would sit beside, or fight with, that repo's
+# own CLAUDE.md), or by opening manager sessions somewhere else, or by a
+# mechanism that does not exist yet. That is the operator's call and it is why this map
+# still has one entry.
+CHARTERS = {"charters/director.md": "director/CLAUDE.md"}
+
+# ----- delivering a manager charter into a project repo ----------------------
+#
+# The operator ruled 2026-08-27 (board 20260827-ecf71b): "Managers are the existing
+# project sessions; render the charter into each repo." No new sessions, no
+# manager panes — the project session IS the manager, and a charter reaches it
+# by being in what its session reads.
+#
+# WHICH FILE IS THE PART THAT NEEDED DECIDING, and the obvious answer was wrong.
+# A charter reaches Claude Code through the CLAUDE.md in the session's cwd, so
+# "render it into CLAUDE.md" looks right — but this fleet's parity rule says a
+# CLAUDE.md is a one-line `@AGENTS.md` import plus genuinely Claude-specific
+# notes, NEVER a second maintained copy. Measured: getvect, minds-eye and
+# galaxy-brain are all exactly `@AGENTS.md`. Rendering into CLAUDE.md would
+# break the rule in every repo that follows it.
+#
+# Rendering into AGENTS.md instead reaches both harnesses — Claude through the
+# import, Codex because it reads AGENTS.md natively — but a rendered template
+# living inside a hand-written file is the second-maintained-copy problem
+# wearing a different name, and it makes drift unmeasurable: no checksum can
+# separate the repo's own edits from the template's.
+#
+# So the charter is its OWN file, wholly owned by this installer and therefore
+# drift-checkable, and AGENTS.md gains a one-line import of it. That is the same
+# shape CLAUDE.md already uses one level up, which is the argument for it: the
+# fleet has one convention for "this file is delivered elsewhere", and this uses
+# it rather than inventing a second.
+MANAGER_TEMPLATE = "charters/manager.md"
+MANAGER_DEST = ".stem/MANAGER.md"
+MANAGER_IMPORT = "@.stem/MANAGER.md"
+
+
+def _save_record(rec):
+    """The install record, written atomically. Extracted because the manager
+    path writes it too now, and two writers open-coding the same temp-then-
+    replace is how one of them ends up non-atomic."""
+    home = C.state_home()
+    os.makedirs(home, exist_ok=True)
+    tmp = os.path.join(home, RECORD + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(rec, f, indent=1, sort_keys=True)
+    os.replace(tmp, os.path.join(home, RECORD))
+
+
+def manager_render(repo, dry=False, dist=None):
+    """[(verb, detail)] — deliver the manager charter into ONE project repo.
+
+    ONE REPO, NEVER A SWEEP. The same rule the operator applied to the nine plan files:
+    each project session renders its own, because only that session knows what
+    else its AGENTS.md is carrying and whether an import belongs at the top or
+    the bottom of it. An installer walking every checkout on the disk would be
+    editing eight repos nobody asked it to touch.
+
+    Additive: the charter file is written, and AGENTS.md gains one import line
+    if it does not already have one. Nothing existing is rewritten."""
+    out = []
+    tpl = os.path.join(dist or DIST, MANAGER_TEMPLATE)
+    if not os.path.exists(tpl):
+        return [("skip", "no %s in the distribution" % MANAGER_TEMPLATE)]
+    dest = os.path.join(repo, MANAGER_DEST)
+    agents = os.path.join(repo, "AGENTS.md")
+
+    # THREE STATES, NOT TWO, AND THE FIRST VERSION OF THIS CONFLATED THEM.
+    # It compared the rendered file against the template and called any
+    # difference "local edits" — so a template that moved upstream reported the
+    # REPO as edited, which is a signal with two causes read as one, written
+    # while I was arguing against exactly that elsewhere. Caught by rendering,
+    # editing the template, and re-rendering: it said PRESERVED about a file
+    # nobody had touched.
+    #
+    # The distinction needs a memory of what WE wrote, which is what the
+    # director charter has had all along in `rendered_sha`. Same shape here,
+    # keyed per repo:
+    #
+    #   dest == what we rendered, template moved  -> an upgrade, safe to apply
+    #   dest != what we rendered                  -> a human edited it, PRESERVE
+    #   no record at all                          -> cannot tell, so PRESERVE
+    #
+    # The last is deliberate. An unrecorded file might be a hand-written charter
+    # from before this shipped, and overwriting it to "fix" a bookkeeping gap
+    # would destroy the thing the caution exists for.
+    rec = load_record(C.state_home())
+    repos = rec.setdefault("manager_repos", {})
+    known = repos.get(repo, {})
+    if not os.path.exists(dest):
+        out.append(("render", "%s -> %s" % (MANAGER_TEMPLATE, MANAGER_DEST)))
+        if not dry:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copyfile(tpl, dest)
+            repos[repo] = {"template_sha": sha(tpl), "rendered_sha": sha(dest)}
+            _save_record(rec)
+    elif sha(dest) == sha(tpl):
+        out.append(("keep", "%s already current" % MANAGER_DEST))
+        if not dry and known.get("rendered_sha") != sha(dest):
+            repos[repo] = {"template_sha": sha(tpl), "rendered_sha": sha(dest)}
+            _save_record(rec)
+    elif known.get("rendered_sha") == sha(dest):
+        # We wrote it, nobody has touched it, and the template has moved on.
+        out.append(("upgrade", "%s — template moved upstream" % MANAGER_DEST))
+        if not dry:
+            shutil.copyfile(tpl, dest)
+            repos[repo] = {"template_sha": sha(tpl), "rendered_sha": sha(dest)}
+            _save_record(rec)
+    else:
+        out.append(("PRESERVED",
+                    "%s differs from what was rendered — %s. Not overwritten"
+                    % (MANAGER_DEST,
+                       "edited locally" if known
+                       else "and there is no record of rendering it here")))
+
+    if not os.path.exists(agents):
+        out.append(("MISSING", "no AGENTS.md in %s — the charter is rendered "
+                               "but nothing imports it, so nothing reads it"
+                    % repo))
+        return out
+    with open(agents, encoding="utf-8") as f:
+        text = f.read()
+    if MANAGER_IMPORT in text:
+        out.append(("keep", "AGENTS.md already imports it"))
+    else:
+        out.append(("import", "%s -> AGENTS.md" % MANAGER_IMPORT))
+        if not dry:
+            with open(agents, "a", encoding="utf-8", newline="") as f:
+                f.write("\n\n%s\n" % MANAGER_IMPORT)
+    return out
+
+STATE_DIRS = ("plans", "briefs", "uploads")
+
+
+def sha(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def preflight(fabric):
+    """[(name, ok, detail)] — every check by name, whether or not it passed.
+
+    Named individually rather than rolled into one verdict, because "install
+    failed" is not actionable and "tmux is 2.8, need 3.0" is."""
+    out = []
+    # 3.8 is the monorepo floor, the same as galaxy-brain's: every brainstem
+    # suite runs green in CI's 3.8 cell. This was 3.9 with no recorded reason.
+    # (Ported from the monorepo's cc52eb9, 2026-09-28, which never reached here.)
+    out.append(("python", sys.version_info >= (3, 8),
+                "%d.%d" % sys.version_info[:2]))
+    tmux = shutil.which(os.environ.get("COCKPIT_TMUX") or "tmux")
+    out.append(("tmux", bool(tmux), tmux or "not on PATH"))
+    # Windows is first-class (tier 0): the checks run there and pass, but this tool's INSTALL writes
+    # POSIX links and launchd/systemd units, so on Windows main() refuses to install, by name, and
+    # points at brainstem\install.ps1 (the real Windows run, R16).
+    out.append(("platform", sys.platform in ("darwin", "linux", "win32"),
+                sys.platform if sys.platform != "win32"
+                else "win32 (checks only here; install with brainstem\\install.ps1)"))
+    out.append(("dist", os.path.isdir(DIST), DIST))
+    # The fabric is OPTIONAL and its absence is reported, not fatal: cockpit
+    # ran on a single machine long before a fabric existed, and refusing to
+    # install without one would be inventing a dependency.
+    out.append(("fabric", os.path.isdir(fabric),
+                fabric if os.path.isdir(fabric) else "absent: local-only install"))
+    home = C.state_home()
+    parent = os.path.dirname(home.rstrip("/")) or "/"
+    out.append(("state home writable", os.access(parent, os.W_OK), home))
+    out.append(("federation bearer",) + federation_check(home))
+    out.append(trusted_proxies_check(home))
+    return out
+
+
+def federation_check(home, gb_state=None):
+    """(ok, detail): who this machine will send the federation bearer to (OSS
+    blocker #4). A downgrade to cleartext `lan-http` is named, not failed, so a
+    LAN fleet installs and is told on every check. FAIL on a bad `bearer=`
+    label or a runners file that is not owner-only. Reads names, addresses and
+    labels; never a token (conductor.json is read for its address only)."""
+    import _stem_fedbearer as FB
+    import _stem_sessions as S
+    status, detail, peers = FB.federation_routes(home)
+    ok, text = FB.preflight([r for _p, r in peers], status, detail)
+    addr = S.conductor_address(gb_state)
+    if addr is not None:
+        route = S.conductor_route(addr, gb_state)
+        if route["mode"] == "withheld":
+            text += "; conductor: withheld (%s)" % route["reason"]
+            if route["reason"] in ("bad-label", "runners-unsafe"):
+                ok = False
+        else:
+            text += "; conductor: %s" % {"pin": "pinned",
+                                         FB.TAILNET_HTTP: "tailnet (WireGuard, not TLS)"}.get(
+                route["mode"], "DOWNGRADE plain-http")
+    return ok, text
+
+
+def trusted_proxies_check(home):
+    """stemd believes X-Forwarded-Proto only from the exact IPs in
+    stemd-trusted-proxies (review Q3 on OSS blocker 5). A CIDR or a hostname
+    there is refused by stemd, so it FAILS here: the operator meant to trust
+    something that will not be trusted. An absent file is fine (it ships so)."""
+    import ipaddress
+    path = os.path.join(home, "stemd-trusted-proxies")
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
+    except OSError:
+        return ("trusted proxies", True, "none (stemd-trusted-proxies absent)")
+    bad = []
+    for l in lines:
+        try:
+            ipaddress.ip_address(l)
+        except ValueError:
+            bad.append(l[:80])
+    if bad:
+        return ("trusted proxies", False,
+                "%s: exact IPs only, refused %s" % (path, ", ".join(bad)))
+    return ("trusted proxies", True, "%d exact IP(s)" % len(lines))
+
+
+def load_record(home):
+    try:
+        with open(os.path.join(home, RECORD), encoding="utf-8") as f:
+            obj = json.load(f)
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def charter_templates():
+    """Every charter template in the distribution, delivered or not.
+
+    Read off the DISK rather than from a list, for the same reason
+    ./run-tests.sh discovers its suites by globbing: a list is a second place to
+    remember, and the failure mode of forgetting is silence."""
+    d = os.path.join(DIST, "charters")
+    try:
+        return ["charters/" + f for f in os.listdir(d) if f.endswith(".md")]
+    except OSError:
+        return []
+
+
+def drift(home):
+    """[(charter, verdict)] — is the live copy the one we shipped?
+
+    THE ONE MECHANICAL GRIP ON PROSE. Nothing here can make an agent obey a
+    charter. What it can do is answer "is it obeying the charter we think it
+    is", which is the question you actually need when behaviour surprises you.
+    A charter edited in place is not an error — it is a fact, and an unrecorded
+    fact is the problem."""
+    rec = load_record(home).get("charters", {})
+    out = []
+    # A CHARTER WITH NO DELIVERY TARGET GETS NO ROW AT ALL, WHICH IS WORSE THAN
+    # A BAD ROW. `CHARTERS` is the delivery map, and this loop used to iterate
+    # only it — so a template sitting in charters/ that nobody had wired up was
+    # not reported MISSING, it was not reported at all. `--drift` printed the
+    # director's rows, said "matches", and a reader concluded the charter
+    # situation was healthy.
+    #
+    # Measured 2026-08-27: charters/manager.md has existed since the manager
+    # tier was designed, is in no delivery map, is rendered nowhere, and every
+    # `--drift` run since has been silent about it. brainstem's own
+    # docs/ENFORCEMENT.md already recorded the consequence — "Not implemented;
+    # there is no manager tier yet" — so the repo knew, and the instrument whose
+    # job is to say so did not.
+    #
+    # This is the absent/drifted distinction: `MISSING` means we meant to render
+    # it and the file is gone. `UNDELIVERED` means nothing ever meant to render
+    # it, which is a decision nobody recorded rather than a file that went away.
+    for tmpl in sorted(charter_templates()):
+        if tmpl in CHARTERS:
+            continue
+        if tmpl == MANAGER_TEMPLATE:
+            # NOT UNDELIVERED ANY MORE, and not "matches" either. The operator ruled
+            # the project sessions are the managers, so this charter is
+            # delivered PER REPO by `--manager` and there is no state-home copy
+            # for a checksum here to compare. Saying "matches" would claim a
+            # health this report cannot see; saying UNDELIVERED would repeat a
+            # finding that has been fixed. The honest row is the scope.
+            out.append((tmpl,
+                        "delivered PER REPO by `stem-install --manager <repo>` "
+                        "— this report covers the state home only. Check a "
+                        "project with: grep -c '%s' <repo>/AGENTS.md"
+                        % MANAGER_IMPORT))
+            continue
+        out.append((tmpl,
+                    "UNDELIVERED — a charter template with no delivery "
+                    "target. Nothing renders it, so nothing reads it and "
+                    "no other row here covers it"))
+    for src, dest in CHARTERS.items():
+        live = os.path.join(home, dest)
+        now, was = sha(live), rec.get(src, {}).get("rendered_sha")
+        if not os.path.exists(live):
+            out.append((dest, "MISSING — never installed, or deleted"))
+        elif was is None:
+            out.append((dest, "unrecorded — installed before drift tracking"))
+        elif now != was:
+            out.append((dest, "DRIFTED from the shipped template"))
+        elif sha(os.path.join(DIST, src)) != rec.get(src, {}).get("template_sha"):
+            out.append((dest, "template moved upstream — an upgrade is available"))
+        else:
+            out.append((dest, "matches"))
+    return out
+
+
+def install(home, dry=False):
+    made, rec = [], load_record(home)
+    rec.setdefault("charters", {})
+    for d in ("",) + STATE_DIRS:
+        path = os.path.join(home, d) if d else home
+        if not os.path.isdir(path):
+            made.append(("mkdir", path))
+            if not dry:
+                os.makedirs(path, exist_ok=True)
+    bus = C.events_path()
+    if not os.path.exists(bus):
+        made.append(("touch", bus))
+        if not dry:
+            open(bus, "a", encoding="utf-8", newline="").close()
+    else:
+        # STATED, NOT SILENT. The most valuable thing on the machine is the one
+        # an installer is most likely to clobber.
+        made.append(("keep", "%s (%d bytes, untouched)" % (bus, os.path.getsize(bus))))
+    for src, dest in CHARTERS.items():
+        tpl = os.path.join(DIST, src)
+        live = os.path.join(home, dest)
+        if not os.path.exists(tpl):
+            made.append(("skip", "%s — no template" % src))
+            continue
+        if os.path.exists(live) and sha(live) != rec.get(src, {}).get("rendered_sha"):
+            # A charter someone has edited is not overwritten. Their edit may be
+            # the thing keeping the fleet running, and an installer is not
+            # entitled to that judgement.
+            made.append(("PRESERVED", "%s has local edits — not overwritten" % dest))
+            continue
+        made.append(("render", "%s -> %s" % (src, dest)))
+        if not dry:
+            os.makedirs(os.path.dirname(live), exist_ok=True)
+            shutil.copyfile(tpl, live)
+            rec["charters"][src] = {"template_sha": sha(tpl),
+                                    "rendered_sha": sha(live), "dest": dest}
+    if not dry:
+        rec["version"] = "0.1.0"
+        tmp = os.path.join(home, RECORD + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(rec, f, indent=1, sort_keys=True)
+        os.replace(tmp, os.path.join(home, RECORD))
+    # POLICY IS NEVER WRITTEN. Said out loud on every install, because a silent
+    # non-action is indistinguishable from a forgotten one.
+    made.append(("policy", "none written — no envelope means `watch`"))
+    return made
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description="install the distribution")
+    ap.add_argument("--fabric", default=os.path.expanduser("~/.fabric"))
+    ap.add_argument("--check", action="store_true", help="preflight only")
+    ap.add_argument("--drift", action="store_true", help="charter drift report")
+    ap.add_argument("--manager", metavar="REPO", nargs="?", const=".",
+                    help="deliver the manager charter into ONE project repo "
+                         "(default: the current directory). Never a sweep")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return _selftest()
+    home = C.state_home()
+
+    if a.manager:
+        repo = os.path.abspath(a.manager)
+        if not os.path.isdir(os.path.join(repo, ".git")):
+            C.die(PROG, "%s is not a git repo — a manager charter belongs in a "
+                        "project checkout, which is what a project session's "
+                        "cwd is" % repo)
+        for verb, detail in manager_render(repo, dry=a.dry_run):
+            print("%-10s %s" % (verb, detail))
+        return 0
+
+    if a.drift:
+        for name, verdict in drift(home):
+            print("%-28s %s" % (name, verdict))
+            # ...but NOT for a charter that was never rendered. The cwd question
+            # is "does any session read the file we wrote"; there is no file, so
+            # asking it prints a path that does not exist and reads as a second
+            # independent fault. One finding, one line.
+            if verdict.startswith("UNDELIVERED") or verdict.startswith("delivered PER REPO"):
+                continue
+            # "MATCHES" ANSWERS A NARROWER QUESTION THAN IT SOUNDS LIKE, and on
+            # 2026-08-25 it answered it beautifully about a file nothing opened.
+            # drift() compares the rendered charter to the checksum we recorded;
+            # it says nothing about whether any SESSION reads it. Claude Code
+            # loads a CLAUDE.md from its working directory, so a charter reaches
+            # a session through that directory being its cwd and through nothing
+            # else — and the live conductor's cwd was ~/workspace, which has no
+            # CLAUDE.md at all. Green file, no charter, no complaint.
+            #
+            # Reported, never fatal: a machine with no tmux server, or one where
+            # the Conductor is simply not running, is not a drifted install. The
+            # docstring's promise is "is it obeying the charter we think it is",
+            # and this is the half of that question the checksum cannot reach.
+            live = os.path.join(home, os.path.dirname(name))
+            try:
+                cwds = {p.get("cwd") for p in C.list_panes()} \
+                    if hasattr(C, "list_panes") else set()
+            except Exception:
+                cwds = set()
+            if not cwds:
+                rc, out = C.tmux(["list-panes", "-a", "-F",
+                                  "#{pane_current_path}"])
+                cwds = set(out.split("\n")) if rc == 0 else set()
+            if not cwds:
+                print("%-28s (no tmux server — cannot say whether anything "
+                      "reads it)" % "")
+            elif live.rstrip("/") in {c.rstrip("/") for c in cwds if c}:
+                print("%-28s and a live session has it as its cwd" % "")
+            else:
+                print("%-28s BUT NO LIVE SESSION HAS %s AS ITS CWD — nothing "
+                      "is reading it" % ("", live))
+        return 0
+
+    # THREE LABELS, BECAUSE THERE ARE THREE OUTCOMES. `fabric` has always been
+    # soft — line 195 has excluded it from `hard` since it was written, so the
+    # code knew — but the renderer had only ok/FAIL, so a machine with no
+    # fabric printed `FAIL` and then exited 0. Measured 2026-08-25 from a cold
+    # clone under a fresh HOME, which is the state EVERY new reader is in:
+    #
+    #   fabric                 FAIL absent — local-only install
+    #   exit=0
+    #
+    # That is the mixed signal this project keeps catching elsewhere, aimed at
+    # a stranger's very first command. `docs/INSTALL.md` says in prose that a
+    # missing fabric is "reported, not fatal"; now the output says it too.
+    #
+    # SOFT is derived once and used for both the label and the refusal, so the
+    # two cannot drift apart — the previous version stated the same fact twice,
+    # in a printf and in a list comprehension, and only one of them was right.
+    SOFT = ("fabric",)
+    checks = preflight(a.fabric)
+    for name, ok, detail in checks:
+        print("%-22s %-4s %s"
+              % (name, "ok" if ok else ("note" if name in SOFT else "FAIL"),
+                 detail))
+    hard = [n for n, ok, _d in checks if not ok and n not in SOFT]
+    if hard:
+        print("\n%s: refusing to install: %s" % (PROG, ", ".join(hard)))
+        return 2
+    if a.check:
+        return 0
+    if sys.platform == "win32":
+        print("\n%s: refusing to install on Windows: install with brainstem\\install.ps1 "
+              "(this tool's install writes POSIX links and launchd/systemd units)" % PROG)
+        return 2
+    print()
+    for what, detail in install(home, a.dry_run):
+        print("%-10s %s" % (what, detail))
+    print("\n%s: %s" % (PROG, "dry run, nothing written" if a.dry_run
+                        else "installed into " + home))
+    return 0
+
+
+def _selftest():
+    tmp = tempfile.mkdtemp(prefix="stem-install-selftest-")
+    try:
+        # 0) EVERY COMMAND A CHARTER NAMES EXISTS. A charter is the prompt-layer
+        #    contract — it is rendered into a session and read as instruction —
+        #    so a command named there that is not in bin/ is not a typo, it is
+        #    an agent being told to rely on something that has never existed.
+        #
+        #    Found by this check on 2026-08-25: charters/manager.md said "you
+        #    author a typed proposal, `stem-admit` checks it, and outside the
+        #    envelope it becomes an ask for the operator". There is no stem-admit and
+        #    never has been, and no send path opens a policy file — so the
+        #    charter promised a manager that code would catch what its own
+        #    judgement did not. That is the precise failure docs/ENFORCEMENT.md
+        #    exists to prevent, inside the layer that does the instructing.
+        import re as _re
+        _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        _bin = set(os.listdir(os.path.join(_root, "bin")))
+
+        # 0a2) THE LAUNCHD UNITS NAME PROGRAMS THAT EXIST, and placeholders the
+        #      installer knows how to fill. A plist is the worst place in this
+        #      repo for a stale name: launchd loads it happily, reports the
+        #      label present, and the program fails on every launch — so
+        #      `launchctl print` looks healthy while the daemon is dead. That
+        #      is the same silence that let install.sh install no daemon at all
+        #      for two renames (22a218e), one layer further in.
+        #
+        #      A placeholder the installer does not substitute is worse still:
+        #      it renders LITERALLY, so the unit runs a path with underscores in
+        #      it, forever, with no error anywhere but the service's own log.
+        _svc = os.path.join(_root, "services")
+        _boot = os.path.join(_root, "install.sh")
+        _subbed = set()
+        if os.path.exists(_boot):
+            with open(_boot, encoding="utf-8") as _f:
+                _subbed = set(_re.findall(r"s\|(__[A-Z_]+__)\|", _f.read()))
+        _plist_bad = []
+        _plist_skipped = []
+        _plist_seen = 0
+        _quiet_selftest = True
+        for _fn in sorted(os.listdir(_svc) if os.path.isdir(_svc) else []):
+            if not _fn.endswith(".plist"):
+                continue
+            with open(os.path.join(_svc, _fn), encoding="utf-8") as _f:
+                _ptext = _f.read()
+            for _ph in sorted(set(_re.findall(r"__[A-Z_]+__", _ptext))):
+                if _ph not in _subbed:
+                    _plist_bad.append("%s: %s is never substituted" % (_fn, _ph))
+            _plist_seen += 1
+            _args = _re.findall(r"<string>([^<]+)</string>",
+                                _ptext.split("ProgramArguments")[1]
+                                .split("</array>")[0])
+            for _a in _args:
+                if _a.startswith("__BIN__/"):
+                    _cmd = _a[len("__BIN__/"):]
+                    if not os.path.exists(os.path.join(_root, "bin", _cmd)):
+                        _plist_bad.append("%s: runs %s, not in bin/" % (_fn, _cmd))
+                elif _a.startswith("/"):
+                    # AN ABSOLUTE PATH IN A LAUNCHD UNIT IS A macOS FACT, and
+                    # asserting it on a machine that cannot run launchd checks
+                    # the wrong system. CI went red on ubuntu at 5d66046 over
+                    # /usr/bin/caffeinate, which is not missing — it is macOS
+                    # only, and so is the plist naming it.
+                    #
+                    # The skip is NARROW and announced, not a platform-shaped
+                    # hole: everything else about these units is still checked
+                    # everywhere — placeholders substituted, __BIN__/ commands
+                    # present — because those are facts about this repo. Only
+                    # "does this absolute path exist on the running host" is
+                    # deferred, and only where the answer cannot mean anything.
+                    if sys.platform == "darwin":
+                        if not os.path.exists(_a):
+                            _plist_bad.append("%s: runs %s, which is missing"
+                                              % (_fn, _a))
+                    else:
+                        _plist_skipped.append("%s: %s" % (_fn, _a))
+        assert not _plist_bad, \
+            "launchd units that would load and then fail: %s" \
+            % "; ".join(_plist_bad)
+        # The deferral is stated rather than silent, and it must not swallow
+        # the whole check: a plist with no __BIN__/ command and no substituted
+        # placeholder would otherwise be examined for nothing at all.
+        assert _plist_seen, \
+            "no launchd unit was examined; services/*.plist stopped matching"
+        if _plist_skipped and not _quiet_selftest:
+            print("stem-install: %d absolute plist path(s) not checked on %s "
+                  "(macOS-only units): %s"
+                  % (len(_plist_skipped), sys.platform,
+                     ", ".join(_plist_skipped)))
+
+        # 0b) EVERY PATH install.sh REACHES FOR EXISTS. The bootstrap guards its
+        #     launchd install with `[ -f "$PLIST_SRC" ]`, which is correct on a
+        #     machine without launchd and CATASTROPHIC when the path is wrong:
+        #     it does not fire, prints nothing, and the installer reports
+        #     success having skipped the daemon. Measured 2026-08-25 — both
+        #     plist sources still pointed at `conductor/com.the operator.cockpitd.plist`
+        #     and `conductor/com.the operator.cockpit-sweep.plist`, two renames stale,
+        #     so every fresh install since had no daemon and no sweep, which is
+        #     to say no dead-session detection at all, while README.md said
+        #     otherwise.
+        #
+        #     A file-existence guard turns a wrong path into a silent skip, so
+        #     the paths have to be checked somewhere that fails loudly instead.
+        if os.path.exists(_boot):
+            with open(_boot, encoding="utf-8") as _f:
+                _sh = _f.read()
+            #     One exception, named and reasoned rather than hidden behind a
+            #     laxer regex: the queue-orchestrator skill was left in the
+            #     pre-split repo and never migrated. install.sh now GUARDS that
+            #     link and says so instead of creating a dangling symlink, which
+            #     is the correct handling of a path that is legitimately absent
+            #     — but the path is still absent, so it has to be listed here or
+            #     this check would demand a file nobody intends to add.
+            _absent_on_purpose = {"skill/queue-orchestrator"}
+            _refs = _re.findall(r'"\$SCRIPT_DIR/([^"$]+)"', _sh)
+            _gone = sorted({r for r in _refs
+                            if r not in _absent_on_purpose
+                            and not os.path.exists(os.path.join(_root, r))})
+            assert not _gone, \
+                "install.sh reaches for paths this repo does not have: %s " \
+                "— a `[ -f ]` guard turns each into a silent skip" \
+                % ", ".join(_gone)
+        # THE BOOTSTRAP'S LINUX UNITS AND CODEX WIRING, run through install.sh's
+        # own check entries with a scratch HOME and XDG_CONFIG_HOME: units
+        # written and idempotent, enabled only through a recording stub (never
+        # the real systemctl); Codex hooks merged into a scratch ~/.codex with a
+        # stub `codex` on PATH, backed up once, a re-run a no-op. Not on Windows: these are install.sh's
+        # Linux entries (systemd --user units), and Windows installs through install.ps1, so running them
+        # there tests a path no Windows user takes (Windows tier 0, row 16).
+        if os.path.exists(_boot) and os.name != "nt":
+            import subprocess as _sp
+            import tempfile as _tf
+            _scr = _tf.mkdtemp(prefix="stem-install-boot-")
+            try:
+                _env = {k: v for k, v in os.environ.items()
+                        if k not in ("GB_BUS", "FABRIC_BUS", "GB_STATE",
+                                     "FABRIC_STATE", "TMUX")}
+                _env.update(C.scratch_home(_scr))
+                _env.update(CC_COCKPIT_STATE=os.path.join(_scr, "state"),
+                            TMUX_TMPDIR=_scr, TMPDIR=_scr,
+                            XDG_CONFIG_HOME=os.path.join(_scr, "cfg"))
+                for _entry, _pass in (("--systemd-check", "systemd check: pass"),
+                                       ("--codex-check", "codex check: pass"),
+                                       ("--uninstall-check", "uninstall check: pass")):
+                    _r = _sp.run(["bash", _boot, _entry], env=_env, cwd=_scr,
+                                 stdout=_sp.PIPE, stderr=_sp.STDOUT, timeout=120)
+                    _o = _r.stdout.decode("utf-8", "replace")
+                    assert _r.returncode == 0 and _pass in _o, \
+                        "install.sh %s failed:\n%s" % (_entry, _o)
+                assert not os.listdir(os.path.join(_scr, "cfg")) \
+                    if os.path.isdir(os.path.join(_scr, "cfg")) else True, \
+                    "the check entries clean up their own temp config"
+            finally:
+                import shutil as _sh
+                _sh.rmtree(_scr, ignore_errors=True)
+        #    `stem-event` is NOT a command and never was: `stem-event: drain` is
+        #    the literal line stemd types into the Conductor's composer. Named
+        #    here so the next reader does not go looking for the program.
+        _not_commands = {"stem-event"}
+        for _rel in ("charters/director.md", "charters/manager.md", "AGENTS.md"):
+            _p = os.path.join(_root, _rel)
+            if not os.path.exists(_p):
+                continue
+            with open(_p, encoding="utf-8") as _f:
+                _text = _f.read()
+            _named = set(_re.findall(r"`(stem[a-z-]*|cockpit[a-z-]*)\b", _text))
+            _missing = sorted(n for n in _named - _not_commands if n not in _bin)
+            assert not _missing, \
+                "%s names commands that do not exist in bin/: %s" \
+                % (_rel, ", ".join(_missing))
+        # 0c) ENFORCEMENT.md'S CITATIONS RESOLVE TO CODE THAT IS STILL THERE.
+        #     That document's whole claim on the reader is that it was written
+        #     from tracing the source, and it is sold as the part to read first.
+        #     An operator checking whether a refusal really exists is the use it
+        #     invites, so a citation that lands somewhere else is the one defect
+        #     it cannot afford.
+        #
+        #     IT CITED LINE NUMBERS UNTIL 2026-08-26, and they were the wrong
+        #     anchor. All six were stale by 2026-08-25 — extracting
+        #     composer_state() out of gate() moved everything below it — and
+        #     over the following day every edit to _stem.py or stemd moved them
+        #     again, five times. This check caught all five, which sounds like
+        #     it working and is not: a check that fires every time on the same
+        #     class of change is an anchor choice sending a bill.
+        #
+        #     A citation is now `file` `symbol()` and a FRAGMENT of the line
+        #     that enforces the rule. The fragment travels with the code, so
+        #     ordinary edits move nothing — and when this does fail it means
+        #     something: the branch was deleted, or its message reworded, which
+        #     are exactly the changes that should force the document to be
+        #     re-read.
+        _enf = os.path.join(_root, "docs", "ENFORCEMENT.md")
+        if os.path.exists(_enf):
+            with open(_enf, encoding="utf-8") as _f:
+                _etext = _f.read()
+            _cites = _re.findall(
+                r"`([A-Za-z0-9_.-]+)` `([A-Za-z0-9_]+)\(\)` \u2014 `([^`]+)`",
+                _etext)
+            assert _cites, \
+                "ENFORCEMENT.md carries no `file` `symbol()` \u2014 `fragment` " \
+                "citations; the check below is then vacuous"
+            _bad = []
+            for _fn, _sym, _frag in _cites:
+                _src = os.path.join(_root, "bin", _fn)
+                if not os.path.exists(_src):
+                    _bad.append("%s names a file not in bin/" % _fn)
+                    continue
+                with open(_src, encoding="utf-8") as _f:
+                    _lines = _f.read().split("\n")
+                _starts = [i for i, l in enumerate(_lines)
+                           if _re.match(r"^\s*def %s\(" % _re.escape(_sym), l)]
+                if not _starts:
+                    _bad.append("%s: %s() is not defined there" % (_fn, _sym))
+                    continue
+                _b = _starts[0]
+                _ind = len(_lines[_b]) - len(_lines[_b].lstrip())
+                _e = next((i for i in range(_b + 1, len(_lines))
+                           if _lines[i].strip()
+                           and len(_lines[i]) - len(_lines[i].lstrip()) <= _ind),
+                          len(_lines))
+                _hits = [i for i in range(_b, _e) if _frag in _lines[i]]
+                if not _hits:
+                    _bad.append("%s %s(): %r is no longer in it"
+                                % (_fn, _sym, _frag))
+                elif len(_hits) > 1:
+                    # Ambiguity is a failure too: a citation that could mean two
+                    # lines does not tell the reader which refusal to look at.
+                    _bad.append("%s %s(): %r matches %d lines"
+                                % (_fn, _sym, _frag, len(_hits)))
+            assert not _bad, \
+                "ENFORCEMENT.md cites code that is no longer there: %s" \
+                % "; ".join(_bad)
+
+            #     ...and README.md's summary of that table matches the table.
+            #     Three spelled-out numbers a reader uses to judge how much of
+            #     this is actually enforced.
+            _readme = os.path.join(_root, "README.md")
+            if os.path.exists(_readme):
+                with open(_readme, encoding="utf-8") as _f:
+                    _rtext = _f.read()
+                # AN UNKNOWN WORD USED TO READ AS A MISMATCH. This was a hand
+                # -written lookup, and the first number that fell outside it —
+                # "Twenty-seven" — produced None, which then "disagreed" with a
+                # table that was in fact correct. The failure named the right
+                # words and the right numbers side by side and was still wrong
+                # about which had drifted, which is worse than not checking:
+                # it sends the reader to fix the document that was accurate.
+                _ones = ("Zero One Two Three Four Five Six Seven Eight Nine "
+                         "Ten Eleven Twelve Thirteen Fourteen Fifteen Sixteen "
+                         "Seventeen Eighteen Nineteen").split()
+                _tens = {"Twenty": 20, "Thirty": 30, "Forty": 40, "Fifty": 50}
+                _words = {w: i for i, w in enumerate(_ones)}
+                for _t, _tv in _tens.items():
+                    _words[_t] = _tv
+                    for _i, _w in enumerate(_ones[1:10], 1):
+                        _words["%s-%s" % (_t, _w.lower())] = _tv + _i
+                _counts = {}
+                for _head, _key in (("## Code-enforced", "code"),
+                                    ("## Detectors", "detector"),
+                                    ("## Charter-only", "charter")):
+                    _i = _etext.find(_head)
+                    if _i < 0:
+                        continue
+                    _j = _etext.find("\n## ", _i + 1)
+                    _sec = _etext[_i:_j if _j > 0 else len(_etext)]
+                    _counts[_key] = len([l for l in _sec.split("\n")
+                                         if l.startswith("|")
+                                         and not l.startswith("|---")
+                                         and not _re.match(r"^\|\s*rule\s*\|", l)])
+                _claimed = _re.search(
+                    # Hyphens are part of the word: `\w+` on "Twenty-five"
+                    # captures "five", which then failed against a table that
+                    # was right. The check's own first bug.
+                    r"([\w-]+) are enforced by code.*?([\w-]+) are detectors"
+                    r".*?([\w-]+) are charter-only", _rtext, _re.S)
+                if _claimed:
+                    _unknown = [_claimed.group(i) for i in (1, 2, 3)
+                                if _claimed.group(i) not in _words]
+                    assert not _unknown, \
+                        ("README.md spells a count this check cannot read: %s "
+                         "— an unreadable word is not a drift, and reporting it "
+                         "as one sends the reader to fix the correct document"
+                         % ", ".join(_unknown))
+                if _claimed and len(_counts) == 3:
+                    _want = [_words.get(_claimed.group(i)) for i in (1, 2, 3)]
+                    _have = [_counts["code"], _counts["detector"], _counts["charter"]]
+                    assert _want == _have, \
+                        "README.md says %s code / %s detector / %s charter rules; " \
+                        "ENFORCEMENT.md has %d / %d / %d" \
+                        % (_claimed.group(1), _claimed.group(2), _claimed.group(3),
+                           _have[0], _have[1], _have[2])
+
+        # 0d) EVERY CHARTER TEMPLATE GETS A ROW IN --drift, DELIVERED OR NOT.
+        #     The failure this closes is silence, not a wrong answer: a template
+        #     with no entry in CHARTERS produced NO row, so `--drift` printed the
+        #     director's "matches" and a reader concluded the charters were
+        #     healthy while charters/manager.md had never been rendered anywhere.
+        #     brainstem's own docs/ENFORCEMENT.md already recorded the
+        #     consequence; the instrument whose job it was did not.
+        #
+        #     Asserted against the DIRECTORY rather than a list, so adding a
+        #     charter tomorrow is covered tomorrow. A list here would be a second
+        #     place to remember, and forgetting it fails silent — which is the
+        #     exact defect being fixed.
+        _tmpls = set(charter_templates())
+        assert _tmpls, \
+            "no charter templates found at all; this check is then vacuous"
+        _rows = {n for n, _v in drift(os.path.join(tmp, "drift-home"))}
+        _silent = sorted(t for t in _tmpls
+                         if t not in _rows and CHARTERS.get(t) not in _rows)
+        assert not _silent, \
+            "charter templates that --drift says NOTHING about: %s — a reader " \
+            "sees the other rows and concludes the charters are healthy" \
+            % ", ".join(_silent)
+
+        # ...and the undelivered ones say so in a word a reader can act on,
+        # distinct from MISSING. MISSING means we meant to render it and the
+        # file is gone; UNDELIVERED means nothing ever meant to, which is an
+        # unrecorded decision rather than a lost file.
+        # THREE KINDS OF ROW, and the middle one exists because a finding got
+        # FIXED. A template in CHARTERS renders to the state home and is
+        # checksummed. manager.md is delivered per repo by --manager, so there
+        # is no state-home copy to compare and the row reports its SCOPE rather
+        # than claiming a health this report cannot see. Anything else has no
+        # delivery mechanism at all and is UNDELIVERED.
+        _rows2 = dict(drift(os.path.join(tmp, "drift-home")))
+        _undel = {n for n, v in _rows2.items() if v.startswith("UNDELIVERED")}
+        _expect_undel = {t for t in _tmpls
+                         if t not in CHARTERS and t != MANAGER_TEMPLATE}
+        assert _undel == _expect_undel, \
+            ("UNDELIVERED rows do not match the templates with no delivery "
+             "mechanism: %r vs %r" % (sorted(_undel), sorted(_expect_undel)))
+        if MANAGER_TEMPLATE in _tmpls:
+            assert _rows2[MANAGER_TEMPLATE].startswith("delivered PER REPO"), \
+                ("the manager charter has a delivery mechanism now and the row "
+                 "must say so rather than repeat a fixed finding: %r"
+                 % _rows2[MANAGER_TEMPLATE])
+
+        # 0e) THE MANAGER CHARTER REACHES A PROJECT REPO, ADDITIVELY.
+        #     The operator ruled the project sessions ARE the managers, so delivery is
+        #     into each repo. The charter is its own file — wholly owned here,
+        #     therefore drift-checkable — and AGENTS.md gains one import, the
+        #     same shape CLAUDE.md already uses. Rendering INTO AGENTS.md would
+        #     put a template inside a hand-written file, which is the
+        #     second-maintained-copy problem this fleet's parity rule exists to
+        #     prevent and would make drift unmeasurable: no checksum can
+        #     separate the repo's edits from the template's.
+        _repo = os.path.join(tmp, "proj")
+        os.makedirs(os.path.join(_repo, ".git"))
+        with open(os.path.join(_repo, "AGENTS.md"), "w", encoding="utf-8") as _f:
+            _f.write("# proj\n\nthe project's own brief\n")
+
+        # A DRY RUN WRITES NOTHING. Same contract the state install keeps.
+        _said = manager_render(_repo, dry=True)
+        assert any(v == "render" for v, _d in _said), _said
+        assert not os.path.exists(os.path.join(_repo, MANAGER_DEST)), \
+            "a dry run rendered the charter anyway"
+        assert MANAGER_IMPORT not in open(
+            os.path.join(_repo, "AGENTS.md"), encoding="utf-8").read(), \
+            "a dry run edited AGENTS.md anyway"
+
+        _said = manager_render(_repo)
+        assert os.path.exists(os.path.join(_repo, MANAGER_DEST)), _said
+        _agents = open(os.path.join(_repo, "AGENTS.md"), encoding="utf-8").read()
+        assert MANAGER_IMPORT in _agents, _agents
+        # ADDITIVE: the repo's own brief survives. An installer that replaced it
+        # would be deleting the thing that made the repo legible.
+        assert "the project's own brief" in _agents, _agents
+
+        # IDEMPOTENT, and the import is not appended twice. A charter delivered
+        # on every install would grow AGENTS.md without bound.
+        _said = manager_render(_repo)
+        assert all(v == "keep" for v, _d in _said), _said
+        assert open(os.path.join(_repo, "AGENTS.md"),
+                    encoding="utf-8").read().count(MANAGER_IMPORT) == 1
+
+        # A TEMPLATE THAT MOVED IS AN UPGRADE, NOT A LOCAL EDIT. The first
+        # version compared the rendered file to the template and called every
+        # difference "local edits", so editing the TEMPLATE reported the REPO
+        # as touched — two causes, one reading, in the middle of a day spent
+        # arguing against exactly that.
+        _tpl_path = os.path.join(DIST, MANAGER_TEMPLATE)
+        # BYTES, read and restored: this edits the checkout's own template, and a text-mode
+        # restore rewrote every line as CRLF on Windows (found emulating Windows writes for R18).
+        with open(_tpl_path, "rb") as _f:
+            _orig = _f.read()
+        try:
+            with open(_tpl_path, "ab") as _f:
+                _f.write(b"\nan upstream amendment\n")
+            _said = manager_render(_repo)
+            assert any(v == "upgrade" for v, _d in _said), \
+                ("a moved template must read as an upgrade, not a local edit: "
+                 "%r" % (_said,))
+            assert "an upstream amendment" in open(
+                os.path.join(_repo, MANAGER_DEST), encoding="utf-8").read()
+        finally:
+            with open(_tpl_path, "wb") as _f:
+                _f.write(_orig)
+            manager_render(_repo)
+
+        # A LOCALLY EDITED CHARTER IS NOT OVERWRITTEN — that edit may be the
+        # thing keeping the project running, and an installer is not entitled
+        # to that judgement. Same call the director charter makes.
+        with open(os.path.join(_repo, MANAGER_DEST), "a", encoding="utf-8", newline="") as _f:
+            _f.write("\nlocal amendment\n")
+        _said = manager_render(_repo)
+        assert any(v == "PRESERVED" for v, _d in _said), _said
+        assert "local amendment" in open(os.path.join(_repo, MANAGER_DEST),
+                                         encoding="utf-8").read()
+
+        # NO AGENTS.md IS REPORTED, NOT SILENTLY FINE. A charter rendered where
+        # nothing imports it is delivered and unread, which is exactly the state
+        # this whole ruling was opened to fix.
+        _bare = os.path.join(tmp, "bare")
+        os.makedirs(os.path.join(_bare, ".git"))
+        _said = manager_render(_bare)
+        assert any(v == "MISSING" for v, _d in _said), _said
+
+        home = os.path.join(tmp, "state")
+        os.environ["CC_COCKPIT_STATE"] = home
+
+        # 1) A DRY RUN WRITES NOTHING, including the state home itself.
+        install(home, dry=True)
+        assert not os.path.isdir(home), "a dry run created the state home"
+
+        # 2) A REAL INSTALL IS IDEMPOTENT and reports what it kept.
+        first = install(home)
+        assert os.path.isdir(os.path.join(home, "plans"))
+        assert any(w == "render" for w, _d in first), first
+        again = install(home)
+        assert not any(w == "render" for w, _d in again), \
+            ("a second install must not re-render an unchanged charter", again)
+
+        # 3) EXISTING STATE IS NEVER CLOBBERED. This is the failure that would
+        #    cost the most and be noticed the latest.
+        assert C.append_bytes(C.events_path(), b'{"ts": 1, "session": "x", "state": "done"}\n')
+        size = os.path.getsize(C.events_path())
+        out = install(home)
+        assert os.path.getsize(C.events_path()) == size, "the bus was touched"
+        assert any(w == "keep" for w, _d in out), out
+
+        # 4) A HAND-EDITED CHARTER IS PRESERVED, not overwritten. Somebody's
+        #    edit may be the thing keeping the fleet running.
+        live = os.path.join(home, "director", "CLAUDE.md")
+        if os.path.exists(live):
+            with open(live, "a", encoding="utf-8", newline="") as f:
+                f.write("\nlocal edit\n")
+            out = install(home)
+            assert any(w == "PRESERVED" for w, _d in out), out
+            assert "local edit" in open(live, encoding="utf-8").read()
+            # ...and drift REPORTS it rather than fixing it.
+            assert any("DRIFT" in v for _n, v in drift(home)), drift(home)
+
+        # 5) POLICY IS NEVER WRITTEN. Authority is granted, never installed.
+        assert not os.path.isdir(os.path.join(home, "policy")), \
+            "the installer created policy"
+        assert any(w == "policy" and "watch" in d for w, d in install(home))
+
+        # 6) PREFLIGHT NAMES EVERY CHECK, passed or failed — "install failed"
+        #    is not actionable and "tmux is not on PATH" is.
+        names = [n for n, _ok, _d in preflight("/nonexistent")]
+        assert "fabric" in names and "tmux" in names and "python" in names, names
+        fab = [ok for n, ok, _d in preflight("/nonexistent") if n == "fabric"]
+        assert fab == [False], "a missing fabric must be reported"
+        # A trusted-proxy list stemd would refuse a line of FAILS preflight.
+        _tph = os.path.join(tmp, "tp-home")
+        os.makedirs(_tph)
+        assert trusted_proxies_check(_tph)[1], "absent is fine"
+        with open(os.path.join(_tph, "stemd-trusted-proxies"), "w", encoding="utf-8") as f:
+            f.write("# nginx\n10.255.1.9\n::1\n")
+        assert trusted_proxies_check(_tph)[1]
+        with open(os.path.join(_tph, "stemd-trusted-proxies"), "a", encoding="utf-8", newline="") as f:
+            f.write("10.0.0.0/8\nproxy.lan\n")
+        _tp = trusted_proxies_check(_tph)
+        assert not _tp[1] and "10.0.0.0/8" in _tp[2] and "proxy.lan" in _tp[2], _tp
+
+        # 7) ...AND REPORTED AS A NOTE, NOT AS FAIL, because it is not fatal and
+        #    the exit code agrees. Measured from a cold clone under a fresh HOME
+        #    — the state every new reader is in — the old renderer printed
+        #    `fabric  FAIL  absent — local-only install` and then exited 0, on a
+        #    stranger's very first command. Run end to end, because the defect
+        #    was in main()'s printf and not in preflight(), which has been
+        #    correct all along.
+        env = dict(os.environ)
+        env["CC_COCKPIT_STATE"] = os.path.join(tmp, "preflight-home")
+        rc, out, err = C.run_tool(os.path.realpath(__file__),
+                                  ["--check", "--fabric", "/nonexistent"], env)
+        assert rc == 0, (rc, out, err)
+        line = [l for l in out.splitlines() if l.startswith("fabric")]
+        assert len(line) == 1 and " note " in line[0], (line, out)
+        assert "FAIL" not in out, \
+            "nothing may say FAIL on a run that exits 0: %r" % out
+
+        # 7b) WINDOWS (tier 0, row 16; the real Windows run R16): the checks pass on win32, the install
+        #     refuses by name and points at install.ps1, and nothing printed leaves ASCII (a child on
+        #     Windows writes cp1252, so an em dash came back as U+FFFD).
+        import contextlib as _cl
+        import io as _io
+        _plat, _which = sys.platform, shutil.which
+        try:
+            # shutil.which reads sys.platform and takes its Windows path (which needs _winapi off
+            # Windows), so it is stubbed: every tool is "present" and only the platform is under test
+            shutil.which = lambda cmd, *a, **k: os.path.join(os.sep, "stub", os.path.basename(cmd))
+            sys.platform = "win32"
+            _pl = [(ok, d) for n, ok, d in preflight("/nonexistent") if n == "platform"]
+            assert _pl and _pl[0][0] and "install.ps1" in _pl[0][1], _pl
+            _buf = _io.StringIO()
+            with _cl.redirect_stdout(_buf):
+                _rc = main(["--fabric", "/nonexistent", "--dry-run"])
+            _txt = _buf.getvalue()
+            assert _rc == 2 and "refusing to install on Windows" in _txt and "install.ps1" in _txt, (_rc, _txt)
+            assert all(ord(c) < 128 for c in _txt), "printed output is ASCII: %r" % _txt
+        finally:
+            sys.platform, shutil.which = _plat, _which
+
+        # 8) THE FEDERATION BEARER CHECK (OSS blocker #4): a downgrade is named
+        #    and passes, a bad label or a non-owner-only runners file FAILs, and
+        #    a runner's conductor line is reported. Never a token in the detail.
+        import _stem_fedbearer as FB
+        fh = os.path.join(tmp, "fed-home")
+        gbs = os.path.join(tmp, "fed-gb")
+        os.makedirs(fh)
+        os.makedirs(gbs)
+        assert federation_check(fh, gbs) == (True, "none granted"), federation_check(fh, gbs)
+
+        def _fed(home, gb_state):
+            """federation_check. On Windows the runners file's ACL is checked by SID now (the write-
+            mask trust check), so no named skip prefixes the detail on any OS."""
+            ok_, det_ = federation_check(home, gb_state)
+            assert not det_.startswith("SKIPPED on Windows"), det_
+            return ok_, det_
+        rp = os.path.join(fh, "runners")
+        FB._write_runners_fixture(rp, ["fp0 me host=10.0.0.1,bearer=lan-http",
+                                       "fp1 host-a host=10.255.1.9,bearer=lan-http",
+                                       "fp2 laptop host=10.255.1.8,bearer=lan-http",
+                                       "fp3 vm host=10.0.0.7,bearer=pin:" + "c" * 64,
+                                       "fp4 dark host=10.0.0.8"])
+        with open(os.path.join(fh, "runner-name"), "w", encoding="utf-8") as f:
+            f.write("me\n")
+        ok, det = _fed(fh, gbs)
+        assert ok and det == "DOWNGRADE plain-http: host-a, laptop; pinned: vm", det
+        assert "c" * 17 not in det, "never a pin in the detail (C4)"
+        FB._write_runners_fixture(rp, ["fp1 host-a host=10.255.1.9,bearer=lan-htp"])
+        ok, det = _fed(fh, gbs)
+        assert not ok and "bad bearer= label: host-a" in det, det
+        if os.name != "nt":
+            FB._write_runners_fixture(rp, ["fp1 host-a host=10.255.1.9,bearer=lan-http"],
+                                      mode=0o664)
+            ok, det = _fed(fh, gbs)
+            assert not ok and "not owner-only" in det, det
+        else:
+            print("stem-install selftest: the 0664 runners case SKIPPED on Windows (chmod sets no ACL "
+                  "there; the write-mask ACL check is seam-tested in _stem_fedbearer)")
+        FB._write_runners_fixture(rp, [])
+        with open(os.path.join(gbs, "conductor.json"), "w", encoding="utf-8") as f:
+            json.dump({"host": "10.255.1.20", "port": 8787, "token": FB.SENTINEL}, f)
+        ok, det = _fed(fh, gbs)
+        assert ok and det == "none granted; conductor: withheld (not-listed)", det
+        FB._write_runners_fixture(os.path.join(gbs, "runners"),
+                                  ["fp9 falcon host=10.255.1.20,port=8787,bearer=lan-http"])
+        ok, det = _fed(fh, gbs)
+        assert ok and det.endswith("conductor: DOWNGRADE plain-http") and FB.SENTINEL not in det
+        # T4: a tailnet peer is its OWN list in preflight, never in the downgrade list,
+        # and a tailnet-http label on a non-tailnet address is a withhold, not a FAIL
+        FB._write_runners_fixture(rp, ["fp1 host-a host=10.255.1.9,bearer=lan-http",
+                                       "fp5 ts host=100.100.1.2,bearer=tailnet-http",
+                                       "fp6 ts6 host=fd7a:115c:a1e0::2,bearer=tailnet-http",
+                                       "fp7 cg host=100.128.0.1,bearer=tailnet-http",
+                                       "fp8 magic host=peer.tail1234.ts.net,bearer=tailnet-http"])
+        with open(os.path.join(gbs, "conductor.json"), "w", encoding="utf-8") as f:
+            json.dump({"host": "100.100.1.1", "port": 8787, "token": FB.SENTINEL}, f)
+        FB._write_runners_fixture(os.path.join(gbs, "runners"),
+                                  ["fp9 falcon host=100.100.1.1,port=8787,bearer=tailnet-http"])
+        ok, det = _fed(fh, gbs)
+        assert ok and det == ("DOWNGRADE plain-http: host-a; tailnet (WireGuard, not TLS): "
+                              "ts, ts6; conductor: tailnet (WireGuard, not TLS)"), det
+        assert FB.SENTINEL not in det
+        FB._write_runners_fixture(os.path.join(gbs, "runners"),
+                                  ["fp9 falcon host=100.100.1.1,port=8787,bearer=lan-http"])
+        ok, det = _fed(fh, gbs)
+        assert ok and det.endswith("conductor: withheld (not-private)"), \
+            ("lan-http still refuses 100.64/10", det)
+        with open(os.path.join(gbs, "conductor.json"), "w", encoding="utf-8") as f:
+            json.dump({"host": "10.255.1.20", "port": 8787, "token": FB.SENTINEL}, f)
+        FB._write_runners_fixture(os.path.join(gbs, "runners"),
+                                  ["fp9 falcon host=10.255.1.20,port=8787,bearer=lan-http"])
+        # ...and end to end it prints as ok, never FAIL, on a downgraded fleet
+        env = dict(os.environ, CC_COCKPIT_STATE=fh, GB_STATE=gbs)
+        FB._write_runners_fixture(rp, ["fp1 host-a host=10.255.1.9,bearer=lan-http"])
+        rc, out, err = C.run_tool(os.path.realpath(__file__),
+                                  ["--check", "--fabric", "/nonexistent"], env)
+        line = [l for l in out.splitlines() if l.startswith("federation bearer")]
+        assert rc == 0 and len(line) == 1 and " ok " in line[0] and "DOWNGRADE" in line[0], out
+    finally:
+        os.environ.pop("CC_COCKPIT_STATE", None)
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("selftest ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

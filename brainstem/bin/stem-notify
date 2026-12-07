@@ -1,0 +1,1973 @@
+#!/usr/bin/env python3
+"""stem-notify — reach the operator about one open ask, on a transport that exists.
+
+THE FAILURE THIS EXISTS FOR, measured 2026-09-25. `_stem.notify_argv` had two
+branches, `terminal-notifier` and `osascript`, and both are macOS-only. Asked
+for an argv on host-b (Windows) and on fabric (Linux) it returned an
+`osascript` command on machines with no `osascript`; `notify()` then swallowed
+the `OSError` by design. So the rule AGENTS.md calls *the rule that justifies
+your existence* — one notification, only for blocked-on-human, only with a
+specific extracted ask — had been silently dead on both machines the operator runs. The
+Conductor minted asks correctly, they reached the bus, `stem-ask --list` showed
+them, and nothing ever reached them.
+
+AND WHY IT IS A TOOL RATHER THAN A PARAGRAPH. The rule lived in prose addressed
+to an agent, next to a `terminal-notifier` command line to copy. Prose cannot
+refuse. This can:
+
+  * it takes an ASK ID, never a message, so the text the operator reads is the question
+    that was minted — read back out of the bus fold, verbatim. There is no
+    argument that lets a hunch through, which is what `stem-ask` already
+    enforces at the mint and what this now enforces at the notification.
+  * it refuses an ask that is already resolved, and it refuses one that does not
+    exist. A notification about a closed ask is the crying-wolf disease wearing
+    an id.
+  * `--once` makes the "never twice for the same ask" rule the tool's job rather
+    than the caller's memory, by appending `ask-acked` and treating an already
+    acked ask as already announced.
+
+WHAT IT DOES NOT DO. It does not decide. `silent_notice` decides for liveness
+and the Conductor decides for asks; this delivers. It does not mint, resolve, or
+type into a pane — a Discord message is not a route into a session, and giving
+it one would cross the line AGENTS.md draws around approvals (hard rule 2).
+Inbound Discord (answer a question by replying) needs a gateway process that
+holds a bot token and is deliberately NOT here; see `docs/NOTIFY.md`.
+
+SMS IS THE ONE TRANSPORT ONLY THIS TOOL HAS. Desktop and Discord live in
+`_stem.notify`, which `stemd` and `stem-sweep` also call for the Conductor's own
+stall. A text to the operator's phone is reserved for a minted, blocked-on-human ask,
+so it is wired here and nowhere else: no other caller can reach it by any
+route. It is capped (one text per ask, then per hour and per day) because a
+phone that buzzes for routine is the crying-wolf disease with a ringtone.
+
+  stem-notify --ask 20260925-a1b2c3      # tell the operator, quoting the ask
+  stem-notify --ask <id> --once          # ...and only ever once
+  stem-notify --status                   # which transports are configured
+  stem-notify --selftest
+
+Exit codes: 0 delivered · 1 bad usage / no such ask / already resolved ·
+2 nothing delivered (every configured transport failed, or SMS was capped) ·
+3 SMS abandoned. `--once` acks only a run that delivered.
+"""
+import argparse
+import json
+import math
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C                                            # noqa: E402
+import _stem_flock as FL                                     # noqa: E402
+
+PROG = "stem-notify"
+
+
+def _bus_lines():
+    """The ask lines of the bus, streamed (C.ask_lines), or nothing. Only
+    fold_asks reads them; the whole bus as text was 358 MB (2026-11-04)."""
+    return C.ask_lines()
+
+
+def title_for(rec):
+    """`cockpit: <session>` — the title every transport shows.
+
+    Kept identical to the form AGENTS.md documents so a Discord message and a
+    Mac notification about the same ask are not two different-looking things."""
+    # `project`, not `session`: that is the key `fold_asks` records carry. This
+    # read `session` until 2026-09-26, so every title said `cockpit: ?`.
+    return "cockpit: %s" % (rec.get("project") or "?")
+
+
+def message_for(rec):
+    """The ask, as the operator reads it: the minted question and its id.
+
+    THE ID IS IN THE MESSAGE, not just the title. `stem-ask --resolve` needs it,
+    and a notification that shows a question without the handle to close it
+    makes the operator go looking for the handle."""
+    return "asking: %s\n[ask:%s]" % (rec.get("text") or "(no question recorded)",
+                                     rec.get("id") or "?")
+
+
+# ---- SMS -------------------------------------------------------------------
+#: EVERYTHING THAT DECIDES WHERE A TEXT GOES, AND HOW OFTEN, LIVES IN ONE
+#: DIRECTORY BESIDE THE CREDENTIALS, found from the password database: not from
+#: $HOME and not from $CC_COCKPIT_STATE (see `fleet_dir`).
+#:
+#:     <home>/.config/fleet/voipms.env       VOIPMS_API_USER, VOIPMS_API_PASS,
+#:                                           VOIPMS_DID, VOIPMS_NOTIFY_TO, and
+#:                                           optionally VOIPMS_NOTIFY_PER_HOUR /
+#:                                           VOIPMS_NOTIFY_PER_DAY and
+#:                                           VOIPMS_NOTIFY_LINK
+#:     <home>/.config/fleet/sms-sent.jsonl   the rate ledger
+#:
+#: notify.json only switches it on: `"sms": true`.
+#:
+#: WHY, the review's MUST-1 on 1b811b9. When the number, the caps and the ledger
+#: lived in notify.json under $CC_COCKPIT_STATE but the creds were found from
+#: the home directory, a scratch state home with an sms block (a test fixture,
+#: a dry run) texted ANY number through the REAL account, uncapped by the real
+#: ledger. Now the worst a stray state home can do is switch on a text to the
+#: real number, under the real caps. This is not a defence against a hostile
+#: process running as the operator, which can read the file directly; it is the
+#: accident the design must not allow.
+SMS_ENV = "voipms.env"
+SMS_ENV_KEYS = ("VOIPMS_API_USER", "VOIPMS_API_PASS", "VOIPMS_DID", "VOIPMS_NOTIFY_TO")
+SMS_PER_HOUR = 3
+SMS_PER_DAY = 10
+#: In GSM-7 UNITS (septets), not characters: a basic-set character is 1, an
+#: extension-table one (GSM_EXT) is 2. The body is folded to GSM-7 first, so it
+#: can never flip the whole text to UCS-2 (70 a segment). Review N1 on 7aa0a9c7.
+SMS_MAX = 160
+#: The GSM 03.38 basic character set (the 7-bit default alphabet), less ESC.
+#: CR and LF are in it, but sms_body collapses all whitespace to one space.
+GSM_BASIC = frozenset(
+    "@\u00a3$\u00a5\u00e8\u00e9\u00f9\u00ec\u00f2\u00c7\n\u00d8\u00f8\r\u00c5\u00e5"
+    "\u0394_\u03a6\u0393\u039b\u03a9\u03a0\u03a8\u03a3\u0398\u039e"
+    "\u00c6\u00e6\u00df\u00c9 !\"#\u00a4%&'()*+,-./0123456789:;<=>?"
+    "\u00a1ABCDEFGHIJKLMNOPQRSTUVWXYZ\u00c4\u00d6\u00d1\u00dc\u00a7"
+    "\u00bfabcdefghijklmnopqrstuvwxyz\u00e4\u00f6\u00f1\u00fc\u00e0")
+#: The extension table (an escape plus one septet: 2 units each), less form feed.
+GSM_EXT = frozenset("^{}\\[~]|\u20ac")
+#: Common non-GSM punctuation with an obvious GSM spelling; NFKD does not
+#: reach these (curly quotes and dashes have no decomposition).
+_GSM_MAP = {
+    "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201b": "'", "\u2032": "'",
+    "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u201f": '"', "\u2033": '"',
+    "\u00ab": '"', "\u00bb": '"', "\u2039": "'", "\u203a": "'",
+    "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2014": "-",
+    "\u2015": "-", "\u2212": "-", "\u2026": "...", "\u2022": "*", "\u00b7": ".",
+    "\u00d7": "x", "\u00f7": "/", "\u2192": "->", "\u2190": "<-", "`": "'",
+}
+#: ONE TEXT PER ASK, AT MOST SMS_MAX, THE ID FIRST. Until 2026-12-03 a long ask
+#: went out as numbered parts, `(1/4) ...`, with the id at the end of the last
+#: one (the operator, 2026-10-29: "all the text messages i get from you are
+#: truncated"). Then voip.ms took more than 20 s to answer one part: part 3 of
+#: 4 timed out, the part carrying the id never arrived, and every rerun resent
+#: from part 1. Now the text is `[ask:<id>] [<link> ][<project>: ]<question>`,
+#: the question cut at a word with "..." so the whole is one SMS; the full
+#: question is on the Overview card the optional link points at.
+#: Minted ids are 15 characters; fold_asks accepts any. A longer id is refused
+#: rather than texted, so the id is never cut (review, S2 on e8d44ed).
+SMS_ID_MAX = 40
+#: An ask whose sends keep failing in a way that MAY have delivered (see
+#: sms_partials) is not texted again after this many, so a flaky gateway
+#: cannot repeat one text all day (review, S3 on e8d44ed).
+SMS_PARTIAL_MAX = 2
+#: Optional, in voipms.env: an https URL (the Overview page) put right after
+#: the id. Not a secret, but --status still prints only whether it is set.
+SMS_LINK_KEY = "VOIPMS_NOTIFY_LINK"
+SMS_LINK_MAX = 60
+#: Attempts, one JSON line each, beside the creds. Ask ids, times, part counts
+#: (always 1 since 2026-12-03; older rows may say more), tries, and on a
+#: failure two FIXED tokens, `fail` and `why` (see _why_token); no text.
+SMS_LEDGER = "sms-sent.jsonl"
+VOIPMS_API = "https://voip.ms/api/v1/rest.php"
+#: voip.ms's origin sometimes takes over 20 s to answer (21.1 s measured
+#: 2026-12-03 from the sending box); stem-notify runs in the background, so
+#: waiting longer costs nothing.
+VOIPMS_TIMEOUT = 45
+#: A call that TIMED OUT is tried again ONCE, the same text, after this pause.
+#: A client-side timeout does not mean voip.ms did not send (a slow answer can
+#: still deliver), so a retry can double-text: one retry bounds that to at most
+#: one duplicate, and the ledger row marks it `dup_risk`. Nothing else is
+#: retried: a status word or an HTTP code is an answer, and retrying it would
+#: only spend calls. No read-back method (getSMS) is used to check first:
+#: VOIPMS_METHODS stays {sendSMS}.
+VOIPMS_RETRY_SLEEPS = (10,)
+#: The sleep between tries. A selftest seam: the selftest replaces it so no
+#: test really sleeps. time.sleep in every real run.
+_sleep = time.sleep
+#: voip.ms sits behind a WAF that answers Python's default user agent
+#: (`Python-urllib/3.x`) with 403. An HONEST name of our own passes: measured
+#: 2026-10-29 from fabric with a read-only getBalance, this string got
+#: `success` and the default got 403. So no borrowed curl UA (review, E on 6d692e7).
+VOIPMS_UA = "brainstem-stem-notify/1"
+#: THE ONLY voip.ms METHODS THIS CODE MAY CALL. The same API password can
+#: order DIDs and spend the account balance, so the method name is checked
+#: against this list before a URL is even built. Widening it is a review item,
+#: never a convenience. The check lives in `voipms_call`, so ALL voip.ms
+#: network I/O must go through that one function; a second urlopen anywhere in
+#: this file would walk round it.
+VOIPMS_METHODS = frozenset({"sendSMS"})
+
+
+def fleet_dir():
+    """`<home>/.config/fleet`, with home from the PASSWORD DATABASE, or None.
+
+    Not `~`: `expanduser` reads $HOME, which a test harness or a sandbox sets
+    to a scratch directory as a matter of course, and this must name the same
+    directory however the process was started. None where there is no `pwd`
+    (Windows): no SMS there, which is fail-closed. The route is fabric's."""
+    try:
+        import pwd
+        return os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".config", "fleet")
+    except (ImportError, KeyError, AttributeError):
+        return None
+
+
+def sms_enabled(cfg):
+    """notify.json switches SMS on, and that is ALL it can say about it.
+
+    `true` or an object (the older block, whose keys are ignored). Not plain
+    truthiness: `"sms": "false"` is a non-empty string (review, D on 6d692e7)."""
+    v = cfg.get("sms")
+    return v is True or isinstance(v, dict)
+
+
+def _digits(number):
+    """A NANP number as 10 digits, or `""`."""
+    # ASCII digits only: str.isdigit() also accepts "²" and "٣", which int()
+    # either refuses or reads as something no phone number contains.
+    d = "".join(c for c in str(number or "") if c in "0123456789")
+    d = d[1:] if len(d) == 11 and d.startswith("1") else d
+    return d if len(d) == 10 else ""
+
+
+def _cap(value, default):
+    v = str(value or "").strip()
+    return int(v) if v and all(c in "0123456789" for c in v) else default
+
+
+def _read_private(path):
+    """The bytes of `path` if it is safe to trust, else (None, reason).
+
+    Refuses a symlink, a non-regular file, a file someone else owns, and a
+    group- or world-accessible one (review S6). Opened O_NOFOLLOW, so a
+    symlink swapped in after the lstat still fails."""
+    import stat
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, "%s is missing" % path
+    except OSError as e:
+        return None, "%s is unreadable (%s)" % (path, type(e).__name__)
+    if stat.S_ISLNK(st.st_mode):
+        return None, "%s is a symlink" % path
+    if not stat.S_ISREG(st.st_mode):
+        return None, "%s is not a regular file" % path
+    # owner and "nobody else may read it": uid and mode bits on POSIX, the owner and ACL by SID
+    # on Windows (finding 9: os.getuid() raised AttributeError there)
+    import _stem_winacl as WACL
+    why = WACL.private_problem(st, path)
+    if why == "not owned by this user":
+        return None, "%s is not owned by this user" % path
+    if why == "group or other can access it":
+        return None, "%s is group/world-accessible (chmod 600)" % path
+    if why:
+        return None, "%s: %s" % (path, why)
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            # The same three checks again ON THE OPEN FILE: the lstat above
+            # and the open are two lookups, and the file can change between
+            # them (review, B on 6d692e7). On Windows the ACL was read by path just
+            # above; on the open file only the kind is re-checked.
+            fst = os.fstat(f.fileno())
+            if not stat.S_ISREG(fst.st_mode) or (os.name != "nt" and (
+                    fst.st_uid != WACL.uid() or fst.st_mode & 0o077)):
+                return None, "%s changed while being opened" % path
+            return f.read(), None
+    except OSError as e:
+        return None, "%s is unreadable (%s)" % (path, type(e).__name__)
+
+
+def _dir_problem(fdir):
+    """Why the fleet dir cannot be trusted, or None (review, B on 6d692e7).
+
+    The files in it are checked, but a symlinked or world-writable directory
+    lets someone else swap the files: a 0777 dir and a symlinked dir were both
+    accepted before this."""
+    import stat
+    try:
+        st = os.lstat(fdir)
+    except FileNotFoundError:
+        return "%s is missing" % fdir
+    except OSError as e:
+        return "%s is unreadable (%s)" % (fdir, type(e).__name__)
+    if stat.S_ISLNK(st.st_mode):
+        return "%s is a symlink" % fdir
+    if not stat.S_ISDIR(st.st_mode):
+        return "%s is not a directory" % fdir
+    # mode bits and uid on POSIX; on Windows, where os.getuid does not exist (this raised
+    # AttributeError there) and st_mode is 0o666, the directory's owner and ACL
+    import _stem_winacl as WACL
+    why = WACL.trust_problem(st, fdir)
+    if why == "owned by another user":
+        return "%s is not owned by this user" % fdir
+    if why == "group or other can write it":
+        return "%s is group/world-writable (chmod 700)" % fdir
+    if why:
+        return "%s: %s" % (fdir, why)
+    return None
+
+
+def load_env(path):
+    """(`KEY=VALUE` lines as a dict, None) or ({}, reason). Never raises or prints."""
+    raw, why = _read_private(path)
+    if raw is None:
+        return {}, why
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return {}, "%s is not UTF-8" % path
+    env = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip().strip('"').strip("'")
+    return env, None
+
+
+def sms_settings(fdir):
+    """(settings, None) or (None, reason) from the fleet dir. Prints nothing secret.
+
+    The reason names a missing KEY or a file problem, never a value."""
+    if not fdir:
+        return None, "no fleet dir on this platform"
+    why = _dir_problem(fdir)
+    if why:
+        return None, why
+    path = os.path.join(fdir, SMS_ENV)
+    env, why = load_env(path)
+    if why:
+        return None, why
+    missing = [k for k in SMS_ENV_KEYS if not env.get(k)]
+    if missing:
+        return None, "%s lacks %s" % (path, ", ".join(missing))
+    to = _digits(env["VOIPMS_NOTIFY_TO"])
+    if not to:
+        return None, "VOIPMS_NOTIFY_TO in %s is not a 10-digit number" % path
+    link, link_why = sms_link(env.get(SMS_LINK_KEY))
+    return {"env": env, "to": to,
+            "per_hour": _cap(env.get("VOIPMS_NOTIFY_PER_HOUR"), SMS_PER_HOUR),
+            "per_day": _cap(env.get("VOIPMS_NOTIFY_PER_DAY"), SMS_PER_DAY),
+            "link": link, "link_why": link_why,
+            "ledger": os.path.join(fdir, SMS_LEDGER)}, None
+
+
+def sms_link(value):
+    """(link, None), (None, None) when unset, or (None, why) when IGNORED. PURE.
+
+    Parsed with urlsplit (review N3 on 7aa0a9c7): the scheme exactly `https`, a
+    non-empty host, no userinfo (no `@`). Then at most SMS_LINK_MAX
+    characters of printable ASCII, no whitespace, and no GSM-7 extension
+    character (each would cost 2 units of the question). It goes into every
+    text, so a bad value must cost the question nothing. `why` never quotes
+    the value."""
+    import urllib.parse
+    v = _as_text(value, "")
+    if not v:
+        return None, None
+    if len(v) > SMS_LINK_MAX:
+        return None, "longer than %d characters" % SMS_LINK_MAX
+    if any(c.isspace() or not (" " < c <= "~") for c in v):
+        return None, "contains whitespace or a non-ASCII character"
+    if any(c in GSM_EXT for c in v):
+        return None, "contains a character SMS counts double (^ { } \\ [ ~ ] |)"
+    try:
+        u = urllib.parse.urlsplit(v)
+    except ValueError:
+        return None, "not a parseable URL"
+    if u.scheme != "https" or not v.startswith("https://"):
+        return None, "not an https:// URL"
+    if not u.netloc or not u.hostname:
+        return None, "has no host"
+    if "@" in u.netloc:
+        return None, "carries a user name or password"
+    return v, None
+
+
+def sms_units(text):
+    """The GSM-7 units `text` costs: 2 for an extension character, else 1. PURE."""
+    return sum(2 if c in GSM_EXT else 1 for c in text)
+
+
+def _is_gsm(text):
+    return all(c in GSM_BASIC or c in GSM_EXT for c in text)
+
+
+def _as_text(value, default):
+    """`value` as a str, whatever it is (None, a number, a list). Never raises.
+    Review N5 on 7aa0a9c7: .split() on a non-str used to escape send_sms."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, str):
+        return value
+    try:
+        return str(value)
+    except Exception:                                        # noqa: BLE001
+        return default
+
+
+def sms_fold(text):
+    """`text` as GSM-7 only, its whitespace collapsed to single spaces. PURE.
+
+    1. Every whitespace character becomes a space, then every remaining
+       control or format character (Unicode Cc and Cf: NUL, ESC, DEL, the
+       zero-width characters, the bidi embeddings, overrides and isolates
+       U+202A-U+202E and U+2066-U+2069) is DROPPED, so an agent-written
+       question cannot reorder what the operator reads after the id (review N2).
+    2. Each character not in GSM-7 is spelled in ASCII where there is an obvious
+       spelling (curly quotes, dashes, the ellipsis), else by NFKD with the
+       combining marks dropped (accents, ligatures, fullwidth forms), else it
+       is DROPPED (an emoji). So the text can never flip to UCS-2 (review N1)."""
+    import unicodedata
+    out = []
+    for c in text:
+        if c.isspace():
+            out.append(" ")
+            continue
+        if unicodedata.category(c) in ("Cc", "Cf"):
+            continue
+        if c in GSM_BASIC or c in GSM_EXT:
+            out.append(c)
+            continue
+        if c in _GSM_MAP:
+            out.append(_GSM_MAP[c])
+            continue
+        d = "".join(x for x in unicodedata.normalize("NFKD", c)
+                    if unicodedata.category(x) not in ("Mn", "Mc", "Me", "Cc", "Cf"))
+        d = "".join(_GSM_MAP.get(x, x) for x in d)
+        if d and _is_gsm(d) and not d.isspace():
+            out.append(d)
+    return " ".join("".join(out).split())
+
+
+def _units_prefix(text, budget):
+    """The length of the longest prefix of `text` costing at most `budget` units."""
+    used = 0
+    for i, c in enumerate(text):
+        used += 2 if c in GSM_EXT else 1
+        if used > budget:
+            return i
+    return len(text)
+
+
+def sms_body(rec, link=None):
+    """The ask as ONE SMS body of at most SMS_MAX GSM-7 UNITS, the id FIRST. PURE.
+
+    `[ask:<id>] ` then `<link> ` when one is configured, then `<project>: `
+    (none for the conductor's own asks, and no `cockpit:` prefix: on a phone
+    those characters are the question's), then the question, folded to GSM-7
+    with control and format characters dropped (sms_fold). A question that does
+    not fit is cut at a word, or mid-word when no space is near, and ends
+    "...". The `[` and `]` around the id are extension characters, 2 units
+    each, and are counted. The id is never cut: send_sms refuses an id over
+    SMS_ID_MAX or not in GSM-7, which leaves room for it and a link of
+    SMS_LINK_MAX however the question runs."""
+    head = "[ask:%s] " % _as_text(rec.get("id"), "?")
+    if link:
+        head += link + " "
+    project = sms_fold(_as_text(rec.get("project"), ""))
+    rest = ("" if project in ("", "conductor") else "%s: " % project) \
+        + (sms_fold(_as_text(rec.get("text"), "")) or "(no question recorded)")
+    room = SMS_MAX - sms_units(head)
+    if sms_units(rest) <= room:
+        return head + rest
+    keep = room - len("...")
+    if keep <= 0:                               # unreachable inside SMS_ID_MAX
+        h = head.rstrip(" ")
+        return h[:_units_prefix(h, SMS_MAX)]
+    k = _units_prefix(rest, keep)
+    cut = rest.rfind(" ", max(k - _CUT_REACH, 0), k + 1)
+    if cut <= 0:
+        cut = k
+    return head + rest[:cut].rstrip(" ") + "..."
+
+
+#: How far back from the end a space is looked for, so a word is kept whole
+#: without wasting most of the text on one long word.
+_CUT_REACH = 30
+
+
+def sms_ledger(path):
+    """(rows, None) or (None, reason). FAILS CLOSED (review S3, S4).
+
+    Absent is the one benign case: no attempts yet. An unreadable file, a
+    non-UTF-8 byte, a line that is not a JSON object, or a row whose `ts` is
+    not a number is a REFUSAL, because a ledger that under-counts is a cap
+    that silently lifts. Deleting the file still resets the caps; that takes a
+    deliberate act in the creds directory, which is the most this can ask."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return [], None
+    except OSError as e:
+        return None, "rate ledger unreadable (%s)" % type(e).__name__
+    try:
+        with os.fdopen(fd, "rb") as f:
+            text = f.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        return None, "rate ledger unreadable (%s)" % type(e).__name__
+    rows = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return None, "rate ledger corrupt at line %d" % n
+        ts = row.get("ts") if isinstance(row, dict) else None
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool) \
+                or not math.isfinite(ts):
+            return None, "rate ledger corrupt at line %d" % n
+        rows.append(row)
+    return rows, None
+
+
+def _ledger_append(path, row):
+    """Append one row; the file is created, and kept, 0600 (review S5)."""
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                 | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if hasattr(os, "fchmod"):      # not on native Windows before Python 3.13
+            os.fchmod(fd, 0o600)
+        else:
+            os.chmod(path, 0o600)
+        os.write(fd, (json.dumps(row, sort_keys=True) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+class _ledger_lock:
+    """An exclusive flock on `<ledger>.lock` around check-and-append (review S1).
+
+    Without it, twelve concurrent asks under per_hour=1 sent four: every
+    reader saw the same empty window before any of them appended."""
+
+    def __init__(self, ledger):
+        self.path = ledger + ".lock"
+        self.fd = None
+
+    def __enter__(self):
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT
+                          | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        FL.lock_ex(self.fd)
+        return self
+
+    def __exit__(self, *_exc):
+        os.close(self.fd)                  # closing releases the flock
+        return False
+
+
+def sms_window(rows, now):
+    """(attempts in the last hour, attempts in the last day). PURE.
+
+    An attempt is its `ok: null` row, written before the call; the outcome row
+    after it is not counted again. A row stamped IN THE FUTURE counts as recent
+    in both windows (review S2): after the clock steps back, skipping it would
+    be a cap that fails open.
+
+    AN ATTEMPT CONFIRMED TO HAVE DELIVERED NOTHING DOES NOT COUNT (the
+    Conductor, 2026-11-25: two of three asks failed outright, still spent the
+    3/hour cap, and the retry was refused). It is excused only by its OWN
+    outcome row, matched on (ts, ask), saying `ok: false`, an integer `sent` of
+    0 AND `fail: refused` (voip.ms refused the text; see _fail_class). A
+    timeout or reset may have delivered, so `fail: transport` counts (review
+    N-1 on d47357c). So do an older multi-part row's partial send, an attempt
+    with no outcome row (a crash, a hang), and any older outcome row without
+    `fail`. An attempt is one row however many TRIES it took."""
+    nothing = {(r["ts"], r.get("ask")) for r in rows
+               if r.get("ok") is False and type(r.get("sent")) is int and r["sent"] == 0
+               and r.get("fail") == "refused"}
+    ts = [r["ts"] for r in rows
+          if r.get("ok") is None and (r["ts"], r.get("ask")) not in nothing]
+    return (sum(1 for t in ts if t > now or now - t < 3600),
+            sum(1 for t in ts if t > now or now - t < 86400))
+
+
+#: Refused calls send no text, but each carries the API password to voip.ms,
+#: so they get their own, larger cap: this many times per_hour / per_day
+#: (review C2 on 9ba0e55). A wrong password costs at most 3 x per_hour calls.
+SMS_REFUSED_FACTOR = 3
+
+
+def sms_refused_window(rows, now):
+    """(refused attempts in the last hour, in the last day). PURE.
+
+    Exactly the attempts sms_window excuses, counted on their own, with the
+    same future-stamp rule."""
+    ts = [r["ts"] for r in rows
+          if r.get("ok") is False and type(r.get("sent")) is int and r["sent"] == 0
+          and r.get("fail") == "refused"]
+    return (sum(1 for t in ts if t > now or now - t < 3600),
+            sum(1 for t in ts if t > now or now - t < 86400))
+
+
+#: The refusal prefix that means "this ask is given up on", as opposed to a cap
+#: that a later window lifts. main() reports it as ABANDONED, never "announced"
+#: (review F2 ruling on b684590).
+ABANDONED = "abandoned: "
+
+
+def sms_partials(rows, ask_id):
+    """This ask's failed attempts that MAY HAVE DELIVERED something. PURE.
+
+    Two shapes, one meaning: a retry could repeat a text the operator already has.
+      * an older multi-part row (`parts` > 1) that delivered at least one part,
+        exactly as before 2026-12-03; an outright failure (sent 0) of one of
+        those is not counted, as it never was.
+      * a single-part row (`parts` 1, every row since 2026-12-03) whose failure
+        is `fail: transport`: a timeout on its last try, a reset, a 5xx, a body
+        with no status. The text may have gone out.
+    A CONFIRMED refusal (`fail: refused`) is never one, so an outage that
+    voip.ms answers (a bad password, a blocked address) abandons nothing."""
+    out = []
+    for r in rows:
+        if r.get("ask") != ask_id or r.get("ok") is not False:
+            continue
+        parts, sent = r.get("parts"), r.get("sent")
+        if type(parts) is int and parts > 1:
+            if type(sent) is int and sent > 0:
+                out.append(r)
+        elif type(sent) is int and sent > 0:
+            out.append(r)                       # no parts key: the oldest rows
+        elif parts == 1 and r.get("fail") == "transport":
+            out.append(r)
+    return out
+
+
+def sms_abandon_detail(ask_id):
+    """`{parts, sent}` of this ask's last uncertain send, read from the real
+    ledger; `{}` when it cannot be read. For the sms-abandoned event only."""
+    sms, why = sms_settings(fleet_dir())
+    if why:
+        return {}
+    rows, why = sms_ledger(sms["ledger"])
+    partial = [] if why else sms_partials(rows, str(ask_id or "?"))
+    return {"parts": partial[-1].get("parts"), "sent": partial[-1].get("sent")} \
+        if partial else {}
+
+
+def sms_refusal(rows, ask_id, now, sms):
+    """Why this ask may NOT be texted now, or None. PURE.
+
+    Every attempt that may have delivered counts against the main caps, which
+    bound texts to the operator; only a CONFIRMED refusal that sent nothing is excused
+    (sms_window). Those refusals have their own, larger cap, which bounds calls
+    to voip.ms (sms_refused_window). Only a DELIVERED text closes the ask's own
+    slot, so a failure can be retried."""
+    if any(r.get("ask") == ask_id and r.get("ok") is True for r in rows):
+        return "already texted for this ask"
+    partial = sms_partials(rows, ask_id)
+    if len(partial) >= SMS_PARTIAL_MAX:
+        return ABANDONED + "%d sends that may have arrived already; more could repeat " \
+            "a text the operator has" % len(partial)
+    hour, day = sms_window(rows, now)
+    if hour >= sms["per_hour"]:
+        return "hourly cap reached (%d)" % sms["per_hour"]
+    if day >= sms["per_day"]:
+        return "daily cap reached (%d)" % sms["per_day"]
+    rhour, rday = sms_refused_window(rows, now)
+    if rhour >= SMS_REFUSED_FACTOR * sms["per_hour"]:
+        return "hourly refused-call cap reached (%d)" % (SMS_REFUSED_FACTOR * sms["per_hour"])
+    if rday >= SMS_REFUSED_FACTOR * sms["per_day"]:
+        return "daily refused-call cap reached (%d)" % (SMS_REFUSED_FACTOR * sms["per_day"])
+    return None
+
+
+def voipms_send(env, to, text, opener=None, urlopen=None):
+    """One sendSMS call. Returns (ok, reason). NEVER RAISES.
+
+    The REASON NEVER CARRIES THE URL: voip.ms takes the API password as a
+    query parameter, so a urllib error's `url` attribute or a repr of the
+    request would print the credential. Only the HTTP code or voip.ms's own
+    status word (`invalid_credentials`, `ip_not_enabled`, ...) comes back."""
+    return voipms_call(env, "sendSMS",
+                       {"did": _digits(env["VOIPMS_DID"]) or env["VOIPMS_DID"],
+                        "dst": to, "message": text},
+                       opener=opener, urlopen=urlopen)
+
+
+def voipms_call(env, method, params, opener=None, urlopen=None):
+    """One voip.ms API call, IF `method` is in VOIPMS_METHODS. (ok, reason).
+
+    THE ONE PLACE THIS FILE TALKS TO voip.ms. The allowlist is checked first,
+    before the credentials are read into a URL, so a refused method never
+    reaches the network. NEVER RAISES, and the reason never carries the URL.
+
+    Two seams: `opener(url, headers, timeout)` replaces the whole request and
+    returns the decoded body; `urlopen` replaces only `urllib.request.urlopen`,
+    so a selftest can drive the REAL branch and see its https URL, its timeout
+    and its verifying TLS context (review S7)."""
+    import ssl
+    import urllib.parse
+    import urllib.request
+    if method not in VOIPMS_METHODS:
+        return False, "refused: voip.ms method %r is not allowlisted" % str(method)[:40]
+    q = dict(params)
+    q.update({"api_username": env.get("VOIPMS_API_USER", ""),
+              "api_password": env.get("VOIPMS_API_PASS", ""),
+              "method": method})
+    url = VOIPMS_API + "?" + urllib.parse.urlencode(q)
+    headers = {"User-Agent": VOIPMS_UA, "Accept": "application/json"}
+    try:
+        if opener is not None:
+            data = opener(url, headers, VOIPMS_TIMEOUT)
+        else:
+            req = urllib.request.Request(url, headers=headers)
+            with (urlopen or urllib.request.urlopen)(
+                    req, timeout=VOIPMS_TIMEOUT,
+                    context=ssl.create_default_context()) as resp:
+                data = json.load(resp)
+    except Exception as e:                                   # noqa: BLE001
+        code = getattr(e, "code", None)
+        if code:
+            return False, "HTTP %s" % code
+        # urllib wraps a socket timeout in URLError; name the timeout, by
+        # type only (the URL carries the password, so never str(e)). Before
+        # Python 3.10 socket.timeout is not TimeoutError (review L-N2; the
+        # macOS system Python is 3.9), so both are named.
+        import socket
+        timeouts = (TimeoutError, socket.timeout)
+        if isinstance(e, timeouts) or isinstance(getattr(e, "reason", None), timeouts):
+            return False, "TimeoutError"
+        return False, type(e).__name__
+    status = data.get("status") if isinstance(data, dict) else None
+    if status == "success":
+        return True, "sent"
+    if not isinstance(status, str) or not status:
+        # Not an answer from voip.ms's API (a proxy page, a changed body), so
+        # not a confirmed refusal: _fail_class reads it as transport.
+        return False, "voip.ms gave no status"
+    return False, "voip.ms said %s" % status[:40]
+
+
+#: 4xx but NOT 429: a rate limit says nothing about whether the request was
+#: acted on, so it is transport and counts (review C2 on 9ba0e55).
+_HTTP_4XX = re.compile(r"HTTP 4(?!29)\d\d")
+#: The voip.ms status words that CONFIRM a text was not sent (review C1 on
+#: 9ba0e55). A word not listed, an API change or a word meaning "queued", is
+#: transport: it counts against the caps and its why is `status-other`.
+#: Widening this is a review item. NOT `sms_failed`: a generic gateway failure,
+#: after which the text may have gone out or been billed (review D1).
+VOIPMS_REFUSALS = frozenset({
+    "invalid_credentials", "ip_not_enabled", "api_not_enabled", "missing_credentials",
+    "missing_method", "missing_did", "missing_dst", "missing_message",
+    "invalid_method", "invalid_did", "invalid_dst", "invalid_message",
+    "sms_toolong", "limit_reached", "no_did",
+})
+#: Known voip.ms words that are NOT confirmed refusals: transport, and they
+#: count against the caps. Listed only so `why` names them instead of
+#: status-other (review L-D1 on 23003b0); still a closed set.
+VOIPMS_TRANSPORT_WORDS = frozenset({"sms_failed"})
+
+
+_TOKEN_EXC = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,39}")
+
+
+def _why_token(reason):
+    """A FIXED-SHAPE token for a failed reason, for the ledger row. PURE.
+
+    So a failure can be diagnosed later without keeping stdout (the Conductor,
+    2026-11-25). Never free text: a status word or exception name that does
+    not fit its pattern becomes `-other`, so nothing from a response body
+    beyond one short [a-z0-9_] word reaches the ledger, and never a URL."""
+    reason = str(reason or "")
+    if reason.startswith("refused: "):
+        return "method-refused"
+    if reason == "voip.ms gave no status":
+        return "no-status"
+    if reason.startswith("voip.ms said "):
+        word = reason[len("voip.ms said "):]
+        return "status-" + word if word in VOIPMS_REFUSALS | VOIPMS_TRANSPORT_WORDS \
+            else "status-other"
+    m = re.fullmatch(r"HTTP (\d{3})", reason)
+    if m:
+        return "http-" + m.group(1)
+    if reason == "TimeoutError":
+        return "timeout"
+    return "error-" + reason if _TOKEN_EXC.fullmatch(reason) else "error-other"
+
+
+def _fail_class(reason):
+    """`refused` or `transport`, for a failed voipms_call reason. PURE.
+
+    `refused` means CONFIRMED NOT SENT: voip.ms answered with a status word,
+    an HTTP 4xx rejected the request (the WAF's 403 included), or the method
+    was refused here before any request. Everything else, a timeout, a reset,
+    an HTTP 5xx, a body with no status, is `transport`: the text may have gone
+    out, so it keeps counting against the caps (the review's N-1 on d47357c)."""
+    reason = str(reason or "")
+    if reason.startswith("refused: "):
+        return "refused"
+    if reason.startswith("voip.ms said ") and reason[len("voip.ms said "):] in VOIPMS_REFUSALS:
+        return "refused"
+    if _HTTP_4XX.fullmatch(reason):
+        return "refused"
+    return "transport"
+
+
+#: Called between the cap check and the attempt append, inside the lock. A
+#: selftest sets it to hold every thread in that window at once, so the lock
+#: test is deterministic rather than a race it usually wins (review, A on
+#: 6d692e7). None in every real run.
+_IN_WINDOW = None
+
+
+def send_sms(rec, fdir=None, now=None, opener=None, urlopen=None):
+    """Text one ask, inside the caps. Returns (ok, reason). Never raises.
+
+    `fdir` is a selftest seam; every real caller leaves it None, which is
+    `fleet_dir()`. There is no parameter through which notify.json or the
+    state home can name a number, a cap, a creds file or a ledger.
+
+    Under the ledger lock: read (fail closed), check the caps, write the
+    attempt BEFORE the call so a crash or a hang still counts, call, write the
+    outcome. A reason starting `skipped:` is the rule working, not a failure.
+    The lock is held across the retries' sleeps, so a second ask waits its
+    turn rather than reading a window this one has not finished writing."""
+    now = time.time() if now is None else now
+    ask_id = str(rec.get("id") or "?")         # never raises, whatever fold_asks held
+    if len(ask_id) > SMS_ID_MAX:
+        return False, "refused: ask id longer than %d characters" % SMS_ID_MAX
+    if not _is_gsm(ask_id) or sms_fold(ask_id) != ask_id:
+        return False, "refused: ask id is not plain GSM-7 text, so it could not arrive whole"
+    sms, why = sms_settings(fleet_dir() if fdir is None else fdir)
+    if why:
+        return False, why
+    try:
+        # The body BEFORE the lock and the reservation row (review N5): a
+        # failure here must not leave an ok:null row behind.
+        text = sms_body(rec, sms.get("link"))
+    except Exception as e:                                   # noqa: BLE001
+        return False, "cannot build the text (%s)" % type(e).__name__
+    try:
+        with _ledger_lock(sms["ledger"]):
+            rows, why = sms_ledger(sms["ledger"])
+            if why:
+                return False, why
+            why = sms_refusal(rows, ask_id, now, sms)
+            if why:
+                return False, why if why.startswith(ABANDONED) else "skipped: " + why
+            if _IN_WINDOW is not None:
+                _IN_WINDOW()       # selftest seam: between check and append
+            try:
+                _ledger_append(sms["ledger"], {"ts": now, "ask": ask_id, "ok": None})
+            except OSError:
+                return False, "cannot write the rate ledger"
+            # ONE text, tried again once only on a timeout (VOIPMS_RETRY_SLEEPS):
+            # a timeout may mean voip.ms is slow, not that it said no. Both
+            # tries are the same attempt; the outcome row says how many there
+            # were, and dup_risk when the first may also have been delivered.
+            tries = 0
+            for pause in (0,) + tuple(VOIPMS_RETRY_SLEEPS):
+                if pause:
+                    _sleep(pause)
+                tries += 1
+                ok, reason = voipms_send(sms["env"], sms["to"], text,
+                                         opener=opener, urlopen=urlopen)
+                if ok or reason != "TimeoutError":
+                    break
+            fail = None if ok else _fail_class(reason)   # before the tries suffix
+            why_tok = None if ok else _why_token(reason)
+            if not ok and tries > 1:
+                reason = "%s (%d tries)" % (reason, tries)
+            row = {"ts": now, "ask": ask_id, "ok": ok, "parts": 1, "sent": 1 if ok else 0,
+                   "tries": tries}
+            if tries > 1:
+                row["dup_risk"] = True     # the timed-out first try may have arrived
+            if fail:
+                row["fail"], row["why"] = fail, why_tok
+            try:
+                _ledger_append(sms["ledger"], row)
+            except OSError:
+                pass
+            return ok, reason
+    except (OSError, ImportError) as e:
+        return False, "cannot lock the rate ledger (%s)" % type(e).__name__
+
+def status_lines(cfg, which=None, fdir=None, now=None):
+    """What `--status` prints. IT NEVER PRINTS THE WEBHOOK, THE NUMBER OR A KEY.
+
+    The URL is a credential: holding it is enough to post to the channel. So
+    this reports presence, exactly as `gb identity` reports a token's path and
+    never its value. The SMS line says which credential KEYS are missing,
+    never what any of them holds, and never a digit of the number.
+
+    `fdir` is a seam; None is `fleet_dir()`. Never raises, whatever the
+    ledger holds (review S4: a non-UTF-8 byte used to crash --status)."""
+    out = []
+    desktop = cfg.get("desktop", True)
+    argv = C.notify_argv("t", "m", which=which)
+    tool = argv[0]
+    usable = bool((which or __import__("shutil").which)(tool))
+    out.append("desktop   %s (%s%s)"
+               % ("on" if desktop else "off", tool,
+                  "" if usable else " — NOT ON PATH, this branch cannot run"))
+    hook = (cfg.get("discord_webhook") or "").strip()
+    out.append("discord   %s" % ("configured" if hook else "not configured"))
+    on = sms_enabled(cfg)
+    if not on:
+        out.append("sms       not configured")
+    else:
+        sms, why = sms_settings(fleet_dir() if fdir is None else fdir)
+        if why:
+            out.append("sms       on, asks only — CANNOT SEND: %s" % why)
+        else:
+            rows, lwhy = sms_ledger(sms["ledger"])
+            if lwhy:
+                use = "%s — sending refused" % lwhy.upper()
+            else:
+                hour, day = sms_window(rows, time.time() if now is None else now)
+                use = "%d/%d this hour, %d/%d today" % (
+                    hour, sms["per_hour"], day, sms["per_day"])
+            out.append("sms       on, asks only (credentials found; %s)" % use)
+            if sms.get("link"):
+                out.append("          %s set: texts carry the link" % SMS_LINK_KEY)
+            elif sms.get("link_why"):
+                out.append("          %s IGNORED (%s; needs https://, no whitespace, "
+                           "at most %d characters)" % (SMS_LINK_KEY, sms["link_why"],
+                                                       SMS_LINK_MAX))
+        stale = sorted(set(cfg["sms"]) & {"to", "per_hour", "per_day", "env_file"}) \
+            if isinstance(cfg.get("sms"), dict) else []
+        if stale:
+            out.append("          notify.json sms.%s IGNORED — set these in %s"
+                       % ("/".join(stale), SMS_ENV))
+    if not desktop and not hook and not on:
+        out.append("")
+        out.append("no transport is configured — notifications go nowhere.")
+        out.append("set one in %s" % os.path.join(C.state_home(), C.NOTIFY_CONFIG))
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=PROG, description=__doc__.splitlines()[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ask", metavar="ID", help="the open ask to announce")
+    ap.add_argument("--once", action="store_true",
+                    help="never announce the same ask twice (appends ask-acked)")
+    ap.add_argument("--status", action="store_true",
+                    help="which transports are configured (prints no secrets)")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+
+    if a.selftest:
+        return _selftest()
+
+    if a.status:
+        for line in status_lines(C.notify_config()):
+            print(line)
+        return 0
+
+    if not a.ask:
+        C.die(PROG, "an ask id is required — this notifies about a minted ask, "
+                    "never about free text (see `stem-ask --list`)")
+
+    known = C.fold_asks(_bus_lines())
+    rec = known.get(a.ask)
+    if rec is None:
+        C.die(PROG, "no such ask: %s (see `stem-ask --list`)" % a.ask)
+    if rec.get("state") == C.ASK_RESOLVED:
+        C.die(PROG, "ask %s is already resolved — announcing a closed ask is "
+                    "the false alarm this project exists to stop" % a.ask)
+    if a.once and rec.get("state") == C.ASK_ACK:
+        print("%s: already announced (acked) — nothing sent" % PROG)
+        return 0
+
+    cfg = C.notify_config()
+    plan = C.notify_plan(title_for(rec), message_for(rec), config=cfg)
+    sms_on = sms_enabled(cfg)
+    if not plan and not sms_on:
+        C.die(PROG, "no transport configured — see `%s --status`" % PROG)
+
+    C.notify(title_for(rec), message_for(rec), config=cfg)
+    texted = None
+    if sms_on:
+        texted, why = send_sms(rec)
+        print("%s: sms %s" % (PROG, why))
+
+    # ABANDONED (review F2 ruling on b684590): two sends that may have arrived
+    # already (a timeout, or an older multi-part send that stopped part way),
+    # so the ask will not be texted again, and whether its text arrived is
+    # unknown. That is not "announced". The ack still goes on with --once,
+    # so nothing retries forever, but the run says so, puts sms-abandoned on
+    # the bus for the Conductor to tell the operator in chat, and, with SMS the only
+    # transport, exits 3: distinct from delivered (0) and failed (2).
+    if texted is False and why.startswith(ABANDONED):
+        last = sms_abandon_detail(rec.get("id"))
+        C.append_event({"ts": int(time.time()), "session": rec.get("project", ""),
+                        "window": "", "state": "sms-abandoned",
+                        "msg": "sms ABANDONED for %s after %d unconfirmed sends"
+                               % (a.ask, SMS_PARTIAL_MAX),
+                        "cwd": "", "ntype": "", "source": PROG, "last_msg": "",
+                        "sms": {"ask": a.ask, "parts": last.get("parts"),
+                                "sent": last.get("sent")}})
+        if a.once:
+            C.append_event(C.ask_event(a.ask, C.ASK_ACK, rec.get("project", "")))
+        print("%s: sms ABANDONED after %d unconfirmed sends — %s's text may never have "
+              "arrived; tell the operator in chat" % (PROG, SMS_PARTIAL_MAX, a.ask))
+        if not plan:
+            return 3
+        print("%s: announced %s on %d transport(s)" % (PROG, a.ask, len(plan)))
+        return 0
+
+    # NOTHING DELIVERED THIS RUN: SMS is the only transport and it failed, or
+    # it was skipped by a cap. That is the "all configured transports failed"
+    # exit the header promises, and it comes BEFORE the --once ack, so the ask
+    # stays un-acked and a later run can still announce it (the review's note on
+    # 6d692e7; the Conductor, 2026-11-25: a cap-skipped --once run printed
+    # "announced ... on 0 transport(s)" and acked an ask the operator never got).
+    # The one skip that IS an announcement is an earlier delivered text for
+    # this same ask: it reached the operator, so --once may ack it.
+    earlier = texted is False and why == "skipped: already texted for this ask"
+    if not plan and not texted and not earlier:
+        print("%s: %s not announced — nothing delivered (sms %s)" % (PROG, a.ask, why))
+        return 2
+
+    if a.once:
+        # The ack IS the "announced" record, and it goes on the bus like
+        # everything else rather than into a file beside it. `stem-ask --list`
+        # already renders "(acked)", so the state the operator sees and the state that
+        # suppresses a second announcement are the same fold.
+        C.append_event(C.ask_event(a.ask, C.ASK_ACK, rec.get("project", "")))
+    print("%s: announced %s on %d transport(s)"
+          % (PROG, a.ask, len(plan) + (1 if texted or earlier else 0)))
+    return 0
+
+
+def _selftest():
+    import shutil
+    import tempfile
+    ok = True
+
+    def check(label, cond):
+        nonlocal ok
+        print("%s %s" % ("ok  " if cond else "FAIL", label))
+        if not cond:
+            ok = False
+
+    # ---- the pure layer: what a notification IS, without sending one --------
+    cfg = {"desktop": False, "discord_webhook": "https://example.invalid/hook"}
+    plan = C.notify_plan("cockpit: fitness", "asking: force-push?", config=cfg)
+    check("desktop:false drops the argv branch",
+          [d[0] for d in plan] == ["webhook"])
+    plan = C.notify_plan("t", "m", config={"discord_webhook": ""})
+    check("no webhook leaves only the desktop branch",
+          [d[0] for d in plan] == ["argv"])
+    check("no config at all is still the desktop branch (unchanged default)",
+          [d[0] for d in C.notify_plan("t", "m", config={})] == ["argv"])
+
+    # ---- the title names the session, read from a real fold -----------------
+    folded = C.fold_asks([json.dumps(C.ask_event("20260101-aaaaaa", C.ASK_OPEN,
+                                                 "fitness", "force-push?"))])
+    check("title names the ask's session, not `?`",
+          title_for(folded["20260101-aaaaaa"]) == "cockpit: fitness")
+
+    # ---- the mention guard, which is a correctness requirement --------------
+    body = C.discord_payload("cockpit: x", "asking: ping @everyone now?")
+    check("@everyone in pane text cannot ping the server",
+          body["allowed_mentions"] == {"parse": []})
+    check("payload carries the question", "force" not in body["content"]
+          and "@everyone" in body["content"])
+    check("payload is bounded", len(C.discord_payload("t", "x" * 9000)["content"]) <= 1900)
+
+    # ---- post_json never raises, whatever the network does -----------------
+    def boom(*_args):
+        raise OSError("no network")
+    check("a dead network is False, not an exception",
+          C.post_json("https://example.invalid", {}, opener=boom) is False)
+    sent = []
+    check("a 2xx is True", C.post_json("https://example.invalid", {"a": 1},
+                                       opener=lambda u, d, h, t: sent.append((u, d)) or True))
+    check("the body it posts is the JSON we built",
+          json.loads(sent[0][1].decode())["a"] == 1)
+
+    # ---- notify() reaches the webhook without a subprocess ------------------
+    posted = []
+    C.notify("cockpit: t", "asking: m?",
+             config={"desktop": False, "discord_webhook": "https://example.invalid/h"},
+             opener=lambda u, d, h, t: posted.append(u) or True)
+    check("notify() delivers to the configured webhook", posted == ["https://example.invalid/h"])
+
+    # ---- malformed and absent config both mean "no transport" --------------
+    home = tempfile.mkdtemp(prefix="stem-notify-selftest-")
+    try:
+        check("absent config is {}", C.notify_config(home) == {})
+        with open(os.path.join(home, C.NOTIFY_CONFIG), "w", encoding="utf-8") as f:
+            f.write("{not json")
+        check("malformed config is {} rather than a crash on the notify path",
+              C.notify_config(home) == {})
+        with open(os.path.join(home, C.NOTIFY_CONFIG), "w", encoding="utf-8") as f:
+            json.dump({"discord_webhook": "https://example.invalid/x"}, f)
+        check("a real config is read", C.notify_config(home).get("discord_webhook"))
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+    # ---- --status never prints the secret ----------------------------------
+    lines = status_lines({"discord_webhook": "https://discord.com/api/webhooks/SECRET/xyz"})
+    check("--status says configured and never the URL",
+          any("configured" in ln for ln in lines)
+          and not any("SECRET" in ln for ln in lines))
+    lines = status_lines({"desktop": False})
+    check("--status names the file when nothing is configured",
+          any("no transport" in ln for ln in lines))
+
+    # ---- the refusals ------------------------------------------------------
+    env = dict(os.environ)
+    home = tempfile.mkdtemp(prefix="stem-notify-bus-")
+    env["CC_COCKPIT_STATE"] = home
+    try:
+        me = os.path.realpath(__file__)
+        rc, out, err = C.run_tool(me, [], env)
+        check("no --ask is a refusal", rc == 1 and "ask id is required" in err)
+        rc, out, err = C.run_tool(me, ["--ask", "20260101-aaaaaa"], env)
+        check("an unknown ask is a refusal", rc == 1 and "no such ask" in err)
+        rc, out, err = C.run_tool(me, ["--status"], env)
+        check("--status works with no config", rc == 0 and "discord" in out)
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+    # ---- SMS: where it reads, text, caps, the API call, the asks-only wiring --
+    num = "2045550100"                      # 555-01xx: reserved, fictional
+    other = "2045550111"
+    import _stem_winacl as WACL
+    real_fleet = os.path.join(WACL.real_home(), ".config", "fleet")   # finding 9
+    saved_env = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE", "CC_COCKPIT_STATE")}
+    os.environ.update(C.scratch_home(tempfile.gettempdir()))
+    os.environ["CC_COCKPIT_STATE"] = tempfile.gettempdir()
+    try:
+        got = fleet_dir()
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    check("MUST-1: the fleet dir comes from the password database, not $HOME "
+          "or $CC_COCKPIT_STATE", got == real_fleet)
+    check("sms: notify.json only switches sms on",
+          sms_enabled({"sms": True}) and not sms_enabled({})
+          and not sms_enabled({"sms": False}))
+    check("D: only true or an object switches it on ('false', 1, 'yes' do not)",
+          sms_enabled({"sms": {}}) and not any(
+              sms_enabled({"sms": v}) for v in ("false", "true", 1, "yes", [1])))
+    check("E: the user agent is our own name, not a borrowed curl one",
+          VOIPMS_UA.startswith("brainstem") and "curl" not in VOIPMS_UA)
+    check("sms: _stem.notify_plan never carries an sms delivery (stemd/sweep cannot text)",
+          [d[0] for d in C.notify_plan("t", "m", config={"desktop": False,
+                                                          "sms": True})] == [])
+    import inspect
+    check("MUST-1: send_sms has no parameter that could carry a number, caps or a creds path",
+          list(inspect.signature(send_sms).parameters) ==
+          ["rec", "fdir", "now", "opener", "urlopen"])
+
+    rec = {"id": "20260101-aaaaaa", "project": "fitness", "text": "force-push?"}
+    check("sms body is `[ask:<id>] <project>: <q>`, the id first, no cockpit: prefix",
+          sms_body(rec) == "[ask:20260101-aaaaaa] fitness: force-push?")
+    check("sms body drops the project when it is the conductor or empty",
+          sms_body(dict(rec, project="conductor")) == "[ask:20260101-aaaaaa] force-push?"
+          and sms_body(dict(rec, project="")) == "[ask:20260101-aaaaaa] force-push?")
+    lnk = "https://overview.example/asks"
+    check("link: placed right after the id, before the project",
+          sms_body(rec, lnk) == "[ask:20260101-aaaaaa] " + lnk + " fitness: force-push?")
+    check("there is no multi-part sending any more (12-03): no part bound, no splitter",
+          not any(n in globals() for n in ("SMS_PARTS_MAX", "_split_parts", "_part_tag",
+                                           "sms_parts")))
+    long_q = ("Ratify or remove: A session copied the voip.ms creds onto fabric "
+              "(~/.config/fleet/voipms.env) using an unrestricted laptop key; that key "
+              "can read every node. Keep it, or remove it and rotate?")
+    lb = sms_body(dict(rec, text=long_q))
+    words = ("fitness: " + long_q).split(" ")
+    check("a long ask is ONE text <= 160, the id first, cut at a word with ...",
+          sms_units(lb) <= SMS_MAX and lb.startswith("[ask:20260101-aaaaaa] fitness: Ratify")
+          and lb.endswith("...") and lb[:-3].split(" ")[-1] in words
+          and ("[ask:20260101-aaaaaa] fitness: " + long_q).startswith(lb[:-3]))
+    import random
+    rnd, every = random.Random(29), True
+    for size in list(range(0, 700, 7)) + [900, 1500]:
+        q = "".join(rnd.choice("ab cd\nefghij") for _ in range(size)).strip() or "q"
+        if rnd.random() < 0.3:
+            q = "z" * size or "q"          # no spaces at all
+        for project in ("fitness", "", "conductor"):
+            for link in (None, lnk, "https://" + "l" * (SMS_LINK_MAX - 8)):
+                for aid in ("20260101-aaaaaa", "i" * SMS_ID_MAX):
+                    r_ = dict(rec, id=aid, project=project, text=q)
+                    body_ = sms_body(r_, link)
+                    head_ = "[ask:%s] " % aid + (link + " " if link else "")
+                    flat = ("fitness: " if project == "fitness" else "") + " ".join(q.split())
+                    whole = body_ == head_ + flat
+                    cut = (body_.endswith("...") and flat.startswith(body_[len(head_):-3])
+                           and sms_units(body_) <= SMS_MAX)
+                    every = every and sms_units(body_) <= SMS_MAX and body_.startswith(head_) \
+                        and "\n" not in body_ and (whole or cut)
+    check("every length, project, link and id: one text <= 160, id (and link) first, "
+          "whole or cut with ...", every)
+    cutb = sms_body(dict(rec, project="", text=("abcdefghi " * 30)))
+    check("the cut is at a word boundary when a space is near",
+          cutb.endswith("abcdefghi...") and sms_units(cutb) <= SMS_MAX)
+    check("a question with no space is cut mid-word, exactly to the bound (in units: "
+          "the id's [ ] cost 2 each)",
+          sms_units(sms_body(dict(rec, text="z" * 400))) == SMS_MAX
+          and len(sms_body(dict(rec, text="z" * 400))) == SMS_MAX - 2)
+    # ---- N1/N2/N5 on 7aa0a9c7: GSM-7 units, no UCS-2, no controls, any type --
+    gsm_ok = lambda b_: all(c in GSM_BASIC or c in GSM_EXT for c in b_)
+    emo = sms_body(dict(rec, text="Ship it \U0001F680? \u201cyes\u201d \u2014 or \u2018no\u2019\u2026 "
+                                   "caf\u00e9 na\u00efve \u00c5ngstr\u00f6m \ufb01ne \uff21 " * 6))
+    check("N1: an emoji / smart-quote question stays GSM-7 (never UCS-2) and <= 160 units",
+          gsm_ok(emo) and sms_units(emo) <= SMS_MAX and "\U0001F680" not in emo
+          and emo.startswith('[ask:20260101-aaaaaa] fitness: Ship it ? "yes" - or \'no\'... '
+                             "caf\u00e9 naive \u00c5ngstr\u00f6m fine A"))
+    br = sms_body(dict(rec, text="[x] " * 100))
+    check("N1: a question full of [ ] counts double and still fits; the id is whole",
+          sms_units(br) <= SMS_MAX and len(br) < SMS_MAX - 40
+          and br.startswith("[ask:20260101-aaaaaa] fitness: [x] [x]") and br.endswith("..."))
+    check("N1: the unit count: basic 1, extension 2",
+          sms_units("a[b]~\u20ac") == 1 + 2 + 1 + 2 + 2 + 2 and sms_units("") == 0)
+    every_ext = True
+    for k in range(0, 400, 3):
+        for aid in ("20260101-aaaaaa", "[" * SMS_ID_MAX, "i" * SMS_ID_MAX):
+            for lk in (None, "https://" + "l" * (SMS_LINK_MAX - 8)):
+                b_ = sms_body(dict(rec, id=aid, text="{}|^ " * k + "\U0001F600" * k), lk)
+                every_ext = every_ext and sms_units(b_) <= SMS_MAX and gsm_ok(b_) \
+                    and b_.startswith("[ask:%s] " % aid)
+    check("N1: every length with extension chars, the longest id and link: <= 160 units, "
+          "GSM-7, id whole", every_ext)
+    ctl = sms_body(dict(rec, text="a\x00b\x1bc\x7fd\u200be\u202ef\u202ag\u202bh\u202ci\u202dj"
+                                   "\u2066k\u2067l\u2068m\u2069n\ufeffo\u00adp\nq\tr"))
+    check("N2: control and format characters (Cc, Cf, bidi U+202A-E / U+2066-9) are "
+          "stripped; whitespace becomes one space",
+          ctl == "[ask:20260101-aaaaaa] fitness: abcdefghijklmnop q r")
+    n5 = [sms_body(dict(rec, text=v)) for v in (None, 42, ["a", "b"], 3.5, "")]
+    check("N5: a non-str question (None, number, list) is coerced, never raised on",
+          n5 == ["[ask:20260101-aaaaaa] fitness: (no question recorded)",
+                 "[ask:20260101-aaaaaa] fitness: 42",
+                 "[ask:20260101-aaaaaa] fitness: ['a', 'b']",
+                 "[ask:20260101-aaaaaa] fitness: 3.5",
+                 "[ask:20260101-aaaaaa] fitness: (no question recorded)"]
+          and sms_body(dict(rec, project=7)) == "[ask:20260101-aaaaaa] 7: force-push?")
+    check("link: accepted only as https, no whitespace, <= %d characters" % SMS_LINK_MAX,
+          sms_link(lnk) == (lnk, None) and sms_link("") == (None, None)
+          and sms_link(None) == (None, None)
+          and all(sms_link(v)[0] is None and sms_link(v)[1]
+                  for v in ("http://overview.example", "https://", "https://a b",
+                            "https://a\tb", "https://" + "l" * SMS_LINK_MAX,
+                            "javascript:x", "https://\u00e9x",
+                            "https://user:pw@overview.example/", "https://u@overview.example",
+                            "ftp://overview.example", "HTTPS://overview.example",
+                            "https:///path", "https://overview.example/~me",
+                            "https://overview.example/{x}"))
+          and sms_link("https://user:pw@overview.example/")[1] == "carries a user name or password"
+          and sms_link("ftp://overview.example")[1] == "not an https:// URL"
+          and sms_link("https://" + "l" * (SMS_LINK_MAX - 8))[0] is not None)
+
+    caps = {"per_hour": 2, "per_day": 3}
+    now = 1_000_000.0
+
+    def att(ts, ask, ok):
+        return [{"ts": ts, "ask": ask, "ok": None}, {"ts": ts, "ask": ask, "ok": ok}]
+    check("sms: a fresh ask under the caps may be texted",
+          sms_refusal([], "a", now, caps) is None)
+    check("sms: an ask already DELIVERED is never texted again",
+          "already" in (sms_refusal(att(now - 90000, "a", True), "a", now, caps) or ""))
+    check("sms: a FAILED attempt leaves the ask retryable",
+          sms_refusal(att(now - 10, "a", False), "a", now, caps) is None)
+    def att0(ts, ask, sent, fail="refused"):
+        return [{"ts": ts, "ask": ask, "ok": None},
+                {"ts": ts, "ask": ask, "ok": False, "parts": 4, "sent": sent, "fail": fail}]
+    rows = att(now - 10, "b", True) + att0(now - 20, "c", 0, "transport")
+    check("N-1: a TRANSPORT failure (timeout, reset) may have delivered, so it counts",
+          sms_window(rows, now) == (2, 2)
+          and "hourly" in (sms_refusal(rows, "a", now, caps) or ""))
+    rows = sum((att0(now - 10 * k, "t%d" % k, 0, "transport") for k in range(1, 5)), [])
+    check("N-1: four timeouts fill the cap; they never read as (0, 0)",
+          sms_window(rows, now) == (4, 4))
+    rows = att(now - 10, "b", True) + [{"ts": now - 20, "ask": "c", "ok": None},
+                                       {"ts": now - 20, "ask": "c", "ok": False,
+                                        "parts": 1, "sent": 0}]
+    check("N-1: a sent:0 row with no `fail` class (d47357c's shape) still counts",
+          sms_window(rows, now) == (2, 2))
+    check("why: a fixed token per failed reason, never free text",
+          [_why_token(r) for r in ("voip.ms said invalid_credentials", "HTTP 403", "HTTP 502",
+                                   "TimeoutError", "URLError", "voip.ms gave no status",
+                                   "refused: voip.ms method 'x' is not allowlisted",
+                                   "voip.ms said Bad Thing; rm", "ConnectionResetError", "",
+                                   "voip.ms said " + "a" * 60)]
+          == ["status-invalid_credentials", "http-403", "http-502", "timeout", "error-URLError",
+              "no-status", "method-refused", "status-other", "error-ConnectionResetError",
+              "error-other", "status-other"])
+    check("N-1: the fail class of each voipms reason",
+          [_fail_class(r) for r in ("voip.ms said invalid_credentials", "HTTP 403",
+                                    "voip.ms said missing_dst", "voip.ms said invalid_did",
+                                    "refused: voip.ms method 'x' is not allowlisted",
+                                    "TimeoutError", "HTTP 502", "HTTP 500", "URLError",
+                                    "ConnectionResetError", "voip.ms gave no status",
+                                    "voip.ms said ", "", "HTTP 429",
+                                    "voip.ms said queued", "voip.ms said 12345",
+                                    "voip.ms said accepted", "voip.ms said invalid_")]
+          == ["refused"] * 5 + ["transport"] * 13)
+    check("C1: only a KNOWN voip.ms error word is a refusal; the same list closes why",
+          _why_token("voip.ms said queued") == "status-other"
+          and _why_token("voip.ms said 12345") == "status-other"
+          and _why_token("voip.ms said limit_reached") == "status-limit_reached"
+          and _why_token("voip.ms said missing_dst") == "status-missing_dst")
+    check("D1: sms_failed is a gateway failure that may have sent or billed, so transport",
+          _fail_class("voip.ms said sms_failed") == "transport"
+          and _why_token("voip.ms said sms_failed") == "status-sms_failed"
+          and "sms_failed" not in VOIPMS_REFUSALS)
+    check("L-D1: a known transport word keeps its why; an unknown word is still status-other",
+          _why_token("voip.ms said queued") == "status-other"
+          and not (VOIPMS_REFUSALS & VOIPMS_TRANSPORT_WORDS))
+    rf = sum((att0(now - 10 * k, "r%d" % k, 0, "refused") for k in range(1, 7)), [])
+    big = {"per_hour": 2, "per_day": 3}
+    check("C2: refused calls have their own, larger cap: 3 x per_hour in an hour",
+          sms_refused_window(rf, now) == (6, 6)
+          and "refused-call cap" in (sms_refusal(rf, "a", now, big) or "")
+          and sms_refusal(rf[:-2], "a", now, big) is None)
+    mixed = sum((att0(now - 10 * k, "r%d" % k, 0, "refused") for k in range(1, 6)), []) \
+        + att0(now - 100, "t1", 0, "transport")
+    check("T-1: transport failures do not fill the refused-call cap",
+          sms_refused_window(mixed, now) == (5, 5)
+          and "refused-call" not in (sms_refusal(mixed, "a", now, {"per_hour": 2, "per_day": 99})
+                                     or ""))
+    rf = sum((att0(now - 4000 - 10 * k, "r%d" % k, 0, "refused") for k in range(1, 10)), [])
+    check("C2: ...and 3 x per_day in a day",
+          "refused-call cap" in (sms_refusal(rf, "a", now, big) or ""))
+    rows = att(now - 10, "b", True) + att0(now - 20, "c", 0) + att0(now - 30, "d", 0)
+    check("cap: a failure that delivered NOTHING does not count against the cap",
+          sms_window(rows, now) == (1, 1) and sms_refusal(rows, "a", now, caps) is None)
+    rows = att(now - 10, "b", True) + att0(now - 20, "c", 2)
+    check("cap: a PARTIAL send delivered texts, so it still counts",
+          sms_window(rows, now) == (2, 2)
+          and "hourly" in (sms_refusal(rows, "a", now, caps) or ""))
+    rows = att(now - 10, "b", True) + [{"ts": now - 20, "ask": "c", "ok": None}]
+    check("cap: an attempt with no outcome row (a crash or hang) still counts",
+          "hourly" in (sms_refusal(rows, "a", now, caps) or ""))
+    rows = att(now - 10, "b", True) + [{"ts": now - 20, "ask": "c", "ok": None},
+                                       {"ts": now - 20, "ask": "c", "ok": False}]
+    check("cap: a failure row with no `sent` (an older ledger) still counts",
+          "hourly" in (sms_refusal(rows, "a", now, caps) or ""))
+    rows = att0(now - 10, "x", 0) + att(now - 10, "b", True) + att(now - 20, "c", True)
+    check("cap: a zero-delivery row excuses only its own attempt, not another ask's",
+          sms_window(rows, now) == (2, 2))
+    live = att(now - 300, "98fd38", True) + att0(now - 260, "ceb39e", 0) \
+        + att0(now - 230, "6d9c44", 2)
+    check("cap: ok, then a REFUSED 0-sent, then a 2-sent partial leaves the refused ask "
+          "retryable at 3/h",
+          sms_refusal(live, "ceb39e", now, {"per_hour": 3, "per_day": 10}) is None)
+    rows = att(now - 4000, "b", True) + att(now - 5000, "c", True) + att(now - 6000, "d", True)
+    check("sms: the daily cap holds once the hour has rolled",
+          "daily" in (sms_refusal(rows, "a", now, caps) or ""))
+    check("sms: attempts older than a day count for nothing",
+          sms_refusal(att(now - 90000, "b", True) * 5, "a", now, caps) is None)
+    check("sms: an outcome row alone is not a second attempt",
+          sms_window(att(now - 10, "b", True), now) == (1, 1))
+    check("S2: a row stamped in the future (clock stepped back) counts as recent",
+          sms_window(att(now + 7200, "b", True), now) == (1, 1)
+          and "hourly" in (sms_refusal(att(now + 7200, "b", True) * 2, "a", now, caps) or ""))
+
+    def one(ts, ask, fail):
+        return [{"ts": ts, "ask": ask, "ok": None},
+                {"ts": ts, "ask": ask, "ok": False, "parts": 1, "sent": 0, "tries": 2,
+                 "fail": fail}]
+    check("abandon: a single-part TRANSPORT failure may have arrived, so it is one of "
+          "SMS_PARTIAL_MAX; a confirmed refusal is not",
+          len(sms_partials(one(now - 10, "a", "transport"), "a")) == 1
+          and sms_partials(one(now - 10, "a", "refused"), "a") == [])
+    big_caps = {"per_hour": 99, "per_day": 99}
+    two = one(now - 20, "a", "transport") + one(now - 10, "a", "transport")
+    check("abandon: two transport failures of one ask abandon it, not another ask",
+          (sms_refusal(two, "a", now, big_caps) or "").startswith(ABANDONED)
+          and sms_refusal(two, "b", now, big_caps) is None)
+    old = [{"ts": now - 20, "ask": "a", "ok": False, "parts": 3, "sent": 1},
+           {"ts": now - 10, "ask": "a", "ok": False, "parts": 4, "sent": 2,
+            "fail": "transport", "why": "timeout"}]
+    check("old multi-part rows still read: sent > 0 counts, sent 0 of 4 does not",
+          len(sms_partials(old, "a")) == 2
+          and (sms_refusal(old, "a", now, big_caps) or "").startswith(ABANDONED)
+          and sms_partials(att0(now - 10, "a", 0, "transport"), "a") == []
+          and sms_window(old + [{"ts": now - 20, "ask": "a", "ok": None},
+                                {"ts": now - 10, "ask": "a", "ok": None}], now) == (2, 2))
+
+    env_ok = {"VOIPMS_API_USER": "u", "VOIPMS_API_PASS": "PASSWORD-SENTINEL",
+              "VOIPMS_DID": "204-555-0199", "VOIPMS_NOTIFY_TO": num}
+    calls = []
+    ok_, why_ = voipms_send(env_ok, num, "hi",
+                            opener=lambda u, h, t: calls.append((u, h)) or {"status": "success"})
+    import urllib.parse as _up
+    q = dict(_up.parse_qsl(_up.urlsplit(calls[0][0]).query))
+    check("sms: a success status is delivered", (ok_, why_) == (True, "sent"))
+    check("sms: the call is sendSMS from the DID to the number, with the WAF-safe UA",
+          q.get("method") == "sendSMS" and q.get("dst") == num
+          and q.get("did") == "2045550199" and q.get("message") == "hi"
+          and calls[0][1]["User-Agent"] == VOIPMS_UA)
+
+    class _HTTPErr(Exception):
+        code = 403
+        url = "https://voip.ms/api?api_password=PASSWORD-SENTINEL"
+
+        def __str__(self):
+            return self.url
+
+    def _raise(*_a, **_k):
+        raise _HTTPErr()
+    r = voipms_send(env_ok, num, "hi", opener=_raise)
+    check("sms: an HTTP error reports the code and never the URL (it holds the password)",
+          r == (False, "HTTP 403") and "SENTINEL" not in repr(r))
+    r = voipms_send(env_ok, num, "hi", urlopen=_raise)
+    check("sms: ...on the real urlopen branch too", r == (False, "HTTP 403"))
+
+    def _raise_bare(*_a, **_k):
+        import socket
+        raise socket.timeout("timed out")
+    check("why: a bare socket.timeout (its own class before 3.10) reports TimeoutError",
+          voipms_send(env_ok, num, "hi", urlopen=_raise_bare) == (False, "TimeoutError"))
+
+    def _raise_to(*_a, **_k):
+        import urllib.error
+        raise urllib.error.URLError(TimeoutError("timed out SENTINEL"))
+    r = voipms_send(env_ok, num, "hi", urlopen=_raise_to)
+    check("why: urllib's wrapped socket timeout reports TimeoutError, by type only",
+          r == (False, "TimeoutError") and _why_token(r[1]) == "timeout"
+          and "SENTINEL" not in repr(r))
+    r = voipms_send(env_ok, num, "hi", opener=lambda *a: {"status": "ip_not_enabled"})
+    check("sms: a voip.ms refusal reports its status word",
+          r == (False, "voip.ms said ip_not_enabled"))
+    for bad in ("getBalance", "orderDID", "sendMMS", "SENDSMS", "sendSMS ", "", None):
+        hit = []
+        r = voipms_call(env_ok, bad, {}, opener=lambda *a: hit.append(a) or {"status": "success"},
+                        urlopen=lambda *a, **k: hit.append(a))
+        check("sms: voip.ms method %r is refused before any call" % (bad,),
+              r[0] is False and r[1].startswith("refused") and not hit)
+    hit = []
+    voipms_call(env_ok, "sendSMS", {"method": "orderDID"},
+                opener=lambda u, h, t: hit.append(u) or {"status": "success"})
+    check("sms: a params key cannot smuggle a different method past the allowlist",
+          dict(_up.parse_qsl(_up.urlsplit(hit[0]).query))["method"] == "sendSMS")
+    check("sms: the allowlist is exactly {sendSMS}", VOIPMS_METHODS == {"sendSMS"})
+    check("sms: a non-dict body is a failure, not a crash",
+          voipms_send(env_ok, num, "hi", opener=lambda *a: [])[0] is False)
+
+    # S7: the REAL urlopen branch — https, the timeout, a verifying context.
+    import io as _io
+    import ssl as _ssl
+    seen = {}
+
+    class _Resp(_io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=None, context=None):
+        seen.update(url=req.full_url, timeout=timeout, context=context,
+                    ua=req.get_header("User-agent"))
+        return _Resp(b'{"status": "success", "sms": 1}')
+    r = voipms_send(env_ok, num, "hi", urlopen=fake_urlopen)
+    ctx = seen.get("context")
+    check("S7: the real branch delivers through urlopen", r == (True, "sent"))
+    check("S7: VOIPMS_API is https://voip.ms/ and the request goes there",
+          VOIPMS_API.startswith("https://voip.ms/")
+          and _up.urlsplit(seen.get("url", "")).scheme == "https"
+          and _up.urlsplit(seen.get("url", "")).hostname == "voip.ms")
+    check("S7: the real branch passes the timeout, 45 s since 12-03 (voip.ms took 21 s)",
+          seen.get("timeout") == VOIPMS_TIMEOUT == 45)
+    check("S7: the real branch passes a VERIFYING TLS context",
+          isinstance(ctx, _ssl.SSLContext) and ctx.verify_mode == _ssl.CERT_REQUIRED
+          and ctx.check_hostname is True)
+    check("S7: the real branch sends the WAF-safe UA", seen.get("ua") == VOIPMS_UA)
+
+    home = tempfile.mkdtemp(prefix="stem-notify-sms-")
+    slept = []
+    g = globals()
+    real_sleep = g["_sleep"]
+    g["_sleep"] = slept.append            # no test really sleeps
+    try:
+        fdir = os.path.join(home, "fleet")
+        os.mkdir(fdir, 0o700)
+        envf = os.path.join(fdir, SMS_ENV)
+
+        def write_env(body, mode=0o600):
+            if os.path.lexists(envf):
+                os.remove(envf)
+            fd = os.open(envf, os.O_WRONLY | os.O_CREAT, mode)
+            os.write(fd, body)
+            os.close(fd)
+            os.chmod(envf, mode)
+        good = (b"# fleet\nVOIPMS_API_USER=u\nVOIPMS_API_PASS='PASSWORD-SENTINEL'\n"
+                b"VOIPMS_DID=2045550199\nVOIPMS_NOTIFY_TO=+1 204 555 0100\n"
+                b"VOIPMS_NOTIFY_PER_HOUR=5\n")
+        write_env(good)
+        sms, why = sms_settings(fdir)
+        check("sms: settings come from the fleet env file: number, caps, ledger beside it",
+              why is None and sms["to"] == num and sms["per_hour"] == 5
+              and sms["per_day"] == SMS_PER_DAY and sms["env"]["VOIPMS_API_PASS"] ==
+              "PASSWORD-SENTINEL" and sms["ledger"] == os.path.join(fdir, SMS_LEDGER))
+        write_env(good, 0o640)
+        check("S6: a group-readable creds file is refused",
+              "group/world" in (sms_settings(fdir)[1] or ""))
+        write_env(good)
+        real = os.path.join(home, "elsewhere.env")
+        os.rename(envf, real)
+        os.symlink(real, envf)
+        check("S6: a symlinked creds file is refused",
+              "symlink" in (sms_settings(fdir)[1] or ""))
+        os.remove(envf)
+        os.rename(real, envf)
+        write_env(good.replace(b"VOIPMS_NOTIFY_TO=+1 204 555 0100\n", b""))
+        check("sms: a creds file without VOIPMS_NOTIFY_TO cannot send",
+              "VOIPMS_NOTIFY_TO" in (sms_settings(fdir)[1] or ""))
+        write_env(b"\xff\xfe" + good)
+        check("sms: a non-UTF-8 creds file is a refusal, not a crash",
+              "UTF-8" in (sms_settings(fdir)[1] or ""))
+        write_env(good)
+        os.chmod(fdir, 0o777)
+        check("B: a group/world-writable fleet dir is refused",
+              "writable" in (sms_settings(fdir)[1] or ""))
+        os.chmod(fdir, 0o700)
+        link = os.path.join(home, "fleet-link")
+        os.symlink(fdir, link)
+        check("B: a symlinked fleet dir is refused",
+              "symlink" in (sms_settings(link)[1] or ""))
+        real_lstat = os.lstat
+        os.lstat = lambda p_, *a, **k: real_lstat(p_) if p_ != envf else \
+            os.stat_result((0o100600,) + tuple(real_lstat(p_))[1:])
+        os.chmod(envf, 0o644)
+        try:
+            why_swap = sms_settings(fdir)[1] or ""
+        finally:
+            os.lstat = real_lstat
+            os.chmod(envf, 0o600)
+        check("B: the open file is re-checked (lstat said 0600, the fd is 0644)",
+              "changed while being opened" in why_swap)
+        for label, to in (("a list of numbers", b"2045550100,2045550111"),
+                          ("fullwidth digits", "\uff12\uff10\uff14\uff15\uff15\uff15"
+                           "\uff10\uff11\uff10\uff10".encode("utf-8"))):
+            write_env(good.replace(b"+1 204 555 0100", to))
+            check("C: VOIPMS_NOTIFY_TO as %s is refused" % label,
+                  "not a 10-digit number" in (sms_settings(fdir)[1] or ""))
+        write_env(good.replace(b"VOIPMS_NOTIFY_PER_HOUR=5", "VOIPMS_NOTIFY_PER_HOUR=\u00b2".encode()))
+        sc_, why_c = sms_settings(fdir)
+        check("C: a Unicode digit in a cap falls back to the default, not a crash",
+              why_c is None and sc_["per_hour"] == SMS_PER_HOUR)
+        write_env(good)
+        check("sms: an absent fleet dir cannot send",
+              "missing" in (sms_settings(os.path.join(home, "nope"))[1] or ""))
+        write_env(good)
+
+        sent = []
+        opener = lambda u, h, t: sent.append(u) or {"status": "success"}
+        r1 = send_sms(rec, fdir=fdir, now=now, opener=opener)
+        r2 = send_sms(rec, fdir=fdir, now=now + 1, opener=opener)
+        check("sms: send_sms texts once per ask, the second is skipped without a call",
+              r1 == (True, "sent") and r2[0] is False and r2[1].startswith("skipped")
+              and len(sent) == 1)
+        ledger = os.path.join(fdir, SMS_LEDGER)
+        with open(ledger, encoding="utf-8") as f:
+            ledger_text = f.read()
+        check("sms: the rate ledger records the ask and never the number or a key",
+              "20260101-aaaaaa" in ledger_text and num not in ledger_text
+              and "SENTINEL" not in ledger_text)
+        check("S5: the ledger is 0600", os.stat(ledger).st_mode & 0o777 == 0o600)
+
+        lines = status_lines({"desktop": False, "sms": True}, fdir=fdir, now=now + 2)
+        joined = "\n".join(lines)
+        check("--status reports sms on and counts this hour's attempt",
+              "sms       on, asks only (credentials found; 1/5 this hour" in joined)
+        check("--status never prints the number, the DID or a key",
+              num not in joined and "0100" not in joined and "0199" not in joined
+              and "SENTINEL" not in joined and "no transport" not in joined)
+        lines = status_lines({"sms": {"to": other, "per_hour": 1000}}, fdir=fdir, now=now)
+        check("--status says notify.json's old sms keys are IGNORED",
+              any("sms.per_hour/to IGNORED" in ln for ln in lines))
+
+        for label, body in (("S4: a non-UTF-8 ledger", b"\xff\n"),
+                            ("S3: a corrupt ledger line", b"{not json\n"),
+                            ("S3: a string ts", b'{"ts": "1", "ask": "x", "ok": null}\n'),
+                            ("D: a NaN ts", b'{"ts": NaN, "ask": "x", "ok": null}\n'),
+                            ("D: a -Infinity ts", b'{"ts": -Infinity, "ask": "x", "ok": null}\n')):
+            with open(ledger, "wb") as f:
+                f.write(body)
+            r = send_sms(dict(rec, id="20260101-dddddd"), fdir=fdir, now=now, opener=opener)
+            st = status_lines({"sms": True}, fdir=fdir, now=now)
+            check("%s fails closed, and --status survives it" % label,
+                  r[0] is False and "ledger" in r[1] and not r[1].startswith("skipped")
+                  and any("sending refused" in ln for ln in st))
+        os.remove(ledger)
+
+        # ONE text per attempt (12-03), tried again only on a timeout, with the
+        # sleeps through the _sleep seam: nothing here really sleeps, and every
+        # call goes to an opener, never the network.
+        import urllib.parse as _up
+
+        def msg_of(u):
+            return _up.parse_qs(_up.urlsplit(u).query)["message"][0]
+
+        def rows_of():
+            return sms_ledger(ledger)[0]
+        long_rec = dict(rec, id="20260101-eeeeee", text="word " * 80)
+        sent.clear()
+        rp = send_sms(long_rec, fdir=fdir, now=now, opener=opener)
+        check("one text: a long ask is ONE sendSMS, the body sms_body makes, id first",
+              rp == (True, "sent") and len(sent) == 1
+              and msg_of(sent[0]) == sms_body(long_rec)
+              and msg_of(sent[0]).startswith("[ask:20260101-eeeeee] ")
+              and len(msg_of(sent[0])) <= SMS_MAX and "method=sendSMS" in sent[0])
+        check("one text: the outcome row keeps parts 1 / sent 1 and adds tries 1",
+              rows_of()[-1] == {"ts": now, "ask": "20260101-eeeeee", "ok": True,
+                                "parts": 1, "sent": 1, "tries": 1})
+        os.remove(ledger)
+        write_env(good + b"VOIPMS_NOTIFY_LINK=https://overview.example/asks\n")
+        sent.clear()
+        send_sms(rec, fdir=fdir, now=now, opener=opener)
+        st_l = "\n".join(status_lines({"sms": True}, fdir=fdir, now=now))
+        check("link: a valid VOIPMS_NOTIFY_LINK goes right after the id",
+              [msg_of(u) for u in sent] ==
+              ["[ask:20260101-aaaaaa] https://overview.example/asks fitness: force-push?"])
+        check("link: --status says it is set and never prints it",
+              "VOIPMS_NOTIFY_LINK set" in st_l and "overview.example" not in st_l)
+        os.remove(ledger)
+        write_env(good + b"VOIPMS_NOTIFY_LINK=http://overview.example/asks\n")
+        sent.clear()
+        send_sms(rec, fdir=fdir, now=now, opener=opener)
+        st_l = "\n".join(status_lines({"sms": True}, fdir=fdir, now=now))
+        check("link: an invalid one is ignored, the text goes without it, --status says so",
+              [msg_of(u) for u in sent] == ["[ask:20260101-aaaaaa] fitness: force-push?"]
+              and "VOIPMS_NOTIFY_LINK IGNORED (not an https:// URL" in st_l
+              and "overview.example" not in st_l)
+        os.remove(ledger)
+        write_env(good)
+
+        def scripted(*results):
+            seq = list(results)
+
+            def op(u, h, t):
+                sent.append(u)
+                r_ = seq.pop(0)
+                if r_ == "timeout":
+                    raise TimeoutError("timed out")
+                return r_
+            return op
+        sent.clear()
+        slept.clear()
+        r1t = send_sms(rec, fdir=fdir, now=now, opener=scripted({"status": "success"}))
+        check("retry: success first time is tries 1, no sleep, no dup_risk",
+              r1t == (True, "sent") and len(sent) == 1 and slept == []
+              and rows_of()[-1] == {"ts": now, "ask": "20260101-aaaaaa", "ok": True,
+                                    "parts": 1, "sent": 1, "tries": 1})
+        os.remove(ledger)
+        sent.clear()
+        slept.clear()
+        rt = send_sms(rec, fdir=fdir, now=now,
+                      opener=scripted("timeout", {"status": "success"}))
+        check("retry: timeout then success is delivered after 2 tries, one 10 s sleep",
+              rt == (True, "sent") and len(sent) == 2 and slept == [10]
+              and len({msg_of(u) for u in sent}) == 1)
+        rws = [r_ for r_ in rows_of() if r_.get("ask") == "20260101-aaaaaa"]
+        check("retry: ONE attempt in the ledger; its outcome row says tries 2, dup_risk true",
+              [r_.get("ok") for r_ in rws] == [None, True] and rws[-1]["tries"] == 2
+              and rws[-1].get("dup_risk") is True
+              and sms_window(rows_of(), now + 1) == (1, 1))
+        os.remove(ledger)
+        for label, res in (("a voip.ms status word", {"status": "sms_failed"}),
+                           ("an HTTP code", "http")):
+            sent.clear()
+            slept.clear()
+            if res == "http":
+                rn = send_sms(rec, fdir=fdir, now=now, opener=_raise)
+            else:
+                rn = send_sms(rec, fdir=fdir, now=now, opener=scripted(res, res))
+            check("retry: %s is not retried (tries 1, no sleep, no dup_risk)" % label,
+                  rn[0] is False and "tries" not in rn[1] and slept == []
+                  and rows_of()[-1].get("tries") == 1 and "dup_risk" not in rows_of()[-1]
+                  and (res == "http" or len(sent) == 1))
+            os.remove(ledger)
+        sent.clear()
+        slept.clear()
+        rt2 = send_sms(rec, fdir=fdir, now=now,
+                       opener=scripted("timeout", "timeout", "timeout"))
+        check("retry: at most ONE retry; two timeouts are transport, tries 2, dup_risk true",
+              rt2 == (False, "TimeoutError (2 tries)") and len(sent) == 2 and slept == [10]
+              and rows_of()[-1] == {"ts": now, "ask": "20260101-aaaaaa", "ok": False,
+                                    "parts": 1, "sent": 0, "tries": 2, "dup_risk": True,
+                                    "fail": "transport", "why": "timeout"})
+        check("retry: no read-back method was added to the allowlist",
+              VOIPMS_METHODS == {"sendSMS"} and VOIPMS_RETRY_SLEEPS == (10,))
+        os.remove(ledger)
+        # N-1 end to end: the outcome row carries the class. A raising opener
+        # is a transport failure and counts; a status answer is a refusal and
+        # is excused.
+        nled = os.path.join(fdir, SMS_LEDGER)
+
+        def to_raise(u, h, t):
+            raise TimeoutError("timed out")
+        r_to = send_sms({"id": "20260101-n00001", "project": "p", "text": "t?"},
+                        fdir=fdir, now=5e9, opener=to_raise)
+        r_rf = send_sms({"id": "20260101-n00002", "project": "p", "text": "t?"},
+                        fdir=fdir, now=5e9 + 1,
+                        opener=lambda u, h, t: {"status": "invalid_credentials"})
+        r_ns = send_sms({"id": "20260101-n00003", "project": "p", "text": "t?"},
+                        fdir=fdir, now=5e9 + 2, opener=lambda u, h, t: {"x": 1})
+        nrows, _ = sms_ledger(nled)
+        outs = {r["ask"][-1]: r.get("fail") for r in nrows if r.get("ok") is False}
+        check("N-1: the ledger records the class: timeout=transport, status=refused, "
+              "no status=transport",
+              r_to == (False, "TimeoutError (2 tries)") and r_rf[0] is False
+              and r_ns == (False, "voip.ms gave no status")
+              and outs == {"1": "transport", "2": "refused", "3": "transport"}
+              and {r["ask"][-1]: r.get("why") for r in nrows if r.get("ok") is False}
+              == {"1": "timeout", "2": "status-invalid_credentials", "3": "no-status"}
+              and sms_window(nrows, 5e9 + 3) == (2, 2))
+        os.remove(nled)
+        # S3 on e8d44ed, single-part since 12-03: after 2 sends that may have
+        # arrived (transport failures) the ask is not texted again.
+        dead = lambda u, h, t: sent.append(u) or {"status": "sms_failed"}
+        sent.clear()
+        for k in range(4):
+            send_sms(long_rec, fdir=fdir, now=now + 10 * k, opener=dead)
+        r3 = send_sms(long_rec, fdir=fdir, now=now + 50, opener=opener)
+        check("S3: after 2 transport failures the ask is abandoned, not resent",
+              len(sent) == 2 and r3[0] is False and r3[1].startswith(ABANDONED))
+        os.remove(ledger)
+        # The same for an OLD ledger: two multi-part rows that delivered parts.
+        with open(ledger, "w", encoding="utf-8") as f:
+            for k in range(SMS_PARTIAL_MAX):
+                f.write(json.dumps({"ts": now + k, "ask": "20260101-eeeeee", "ok": None}) + "\n")
+                f.write(json.dumps({"ts": now + k, "ask": "20260101-eeeeee", "ok": False,
+                                    "parts": 4, "sent": 2, "fail": "transport",
+                                    "why": "timeout"}) + "\n")
+        os.chmod(ledger, 0o600)
+        sent.clear()
+        r_old = send_sms(long_rec, fdir=fdir, now=now + 7200, opener=opener)
+        st_o = status_lines({"sms": True}, fdir=fdir, now=now + 7200)
+        check("old ledger: two multi-part partial rows still abandon the ask, and --status "
+              "reads them", r_old[0] is False and r_old[1].startswith(ABANDONED) and not sent
+              and any("credentials found" in ln for ln in st_o))
+        os.remove(ledger)
+
+        # S1 on e8d44ed: the attempt row is in the ledger BEFORE the text goes out.
+        seen = {}
+
+        def peek(u, h, t):
+            if not seen:
+                seen["rows"] = sms_ledger(ledger)[0]
+            return {"status": "success"}
+        send_sms(long_rec, fdir=fdir, now=now, opener=peek)
+        check("S1: the ok:null reservation is written before the text is sent",
+              any(r.get("ask") == "20260101-eeeeee" and r.get("ok") is None
+                  for r in seen.get("rows") or []))
+        os.remove(ledger)
+        sent.clear()
+        r4 = send_sms(dict(rec, id="x" * (SMS_ID_MAX + 1)), fdir=fdir, now=now, opener=opener)
+        check("S2: an id over %d chars is refused, nothing sent" % SMS_ID_MAX,
+              r4[0] is False and "id longer" in r4[1] and not sent)
+        check("F1: the id bound is 40 (pinned)", SMS_ID_MAX == 40)
+        sent.clear()
+        bad_ids = [send_sms(dict(rec, id=i_), fdir=fdir, now=now, opener=opener)
+                   for i_ in ("20260101-\u00e1bc", "20260101-a\u202eb", "20260101 x\U0001F600")]
+        check("N1: an id that is not plain GSM-7 is refused (it could not arrive whole), "
+              "nothing sent, no reservation row",
+              all(r_[0] is False and "GSM-7" in r_[1] for r_ in bad_ids) and not sent
+              and not os.path.exists(ledger))
+        rq = send_sms(dict(rec, id="20260101-n5n5n5", text=["a", 1]), fdir=fdir, now=now,
+                      opener=opener)
+        check("N5: send_sms with a list question sends its string form, never raises",
+              rq == (True, "sent") and msg_of(sent[-1]) ==
+              "[ask:20260101-n5n5n5] fitness: ['a', 1]")
+        if os.path.exists(ledger):
+            os.remove(ledger)
+        refusing = lambda u, h, t: {"status": "invalid_credentials"}
+        for k in range(SMS_PARTIAL_MAX + 1):
+            send_sms(dict(rec, id="20260101-ffffff"), fdir=fdir, now=now + k, opener=refusing)
+        sent.clear()
+        r5 = send_sms(dict(rec, id="20260101-ffffff"), fdir=fdir, now=now + 7200, opener=opener)
+        check("F1: confirmed refusals are not uncertain sends; an outage voip.ms answers "
+              "abandons nothing", r5 == (True, "sent") and len(sent) == 1)
+        os.remove(ledger)
+        for k in range(SMS_PARTIAL_MAX):
+            send_sms(long_rec, fdir=fdir, now=now + 10 * k, opener=dead)
+        sent.clear()
+        r6 = send_sms(dict(rec, id="20260101-gggggg"), fdir=fdir, now=now + 7200, opener=opener)
+        check("F1: ask A's failures do not abandon ask B", r6 == (True, "sent"))
+        try:
+            r7 = send_sms(dict(rec, id=20260101), fdir=fdir, now=now + 7300, opener=opener)
+            f3 = isinstance(r7, tuple)
+        except Exception:                                    # noqa: BLE001
+            f3 = False
+        check("F3: a non-string ask id does not raise", f3)
+        os.remove(ledger)
+        check("S2: even a too-long id never makes a body over 160",
+              all(len(sms_body(dict(rec, id="y" * k, text="q " * 300), lk)) <= SMS_MAX
+                  for k in (41, 120, 300) for lk in (None, lnk)))
+
+        # S1: concurrent senders under per_hour=1 send exactly one text. The
+        # barrier makes it deterministic (review, A on 6d692e7): without the
+        # lock all twelve reach the window together and pass it at once; with
+        # it the first waits alone, the barrier times out and breaks, and
+        # everyone after finds the cap already reached.
+        write_env(good.replace(b"VOIPMS_NOTIFY_PER_HOUR=5", b"VOIPMS_NOTIFY_PER_HOUR=1"))
+        import threading
+        sent.clear()
+        barrier = threading.Barrier(12, timeout=1.0)
+
+        def in_window():
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
+        g = globals()
+        g["_IN_WINDOW"] = in_window
+        try:
+            threads = [threading.Thread(target=send_sms,
+                                        args=(dict(rec, id="20260101-%06d" % i),),
+                                        kwargs={"fdir": fdir, "now": now, "opener": opener})
+                       for i in range(12)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+        finally:
+            g["_IN_WINDOW"] = None
+        check("S1: twelve concurrent asks under per_hour=1 send exactly one text",
+              len(sent) == 1)
+        os.remove(ledger)
+        write_env(good.replace(b"VOIPMS_NOTIFY_PER_HOUR=5\n", b""))   # default cap: 3
+
+        # MUST-1, end to end: a scratch state home whose notify.json still names
+        # a number, a huge cap and a creds file reaches only the fleet's number,
+        # under the fleet's caps.
+        bus_home = os.path.join(home, "state")
+        os.mkdir(bus_home)
+        with open(os.path.join(bus_home, C.NOTIFY_CONFIG), "w", encoding="utf-8") as f:
+            json.dump({"desktop": False, "sms": {"to": other, "per_hour": 1000,
+                                                 "env_file": "/nonexistent"}}, f)
+        with open(os.path.join(bus_home, "events.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps(C.ask_event("20260101-bbbbbb", C.ASK_OPEN,
+                                           "fitness", "deploy?")) + "\n")
+        g = globals()
+        real_send, real_fleet_dir = g["voipms_send"], g["fleet_dir"]
+        saved = os.environ.get("CC_COCKPIT_STATE")
+        texts = []
+
+        def fake_send(env, to, text, opener=None, urlopen=None):
+            texts.append((to, text))
+            return fake_send.result
+        fake_send.result = (True, "sent")
+        g["voipms_send"] = fake_send
+        g["fleet_dir"] = lambda: fdir      # the stand-in for the real creds dir
+        os.environ["CC_COCKPIT_STATE"] = bus_home
+        try:
+            import contextlib
+            buf = _io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc1 = main(["--ask", "20260101-bbbbbb", "--once"])
+                rc2 = main(["--ask", "20260101-bbbbbb", "--once"])
+            fake_send.result = (False, "voip.ms said invalid_credentials")
+            with open(os.path.join(bus_home, "events.jsonl"), "a", encoding="utf-8", newline="") as f:
+                for i, qn in enumerate(("merge?", "tag?", "ship?")):
+                    f.write(json.dumps(C.ask_event("20260101-c%05d" % i, C.ASK_OPEN,
+                                                   "fitness", qn)) + "\n")
+            with contextlib.redirect_stdout(buf):
+                rc3 = main(["--ask", "20260101-c00000", "--once"])
+                main(["--ask", "20260101-c00001"])
+                main(["--ask", "20260101-c00002"])
+            failed_calls = len(texts) - 1
+            # The cap, with deliveries: two more DELIVERED asks fill it (3/h),
+            # and a fourth, with --once, is cap-skipped. Nothing delivered, so
+            # it is NOT announced and NOT acked, and stays announceable.
+            fake_send.result = (True, "sent")
+            with open(os.path.join(bus_home, "events.jsonl"), "a", encoding="utf-8", newline="") as f:
+                for i, qn in enumerate(("one?", "two?", "three?")):
+                    f.write(json.dumps(C.ask_event("20260101-d%05d" % i, C.ASK_OPEN,
+                                                   "fitness", qn)) + "\n")
+            with contextlib.redirect_stdout(buf):
+                main(["--ask", "20260101-d00000", "--once"])
+                main(["--ask", "20260101-d00001", "--once"])
+            cbuf = _io.StringIO()
+            with contextlib.redirect_stdout(cbuf):
+                rc5 = main(["--ask", "20260101-d00002", "--once"])
+            cout = cbuf.getvalue()
+            buf.write(cout)
+            # Texted earlier by a run without --once: the ledger already has
+            # its delivered row, so this --once run sends nothing new, and that
+            # skip IS an announcement the operator got. It acks, even under a full cap.
+            with open(os.path.join(bus_home, "events.jsonl"), "a", encoding="utf-8", newline="") as f:
+                f.write(json.dumps(C.ask_event("20260101-eeeeee", C.ASK_OPEN,
+                                               "fitness", "texted before?")) + "\n")
+            with open(os.path.join(fdir, SMS_LEDGER), "a", encoding="utf-8", newline="") as f:
+                for row in ({"ts": 2.0, "ask": "20260101-eeeeee", "ok": None},
+                            {"ts": 2.0, "ask": "20260101-eeeeee", "ok": True,
+                             "parts": 1, "sent": 1}):
+                    f.write(json.dumps(row) + "\n")
+            ebuf = _io.StringIO()
+            texts_e = len(texts)
+            with contextlib.redirect_stdout(ebuf):
+                rc6 = main(["--ask", "20260101-eeeeee", "--once"])
+            eout = ebuf.getvalue()
+            # F2 (the review's ruling on b684590): two partial sends already, so
+            # the ask is abandoned. Not "announced", exit 3, acked, on the bus.
+            # These are OLD multi-part rows (parts 3, no fail): still honoured.
+            with open(os.path.join(bus_home, "events.jsonl"), "a", encoding="utf-8", newline="") as f:
+                f.write(json.dumps(C.ask_event("20260101-hhhhhh", C.ASK_OPEN,
+                                               "fitness", "abandon me?")) + "\n")
+            with open(os.path.join(fdir, SMS_LEDGER), "a", encoding="utf-8", newline="") as f:
+                for k in range(SMS_PARTIAL_MAX):
+                    f.write(json.dumps({"ts": 1.0 + k, "ask": "20260101-hhhhhh",
+                                        "ok": False, "parts": 3, "sent": 1}) + "\n")
+            abuf = _io.StringIO()
+            texts_before = len(texts)
+            with contextlib.redirect_stdout(abuf):
+                rc4 = main(["--ask", "20260101-hhhhhh", "--once"])
+            aout = abuf.getvalue()
+        finally:
+            g["voipms_send"], g["fleet_dir"] = real_send, real_fleet_dir
+            if saved is None:
+                os.environ.pop("CC_COCKPIT_STATE", None)
+            else:
+                os.environ["CC_COCKPIT_STATE"] = saved
+        out = buf.getvalue()
+        with open(os.path.join(bus_home, "events.jsonl"), encoding="utf-8") as f:
+            bus_text = f.read()
+        check("main: texts the minted ask, verbatim, once",
+              rc1 == 0 and rc2 == 0 and texts[0][1] ==
+              "[ask:20260101-bbbbbb] fitness: deploy?"
+              and "on 1 transport(s)" in out and "already announced" in out)
+        check("MUST-1: a state home's sms.to is ignored; only the fleet's number is texted",
+              {to for to, _ in texts} == {num})
+        check("MUST-1: a state home's per_hour=1000 is ignored; the fleet's cap of 3 holds",
+              len(texts) == 1 + failed_calls + 2 and "hourly cap reached (3)" in out)
+        check("cap: three asks that delivered nothing were each tried (no cap spent)",
+              failed_calls == 3)
+        check("once: a cap-skipped run with nothing delivered says NOT announced, exit 2",
+              rc5 == 2 and "not announced" in cout and "announced 2" not in cout
+              and "on 0 transport" not in cout)
+        check("MUST-1: the scratch state home gets no ledger of its own",
+              not os.path.exists(os.path.join(bus_home, SMS_LEDGER)))
+        check("main: sms the only transport and it failed is exit 2",
+              rc3 == 2 and "invalid_credentials" in out)
+        acked = C.fold_asks(bus_text.splitlines(True))
+        check("main: --once does not ack an ask nothing delivered (a retry can send it)",
+              acked["20260101-c00000"].get("state") != C.ASK_ACK
+              and acked["20260101-bbbbbb"].get("state") == C.ASK_ACK)
+        check("once: an ask texted by an earlier run is acked, with no new text",
+              rc6 == 0 and len(texts) == texts_e and "already texted" in eout
+              and "not announced" not in eout
+              and acked["20260101-eeeeee"].get("state") == C.ASK_ACK)
+        check("once: a cap-skipped ask is NOT acked, so it stays announceable",
+              acked["20260101-d00002"].get("state") == C.ASK_OPEN
+              and acked["20260101-d00001"].get("state") == C.ASK_ACK)
+        ab_events = [json.loads(x) for x in bus_text.splitlines()
+                     if '"sms-abandoned"' in x]
+        check("F2: an abandoned ask exits 3, says ABANDONED, never 'announced', sends nothing",
+              rc4 == 3 and "sms ABANDONED after 2 unconfirmed sends" in aout
+              and "announced" not in aout and len(texts) == texts_before)
+        check("F2: sms-abandoned on the bus with ask, parts and sent; the ask is acked",
+              len(ab_events) == 1
+              and ab_events[0].get("sms") == {"ask": "20260101-hhhhhh", "parts": 3, "sent": 1}
+              and acked["20260101-hhhhhh"].get("state") == C.ASK_ACK)
+        check("main: the number never reaches the bus or stdout",
+              num not in bus_text and num not in out)
+    finally:
+        g["_sleep"] = real_sleep
+        shutil.rmtree(home, ignore_errors=True)
+
+    print("%s: %s" % (PROG, "ok" if ok else "FAILED"))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

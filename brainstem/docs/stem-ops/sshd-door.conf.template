@@ -1,0 +1,29 @@
+# TEMPLATE ONLY — NOT INSTALLED. Each key line is the operator's line 2 of spec
+# section 9, one per caller, with its named from= addresses (D4).
+#
+# /etc/ssh/sshd_config.d/stem-ops-door.conf
+Match User stemops-door
+    AuthorizedKeysFile /etc/stem-ops/door_authorized_keys
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    DisableForwarding yes
+    AllowTcpForwarding no
+    AllowAgentForwarding no
+    AllowStreamLocalForwarding no
+    X11Forwarding no
+    PermitTTY no
+    PermitTunnel no
+
+# /etc/stem-ops/door_authorized_keys (root, 0644), one line per caller. The
+# command is EXACTLY this (spec section 12, S5): the client runs from the
+# D6-checked code dir under `python3 -I`. `stem-ops check-install` refuses any
+# line whose command= differs, that lacks restrict or from=, or that adds any
+# option other than restrict, from=, command= and no-*.
+#
+# restrict,from="<named addresses>",command="/usr/bin/python3 -I /usr/local/lib/stem-ops/stem-ops submit <caller>" ssh-ed25519 AAAA... ops:<caller>
+#
+# The caller then runs exactly one of (S2, door K2; SSH_ORIGINAL_COMMAND):
+#   ssh stemops-door@falcon submit <capability>      < ops-request/1
+#   ssh stemops-door@falcon submit agent.message     < panel-agent-message/1
+#   ssh stemops-door@falcon submit lookup            < ops-lookup/1

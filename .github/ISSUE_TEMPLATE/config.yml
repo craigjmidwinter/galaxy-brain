@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security problem (privately)
+    url: https://github.com/craigjmidwinter/galaxy-brain/security/advisories/new
+    about: Use private vulnerability reporting, never a public issue. SECURITY.md explains.

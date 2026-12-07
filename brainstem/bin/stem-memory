@@ -1,0 +1,1074 @@
+#!/usr/bin/env python3
+"""stem-memory — searchable memory, scoped, local, and never shadowed.
+
+    stem-memory write --scope project|agent|node [--subject S] TEXT…
+    stem-memory search QUERY… [--scope S] [--agent NAME] [-n N] [--json]
+    stem-memory list [--scope S] [-n N] [--json]       newest first, no query
+    stem-memory retract ID [--why TEXT]
+    stem-memory view                                   what "here" means
+
+The specification is docs/SKILLS-AND-MEMORY.md. The three rules that make this
+different from a notes file:
+
+MEMORY IS UNIONED, NEVER SHADOWED. A search returns matches from every scope in
+your view — this project, this agent, this node — each labelled with its scope,
+who wrote it, and how old it is. A project memory can never hide a node memory:
+if a narrower scope silently won, you would hold a redirected belief with
+nothing in front of you saying anything had been suppressed. Scope is not even
+an ordering key, because the top result is the one that gets believed.
+
+DISAGREEMENT IS A RESULT. Memories that share a `--subject` and say different
+things come back together under `conflicts`, with no winner. Without a subject,
+disagreement cannot be DETECTED — this is lexical search, not a model — and the
+union itself is the answer: you see both, labelled.
+
+"FOUND NOTHING" AND "COULD NOT LOOK" ARE DIFFERENT EXITS.
+    0  matches
+    2  no matches, and every scope in view was searched — a measured zero
+    4  no matches, and at least one scope in view could not be searched
+    1  usage or refusal
+A scope you cannot key (no git repository; no KATRA_AUTHOR for agent scope) is
+reported with its reason, never dropped. Fabric scope is gated on the roadmap
+and is reported as such; it is not in anyone's view yet, so it does not turn a
+measured zero into exit 4.
+
+LOCAL, ZERO-SPEND, NO NETWORK. SQLite FTS5 from the Python standard library,
+in `$state_home/memory.db`. Nothing here opens a socket. Another backend can be
+named in `$state_home/memory.json`; an unnamed one is never imported, and v1
+ships none but the local one.
+
+AGENT SCOPE IS A RETRIEVAL FILTER, NOT CONFIDENTIALITY. Every agent on a host
+runs as the same user and can open the file. What agent scope buys is that one
+steward's memories do not turn up in another's ordinary search by accident.
+"""
+import argparse
+import json
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_scope as S  # noqa: E402
+import _stem_observe as O  # noqa: E402
+
+PROG = "stem-memory"
+SCHEMA_VERSION = 1
+DB_NAME = "memory.db"
+CONFIG_NAME = "memory.json"
+DEFAULT_PROVIDER = "local-fts5"
+BODY_MAX = 8000
+# A source_ref is enough to re-check a memory, never a way into anything: a URL
+# carrying user:password@ is refused rather than stored in a file every agent
+# on the host can read.
+CREDENTIAL_URL = re.compile(r"://[^/\s@]+:[^/\s@]+@")
+
+# ONE VOCABULARY, NOT TWO. The status names are observability's
+# (`_stem_observe`, the contract's value model), imported rather than
+# re-spelled: a second implementation of that vocabulary is a defect (review,
+# acceptance bar §3.4). A scope that was searched is a FRESH reading of its
+# count — so "searched and found nothing" is (fresh, 0), the contract's
+# measured zero, and never collapses into unavailable/unauthorised/invalid.
+FRESH, STALE, UNKNOWN = O.FRESH, O.STALE, O.UNKNOWN
+UNAVAILABLE, UNAUTHORISED, INVALID = O.UNAVAILABLE, O.UNAUTHORISED, O.INVALID
+SEARCHED = FRESH
+EXIT_MATCHES, EXIT_USAGE, EXIT_ZERO, EXIT_UNSEARCHED = 0, 1, 2, 4
+
+
+def db_path():
+    return os.path.join(C.state_home(), DB_NAME)
+
+
+def new_id(now=None):
+    """Time-sortable and unique: UTC second, then six random hex."""
+    t = time.gmtime(now if now is not None else time.time())
+    return time.strftime("%Y%m%dT%H%M%SZ", t) + "-" + secrets.token_hex(3)
+
+
+# ----- the store --------------------------------------------------------------
+
+DDL = """
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mem (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    subject TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    writer TEXT NOT NULL,
+    written_at REAL NOT NULL,
+    stale_after INTEGER,
+    source_ref TEXT NOT NULL DEFAULT '',
+    retracts TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS mem_scope ON mem(scope, scope_key);
+CREATE INDEX IF NOT EXISTS mem_retracts ON mem(retracts);
+CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(
+    subject, body, content='mem', content_rowid='rowid',
+    tokenize='porter unicode61 remove_diacritics 2'
+);
+"""
+
+
+#: Test seam: the Windows ACL restrict a new store goes through (_stem_winacl.restrict).
+_STORE_RESTRICT = None
+
+
+class StoreError(Exception):
+    """The store could not be used. `.status` is UNAVAILABLE or INVALID."""
+
+    def __init__(self, status, reason):
+        Exception.__init__(self, reason)
+        self.status, self.reason = status, reason
+
+
+class LocalFTS5:
+    """The default, and in v1 the only, backend. Rows are the source: unlike
+    stem-recall's contentless index, a memory has nothing to point back to."""
+    name = DEFAULT_PROVIDER
+
+    def __init__(self, path):
+        self.path = path
+
+    def exists(self):
+        return os.path.exists(self.path)
+
+    def _connect(self, create):
+        if not create and not self.exists():
+            return None
+        try:
+            if create:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            if create and not os.path.exists(self.path):
+                # 0600, like lan-token and admitted-peers: memories are beliefs
+                # agents wrote down, and a store created under a 022 umask was
+                # measured world-readable on fabric (2026-09-27, mode 644).
+                restrict = None
+                if os.name == "nt":
+                    # THE DIRECTORY FIRST (review on 469a315), as tls_csr does: the store file and
+                    # SQLite's later -journal / -wal are then born inheriting only the owner,
+                    # SYSTEM and Administrators.
+                    import _stem_winacl as WACL
+                    restrict = _STORE_RESTRICT or WACL.restrict
+                    if not restrict(os.path.dirname(self.path)):
+                        raise StoreError(UNAVAILABLE, "could not make the store's directory "
+                                                      "private on Windows (icacls/PowerShell failed)")
+                os.close(os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600))
+                if restrict is not None:
+                    # 0600 means nothing on Windows: the store's ACL is made explicit (owner,
+                    # SYSTEM, Administrators) or the store is not kept. FAIL CLOSED, as for
+                    # stemd's tokens (_stem_winacl, the port of galaxybrain's routine).
+                    if not restrict(self.path):
+                        try:
+                            os.remove(self.path)
+                        except OSError:
+                            pass
+                        raise StoreError(UNAVAILABLE, "could not make the store private on "
+                                                      "Windows (icacls/PowerShell failed)")
+            conn = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            if create:
+                conn.executescript(DDL)
+                conn.execute("INSERT OR IGNORE INTO meta VALUES ('schema', ?)",
+                             (str(SCHEMA_VERSION),))
+            row = conn.execute("SELECT v FROM meta WHERE k='schema'").fetchone()
+        except sqlite3.OperationalError as e:
+            msg = str(e)
+            if "locked" in msg or "busy" in msg:
+                raise StoreError(UNAVAILABLE, "store locked: %s" % msg)
+            if "no such table" in msg:
+                raise StoreError(INVALID, "not a memory store: %s" % msg)
+            raise StoreError(UNAVAILABLE, "store unreadable: %s" % msg)
+        except sqlite3.DatabaseError as e:
+            raise StoreError(INVALID, "not a memory store: %s" % e)
+        except OSError as e:
+            raise StoreError(UNAVAILABLE, "store unreadable: %s" % e)
+        if not row or row[0] != str(SCHEMA_VERSION):
+            raise StoreError(INVALID, "schema version %s, this reader knows %d"
+                             % (row[0] if row else "none", SCHEMA_VERSION))
+        return conn
+
+    def append(self, rec):
+        conn = self._connect(create=True)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                "INSERT INTO mem (id, scope, scope_key, subject, body, writer,"
+                " written_at, stale_after, source_ref, retracts)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (rec["id"], rec["scope"], rec["scope_key"], rec["subject"],
+                 rec["body"], json.dumps(rec["writer"], sort_keys=True),
+                 rec["written_at"], rec["stale_after_seconds"],
+                 rec["source_ref"], rec["retracts"]))
+            conn.execute("INSERT INTO mem_fts (rowid, subject, body) VALUES (?,?,?)",
+                         (cur.lastrowid, rec["subject"], rec["body"]))
+            conn.execute("COMMIT")
+        except sqlite3.Error as e:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise StoreError(UNAVAILABLE, "write failed: %s" % e)
+        finally:
+            conn.close()
+
+    def get(self, mem_id):
+        conn = self._connect(create=False)
+        if conn is None:
+            return None
+        try:
+            row = conn.execute("SELECT * FROM mem WHERE id=?", (mem_id,)).fetchone()
+            return _row(row) if row else None
+        finally:
+            conn.close()
+
+    def search(self, query, scope, key, limit):
+        """Rows in one (scope, key), live only — retracted rows and the
+        retractions themselves are not memories. None when no store exists."""
+        conn = self._connect(create=False)
+        if conn is None:
+            return None
+        live = ("m.retracts = '' AND NOT EXISTS (SELECT 1 FROM mem r"
+                " WHERE r.retracts = m.id)")
+        try:
+            if query:
+                rows = conn.execute(
+                    "SELECT m.*, bm25(mem_fts) AS rank FROM mem_fts"
+                    " JOIN mem m ON m.rowid = mem_fts.rowid"
+                    " WHERE mem_fts MATCH ? AND m.scope=? AND m.scope_key=? AND "
+                    + live + " ORDER BY rank, m.written_at DESC LIMIT ?",
+                    (fts_query(query), scope, key, limit)).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT m.*, 0.0 AS rank FROM mem m WHERE m.scope=? AND"
+                    " m.scope_key=? AND " + live +
+                    " ORDER BY m.written_at DESC LIMIT ?",
+                    (scope, key, limit)).fetchall()
+            return [_row(r) for r in rows]
+        except sqlite3.OperationalError as e:
+            raise StoreError(UNAVAILABLE, "search failed: %s" % e)
+        finally:
+            conn.close()
+
+    def rows_by_key(self, key):
+        """Every LIVE row under one key, any scope — for rekey."""
+        conn = self._connect(create=False)
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute(
+                "SELECT m.*, 0.0 AS rank FROM mem m WHERE m.scope_key=? AND"
+                " m.retracts='' AND NOT EXISTS (SELECT 1 FROM mem r WHERE"
+                " r.retracts = m.id) ORDER BY m.written_at", (key,)).fetchall()
+            return [_row(r) for r in rows]
+        finally:
+            conn.close()
+
+    def by_subject(self, subject, scope, key):
+        conn = self._connect(create=False)
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute(
+                "SELECT m.*, 0.0 AS rank FROM mem m WHERE lower(m.subject)=lower(?)"
+                " AND m.scope=? AND m.scope_key=? AND m.retracts='' AND NOT EXISTS"
+                " (SELECT 1 FROM mem r WHERE r.retracts = m.id)",
+                (subject, scope, key)).fetchall()
+            return [_row(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def _row(r):
+    d = dict(r)
+    d["writer"] = json.loads(d["writer"]) if d.get("writer") else {}
+    d["stale_after_seconds"] = d.pop("stale_after", None)
+    return d
+
+
+# PORTER, unlike stem-recall. Recall hunts exact strings in transcripts — an
+# error code, an install id — where stemming would only add noise. A memory is
+# prose somebody wrote to be found again: "deploy" has to find "deploys" and
+# "deployed", or the writer's phrasing decides what is findable. Porter is
+# built into SQLite's FTS5, so this costs no dependency. English-only, stated.
+
+
+def fts_query(text):
+    """A literal query as FTS5 syntax: every token quoted, all required. So a
+    query is words to find, never an FTS5 program — `NOT`, `*`, `:` and a stray
+    quote cannot make it a syntax error or change its meaning."""
+    toks = re.findall(r"\w+", text, flags=re.UNICODE)
+    return " ".join('"%s"' % t for t in toks)
+
+
+PROVIDERS = {DEFAULT_PROVIDER: LocalFTS5}
+
+
+def provider():
+    """The configured backend. A name that is not built here is refused — it
+    is enumerated in the error, never imported, and a hosted backend would
+    also need the operator's line in `admitted-providers` before it could load."""
+    name = DEFAULT_PROVIDER
+    cfg = os.path.join(C.state_home(), CONFIG_NAME)
+    if os.path.exists(cfg):
+        try:
+            with open(cfg, encoding="utf-8") as f:
+                name = (json.load(f) or {}).get("provider") or DEFAULT_PROVIDER
+        except (OSError, ValueError) as e:
+            C.die(PROG, "%s is unreadable (%s) — refusing to guess a backend"
+                  % (cfg, e))
+    if name not in PROVIDERS:
+        C.die(PROG, "provider %r is not built here (known: %s). A hosted "
+                    "provider is an operator-only escalation and needs a line in "
+                    "admitted-providers." % (name, ", ".join(sorted(PROVIDERS))))
+    return PROVIDERS[name](db_path())
+
+
+# ----- reading ------------------------------------------------------------------
+
+def freshness(rec, now):
+    age = max(0.0, now - rec["written_at"])
+    budget = rec.get("stale_after_seconds")
+    if budget is None:
+        # Age alone does not make a memory stale: a two-year-old fact about a
+        # protocol may still be true. A budget nobody declared is not invented.
+        return {"state": UNKNOWN, "reason": "no budget declared"}, age
+    return ({"state": FRESH if age <= budget else STALE,
+             "reason": "" if age <= budget else "older than the writer's budget"},
+            age)
+
+
+def _norm(body):
+    return " ".join(body.split())
+
+
+def search(query, scopes=None, agent=None, limit=20, cwd=None, now=None,
+           store=None):
+    """The whole read path, as data. Returns {scopes, matches, conflicts}."""
+    now = time.time() if now is None else now
+    store = store or provider()
+    out_scopes, matches = [], []
+    for scope, key, reason in S.view(cwd):
+        entry = {"scope": scope, "scope_key": key, "in_view": scope != S.FABRIC}
+        if scope == S.PROJECT and key:
+            entry["level"] = "layer" if S.is_layer_key(key) else "root"
+        if scopes and scope not in scopes:
+            continue
+        if scope == S.AGENT and agent and agent != key:
+            # Another agent's scope is outside your view by construction.
+            entry.update(status=UNAUTHORISED, scope_key=agent,
+                         reason="agent scope %r is not yours" % agent)
+            out_scopes.append(entry)
+            continue
+        if not key:
+            entry.update(status=UNAVAILABLE, reason=reason)
+            out_scopes.append(entry)
+            continue
+        try:
+            rows = store.search(query, scope, key, limit)
+        except StoreError as e:
+            entry.update(status=e.status, reason=e.reason)
+            out_scopes.append(entry)
+            continue
+        # No store yet means nothing was ever written — a write is the only
+        # thing that creates it — so this is a measured zero, not "could not
+        # look". An unreadable store is the other case, and is caught above.
+        rows = rows or []
+        entry.update(status=SEARCHED, count=len(rows))
+        out_scopes.append(entry)
+        for r in rows:
+            r["matched"] = "text" if query else "recent"
+            matches.append(r)
+
+    # DISAGREEMENT: every live memory in view sharing a subject with a match,
+    # whether or not its words matched the query — the one that disagrees is
+    # exactly the one a lexical search would miss.
+    seen = {m["id"] for m in matches}
+    conflicts = []
+    searched = [(e["scope"], e["scope_key"]) for e in out_scopes
+                if e.get("status") == SEARCHED]
+    for subject in sorted({m["subject"].strip().lower() for m in matches
+                           if m["subject"].strip()}):
+        group = []
+        for scope, key in searched:
+            group.extend(store.by_subject(subject, scope, key))
+        if len({_norm(g["body"]) for g in group}) > 1:
+            conflicts.append({"subject": subject,
+                              "ids": sorted(g["id"] for g in group)})
+            for g in group:
+                if g["id"] not in seen:
+                    g["matched"] = "subject"
+                    matches.append(g)
+                    seen.add(g["id"])
+
+    # Text rank, then recency. NEVER scope.
+    matches.sort(key=lambda m: (m.get("matched") == "subject",
+                                m.get("rank") or 0.0, -m["written_at"]))
+    for m in matches:
+        m["freshness"], m["age_seconds"] = freshness(m, now)
+        m["age_seconds"] = int(m["age_seconds"])
+        m["unkeyed"] = m["scope_key"].startswith(S.UNKEYED)
+        m.pop("rank", None)
+        m.pop("retracts", None)
+    return {"schema_version": SCHEMA_VERSION, "query": query or "",
+            "scopes": out_scopes, "matches": matches, "conflicts": conflicts}
+
+
+def exit_code(result):
+    if result["matches"]:
+        return EXIT_MATCHES
+    if any(e["in_view"] and e.get("status") != SEARCHED for e in result["scopes"]):
+        return EXIT_UNSEARCHED
+    return EXIT_ZERO
+
+
+def _age(sec):
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if sec >= n:
+            return "%d%s" % (sec // n, unit)
+    return "%ds" % sec
+
+
+def render(result):
+    lines = []
+    parts = []
+    for e in result["scopes"]:
+        if e.get("status") == SEARCHED:
+            parts.append("%s%s %d" % (e["scope"], "(%s)" % e["level"] if e.get("level") else "",
+                                      e["count"]))
+        elif not e["in_view"]:
+            parts.append("%s gated" % e["scope"])   # the reason is in --json
+        else:
+            parts.append("%s %s (%s)" % (e["scope"], e["status"], e["reason"]))
+    lines.append("scopes: " + " · ".join(parts))
+    conflicted = {i for c in result["conflicts"] for i in c["ids"]}
+    for m in result["matches"]:
+        w = m.get("writer") or {}
+        who = w.get("actor") or "unattributed"
+        if w.get("harness"):
+            who += " (%s)" % w["harness"]
+        key = m["scope_key"]
+        lines.append("")
+        lines.append("[%s %s] %s ago · %s%s%s · %s" % (
+            m["scope"], key, _age(m["age_seconds"]), who,
+            " · " + m["subject"] if m["subject"] else "",
+            " · CONFLICT" if m["id"] in conflicted else "",
+            m["id"]))
+        if m["freshness"]["state"] == STALE:
+            lines.append("  (stale: %s)" % m["freshness"]["reason"])
+        for ln in m["body"].splitlines() or [""]:
+            lines.append("  " + ln)
+    for c in result["conflicts"]:
+        lines.append("")
+        lines.append("conflict on subject %r: %s — no winner is chosen"
+                     % (c["subject"], ", ".join(c["ids"])))
+    if not result["matches"]:
+        code = exit_code(result)
+        lines.append("")
+        lines.append("no matches — every scope in view was searched" if code == EXIT_ZERO
+                     else "no matches — but at least one scope could not be searched,"
+                          " so this is not a measured zero")
+    return "\n".join(lines)
+
+
+# ----- writing ------------------------------------------------------------------
+
+def write(scope, body, subject="", stale_after=None, source_ref="", cwd=None,
+          now=None, store=None, retracts="", root=False, key=None, writer=None,
+          written_at=None):
+    """Returns the record written. Refusals raise SystemExit via C.die."""
+    if scope == S.FABRIC:
+        C.die(PROG, "fabric scope is not writable — " + S.FABRIC_GATE)
+    if scope not in S.LOCAL_SCOPES:
+        C.die(PROG, "unknown scope %r (project, agent or node)" % scope)
+    body = (body or "").strip()
+    if not body:
+        C.die(PROG, "an empty memory is not a memory")
+    if len(body) > BODY_MAX:
+        C.die(PROG, "memory is %d characters; the limit is %d — a memory is a "
+                    "fact, not a document" % (len(body), BODY_MAX))
+    if source_ref and CREDENTIAL_URL.search(source_ref):
+        C.die(PROG, "source-ref carries a credential (user:pass@) — refusing "
+                    "to store it where every agent on the host can read it")
+    if key is None:
+        key, reason = S.key_for(scope, cwd, root=root)
+        if not key:
+            C.die(PROG, "cannot write %s scope here: %s" % (scope, reason))
+    elif key not in [k for sc, k, _r in S.view(cwd) if sc == scope]:
+        # An explicit key is allowed only if it is IN YOUR VIEW — a layer
+        # can write its own key or the root; it cannot write another layer's.
+        C.die(PROG, "%s key %s is not in your view here" % (scope, key))
+    now = time.time() if now is None else now
+    rec = {"id": new_id(now), "scope": scope, "scope_key": key,
+           "subject": (subject or "").strip(), "body": body,
+           "writer": writer or S.writer(),
+           "written_at": now if written_at is None else written_at,
+           "stale_after_seconds": stale_after, "source_ref": source_ref or "",
+           "retracts": retracts}
+    store = store or provider()
+    try:
+        store.append(rec)
+    except StoreError as e:
+        C.die(PROG, "not written: %s" % e.reason)
+    return rec
+
+
+def retract(mem_id, why="", cwd=None, now=None, store=None):
+    """Withdraw one of your own memories with a new row. Retraction is not
+    shadowing: it can only withdraw, never prefer, and only in a scope you can
+    see, and only what you wrote."""
+    store = store or provider()
+    try:
+        target = store.get(mem_id)
+    except StoreError as e:
+        C.die(PROG, "cannot read the store: %s" % e.reason)
+    if target is None:
+        C.die(PROG, "no such memory: %s" % mem_id)
+    if target["retracts"]:
+        C.die(PROG, "%s is itself a retraction" % mem_id)
+    if target["scope_key"] not in [k for sc, k, _r in S.view(cwd) if sc == target["scope"]]:
+        C.die(PROG, "%s lives in %s %s, which is not in your view here"
+              % (mem_id, target["scope"], target["scope_key"]))
+    me = C.actor()
+    theirs = (target.get("writer") or {}).get("actor", "")
+    if me != theirs:
+        C.die(PROG, "%s was written by %s; only its writer can withdraw it"
+              % (mem_id, theirs or "an unattributed process"))
+    return write(target["scope"], "retracts %s%s" % (mem_id, ": " + why if why else ""),
+                 subject=target["subject"], cwd=cwd, now=now, store=store,
+                 retracts=mem_id, key=target["scope_key"])
+
+
+def rekey(old, new, cwd=None, store=None, dry=False):
+    """Carry every live memory under key OLD to key NEW — the monorepo's
+    orphans (M1). Keys are immutable, so this WRITES COPIES: each keeps its
+    scope, subject, body, original writer and original written_at, gains
+    `source_ref: rekeyed-from <old id>` and `writer.rekeyed_by`, and the old
+    rows are KEPT. Owner-run and never automatic; NEW must be in your view.
+    Idempotent: a row already carried is not carried twice."""
+    store = store or provider()
+    rows = store.rows_by_key(old)
+    if not rows:
+        return []
+    done = {r["source_ref"] for r in store.rows_by_key(new)}
+    out = []
+    for r in rows:
+        ref = "rekeyed-from %s" % r["id"]
+        if ref in done:
+            continue
+        w = dict(r.get("writer") or {}, rekeyed_by=C.actor())
+        if dry:
+            out.append({"id": None, "from": r["id"], "scope": r["scope"]})
+            continue
+        rec = write(r["scope"], r["body"], subject=r["subject"],
+                    stale_after=r.get("stale_after_seconds"), source_ref=ref,
+                    cwd=cwd, store=store, key=new, writer=w,
+                    written_at=r["written_at"])
+        out.append({"id": rec["id"], "from": r["id"], "scope": r["scope"]})
+    return out
+
+
+# ----- CLI ----------------------------------------------------------------------
+
+def main(argv):
+    ap = argparse.ArgumentParser(
+        prog=PROG, description="searchable memory — scoped, local, never shadowed",
+        epilog="Agent scope is a retrieval filter, NOT confidentiality: every agent "
+               "on a host runs as the same user and can read the store. Exit 0 "
+               "matches, 2 nothing found and every scope searched, 4 nothing found "
+               "and some scope could not be searched.")
+    ap.add_argument("verb", nargs="?",
+                    help="write | search | list | retract | rekey | view")
+    ap.add_argument("rest", nargs="*", help="the text, query, or id")
+    ap.add_argument("--scope", action="append", default=[],
+                    choices=list(S.SCOPES),
+                    help="write: where it lives (required). search/list: only "
+                         "these scopes (repeatable)")
+    ap.add_argument("--subject", default="",
+                    help="write: what this is about — the key disagreement is "
+                         "detected on")
+    ap.add_argument("--stale-after", type=int, default=None, metavar="SECONDS",
+                    help="write: your own freshness budget; without it a "
+                         "memory's freshness is `unknown`, never guessed")
+    ap.add_argument("--source-ref", default="",
+                    help="write: commit, path or bus offset to re-check it by")
+    ap.add_argument("--agent", default=None,
+                    help="search: name an agent scope (only your own is in view)")
+    ap.add_argument("--why", default="", help="retract: one line")
+    ap.add_argument("--root", action="store_true",
+                    help="write --scope project: the repository-wide key, not "
+                         "your declared layer's (both are in your view)")
+    ap.add_argument("--from", dest="rekey_from", default=None, metavar="KEY",
+                    help="rekey: the old key")
+    ap.add_argument("--to", dest="rekey_to", default=None, metavar="KEY",
+                    help="rekey: the new key (must be in your view)")
+    ap.add_argument("--dry-run", action="store_true", help="rekey: say what would move")
+    ap.add_argument("-n", "--limit", type=int, default=20,
+                    help="max matches per scope (default 20)")
+    ap.add_argument("--json", action="store_true", help="machine-readable")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_intermixed_args(argv)
+    if a.selftest:
+        return _selftest()
+
+    if a.verb == "view":
+        v = [{"scope": s, "scope_key": k, "reason": r} for s, k, r in S.view()]
+        if a.json:
+            print(json.dumps({"view": v, "store": db_path()}, indent=2))
+        else:
+            for e in v:
+                print("%-8s %s" % (e["scope"], e["scope_key"] or "— " + e["reason"]))
+            print("store    %s" % db_path())
+        return 0
+
+    if a.verb == "write":
+        if len(a.scope) != 1:
+            C.die(PROG, "write needs exactly one --scope (project, agent or node) "
+                        "— where a belief lives is not guessed")
+        text = " ".join(a.rest)
+        if text == "-":
+            text = sys.stdin.read()
+        rec = write(a.scope[0], text, subject=a.subject, stale_after=a.stale_after,
+                    source_ref=a.source_ref, root=a.root)
+        if a.json:
+            print(json.dumps(rec, indent=2))
+        else:
+            print("[memory:%s] %s %s" % (rec["id"], rec["scope"], rec["scope_key"]))
+        return 0
+
+    if a.verb in ("search", "list"):
+        query = " ".join(a.rest).strip() if a.verb == "search" else ""
+        if a.verb == "search" and not fts_query(query):
+            C.die(PROG, "search needs words to find (use `list` for newest first)")
+        result = search(query, scopes=a.scope or None, agent=a.agent,
+                        limit=max(1, a.limit))
+        print(json.dumps(result, indent=2) if a.json else render(result))
+        return exit_code(result)
+
+    if a.verb == "rekey":
+        if not a.rekey_from or not a.rekey_to:
+            C.die(PROG, "rekey needs --from OLD --to NEW")
+        moved = rekey(a.rekey_from, a.rekey_to, dry=a.dry_run)
+        for m in moved:
+            print("%s %s -> %s (from %s)" % ("would carry" if a.dry_run else "carried",
+                                             m["scope"], a.rekey_to, m["from"]))
+        print("%d memor%s %s; the old rows are kept" % (
+            len(moved), "y" if len(moved) == 1 else "ies",
+            "would be carried" if a.dry_run else "carried"))
+        return 0
+
+    if a.verb == "retract":
+        if len(a.rest) != 1:
+            C.die(PROG, "retract takes one memory id")
+        rec = retract(a.rest[0], why=a.why)
+        print("[memory:%s] retracts %s" % (rec["id"], a.rest[0]))
+        return 0
+
+    ap.print_help()
+    return EXIT_USAGE if a.verb else 0
+
+
+# ----- selftest -------------------------------------------------------------------
+
+def _selftest():
+    import shutil
+    import subprocess
+    import tempfile
+    ok = S._selftest() == 0
+
+    def check(label, cond):
+        nonlocal ok
+        print("%s %s" % ("ok  " if cond else "FAIL", label))
+        ok = ok and bool(cond)
+
+    home = tempfile.mkdtemp(prefix="stem-memory-selftest-")
+    saved = {k: os.environ.get(k) for k in
+             ("CC_COCKPIT_STATE", C.AUTHOR_ENV, "TMUX_PANE")}
+    try:
+        os.environ["CC_COCKPIT_STATE"] = os.path.join(home, "state")
+        os.environ.pop("TMUX_PANE", None)
+        repo = os.path.join(home, "repo")
+        other = os.path.join(home, "other")
+        for d, url in ((repo, "git@github.com:you/alpha.git"),
+                       (other, "https://github.com/you/beta")):
+            os.makedirs(d)
+            subprocess.run(["git", "init", "-q", d], check=True)
+            subprocess.run(["git", "-C", d, "remote", "add", "origin", url], check=True)
+        store = LocalFTS5(db_path())
+
+        # 1) NO STORE YET IS A MEASURED ZERO, and agent scope without an
+        #    identity is "could not look" — so the exit is 4, not 2.
+        os.environ.pop(C.AUTHOR_ENV, None)
+        r = search("deploy", cwd=repo, store=store)
+        st = {e["scope"]: e for e in r["scopes"]}
+        check("no store: project is searched with count 0",
+              st["project"]["status"] == SEARCHED and st["project"]["count"] == 0)
+        check("no KATRA_AUTHOR: agent scope unavailable, with the reason",
+              st["agent"]["status"] == UNAVAILABLE and "KATRA_AUTHOR" in st["agent"]["reason"])
+        check("fabric reported gated, not in view",
+              st["fabric"]["status"] == UNAVAILABLE and not st["fabric"]["in_view"])
+        check("zero matches with an unsearched scope is exit 4", exit_code(r) == EXIT_UNSEARCHED)
+        check("reading did not create the store", not store.exists())
+
+        os.environ[C.AUTHOR_ENV] = "agent-a"
+        r = search("deploy", cwd=repo, store=store)
+        check("everything in view searched, nothing found: exit 2 (measured zero)",
+              exit_code(r) == EXIT_ZERO)
+
+        # 2) WRITE, in each local scope, and the union comes back labelled.
+        p = write("project", "deploys go through coolify, never fly", cwd=repo,
+                  subject="deploy target", store=store, now=1000.0)
+        n = write("node", "fabric deploys use the coolify API on port 8000",
+                  cwd=repo, store=store, now=2000.0)
+        g = write("agent", "remember: deploy reviews are the lead's call", cwd=repo,
+                  store=store, now=3000.0, stale_after=60)
+        check("a write lands with its scope key",
+              p["scope_key"] == "github.com/you/alpha" and n["scope_key"] == S.node_key()
+              and g["scope_key"] == "agent-a")
+        # WINDOWS: a NEW store is ACL-restricted at birth, or not kept (seam, os.name flipped)
+        _rs, _was_n, _was_r = [], os.name, _STORE_RESTRICT
+        try:
+            os.name = "nt"
+            globals()["_STORE_RESTRICT"] = lambda p: _rs.append(p) or True
+            _ntd = tempfile.mkdtemp(prefix="stem-memory-nt-")
+            _np = os.path.join(_ntd, "nt-new.db")
+            _c = LocalFTS5(_np)._connect(True)
+            _c.close()
+            check("Windows: the directory, then the new store, are restricted at birth",
+                  _rs == [_ntd, _np] and os.path.exists(_np))
+            globals()["_STORE_RESTRICT"] = lambda p: not p.endswith(".db")
+            _bp = os.path.join(_ntd, "nt-bad.db")
+            try:
+                LocalFTS5(_bp)._connect(True)
+                check("Windows: an unrestricted store is refused", False)
+            except StoreError:
+                check("Windows: an unrestricted store is refused, and not kept", not os.path.exists(_bp))
+            globals()["_STORE_RESTRICT"] = lambda p: False      # the directory itself fails
+            _dp = os.path.join(_ntd, "nt-dir.db")
+            try:
+                LocalFTS5(_dp)._connect(True)
+                check("Windows: a store under an unrestricted directory is refused", False)
+            except StoreError:
+                check("Windows: a store under an unrestricted directory is refused before the file "
+                      "exists", not os.path.exists(_dp))
+        finally:
+            os.name = _was_n
+            globals()["_STORE_RESTRICT"] = _was_r
+            shutil.rmtree(_ntd, ignore_errors=True)
+        import _stem_winacl as WACL
+        check("the store is created private (0600; on Windows no Everyone/Users grant)",
+              (os.stat(db_path()).st_mode & 0o777) == 0o600 if os.name != "nt"
+              else WACL.private_problem(os.stat(db_path()), db_path()) is None)
+        check("the writer is captured verbatim",
+              p["writer"]["actor"] == "agent-a" and p["writer"]["host"] == S.node_key())
+        r = search("deploy", cwd=repo, store=store, now=3100.0)
+        scopes = sorted(m["scope"] for m in r["matches"])
+        check("NO SHADOWING: one query returns all three scopes",
+              scopes == ["agent", "node", "project"])
+        check("every match carries scope, writer and age",
+              all(m["scope"] and m["writer"] and "age_seconds" in m for m in r["matches"]))
+        fr = {m["scope"]: m["freshness"]["state"] for m in r["matches"]}
+        check("freshness: no budget is unknown, an exceeded budget is stale",
+              fr["project"] == UNKNOWN and fr["agent"] == STALE)
+        check("exit 0 on matches", exit_code(r) == EXIT_MATCHES)
+
+        # 3) SCOPE IS NOT AN ORDERING KEY: the node memory that matches better
+        #    outranks the project one.
+        r = search("coolify API port", cwd=repo, store=store)
+        check("rank, not scope, orders results", r["matches"][0]["scope"] == "node")
+
+        # 4) ANOTHER PROJECT IS NOT IN VIEW, the node still is.
+        r = search("deploy", cwd=other, store=store)
+        check("another repo sees node and agent, not alpha's project memory",
+              sorted(m["scope"] for m in r["matches"]) == ["agent", "node"])
+
+        # 5) ANOTHER AGENT'S SCOPE is unauthorised, not empty.
+        r = search("deploy", cwd=repo, agent="operator-b-commercial-steward", store=store)
+        st = {e["scope"]: e for e in r["scopes"]}
+        check("naming another agent is unauthorised, not a zero",
+              st["agent"]["status"] == UNAUTHORISED)
+
+        # 6) DISAGREEMENT IS A RESULT — including a disagreeing memory whose
+        #    words do not match the query at all.
+        write("node", "Fly.io", cwd=repo, subject="Deploy Target", store=store, now=4000.0)
+        r = search("coolify", cwd=repo, store=store)
+        ids = {m["id"] for m in r["matches"]}
+        check("a conflict is reported on the shared subject",
+              len(r["conflicts"]) == 1 and r["conflicts"][0]["subject"] == "deploy target")
+        check("the disagreeing memory is returned even though the query missed it",
+              len(r["conflicts"][0]["ids"]) == 2 and set(r["conflicts"][0]["ids"]) <= ids)
+        write("project", "  deploys go through coolify,\n never fly ", cwd=repo,
+              subject="deploy target", store=store)
+        r2 = search("never fly", cwd=repo, store=store)
+        check("identical bodies (after whitespace) are not a new disagreement",
+              [len(c["ids"]) for c in r2["conflicts"]] == [3])
+
+        # 7) RETRACTION withdraws, only for the writer.
+        rr = retract(n["id"], why="port moved", cwd=repo, store=store)
+        r = search("coolify API", cwd=repo, store=store)
+        check("a retracted memory no longer matches",
+              n["id"] not in {m["id"] for m in r["matches"]})
+        check("the retraction row is not itself a match",
+              rr["id"] not in {m["id"] for m in r["matches"]})
+        os.environ[C.AUTHOR_ENV] = "operator-b-commercial-steward"
+        me = os.path.realpath(__file__)
+        import contextlib
+        import io
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(buf):
+                retract(p["id"], cwd=repo, store=store)
+            refused = False
+        except SystemExit:
+            refused = True
+        check("someone else cannot retract it — refused for the WRITER rule",
+              refused and "only its writer" in buf.getvalue())
+        os.environ[C.AUTHOR_ENV] = "agent-a"
+        r = search("deployed", cwd=repo, store=store)
+        check("stemming: 'deployed' finds 'deploys'",
+              p["id"] in {m["id"] for m in r["matches"]})
+
+        # 8) REFUSALS.
+        env = dict(os.environ)
+        rc, _o, err = C.run_tool(me, ["write", "x"], env)
+        check("write with no --scope is refused", rc == 1 and "--scope" in err)
+        rc, _o, err = C.run_tool(me, ["write", "--scope", "fabric", "x"], env)
+        check("fabric is not writable", rc == 1 and "gated" in err)
+        rc, _o, err = C.run_tool(me, ["write", "--scope", "node", "--source-ref",
+                                      "https://u:secret@host/x", "x"], env)
+        check("a credential-bearing source-ref is refused", rc == 1 and "credential" in err)
+        env_noid = dict(env)
+        env_noid.pop(C.AUTHOR_ENV, None)
+        rc, _o, err = C.run_tool(me, ["write", "--scope", "agent", "x"], env_noid)
+        check("agent-scope write without an identity is refused",
+              rc == 1 and "KATRA_AUTHOR" in err)
+        rc, out, _e = C.run_tool(me, ["search", 'NOT "deploy* :'], env)
+        check("an FTS5-looking query is literal words, not a syntax error", rc in (0, 2, 4))
+        rc, out, _e = C.run_tool(me, ["search", "--scope", "node", "coolify", "--json"], env)
+        check("CLI search --json parses and honours --scope",
+              rc in (0, 2) and all(e["scope"] == "node"
+                                   for e in json.loads(out)["scopes"]))
+
+        # 9) A PROVIDER THAT IS NOT BUILT IS REFUSED, never imported.
+        with open(os.path.join(C.state_home(), CONFIG_NAME), "w", encoding="utf-8") as f:
+            json.dump({"provider": "mem0"}, f)
+        rc, _o, err = C.run_tool(me, ["list"], env)
+        check("an unbuilt provider is refused by name", rc == 1 and "mem0" in err)
+        os.remove(os.path.join(C.state_home(), CONFIG_NAME))
+
+        # 10) A FOREIGN SCHEMA IS invalid, not zero.
+        conn = sqlite3.connect(db_path())
+        conn.execute("UPDATE meta SET v='99' WHERE k='schema'")
+        conn.commit()
+        conn.close()
+        r = search("deploy", cwd=repo, store=store)
+        check("a schema this reader does not know is invalid, and exit 4",
+              {e.get("status") for e in r["scopes"] if e["in_view"]} >= {INVALID}
+              and exit_code(r) == EXIT_UNSEARCHED)
+
+        # 11) NOTHING HERE OPENS A SOCKET.
+        src = open(me, encoding="utf-8").read()
+        banned = ["import " + m for m in ("socket", "urllib", "http", "requests")]
+        check("no network import in stem-memory", not any(b in src for b in banned))
+
+        # ---- the acceptance bar's named obligations (review, 2026-09-27,
+        #      routed/2026-09-27-skills-and-memory-acceptance-bar.md §3) --------
+        # A fresh store: #10 above left this one at a foreign schema on purpose.
+        os.environ["CC_COCKPIT_STATE"] = os.path.join(home, "state-bar")
+        store = LocalFTS5(db_path())
+        os.environ[C.AUTHOR_ENV] = "agent-a"
+
+        # §3.3 NO SHADOWING — the whole rule. Same subject, project and node:
+        # both come back. And a NEGATIVE CONTROL: the obvious broken
+        # implementation — keep only the narrowest scope that matched — must
+        # fail the very same check, or the check proves nothing.
+        pj = write("project", "release day is thursday", cwd=repo,
+                   subject="release day", store=store)
+        nd = write("node", "release day is friday on this host", cwd=repo,
+                   subject="release day", store=store)
+
+        def no_shadowing(result):
+            ids = {m["id"] for m in result["matches"]}
+            return pj["id"] in ids and nd["id"] in ids
+
+        real = search("release day", cwd=repo, store=store)
+        check("§3.3 NO SHADOWING: a project memory does not suppress a node memory "
+              "with the same subject — both returned", no_shadowing(real))
+
+        def shadowing_mutant(result):
+            order = [sc for sc in S.SCOPES if any(m["scope"] == sc for m in result["matches"])]
+            keep = order[0] if order else None
+            return dict(result, matches=[m for m in result["matches"] if m["scope"] == keep])
+        check("§3.8 negative control: a narrowest-wins search FAILS the no-shadowing check",
+              not no_shadowing(shadowing_mutant(real)))
+
+        # §3.5 CONDITIONAL DISAGREEMENT, the not-flagged direction pinned: a
+        # contradiction in different words, no shared subject, is returned and
+        # labelled but NOT flagged — this is lexical search, not a model.
+        a1 = write("node", "we deploy with coolify", cwd=repo, subject="hosting", store=store)
+        a2 = write("project", "coolify is banned here, we deploy by hand", cwd=repo,
+                   subject="", store=store)
+        r = search("coolify deploy", cwd=repo, store=store)
+        ids = {m["id"] for m in r["matches"]}
+        check("§3.5 a differently-phrased contradiction: both returned, labelled",
+              {a1["id"], a2["id"]} <= ids and all(m["scope"] for m in r["matches"]))
+        check("§3.5 ...and NOT flagged (the limit, pinned rather than implied)",
+              not any(a1["id"] in c["ids"] or a2["id"] in c["ids"] for c in r["conflicts"]))
+        check("§3.5 the flagged direction still fires on a shared subject",
+              any(set(c["ids"]) >= {pj["id"], nd["id"]} for c in real["conflicts"]))
+
+        # §3.6 PROJECT IDENTITY FROM THE REMOTE, where directory and repo DIFFER
+        # — ALIASES.md's real case: `devlog/` is the katra repo.
+        devlog = os.path.join(home, "devlog")
+        katra_dir = os.path.join(home, "katra")
+        impostor = os.path.join(home, "impostor", "katra")
+        for d, url in ((devlog, "git@github.com:example-org/katra.git"),
+                       (katra_dir, "https://github.com/example-org/katra"),
+                       (impostor, "https://github.com/someone-else/katra")):
+            os.makedirs(d)
+            subprocess.run(["git", "init", "-q", d], check=True)
+            subprocess.run(["git", "-C", d, "remote", "add", "origin", url], check=True)
+        check("§3.6 `devlog/` keys to the katra repo, not to its directory name",
+              S.project_key(devlog)[0] == "github.com/example-org/katra")
+        k1 = write("project", "katra has no rank within a set", cwd=devlog, store=store)
+        r = search("rank within a set", cwd=katra_dir, store=store)
+        check("§3.6 a memory written from `devlog/` is found from `katra/` — one project",
+              k1["id"] in {m["id"] for m in r["matches"]})
+        r = search("rank within a set", cwd=impostor, store=store)
+        check("§3.6 negative control: a directory NAMED katra with another remote does not see it",
+              k1["id"] not in {m["id"] for m in r["matches"]})
+
+        # §3.7 agent scope unavailable, never guessed, when identity is unset —
+        # the state every live session on fabric was measured in on 2026-09-27.
+        os.environ.pop(C.AUTHOR_ENV, None)
+        r = search("release", cwd=repo, store=store)
+        ag = [e for e in r["scopes"] if e["scope"] == "agent"][0]
+        check("§3.7 no KATRA_AUTHOR: agent scope is `unavailable`, not a guessed name",
+              ag["status"] == UNAVAILABLE and ag["scope_key"] == "")
+        os.environ[C.AUTHOR_ENV] = "agent-a"
+
+        # §3.2 ZERO NETWORK EGRESS, DEMONSTRATED rather than asserted: an audit
+        # hook records every socket and DNS event while the write, search and
+        # retract paths run. POSITIVE CONTROL first — a hook that records
+        # nothing whatever happens would pass the real check.
+        net = []
+
+        def hook(event, _args):
+            # socket.gethostname is the node scope key — a local uname(2),
+            # no packet leaves the host. It is the ONE socket event excused,
+            # by name; every other socket/urllib/http event counts.
+            if event.startswith(("socket.", "urllib.", "http.")) \
+                    and event != "socket.gethostname":
+                net.append(event)
+        sys.addaudithook(hook)
+        try:
+            __import__("socket").getaddrinfo("localhost", None)
+        except OSError:
+            pass
+        check("§3.2 positive control: the audit hook does see a DNS lookup", bool(net))
+        net.clear()
+        w = write("node", "egress probe memory", cwd=repo, store=store)
+        search("egress probe", cwd=repo, store=store)
+        list(search("", cwd=repo, store=store)["matches"])
+        retract(w["id"], cwd=repo, store=store)
+        check("§3.2 write, search, list and retract open no socket and resolve no name "
+              "(saw: %s)" % (sorted(set(net)) or "nothing"), net == [])
+
+        # §3.4 ONE VALUE VOCABULARY: every status memory can emit is one of
+        # observability's, by identity, and there is no memory-only status.
+        emitted = {e["status"] for e in search("release", cwd=repo, store=store)["scopes"]}
+        check("§3.4 memory's statuses are observability's statuses, not a second copy",
+              emitted <= set(O.STATUSES) and SEARCHED is O.FRESH
+              and {FRESH, STALE, UNKNOWN} <= set(O.STATUSES))
+
+        # ---- M1, monorepo ruling A (review, f1937c): layer + root, both in view
+        mono = os.path.join(home, "mono")
+        os.makedirs(os.path.join(mono, ".stem"))
+        for d in ("brainstem/bin", "minds-eye"):
+            os.makedirs(os.path.join(mono, d))
+        subprocess.run(["git", "init", "-q", mono], check=True)
+        subprocess.run(["git", "-C", mono, "remote", "add", "origin",
+                        "git@github.com:example-org/galaxy-brain.git"], check=True)
+        with open(os.path.join(mono, ".stem", "projects"), "w", encoding="utf-8") as f:
+            f.write("brainstem\nminds-eye\ngalaxy-brain\n")
+        R = "github.com/example-org/galaxy-brain"
+        bs, me = os.path.join(mono, "brainstem", "bin"), os.path.join(mono, "minds-eye")
+        rootm = write("project", "stack release is one tag for all three layers",
+                      cwd=bs, root=True, store=store)
+        layerm = write("project", "brainstem suite is 42 suites", cwd=bs, store=store)
+        check("M1 write from a layer lands on remote#layer; --root lands on the remote",
+              layerm["scope_key"] == R + "#brainstem" and rootm["scope_key"] == R)
+
+        def root_visible(result):
+            return rootm["id"] in {m["id"] for m in result["matches"]}
+        r = search("stack release tag", cwd=bs, store=store)
+        check("M1.2 BINDING: a ROOT memory is found from inside a layer", root_visible(r))
+        check("M1.2 ...and the scopes report both project levels, layer first",
+              [(e.get("level"), e["scope_key"]) for e in r["scopes"] if e["scope"] == "project"]
+              == [("layer", R + "#brainstem"), ("root", R)])
+        real_view = S.view
+        S.view = lambda cwd=None: [e for e in real_view(cwd)
+                                   if not (e[0] == "project" and not S.is_layer_key(e[1]))]
+        try:
+            check("M1.2 negative control: a view with ONLY the layer key hides the root "
+                  "memory — the ruling would in effect be B",
+                  not root_visible(search("stack release tag", cwd=bs, store=store)))
+        finally:
+            S.view = real_view
+        r = search("brainstem suite", cwd=me, store=store)
+        check("M1 another layer does not see brainstem's layer memory",
+              layerm["id"] not in {m["id"] for m in r["matches"]})
+        check("M1 ...but does see the root memory",
+              root_visible(search("stack release tag", cwd=me, store=store)))
+        rt = retract(rootm["id"], cwd=bs, store=store)
+        check("M1 a root memory is retractable from inside a layer, on the root key",
+              rt["scope_key"] == R and not root_visible(search("stack release tag", cwd=bs, store=store)))
+
+        # ---- M1.5 the orphans: rekey carries, keeps, and does not repeat
+        OLD = "github.com/example-org/brainstem"
+        orphan = write("project", "docs/CLI.md is generated on 3.14", cwd=repo, store=store,
+                       key=None)
+        conn = sqlite3.connect(db_path())
+        conn.execute("UPDATE mem SET scope_key=? WHERE id=?", (OLD, orphan["id"]))
+        conn.commit()
+        conn.close()
+        moved = rekey(OLD, R + "#brainstem", cwd=bs, store=store)
+        carried = [m for m in search("CLI.md generated", cwd=bs, store=store)["matches"]
+                   if m["source_ref"] == "rekeyed-from " + orphan["id"]]
+        check("M1.5 rekey carries an orphaned memory to the layer key, with provenance",
+              len(moved) == 1 and len(carried) == 1
+              and carried[0]["writer"]["actor"] == orphan["writer"]["actor"]
+              and carried[0]["writer"].get("rekeyed_by") == C.actor()
+              and carried[0]["written_at"] == orphan["written_at"])
+        check("M1.5 the old row is KEPT (keys are immutable)",
+              [r["id"] for r in store.rows_by_key(OLD)] == [orphan["id"]])
+        check("M1.5 rekey is idempotent", rekey(OLD, R + "#brainstem", cwd=bs, store=store) == [])
+        import contextlib as _cl
+        import io as _io
+        try:
+            with _cl.redirect_stderr(_io.StringIO()):
+                rekey(OLD, R + "#minds-eye", cwd=bs, store=store)
+            refused = False
+        except SystemExit:
+            refused = True
+        check("M1.5 rekey into a key outside your view is refused", refused)
+
+        # §3.11 works with Mind's Eye absent: nothing here imports it.
+        check("§3.11 Mind's Eye is not imported",
+              not any(m.startswith(("mindseye", "perch")) for m in sys.modules))
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(home, ignore_errors=True)
+    print("%s: %s" % (PROG, "ok" if ok else "FAILED"))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

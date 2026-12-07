@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:panel-ops:contract:1:panel-agent-message",
+  "title": "panel agent message (panel ops, panel-agent-message/1)",
+  "description": "A fleet session's message to a panel's onboard agent (PANEL-OPS.md B1, A4). `text` is DATA delivered inside fixed markers (P9), never an instruction channel into the fleet. `from` is a LABEL that the broker or guard overwrites from the token row (A3). Additive envelope.",
+  "type": "object",
+  "required": ["schema", "request_id", "panel", "from", "topic", "text"],
+  "properties": {
+    "schema": { "const": "panel-agent-message/1" },
+    "request_id": { "type": "string", "minLength": 8, "maxLength": 64, "pattern": "^[A-Za-z0-9._:-]{8,64}$" },
+    "panel": { "type": "string", "maxLength": 31, "pattern": "^[a-z][a-z0-9-]{0,30}$" },
+    "from": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$" },
+    "topic": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120,
+      "description": "one line of plain text: no control or invisible character, no secret"
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000,
+      "x-maxBytes": 4000,
+      "description": "at most 4000 BYTES of UTF-8 (x-maxBytes; maxLength is the character bound it implies); newline and tab are the only control characters allowed; no invisible character, no secret"
+    },
+    "priority": { "$ref": "urn:panel-ops:contract:1:priority" }
+  },
+  "additionalProperties": true
+}

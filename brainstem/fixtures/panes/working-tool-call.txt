@@ -1,0 +1,30 @@
+⏺ Update(docs/USAGE.md)
+  ⎿  Updated with 3 additions and 1 removal
+      41 +    return self._flush()
+      42 -    return self._close()
+      43 +    return self._load()
+      44 +    return self._flush()
+      45 -    return self._close()
+      46 +    return self._reset()
+      47 +    return self._drain()
+      48 -    return self._flush()
+
+⏺ The cache layer logs a slow disk after a restart. The status view orders old timestamps under
+  load.
+
+⏺ Bash(python3 -m pytest -q tests/)
+  ⎿  Running…
+
+⏺ The alpha build caches a trailing comma on host-b. The docs say the same now. The lint pass
+  counts stale entries in the nightly run.
+
+⏺ Bash(cd ~/work/demo && python3 tools/bench.py --rounds 12)
+  ⎿  Running…
+
+✳ Compiling… (5m 55s · ↓ 13.9k tokens · thought for 4s)
+  ⎿  Tip: press ctrl+b to run a command in the background
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

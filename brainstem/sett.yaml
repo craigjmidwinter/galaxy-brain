@@ -1,0 +1,113 @@
+# cockpit — the distribution manifest.
+#
+# WHAT THIS FILE IS FOR. "Install cockpit on a fabric" is only a sentence if
+# something enumerates what cockpit IS. This does: four layers, versioned
+# together, so an install is reproducible and an upgrade is a diff rather than
+# an archaeology exercise.
+#
+# THE FABRIC IS THE MECHANISM; THIS IS THE OPINION. The fabric runs sessions and
+# jobs wherever their requirements are satisfied and knows nothing about
+# directors, managers, projects or asks. Every one of those is a choice made
+# here. A different distribution could make different ones on the same fabric,
+# which is the test of whether the split is real.
+
+apiVersion: cockpit/v1
+kind: Distribution
+metadata:
+  name: cockpit
+  version: 0.1.0
+  requires:
+    # Renamed from `fabric` on 2026-08-21 when that project became Galaxy
+    # Brain. The version string is deliberately unchanged: the product was
+    # renamed, not released, and moving a floor to mark a rename would claim a
+    # compatibility break that did not happen.
+    galaxy-brain: ">=0.1.0-phase1"
+    python: ">=3.9"          # stdlib only, no packages
+    tmux: ">=3.0"
+    platform: [darwin, linux]
+
+# ---- 1. the prompt layer: contracts, shipped rather than folklore -----------
+# A charter is a TEMPLATE. Installing renders it to the session's cwd, so the
+# live prompt is an INSTANCE and `stem-install --drift` can diff the two.
+# That is the only mechanical grip anyone has on a prose artifact: not that the
+# agent obeys it, but that you can see when the copy it is obeying is not the
+# one you shipped.
+charters:
+  - role: director
+    template: charters/director.md
+    renders_to: "${COCKPIT_HOME}/director/CLAUDE.md"
+    cardinality: exactly-one
+  - role: manager
+    template: charters/manager.md
+    renders_to: "${project.dir}/CLAUDE.cockpit.md"
+    cardinality: one-per-project
+    optional: true          # a project with no manager is watched, not managed
+
+# ---- 2. state conventions: the shapes on disk ------------------------------
+# Documented rather than implied. Every one of these is read by code somewhere,
+# so an undocumented shape is a shape that breaks silently.
+state:
+  home: "~/.cockpit"                  # $CC_COCKPIT_STATE overrides
+  layout:
+    events.jsonl:  {schema: schema/events.md,     owner: hooks+daemon, mode: append-only}
+    events.cursor: {schema: byte-offset,          owner: director,     mode: read-write}
+    plans/:        {schema: schema/plan.schema.json,   owner: director}
+    briefs/:       {schema: markdown,             owner: director}
+    ledger.md:     {schema: prose,                owner: director,     status: legacy}
+    asks:          {schema: schema/events.md,     owner: stem-ask,  mode: bus-fold}
+    lan-token:     {schema: opaque,               owner: stemd,     mode: "0600"}
+    sweep.json:    {schema: transition-record,    owner: daemon+sweep}
+    bus-integrity.json: {schema: fingerprint,     owner: daemon}
+
+# ---- 3. envelope policy: what a manager may do without asking --------------
+# DESIGNED, NOT BUILT — and said here in the same breath as the design, because
+# this file is read as a description of the product and the previous wording
+# ("a manager authors a typed proposal and CODE admits it against this") was
+# present tense for something no code does. docs/ENFORCEMENT.md has always said
+# so on its own line; two shipped files contradicting each other is worse than
+# either one being wrong, and the pitch is the half that was wrong.
+#
+# THE INTENT: a manager authors a typed proposal and code admits it against the
+# envelope, with no model rubber-stamping; outside the envelope it becomes an
+# ask. See schema/envelope.schema.json.
+#
+# TODAY: the schema exists and nothing reads it. No send path consults an
+# envelope or a plan, so `default: watch` below is a charter rule an agent can
+# ignore rather than a refusal it will meet.
+policy:
+  envelopes: policy/            # one <project>.yml per project
+  default: watch               # NO envelope means watch. Never invent authority.
+
+# ---- 4. the mechanical layer: what actually refuses ------------------------
+components:
+  - name: stemd
+    path: bin/stemd
+    kind: daemon
+    provides: [one-writer-gate, human-key-channel, drain-nudge, silent-class-watch,
+               bus-integrity, fleet-api]
+  - name: filter
+    path: bin/_stem.py
+    kind: library
+    provides: [event-noise-denylist, ask-shaped-patterns]
+  - name: inbox
+    path: bin/stem-ask
+    kind: cli
+    provides: [ask-mint, ask-fold, turn-auditor]
+  - name: digest
+    path: bin/_stem_router.py
+    kind: library
+    provides: [rule-verdicts, deterministic-digest]
+    note: |
+      The architecture ratified a cheap-model router here. The shadow replay
+      measured it missing two thirds of real asks; see AMENDMENT-ROUTER.md.
+      The model harness ships INERT.
+  - name: viewer
+    path: bin/cockpit
+    kind: cli
+    provides: [read-only-views]
+
+# ---- the honest boundary ---------------------------------------------------
+# Which of the above is a refusal and which is a request is not a footnote; it
+# is the thing an operator most needs to know. ENFORCEMENT.md is the map, and
+# it is written from the source rather than from the docstrings.
+enforcement: ENFORCEMENT.md
