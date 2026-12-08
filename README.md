@@ -5,7 +5,7 @@
 You tell one agent what you want. It hands the work to other agents on whichever of your computers is free, keeps
 track of what each one is doing, and only interrupts you when something needs your decision.
 
-![Galaxy Brain's cockpit. Left: every agent, grouped by computer. Middle: you ask for the tests to run on the box in the closet; the job goes there and reports back 18 minutes later. Right: the one question waiting on you, with buttons to answer it.](docs/img/cockpit-hero.png)
+![Galaxy Brain in the terminal: one tmux workspace listing nine agent sessions on three computers, each marked running, idle or attached, with one session's conversation open beside the list](docs/img/tmux-workspace.png)
 
 ## The problem
 
@@ -17,10 +17,14 @@ yourself in whatever order they arrive.
 
 - **Sends work to the right computer.** Say "run the tests on the box in the closet" and it does, then tells you
   when they're done. Your laptop stays free.
-- **Shows every agent on one screen.** Which ones are working, which are waiting on you, which are stuck, on every
-  computer you own. It works from your phone too.
+- **Shows every agent on one screen, in your terminal.** Which ones are working, which are waiting on you, which
+  are stuck, on every computer you own, and you can jump straight into any of them. There's a browser view too, for
+  checking in from your phone.
 - **Brings you only the decisions.** When an agent needs a person, the question arrives as a card with the choices
   on buttons. You answer once, and the agent that asked gets the answer.
+- **Borrows cloud computers when you need more.** Out of room, or want ten test runs at once instead of one after
+  another? Start short-lived machines on your own AWS or DigitalOcean account, under a spending cap you set. Each one
+  shuts itself down at a deadline you choose. It's off until you turn it on ([how](galaxy-brain/docs/CLOUD.md)).
 - **Keeps one record of everything.** Every job, where it ran and how it ended, in one place you can scroll back
   through.
 
@@ -41,8 +45,9 @@ Windows: start at [docs/INSTALL-WINDOWS.md](docs/INSTALL-WINDOWS.md). The full s
 computer, is in the [Quickstart](#quickstart-macos-linux) below.
 
 **Not there yet.** This is version 0.1. Agents on different computers can't yet message each other directly (they
-work together by handing off jobs). Borrowing a cloud computer when yours are busy is built but off by default and
-not yet tested on a real account. [What works where](#what-runs-where) · [Roadmap](docs/ROADMAP.md)
+work together by handing off jobs). A cloud machine you start still has to be added to your fleet by hand: doing that
+in one step is built but not yet tested on a real account, and starting machines automatically when work piles up is
+on the roadmap. [What works where](#what-runs-where) · [Roadmap](docs/ROADMAP.md)
 
 ## Why not just run more agents?
 
@@ -50,9 +55,6 @@ Tools like claude-squad and Vibe Kanban run several agents side by side on one m
 and they do that well. That is parallel, not organized: you still decide who does what, carry context between them
 and answer every question. Galaxy Brain adds the three things that turn a pile of sessions into a team: a conductor
 (the one agent you talk to) that delegates, the machines it can delegate to, and one shared record of what ran where and what is waiting on you.
-
-When your own machines are full, you can add cloud boxes on your own account, under a hard cost cap you set; they
-delete themselves when their time is up. They are off by default.
 
 ---
 
