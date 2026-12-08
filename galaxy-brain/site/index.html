@@ -180,10 +180,13 @@ PASS tmux             /opt/homebrew/bin/tmux — attachable sessions available
             command. One machine wins the claim. Nothing re-places a job afterward.</p>
         </li>
         <li>
-          <h3>LAN-primary, inbound-inert</h3>
-          <p>Peers read each other's bus over a plain LAN, gated by a shared bearer token. No
-            tailnet, no SSH tunnel, no public port. Every HTTP route is GET-only — a pull model,
-            so no inbound request can cause execution.</p>
+          <h3>Your machines, your network — and a known issue</h3>
+          <p>Peers read each other's bus over HTTP with a bearer credential, and no
+            public port. <strong>Known issue, under repair:</strong> a machine sends that credential
+            before checking who answered, so a server at a peer's address can capture it and hand
+            a runner jobs to run. Until the fix ships, keep it on one machine (loopback) or run
+            federation through SSH tunnels, and do not treat the network link as a security
+            boundary. Details in <a href="https://github.com/craigjmidwinter/galaxy-brain/blob/main/SECURITY.md">SECURITY.md</a>.</p>
         </li>
         <li>
           <h3>Agent-agnostic by construction</h3>
@@ -200,7 +203,7 @@ PASS tmux             /opt/homebrew/bin/tmux — attachable sessions available
       <p class="section-kicker">Status</p>
       <h2 id="status-heading">Pre-1.0, and honest about it</h2>
       <p class="section-lede"><span style="color:var(--signal); font-family:var(--font-mono)">2882
-        tests</span> pass on a clean checkout (400 s on a 6-core VM under Python 3.12.3 on 2026-12-06, 6 skips). The first cross-machine proof went green with a job
+        tests</span> in the galaxy-brain layer pass on a clean checkout (400 s on a 6-core VM under Python 3.12.3 on 2026-12-06, 6 skips). The first cross-machine proof went green with a job
         posted on a laptop, claimed and run on a separate Proxmox VM, artifact hash verified
         independently. A third live runner — a real Windows 10 desktop — ran a 77-test suite end
         to end. No package is published anywhere yet: install is clone + shell script only, and
