@@ -28,6 +28,8 @@ import unittest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SITE = os.path.join(REPO_ROOT, "site", "index.html")
+#: The monorepo root. GitHub resolves the site's blob/ links and its README anchors here, not in galaxy-brain/.
+MONO_ROOT = os.path.dirname(REPO_ROOT)
 BLOB = "https://github.com/craigjmidwinter/galaxy-brain/blob/main/"
 REPO_URL = "https://github.com/craigjmidwinter/galaxy-brain"
 #: Where GitHub would actually serve this site. NOT the `github.io` default: a project page
@@ -130,7 +132,7 @@ class PublishedSiteMatchesTheRepoTest(unittest.TestCase):
         html = read_site()
         paths = sorted(set(re.findall(r'href="%s([^"#]+)"' % re.escape(BLOB), html)))
         self.assertTrue(paths, "no blob/ links found — the extractor is probably wrong")
-        missing = [p for p in paths if not os.path.exists(os.path.join(REPO_ROOT, p))]
+        missing = [p for p in paths if not os.path.exists(os.path.join(MONO_ROOT, p))]
         self.assertEqual([], missing,
                          "site/index.html links files that do not exist: %s" % missing)
 
@@ -138,7 +140,7 @@ class PublishedSiteMatchesTheRepoTest(unittest.TestCase):
         html = read_site()
         anchors = sorted(set(re.findall(r'href="%s#([\w-]+)"' % re.escape(REPO_URL), html)))
         self.assertTrue(anchors, "no README anchors found — the extractor is probably wrong")
-        with open(os.path.join(REPO_ROOT, "README.md"), encoding="utf-8") as handle:
+        with open(os.path.join(MONO_ROOT, "README.md"), encoding="utf-8") as handle:
             readme = handle.read()
         headings = set()
         for line in readme.splitlines():
