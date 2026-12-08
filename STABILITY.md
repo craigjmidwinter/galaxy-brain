@@ -145,4 +145,4 @@ added item needs an `Added` line, and a PATCH with any surface change fails.
   `CHANGELOG.md` at the newest `v*` tag and applies the rules above. Each item is named by what a CHANGELOG line
   would mention (a flag, a route path, a state), and that word must appear under `### Added` in the new version's
   section, or under `### Deprecated` in an earlier one. Unstable routes are left out. With no tag yet, or no surface
-  file at the tag, it says so and passes. CI runs it when `ci.yml` is dispatched by hand or `release.yml` calls it (hosted runners are off since 2026-12-01); see `docs/CI.md`.
+  file at the tag, it says so and passes. CI runs it on every push to `main`, on every pull request, and when `release.yml` calls it; see `docs/CI.md`.

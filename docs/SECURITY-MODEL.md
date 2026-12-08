@@ -319,7 +319,7 @@ spending cap. Nothing is hosted and no account but the operator's is involved
   runner (`galaxy-brain/galaxybrain/cloud/cloudinit.py:65-67`).
 - **The planned join is not on main.** `gb cloud create --join` is to check the machine's fingerprint, issue it a
   per-node credential, and have `destroy` revoke that credential before the machine is destroyed
-  (`katra/epics/2026-11-28-cloud-runners.md:44`). Until it lands and its security review is done, none of that
+  (`docs/ROADMAP.md:33-34`). Until it lands and its security review is done, none of that
   exists, and the gbd rules above (fingerprint admission, per-node credentials, `gb revoke`) apply to a cloud
   machine only when the operator admits it by hand.
 

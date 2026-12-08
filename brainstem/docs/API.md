@@ -364,7 +364,7 @@ Expect `state` values it does not list, and ignore them.
 this stream with the standard library only, prints one line per event, reconnects with `Last-Event-ID` and backs
 off while stemd is away. Off this machine it sends the LAN token from `STEMD_TOKEN` as `Authorization: Bearer`.
 [examples/client/ci_feed_check.sh](../examples/client/ci_feed_check.sh) runs it against a throwaway stemd; CI
-runs it when `ci.yml` is dispatched by hand or `release.yml` calls it (hosted runners are off since 2026-12-01), and a change to it is gated on the fleet node.
+runs it on every push to `main`, on every pull request, and when `release.yml` calls it, and a change to it is gated on the fleet node.
 
 ### `POST /api/requests/<x>/respond`, `POST /api/requests/<x>/snooze`
 
@@ -448,7 +448,7 @@ about 200 lines, including the Ed25519 signer (checked against RFC 8032 TEST 1 b
 (for example `cryptography`'s `Ed25519PrivateKey`), and keep the seed in a 0600 file, not in an environment
 variable (the example reads `ANSWER_SEED` from the environment only to stay short).**
 [examples/client/ci_answer_check.sh](../examples/client/ci_answer_check.sh) runs it against a throwaway stemd;
-CI runs it when `ci.yml` is dispatched by hand or `release.yml` calls it (hosted runners are off since 2026-12-01). The steps, as that script does them:
+CI runs it on every push to `main`, on every pull request, and when `release.yml` calls it. The steps, as that script does them:
 
 1. **Pick an identity and a key.** In `$CC_COCKPIT_STATE` write `operator.json` (`name`, `board_login`,
    `overview_actor`) and `answer-keys.json` with your key's public half: `kid` = the first 16 hex digits of

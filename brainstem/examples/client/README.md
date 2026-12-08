@@ -13,7 +13,7 @@ in a browser, is the [operator console](../../docs/CONSOLE.md).
 | [`ci_feed_check.sh`](ci_feed_check.sh) | runs `live_feed.py` against a throwaway `stemd`: a client with no token is refused off loopback, the token one prints a line appended through the CLI, it resumes after `stemd` restarts, and neither client follows a redirect (the token never reaches a second server) | none of yours |
 | [`ci_answer_check.sh`](ci_answer_check.sh), [`ci_answer_sign_check.sh`](ci_answer_sign_check.sh) | the same for `answer_ask.py`, and for `stem-answer-sign` | none of yours |
 
-CI runs all four checks when `ci.yml` is dispatched by hand or `release.yml` calls it (hosted runners are off since 2026-12-01), in the `suite` job of `.github/workflows/ci.yml`: "brainstem example
+CI runs all four checks on every push to `main`, on every pull request, and when `release.yml` calls it, in the `suite` job of `.github/workflows/ci.yml`: "brainstem example
 client" (`ci_check.sh`), "the example live feed follows the bus" (`ci_feed_check.sh`) and "the local key holder answers an ask (stem-answer-sign)" (its `--selftest`, then
 `ci_answer_sign_check.sh`) on the Linux cells; "the example client answers an ask over HTTP"
 (`ci_answer_check.sh`) on every cell, macOS included. Between those runs, a change to these files is gated on the fleet node,

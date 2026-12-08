@@ -14,7 +14,7 @@ original commit kept and unchanged.
 what holds across all three:
 
 - **The boundaries are enforced.** `tools/boundaries.py check . --map
-  docs/BOUNDARIES.md` runs in CI, whenever `ci.yml` is dispatched by hand or `release.yml` calls it (hosted runners are off since 2026-12-01). A cross-layer import or
+  docs/BOUNDARIES.md` runs in CI, on every push to `main`, on every pull request, and when `release.yml` calls it. A cross-layer import or
   command invocation not in `tools/boundaries.json` fails the build, and every
   allowlist entry quotes the boundary map, `docs/BOUNDARIES.md`: what each
   layer owns and refuses. The map lives in this repository and its sha256 is

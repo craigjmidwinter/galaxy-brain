@@ -1,7 +1,7 @@
 # CI: every cell, what blocks, and why
 
-One workflow, `.github/workflows/ci.yml`, runs the test cells. Hosted runners are off for cost, so today it runs
-only when dispatched by hand or called by `release.yml`. Every layer runs in every cell and there are **no path filters on tests**: a change passes only
+One workflow, `.github/workflows/ci.yml`, runs the test cells. It runs on GitHub-hosted runners on every push to
+`main`, on every pull request, and when `release.yml` calls it. Every layer runs in every cell and there are **no path filters on tests**: a change passes only
 if the layers it could break were built. This page lists the cells, the steps in each, the steps that do not
 block, why, and what would make each one block. It describes the workflow as it is; it does not change it.
 

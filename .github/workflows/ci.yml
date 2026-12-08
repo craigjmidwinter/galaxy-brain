@@ -6,10 +6,22 @@ name: ci
 # exists to close. The only path-filtered workflow is pages.yml, a publish
 # trigger, not a test.
 on:
-  # HOSTED RUNNERS ARE OFF (2026-12-01, cost): manual dispatch only. The gates run on the
-  # fleet node and EC2 testboxes instead. Restore push/pull_request only by an explicit decision.
+  # ON FOR EVERY PUSH TO main AND EVERY PULL REQUEST (the owner's decision, 2026-12-08): this
+  # repository is public, so GitHub-hosted runners cost nothing. `pull_request`, never
+  # `pull_request_target`: a fork's code runs with a read-only token and no secrets, and a first-time
+  # outside contributor's run waits for a maintainer's approval (a repository setting).
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
   workflow_call:      # release.yml runs this whole matrix before publishing
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   suite:
@@ -127,8 +139,10 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Linux' && matrix.python == '3.12' }}
         run: python3 tools/release.py reproducible
       # The cut leaves no dangling @import in a shipped file (the manager charter's is export-ignored): tarball, snapshot and rc_check agree.
+      # tools/rc_check.py is a release tool kept out of the public snapshot (.gitattributes), so this and the RC
+      # fault test below run only where it exists (the private tree), never as a false red on the public one.
       - name: the cut fix-ups (no dangling import in the tarball or the snapshot)
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && runner.os == 'Linux' && hashFiles('tools/rc_check.py') != '' }}
         run: python3 tools/cut_fixups_test.py
       # Windows tier 1 for eye: the probe on a private tmux server (the psmux run is a Windows host's job).
       - name: eye probe on a private tmux server
@@ -270,6 +284,7 @@ jobs:
       # The release-candidate check (tools/rc_check.py) runs on the snapshot only at release time,
       # with private digest files read from outside the repo; CI runs its fault test.
       - name: RC check — fault test (address, key, metadata and shape findings fire)
+        if: ${{ hashFiles('tools/rc_check.py') != '' }}
         run: python3 -I tools/rc_check.py --selftest
 
   minds-eye-brand:

@@ -26,7 +26,7 @@ ruff check --config ruff.toml .              # zero findings expected
 sh install.sh --prefix /tmp/eye-check        # a real install into a throwaway prefix
 ```
 
-CI runs the first three when `ci.yml` is dispatched by hand or `release.yml` calls it (hosted runners are off since 2026-12-01). It does **not** run
+CI runs the first three on every push to `main`, on every pull request, and when `release.yml` calls it. It does **not** run
 `tests/parity_check.sh` and cannot: that harness drives a real agent session,
 types into a live composer and interrupts generations. It is an acceptance test
 you perform by hand against throwaway sessions —

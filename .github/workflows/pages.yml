@@ -1,8 +1,11 @@
 name: pages
 
 on:
-  # HOSTED RUNNERS ARE OFF (2026-12-01, cost): manual dispatch only. The gates run on the
-  # fleet node and EC2 testboxes instead. Restore push/pull_request only by an explicit decision.
+  # PUBLISHES galaxy-brain/site/ when it changes on main (the owner turned Pages and hosted runners on for
+  # this public repository, 2026-12-08), or by hand.
+  push:
+    branches: [main]
+    paths: ["galaxy-brain/site/**"]
   workflow_dispatch:
 
 permissions:
@@ -23,17 +26,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Pages is DELIBERATELY not enabled on this repository: it is private, and turning Pages
-      # on publishes its contents, which is the owner's publication decision and not a CI
-      # concern (READINESS-REPORT.md records it as a deliberate non-action with its reason).
-      #
-      # Without this check the deploy step fails with `HttpError: Not Found` on every push
-      # that touches site/, so the repository carries a permanently red workflow for a setting
-      # nobody intends to change yet. A workflow that is always red trains its readers to
-      # ignore red, which costs more than the deploy it is not doing.
-      #
-      # This asks GitHub rather than assuming, so the job starts deploying by itself the day
-      # Pages is enabled, and needs no second edit to switch back on.
+      # Turning Pages on is the owner's publication decision, not a CI concern. In a fork or a
+      # copy where Pages is off, the deploy step would fail with `HttpError: Not Found`, and a
+      # workflow that is always red trains its readers to ignore red. So this asks GitHub rather
+      # than assuming, and skips the deploy when Pages is off.
       - name: Is GitHub Pages enabled?
         id: pages_check
         env:

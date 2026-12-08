@@ -507,7 +507,7 @@ Commit a `.fabric.yml` next to your code and bring its sessions up with `gb up`;
 - `gb down` ends this machine's sessions labelled with the project and exits 0 when there are none.
 
 [tools/j1_up_down.sh](../tools/j1_up_down.sh) runs the whole sequence in a scratch directory (its own state, a loopback
-daemon, a private tmux server) and CI runs it when `ci.yml` is dispatched by hand or `release.yml` calls it (hosted runners are off since 2026-12-01). Every key of the file, and `gb up`'s flags: [docs/CLI.md](docs/CLI.md#the-project-files-keys).
+daemon, a private tmux server) and CI runs it on every push to `main`, on every pull request, and when `release.yml` calls it. Every key of the file, and `gb up`'s flags: [docs/CLI.md](docs/CLI.md#the-project-files-keys).
 
 ## Configuration & usage reference
 
