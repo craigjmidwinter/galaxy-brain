@@ -36,6 +36,32 @@ unsandboxed, as you, and the bus is not a trust boundary. So an attack that need
 the operator's own user is out of scope. [galaxy-brain/SECURITY.md](galaxy-brain/SECURITY.md) says what that rules out
 and which promises *are* in scope.
 
+## Known issue: machine-to-machine credentials on an untrusted network (2026-12-08)
+
+**Do not run federation over a network you do not fully trust.** A server that answers at a peer's address can
+capture credentials, and it can also hand a runner jobs that run on your machine. Use a tunnel, or keep to one
+machine, until the fix ships.
+
+When one machine fetches from another (a runner polling its conductor, the conductor mirroring a runner, a runner
+fetching a job), galaxy-brain sends that machine's per-node bearer over plain HTTP, and it does so **before** it has
+checked which machine answered. The only check made first is that the address is inside your declared
+`trusted-networks`. So anyone on that network who can read the traffic, or who can answer at a peer's address, can
+capture the credential. A server at that address is not verified either, so a runner can accept jobs from it and
+run them as you. This applies to gb's own fetches whatever
+`bearer=` label a peer carries. In brainstem, `bearer=lan-http` behaves the same way, and only `bearer=pin:<sha256>`
+checks the server before sending anything.
+
+**What to do until the fix ships:**
+- Use plain LAN links only on a network where you trust every device.
+- Otherwise carry the links over an SSH tunnel, WireGuard or Tailscale, and declare those addresses instead (for
+  brainstem, `bearer=tailnet-http`). Inside a tailnet, any node holding a peer's tailnet address is still trusted,
+  so keep the tailnet to your own machines.
+- If you think a credential was exposed, revoke that machine (`gb revoke`) and admit it again.
+
+**The fix in progress:** the client authenticates the server before it sends any credential, and it refuses a reply
+that doesn't prove which machine sent it. A GitHub security advisory will be published when the fix ships. Details
+are in [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md#what-is-not-claimed).
+
 ## What each layer's attack surface is
 
 Each layer states its own surface, its trust boundaries and what it does not defend against:

@@ -344,7 +344,16 @@ spending cap. Nothing is hosted and no account but the operator's is involved
 - **The unlock throttle is global, so one LAN peer can lock out the right token.** Past 10 wrong tokens a minute,
   counted over every client, `POST /api/unlock` answers `429` without comparing anything, the correct token
   included (`brainstem/bin/stemd:257`; `brainstem/docs/API.md:280`). A per-client budget is the planned fix.
-- **`bearer=lan-http` sends the bearer in cleartext.** Anyone who can read that LAN can read the token
-  (`brainstem/SECURITY.md:106`).
+- **Machine-to-machine fetches send the bearer before they authenticate the server (known issue, 2026-12-08; fix
+  in progress).** galaxy-brain's own fetches (a runner's poll of its conductor, the conductor's mirror of each
+  runner, job and log fetches) use plain HTTP whatever a peer's `bearer=` label says. The only check made before
+  sending is that the address is in `trusted-networks` (`galaxy-brain/galaxybrain/transport.py:2273-2312`). The
+  fingerprint is checked after the request has gone out, and a reply with no fingerprint header is not refused
+  (`transport.py:156-161`, `:202-218`). So a device that can read that network, or answer at a peer's address, can
+  capture the credential, and a server that answers at the conductor's address can serve a runner job bodies that
+  it runs. brainstem's `bearer=lan-http` likewise sends the bearer in cleartext
+  (`brainstem/SECURITY.md:106`); `bearer=pin:<sha256>` is the only mode that verifies the server first. Until the fix
+  ships, use plain LAN links only on a network where you trust every device, and otherwise tunnel them (SSH,
+  WireGuard, Tailscale). See [SECURITY.md](../SECURITY.md).
 - **About a third of Brainstem's rules are charter-only**, prose that nothing enforces
   (`brainstem/SECURITY.md:229-238`; [`ENFORCEMENT.md`](../brainstem/docs/ENFORCEMENT.md)).
