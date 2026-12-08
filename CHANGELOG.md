@@ -6,11 +6,11 @@ Each layer's history before the merge stays in its own changelog:
 `galaxy-brain/CHANGELOG.md`, `brainstem/CHANGELOG.md` and
 `minds-eye/CHANGELOG.md`.
 
-## 0.1.0 (rc1)
+## 0.1.0 (2026-12-07)
 
-The first release of the stack, and the first tag any of its three repositories has carried. This
-section is a draft: each line names the branch or commit it describes, and lines whose work has
-not merged by the tag are removed before it is cut.
+The first public release of the stack. The branch names and short commit ids in parentheses point
+into the private history from before the public snapshot, so they do not resolve in this repository
+(see "History starts here" in the README); they are kept so each line stays traceable for the maintainers.
 
 ### Added
 
@@ -33,7 +33,8 @@ not merged by the tag are removed before it is cut.
   (`fix/jobs-paging`.)
 - **One repository.** galaxy-brain, brainstem and minds-eye are three layers of one repository,
   and this release is published as a single snapshot commit; one roadmap (`katra/`, every artifact tagged `layer:<name>`); one CI matrix (Python
-  3.8, 3.12 and 3.14 on Ubuntu and macOS, every layer in every cell); one release path (`VERSION`,
+  3.8, 3.12 and 3.14 on Ubuntu, every layer in every cell; the macOS cells were
+  trimmed for cost); one release path (`VERSION`,
   this file, `tools/release.py`, a checksummed source tarball per tag).
 - **The event schema marker.** Every bus line a stack component writes carries top-level `schema`,
   the version of that line's shape for its kind (the grant lines are 2, every other kind 1, missing
