@@ -291,6 +291,18 @@ third of the rules in it are charter-only.
 
 ## Known accepted risks
 
+- **The conductor runs with permission prompts off, by default.** `cccond_ensure`
+  in `install.sh` (and `prefix` + `g`, which calls it) starts Claude Code with
+  `--dangerously-skip-permissions`; the `yolo` alias and the `ccpy` shell
+  function do the same.
+  The conductor can run commands, edit files and use the network on this machine
+  without asking first. That is what lets it work unattended, and it means
+  anything that can put text in front of it can act as you. Run it only under
+  your own user, on a machine you'd let it change, and never point it at
+  untrusted repos, pages or messages. Until the federation fix in
+  [../SECURITY.md](../SECURITY.md) ships, a forged job or line that reaches a
+  session with prompts off does more harm than one that reaches a prompted
+  session. Sessions started with `ccp` keep Claude Code's normal prompts.
 - **A stamp is a claim about the past and nothing retracts it.** A pane that
   once ran Codex keeps saying so for the rest of its life. Documented at
   `_stem.py`'s `pane_harness()`, with the measurement.

@@ -89,7 +89,7 @@ interface, and nothing above the runner changes.
 | **Pod** | **Job** | A pod is a container with its own filesystem, network, and cgroup limits. A job is a **native OS process** in a git worktree. Its only isolation is the worktree and a filtered environment; it shares the machine's PATH, installed toolchain, and everything else the runner user can read. There are no resource limits at all. |
 | **Node** | **Runner** | Nodes in a pool are fungible; **runners are not, and there is no pool.** One machine is a shared host also running unrelated workloads; the Mac holds the operator's composer and credentials; the Windows box holds Premiere. "Drain a node and reschedule" has no meaning here. |
 | **Label selector** | `selectors:` | k8s has set operators (`In`, `NotIn`, `Exists`), weighted affinity, and taints. Matching here is one rule: **every selector key must equal the runner's label string.** Nothing else. And the labels are **not self-reported** — see §4. |
-| **kubelet** | **Runner daemon** | The kubelet is *pushed to*: the API server tells it to start a pod. **No inbound route to a runner can cause execution or mutation** (D-10). The runner pulls its instructions from a bus it reads. Its entire inbound surface is an authenticated read-only bus fetch plus health. This inversion is the security boundary, not an implementation detail. |
+| **kubelet** | **Runner daemon** | The kubelet is *pushed to*: the API server tells it to start a pod. **No inbound route to a runner can cause execution or mutation** (D-10). The runner pulls its instructions from a bus it reads. Its entire inbound surface is an authenticated read-only bus fetch plus health. This inversion is a design property, not an implementation detail. It is not a security boundary on its own: a runner runs what it pulls, and it does not yet authenticate the server it pulls from (the known issue in [SECURITY.md](../../SECURITY.md)). |
 | **Scheduler** | **Conductor placement** | The k8s scheduler runs continuously and re-places pods on eviction, node loss, and resource pressure. **Placement here happens once, at dispatch, and is final** (§6). Nothing watches a placed job's machine afterwards. |
 | **etcd** | **The bus** (append-only JSONL) | etcd is a replicated consistent store with watches, leases, and compare-and-swap. The bus is a **per-machine append-only text file** read by byte offset and mirrored in one direction. No consensus, no leader, no CAS, and **no global ordering across machines** — only per-machine file order. |
 | **kubectl** | `gb` CLI | Built — see `docs/CLI.md`. |
@@ -390,14 +390,21 @@ original identity. Whoever un-gates sessions-as-requesters should read this para
 
 ### The boundary
 
+> **Known issue, under repair ([SECURITY.md](../../SECURITY.md)):** a machine sends its credential before checking who answered at a
+> peer's address, and a runner runs the jobs that whatever server it pulls from hands it. Until the fix ships, the
+> items below describe the design, not a boundary to rely on across machines: keep to one machine, or carry
+> federation over SSH tunnels (or WireGuard, or Tailscale).
+
 - **The trusted LAN only. No public exposure.** Enforced in code, not documented as a wish
   (CONTRACT §16.1, settled 2026-08-17): the bind guard permits loopback always, plus any CIDR
   the operator has declared in `trusted-networks`, and **raises `BindRefused` for `0.0.0.0`,
   `::`, and any globally-routable address. No flag overrides it.** Reaching that LAN from
   outside it is the operator's own WireGuard, set up independently of Galaxy Brain. An earlier
   design scoped this to a tailnet instead; that is superseded (CONTRACT §16.1-OLD).
-- **No inbound route causes execution or mutation.** The runner fetches instructions. Nothing
-  injects into it.
+- **No inbound route causes execution or mutation.** The runner fetches instructions; no request
+  *to* it starts work. What it fetches is the open known issue above: until the runner
+  authenticates the server it pulls from, a server answering at the conductor's address can hand
+  it jobs.
 - **Admission is the operator's own act.** Each machine generates its keypair locally
   (`state_home()/peer/`, key 0600, **the private key never leaves the machine**). Announce is
   an out-of-band bundle — fingerprint, machine name, label claims — that the operator carries and

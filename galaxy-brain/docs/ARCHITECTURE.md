@@ -94,7 +94,8 @@ Four properties the code enforces, and one that is an operator's declaration, no
 - **`Unreachable` moves nothing.** In `runner.tick` the `transport.Unreachable` branch returns
   before the cursor is touched — no job fails, no claim is released. The lid closing is not a
   verdict about a job.
-- **The double arrow is the whole security boundary.** Every route in `api.ROUTES` is `GET`, and
+- **The double arrow is the runner's whole inbound surface.** (It is not the whole security story:
+  what the runner pulls is the open known issue in [SECURITY.md](../../SECURITY.md).) Every route in `api.ROUTES` is `GET`, and
   the 405 for anything else is answered by `__getattr__` *before* routing and *before* auth, so
   there is no code path from a `POST` to a state read.
 - **The conductor's bus is served by the same `gbd` and the same `api.py`** the runner runs.

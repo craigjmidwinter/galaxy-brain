@@ -36,6 +36,12 @@ unsandboxed, as you, and the bus is not a trust boundary. So an attack that need
 the operator's own user is out of scope. [galaxy-brain/SECURITY.md](galaxy-brain/SECURITY.md) says what that rules out
 and which promises *are* in scope.
 
+**Permission prompts are off for the conductor, by default.** `cccond` (and `prefix` + `g`) starts Claude Code with
+`--dangerously-skip-permissions`, so the conductor runs commands, edits files and uses the network without asking you
+first. Anything that can put text in front of it can act as you, and while the known issue below is open, a forged
+job or bus line that reaches a session with prompts off does more harm than one that reaches a prompted session.
+Details and what to do: [brainstem/SECURITY.md](brainstem/SECURITY.md#known-accepted-risks).
+
 ## Known issue: machine-to-machine credentials on an untrusted network (2026-12-08)
 
 **Do not run federation over a network you do not fully trust.** A server that answers at a peer's address can
