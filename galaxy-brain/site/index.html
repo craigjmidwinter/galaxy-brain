@@ -3,20 +3,20 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Galaxy Brain — run headless agent jobs on whichever machine actually fits the work</title>
-<meta name="description" content="Galaxy Brain places headless agent and command jobs on whichever of your machines actually fits the work, then tells you the plain truth about what ran. One attempt per job, no retries, no reconciliation loop.">
+<title>Galaxy Brain — stop babysitting your coding agents</title>
+<meta name="description" content="Galaxy Brain watches every Claude Code and Codex session on every machine you own, keeps the work moving, and brings you only the questions that need a person. Self-hosted, open source, no third-party packages.">
 
 <link rel="canonical" href="https://midwinter.io/galaxy-brain/">
 <meta property="og:type" content="website">
-<meta property="og:title" content="Galaxy Brain — run headless agent jobs on whichever machine actually fits the work">
-<meta property="og:description" content="A job names what it needs from a machine — os=windows, docker=true — and Galaxy Brain places it on a machine that has it, then reports back the plain truth over an append-only bus.">
+<meta property="og:title" content="Galaxy Brain — stop babysitting your coding agents">
+<meta property="og:description" content="Galaxy Brain watches every Claude Code and Codex session on every machine you own, keeps the work moving, and brings you only the questions that need a person. Self-hosted, open source, no third-party packages.">
 <meta property="og:url" content="https://midwinter.io/galaxy-brain/">
 <meta property="og:image" content="https://midwinter.io/galaxy-brain/assets/brand/og-card.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Galaxy Brain — run headless agent jobs on whichever machine actually fits the work">
-<meta name="twitter:description" content="Placement by capability label, once, at dispatch. One attempt per job, no retries, no reconciliation loop deciding things behind your back.">
+<meta name="twitter:title" content="Galaxy Brain — stop babysitting your coding agents">
+<meta name="twitter:description" content="An agent that finished and an agent that crashed look the same: a quiet terminal. Galaxy Brain reads the screen and knows the difference.">
 <meta name="twitter:image" content="https://midwinter.io/galaxy-brain/assets/brand/og-card.png">
 <meta name="theme-color" content="#0B0E1A">
 
@@ -53,23 +53,26 @@
 <main id="content">
   <header class="hero">
     <div class="wrap">
-      <h1 class="value-prop">Run headless agent and command jobs on whichever of your machines
-        actually fits the work — then get the plain truth about what ran.</h1>
-      <p class="lede">A job names what it needs from a machine — <code class="inline-code">os=windows</code>,
-        <code class="inline-code">docker=true</code>, a probe that must exit 0 — and Galaxy Brain
-        places it on a machine that has it, runs it in an isolated git worktree, and reports back
-        over an append-only event bus. One attempt per job. No retries, no live migration, no
-        reconciliation loop deciding things behind your back.</p>
+      <h1 class="value-prop">Stop babysitting your coding agents.</h1>
+      <p class="lede">Galaxy Brain watches every Claude Code and Codex session on every machine you
+        own, keeps the work moving, and brings you only the questions that need a person.
+        Open source, self-hosted, no third-party packages.</p>
 
       <ul class="who-for">
-        <li>You run Claude Code (or Codex) jobs across machines that don't share a runtime — a
-          MacBook, a Windows box, a Linux server that's on all night — and want work to land on
-          the one that fits, not whichever has its lid open.</li>
-        <li>You're testing cross-platform software that needs a native OS, not a container —
-          Windows and macOS both need the real thing, not a Docker Desktop VM papering over the
-          differences that matter.</li>
-        <li>You want a durable, queryable record of what ran where, without adopting a message
-          broker, a database, or a hosted CI product for work that isn't CI.</li>
+        <li>An agent that finished and an agent that crashed look the same from the next window: a
+          quiet terminal. Run four of them and your day becomes checking windows.</li>
+        <li>Galaxy Brain reads each agent's screen and knows the difference between working, done,
+          waiting on you and dead. A conductor, itself an agent, uses that to hand out the next
+          task and restart what died. Galaxy Brain never types into a session's permission dialog:
+          those stay yours (the conductor itself runs with prompts off).</li>
+        <li>On the author's own fleet since August 2026: 10,354 jobs run, 41,816 messages
+          delivered to agents, 956 questions sent to one person's inbox. It is v0.1 and says so.</li>
+        <li><strong>Being built:</strong> typing into a session on another machine (the
+          code is in this release, off by default, and not to be turned on until the security fix,
+          see <a href="https://github.com/craigjmidwinter/galaxy-brain/blob/main/brainstem/docs/REMOTE-SEND.md">REMOTE-SEND.md</a>;
+          a reviewed version runs on one pair of the author's machines), agents on different machines working together (designed, not
+          built), and extra work lanes on cloud machines (not yet; a Docker runner image is being
+          assessed).</li>
       </ul>
 
       <div class="cta-row">
@@ -78,8 +81,7 @@
         <a class="btn btn-secondary" href="https://github.com/craigjmidwinter/galaxy-brain">Source on GitHub</a>
       </div>
       <p class="section-lede" style="margin-top:1rem; font-size:0.85rem;">No package is published
-        yet (pre-1.0) — Install links straight to the clone-and-shell-script instructions, the
-        only path that exists today. That's the whole honest claim a link can make right now.</p>
+        yet (pre-1.0): Install links to the clone-and-run instructions, the only path today.</p>
     </div>
   </header>
 
@@ -165,19 +167,28 @@ PASS tmux             /opt/homebrew/bin/tmux — attachable sessions available
   <section class="section-alt" aria-labelledby="what-heading">
     <div class="wrap">
       <p class="section-kicker">What it does</p>
-      <h2 id="what-heading">Kubernetes' vocabulary, none of its assumptions</h2>
-      <p class="section-lede">No container runtime underneath, because the whole point is running
-        work on machines that cannot be pods.</p>
+      <h2 id="what-heading">It reads the screen, so your agents stay stock</h2>
+      <p class="section-lede">No SDK, no fork, no wrapper: your agents run in ordinary tmux, and
+        Galaxy Brain looks at them the way you would.</p>
       <ul class="feature-list">
+        <li>
+          <h3>Reads the screen</h3>
+          <p>A daemon reads the bottom of every agent's terminal every two seconds: working, waiting
+            for you, a dialog on screen, dead. Claude Code's spinner has 48 words, and two of them,
+            "Razzle-dazzling…" and "Beboppin'…", made busy agents look idle until 2026-11-04. Every
+            rule in <a href="https://github.com/craigjmidwinter/galaxy-brain/blob/main/brainstem/bin/_stem_classify.py">the classifier</a>
+            carries the date of the incident that taught it.</p>
+        </li>
         <li>
           <h3>A job queue that is a text file</h3>
           <p>The bus is <code>events.jsonl</code>, appended forever, read by byte offset. Not a
             broker, not a database — a file you can <code>grep</code>.</p>
         </li>
         <li>
-          <h3>Placement by capability label, once</h3>
-          <p>Runners advertise labels; a job's selectors must all match, plus an optional probe
-            command. One machine wins the claim. Nothing re-places a job afterward.</p>
+          <h3>Each job runs once, on the machine that fits</h3>
+          <p>A job's selectors must all match a runner's labels, plus an optional probe command. One
+            machine wins the claim with an exclusive file on disk and runs it in a fresh git
+            worktree. Replaying the whole log starts nothing twice.</p>
         </li>
         <li>
           <h3>Your machines, your network — and a known issue</h3>
@@ -207,8 +218,10 @@ PASS tmux             /opt/homebrew/bin/tmux — attachable sessions available
         posted on a laptop, claimed and run on a separate Proxmox VM, artifact hash verified
         independently. A third live runner — a real Windows 10 desktop — ran a 77-test suite end
         to end. No package is published anywhere yet: install is clone + shell script only, and
-        the Status section in the README leads with what's <em>not</em> built, on purpose. Read it
-        before you adopt this.</p>
+        the README's status table says what is <em>not</em> in this release, on purpose. Read it
+        before you adopt this. The conductor runs Claude Code with permission prompts off;
+        <a href="https://github.com/craigjmidwinter/galaxy-brain/blob/main/docs/INSTALL.md#start-a-conductor">the install guide</a>
+        says what that means before you start one.</p>
     </div>
   </section>
 </main>

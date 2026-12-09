@@ -19,7 +19,7 @@ Check the first three in a new PowerShell window: `python --version`, `git --ver
 
 ## Install
 
-Clone the repository (its URL is in the [README](../README.md#keep-it-running-after-a-reboot-linux)'s Windows block), then run the rest from the cloned folder. The order matters: galaxy-brain first, minds-eye last.
+Clone the repository (its URL is in [INSTALL.md's Windows block](INSTALL.md#windows)), then run the rest from the cloned folder. The order matters: galaxy-brain first, minds-eye last.
 
 ```powershell
 git clone <the repository URL, as in the README's Windows block> galaxy-brain; cd galaxy-brain

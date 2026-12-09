@@ -1,151 +1,128 @@
 # Galaxy Brain
 
-**One place to run all your AI coding agents, across all your computers.**
+**Stop babysitting your coding agents.**
 
-You tell one agent what you want. It hands the work to other agents on whichever of your computers is free, keeps
-track of what each one is doing, and only interrupts you when something needs your decision.
+Galaxy Brain watches every Claude Code and Codex session you run, on every machine you own, and knows which ones are
+working, which are done, which are stuck on a question, and which have quietly died. A conductor (itself an agent)
+uses that to keep the work moving, jobs go to the machine that fits and run once, and only the questions that need a
+person come to you. It runs on your own machines, in the tmux sessions you already use. Your agents stay stock
+Claude Code and Codex: no SDK, no fork, nothing hosted.
+
+> **On the author's own fleet, 2026-08-16 to 2026-12-08:** 41,816 messages delivered to agents, 10,354 jobs run to
+> completion, and 956 questions sent to his inbox. On a busy day, a dozen or more agents. Most of Galaxy Brain was
+> written by agents running on it.
 
 ![Galaxy Brain in the terminal: one tmux workspace listing nine agent sessions on three computers, each marked running, idle or attached, with one session's conversation open beside the list](docs/img/tmux-workspace.png)
 
-## The problem
+## The problem isn't starting agents. It's knowing what they're doing.
 
-One AI coding agent is easy. By the third or fourth, you're the bottleneck: copying context from one window to
-another, deciding who works on what, walking over to check the other computer, and answering every question
-yourself in whatever order they arrive.
+An agent that finished, an agent that crashed and an agent waiting on a permission prompt all look the same from the
+next window: a quiet terminal with a cursor. On 2026-08-15 one of ours hit an API error at 13:50 and sat there until
+16:30, looking exactly like a session that was done. Past three or four agents, you stop writing software and become
+the loop that checks on them.
 
-## What it does
+## How it works
 
-- **Sends work to the right computer.** Say "run the tests on the box in the closet" and it does, then tells you
-  when they're done. Your laptop stays free.
-- **Shows every agent on one screen, in your terminal.** Which ones are working, which are waiting on you, which
-  are stuck, on every computer you own, and you can jump straight into any of them. There's a browser view too, for
-  checking in from your phone.
-- **Brings you only the decisions.** When an agent needs a person, the question arrives as a card with the choices
-  on buttons. You answer once, and the agent that asked gets the answer.
-- **Borrows cloud computers when you need more.** Out of room, or want ten test runs at once instead of one after
-  another? Start short-lived machines on your own AWS or DigitalOcean account, under a spending cap you set. Each one
-  shuts itself down at a deadline you choose. It's off until you turn it on ([how](galaxy-brain/docs/CLOUD.md)).
-- **Keeps one record of everything.** Every job, where it ran and how it ended, in one place you can scroll back
-  through.
+**It reads the screen.** A small daemon looks at the bottom 15 lines of every agent's terminal every two seconds and
+decides what it is seeing: working, waiting for you, a dialog on screen, dead, or never started. A working session
+that stops producing output is marked stalled. You don't change how you run your agents; Galaxy Brain looks at them
+the way you would, and a few Claude Code hooks tell it when a turn starts and ends.
 
-It works with Claude Code and Codex. It runs on your own computers, nothing is hosted, and it's free and open
-source (MIT).
+Reading a screen correctly turned out to be the hard part. Claude Code's spinner uses 48 different words, and two of
+them, "Razzle-dazzling…" and "Beboppin'…", don't end in "-ing", so busy agents read as idle until 2026-11-04. An idle
+agent whose last answer *quoted* "esc to interrupt" read as working and held every message queued for it. Every rule
+in [the classifier](brainstem/bin/_stem_classify.py) carries the date of the incident that taught it, and a captured
+screen it is tested against.
+
+Everything else is built on knowing that state:
+
+- **A conductor keeps the work moving.** It's one long-running agent session that reads the event log, hands each
+  idle session its next task, and stays quiet otherwise. A sweep every five minutes finds sessions that died or
+  stalled, and the conductor's instructions tell it to restart them. Those instructions are
+  [a file you can read and edit](brainstem/charters/director.md), not hidden code.
+- **Galaxy Brain never types into a session's permission dialog.** A message waits until the session is ready for
+  one. If a dialog is on screen, the message is refused, nothing is typed, and the question stays yours. (The
+  conductor itself runs with permission prompts off; see [Try it](#try-it).)
+- **Questions are kept, not lost.** An agent's question gets an id the moment it is asked and keeps it until someone
+  answers. Galaxy Brain quotes it back word for word, and every open one is in one Inbox.
+- **Jobs go to the machine that fits, once.** A job says what it needs (`--select os=windows`, `--select docker=true`);
+  a runner that has it claims the job with an exclusive file on disk and runs it in a fresh git worktree. Replaying
+  the whole log starts nothing twice.
+- **One record of everything.** The event log is a text file, appended to and never rewritten. `grep` works.
+
+About 205,000 lines of standard-library Python, with no third-party packages required. 3,256 tests; CI runs on
+Linux under Python 3.8, 3.12 and 3.14.
+
+## A day on the author's fleet
+
+- **08:10** You tell the conductor what matters today.
+- **09:30** One session dies mid-task on an API error. Nothing announces it: a dead agent is silent. Within five
+  minutes the sweep reads its screen, the conductor sees it and restarts the session.
+- **11:00** A change needs testing on Windows. The job says `os=windows`; the Windows PC claims it, runs the suite in
+  a fresh worktree, and the result lands in the log.
+- **14:20** An agent wants to force-push. That's a permission dialog, so nothing is typed into it. The session shows
+  as `dialog`, and the question waits for you, not for a guess.
+- **17:00** You read one log: every job, where it ran, how it ended.
+
+## Today, and what's being built
+
+Where this is going: one conductor you talk to, agents on different machines working together directly, and extra
+work lanes on cloud machines when yours are full. Here is what of that exists.
+
+| | where it stands |
+|---|---|
+| **Supervision:** every session on every machine and its state, the conductor, once-only jobs on the machine that fits, one log | In this release. |
+| **Agents on different machines messaging each other and working together** | The code to type into a session on another machine is in this release ([REMOTE-SEND.md](brainstem/docs/REMOTE-SEND.md)), off by default, and not to be turned on until the security fix in [Status](#status-v01-one-operator) ships. A signed, reviewed version runs on one pair of the author's machines (opt-in, since 2026-12-08) and comes to the public repo after that fix. Agents on different machines working together, beyond one sending text into another's session, is designed, not built. |
+| **Extra work lanes on cloud machines** | Not yet. Code to start, cap and delete cloud machines on your own account exists, tested only against fakes; adding one to the fleet in one step doesn't work yet. A Docker runner image, one image for local lanes and for cloud machines, is being assessed; a container lane would limit what each lane can reach, and it is not a sandbox. |
 
 ## Try it
 
-On macOS or Linux, three commands, and the last one proves it works without touching anything of yours:
+On macOS or Linux. The first command proves the core works before you install anything: it runs real jobs in a
+throwaway directory and writes nothing outside it.
 
 ```sh
 git clone https://github.com/craigjmidwinter/galaxy-brain.git && cd galaxy-brain
-sh install.sh && exec $SHELL
-gb selftest
+python3 galaxy-brain/bin/gb selftest     # no install; writes nothing outside a temp directory
+sh install.sh && exec $SHELL             # installs all three layers into ~/.local (see what it changes, below)
+eye pick --list-only                     # every tmux session you have, and the state of each
 ```
 
-Windows: start at [docs/INSTALL-WINDOWS.md](docs/INSTALL-WINDOWS.md). The full setup, including adding a second
-computer, is in the [Quickstart](#quickstart-macos-linux) below.
+Then log in to Claude Code once (run `claude`), and start a conductor with `cccond`.
 
-**Not there yet.** This is version 0.1. Agents on different computers can't yet message each other directly (they
-work together by handing off jobs). A cloud machine you start still has to be added to your fleet by hand: doing that
-in one step is built but not yet tested on a real account, and starting machines automatically when work piles up is
-on the roadmap. [What works where](#what-runs-where) · [Roadmap](docs/ROADMAP.md)
+> **The conductor runs with permission prompts off.** `cccond` (and `prefix` + `g` inside tmux) starts Claude Code with
+> `--dangerously-skip-permissions`: the conductor can run commands, edit files and use the network on this machine
+> without asking you first. That is what lets it work unattended, and it means anything that can put text in front of
+> it can act as you. Run it only under your own user, on a machine you'd let it change, and never point it at
+> untrusted repos, pages or messages. The `yolo` alias and the `ccpy` shell function do the same thing.
+
+The installer edits your Claude Code settings and your shell rc (backing both up first) and starts a user-level
+daemon. `sh install.sh --uninstall` puts the files it edited (Claude Code settings, `~/.tmux.conf`, your shell rc)
+back as they were before your first install, so later edits to them are lost; a few things need removing by hand
+([Uninstall](docs/INSTALL.md#uninstall)).
+[Full install, and exactly what it changes](docs/INSTALL.md) · [Windows](docs/INSTALL-WINDOWS.md) ·
+[More machines](docs/INSTALL.md#more-machines)
+
+## Status: v0.1, one operator
+
+| | |
+|---|---|
+| **Solid** | One machine: sessions and their state, the conductor, the Inbox, jobs. macOS and Linux. |
+| **Works, with care** | Jobs across your own machines. Connect them over SSH tunnels for now: a flaw in machine-to-machine authentication is being fixed ([SECURITY.md](SECURITY.md)). Don't treat the LAN as a security boundary. |
+| **Experimental** | Windows: 31 of 35 features ([docs/WINDOWS.md](docs/WINDOWS.md)). Short-lived cloud machines on your own AWS or DigitalOcean account, under a cost cap: off by default, tested against fakes, not yet on a real account. |
+| **Not in this release** | Typing into a session on another machine, ready to turn on: the code is here ([REMOTE-SEND.md](brainstem/docs/REMOTE-SEND.md)), off by default, and not to be turned on until the security fix ships (the reviewed version runs on one pair of the author's machines). Adding a cloud machine to the fleet in one step. Autoscaling. Answering a question with one click: the cockpit shows questions; you answer them with `stem-answer-sign` or [a small signed client](brainstem/examples/client/README.md). |
+| **Not what it's for** | Shared machines, other people's code, or untrusted input. Jobs and the conductor run as you, with no sandbox. |
+
+It has had one operator, who uses it every day. [Roadmap](docs/ROADMAP.md)
 
 ## Why not just run more agents?
 
-Tools like claude-squad and Vibe Kanban run several agents side by side on one machine, each in its own worktree,
-and they do that well. That is parallel, not organized: you still decide who does what, carry context between them
-and answer every question. Galaxy Brain adds the three things that turn a pile of sessions into a team: a conductor
-(the one agent you talk to) that delegates, the machines it can delegate to, and one shared record of what ran where and what is waiting on you.
+Tools like claude-squad and Vibe Kanban run several agents side by side on one machine, each in its own worktree, and
+they do that well. That's parallel, not organized: you still decide who does what, carry context between them, notice
+which one died, and answer every question. Galaxy Brain adds what turns a pile of sessions into a team: it knows each
+one's state, a conductor acts on it, jobs go to the machine that fits, and there is one record of what ran where and
+what is waiting on you.
 
 ---
-
-## Quickstart (macOS, Linux)
-
-**On Windows, start at [docs/INSTALL-WINDOWS.md](docs/INSTALL-WINDOWS.md):** what you need first and the three installers, on one page.
-
-You need `git`, `python3` (3.8 or newer) and `tmux`; `ssh-keygen` is needed for `gb identity`; and a logged-in agent CLI (run `claude` once; `gb preflight` checks it). The installer checks the first four and prints the install command for your package manager (`brew` on macOS; `apt`, `dnf`, `yum`, `pacman`, `zypper` or `apk` on Linux). Optional, for the session picker: `fzf`, `fd`, `zoxide`, `jq`.
-
-### One machine
-
-Start here. Everything in this block runs on a single machine, with no network setup and no second machine.
-
-```sh
-git clone https://github.com/craigjmidwinter/galaxy-brain.git galaxy-brain
-cd galaxy-brain
-sh install.sh          # all three layers, into ~/.local; no sudo (it also starts brainstem's daemon where a user service manager answers: see below)
-exec $SHELL            # a new shell, with ~/.local/bin on your PATH
-gb identity            # creates this machine's token: local jobs need it too, every authenticated route checks it
-gb preflight           # what this machine still needs, one line each (exits 0 when nothing blocks one machine)
-gb selftest            # a guaranteed local success: real jobs in a temp state dir, your real bus untouched
-eye pick --list-only   # your tmux sessions and each one's state, agent ones first (`eye --help` for more)
-```
-
-With no LAN declared, this machine serves loopback only, which is all one machine needs (`gb preflight` says so
-as a note, not a failure).
-
-### More machines
-
-Add the next machine once one works. Each machine runs `gb identity` once; you declare your LAN, admit each peer
-by its fingerprint (a human act on the admitting machine), and start each daemon on its LAN address. The commands
-are in [galaxy-brain/README.md, Quickstart step 4](galaxy-brain/README.md#quickstart), and the full cross-machine
-transcript is [galaxy-brain/docs/QUICKSTART.md](galaxy-brain/docs/QUICKSTART.md).
-
-`install.sh` runs each layer's own installer in order and stops at the first that fails. Each one is idempotent and
-backs up every file it edits, prints each one with its backup path when it finishes, and `sh install.sh --uninstall` restores them byte-identical. `sh install.sh --help` lists the options.
-
-**What it changes outside this folder,** so you know before you run it:
-
-- **`~/.claude/settings.json`:** brainstem merges its hooks into your Claude Code settings, so a session can report
-  when it starts, finishes or waits on you. It keeps every setting and hook you already have, and copies the file to
-  `settings.json.bak-<time>` first. It also adds the hook script it points at, `~/.claude/cc-flag.sh`, plus
-  `~/.claude/cc-sessions.sh` and a link under `~/.claude/skills`.
-- **Your shell rc file** (`~/.zshrc` or `~/.bashrc`, or the one `--rc` names): brainstem's shell helpers, and one
-  marked block that puts `~/.local/bin` on your PATH. Backed up first.
-- **`~/.local`:** the commands, linked into `~/.local/bin`.
-- **State folders:** `~/.fabric` (galaxy-brain) and `~/.cockpit` (brainstem).
-- **Services:** brainstem's installer enables and starts its `stemd` daemon and `stem-sweep` timer as user units
-  (systemd, when `systemctl --user` answers) or launchd agents (macOS); measured with a recording `systemctl`, it ran
-  `daemon-reload`, `enable`, `restart` and `start`. galaxy-brain's installer writes its `gbd` unit and starts
-  nothing (see below). On Windows the three installers start nothing.
-
-### Keep it running after a reboot (Linux)
-
-This is outside the One machine block on purpose: `sh install.sh` starts nothing of galaxy-brain's, and the
-block stays at eight commands. What the installers leave you with on Linux:
-
-- brainstem's installer enables `stemd.service` and `stem-sweep.timer` as systemd **user** units when
-  `systemctl --user` answers.
-- galaxy-brain's installer **writes** `fabricd.service` (the `gbd` daemon) and does **not** enable it. Run
-  `gb preflight` first, then:
-
-```sh
-systemctl --user enable --now fabricd      # start gbd now, and each time the user manager starts
-loginctl enable-linger "$(id -un)"         # keep user units up with nobody logged in: what makes them come back at boot
-loginctl show-user "$(id -un)" --property=Linger     # expect Linger=yes
-```
-
-Without lingering, a systemd user unit stops at logout and comes back at the next login, not at boot. To check
-all three units before a reboot, and again after it (the second run refuses a boot id it has already seen, so it
-cannot pass on the same boot): `sh tools/check_i1_systemd.sh`, reboot, `sh tools/check_i1_systemd.sh --after-reboot`.
-
-**macOS** is different: `sh install.sh` loads brainstem's two launchd agents (`org.galaxybrain.stemd` and
-`org.galaxybrain.stem-sweep`) itself. galaxy-brain's `org.galaxybrain.fabricd` plist is written to
-`~/Library/LaunchAgents` but **not loaded**; after `gb preflight` is clean, load it with
-`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.galaxybrain.fabricd.plist`. These are user
-LaunchAgents, so they start when you log in.
-
-**Windows** (experimental; what you need first and what each installer changes: [docs/INSTALL-WINDOWS.md](docs/INSTALL-WINDOWS.md); what works there, feature by feature: [docs/WINDOWS.md](docs/WINDOWS.md)): run the
-three PowerShell installers, in this order:
-
-```powershell
-git clone https://github.com/craigjmidwinter/galaxy-brain.git galaxy-brain; cd galaxy-brain
-powershell -ExecutionPolicy Bypass -File galaxy-brain\install\install.ps1
-powershell -ExecutionPolicy Bypass -File brainstem\install.ps1
-powershell -ExecutionPolicy Bypass -File minds-eye\install.ps1
-```
-
-To keep the runner running at logon on Windows, `galaxy-brain\install\install-windows-stack.ps1` adds a scheduled
-task and a LAN firewall rule (galaxy-brain/README.md, "Install"). The quickstart doesn't run it, because it starts
-things.
 
 ## The cockpit
 
@@ -210,6 +187,5 @@ Each layer has one job and does not reach into the others (`tools/boundaries.py`
 - [`STABILITY.md`](STABILITY.md): what the version number promises: the public API, SemVer in 0.x, deprecation, event schema.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md), [`SECURITY.md`](SECURITY.md) (report privately, through GitHub) and the
   [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md). MIT licensed: [`LICENSE`](LICENSE).
-
-**History starts here.** The public repository begins from a single snapshot commit, so commit SHAs cited in the
-older notes under `katra/` and in the layers' own changelogs do not resolve in it.
+- The public history begins from a single snapshot commit, so commit SHAs cited in older notes under `katra/` and in
+  the layers' own changelogs do not resolve here.
