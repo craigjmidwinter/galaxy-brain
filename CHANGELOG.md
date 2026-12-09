@@ -72,8 +72,9 @@ into the private history from before the public snapshot, so they do not resolve
   from the environment, or from the checkout and the computer name (`oss/w1-windows-defaults`
   3af02e8).
 - **Install hygiene.** `install.sh` prints every file it changes outside the repository, with its
-  backup path, and the documented uninstall restores them byte for byte (`oss/a6-install-hygiene`
-  37bd718). Every prerequisite is documented or checked, with the distribution's package manager
+  backup path, and the documented uninstall puts them back as they were before the first install, so
+  later edits to them are lost, with a few things left to remove by hand (`docs/INSTALL.md`, Uninstall)
+  (`oss/a6-install-hygiene` 37bd718). Every prerequisite is documented or checked, with the distribution's package manager
   named on Linux (`oss/a4-prerequisites` cd0be7a).
 - **One machine is a supported setup.** Preflight reports missing peer files as a NOTE when no LAN
   is declared (`oss/a2-readme-runs` 8e9748c).

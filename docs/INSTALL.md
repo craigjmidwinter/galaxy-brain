@@ -139,6 +139,9 @@ did. Remove these by hand:
 
 - **A `~/.claude/settings.json` the installer created** (you had none) is left in place, still holding brainstem's
   hooks, which run `~/.claude/cc-flag.sh`, a script the uninstall deleted. Delete the file, or remove those hooks.
+- **If Codex was wired:** `~/.codex/hooks.json` and the `notify` line in `~/.codex/config.toml` still call
+  `stem-codex-hook`, which the uninstall removed; remove those entries, or restore the backups the installer made
+  beside them.
 - **A running stemd and its stem-sweep timer are not stopped.** Stop them (`systemctl --user stop stemd.service
   stem-sweep.timer`, then `systemctl --user reset-failed`; or `launchctl bootout gui/$(id -u)/org.galaxybrain.stemd`
   and `launchctl bootout gui/$(id -u)/org.galaxybrain.stem-sweep` on macOS), or log out.
