@@ -192,13 +192,13 @@ analogue of screenshots here.
   `codex`, or the next kind — one registry entry); placement refuses a runner where that agent
   is absent or unauthenticated, naming the reason. See
   [docs/CONCEPTS.md §12](docs/CONCEPTS.md).
-- **LAN-primary, inbound-inert.** A `gbd` binds a LAN address it has declared in
+- **LAN-primary, pull-only.** A `gbd` binds a LAN address it has declared in
   `trusted-networks`; peers read each other's bus directly over the LAN, gated by a per-node
-  bearer credential (each peer's own; only its hash travels). No tailnet, no SSH tunnel, no public port — see [Transport](#transport-your-lan-not-a-tailnet)
-  below. Because jobs arrive by the runner *pulling* rather than by anyone pushing, **no
-  inbound request can cause execution or mutation**: every one of the runner's HTTP routes is
-  GET-only, and the process answers a non-GET verb with 405 on all ten of them (measured by
-  `gbd --selftest` above).
+  bearer credential (each peer's own; only its hash travels). No public port — see [Transport](#transport-your-lan-not-a-tailnet)
+  below. Jobs arrive by the runner *pulling*, and every one of the runner's HTTP routes is
+  GET-only: the process answers a non-GET verb with 405 on all ten of them (measured by
+  `gbd --selftest` above), so no request *to* a runner starts work. That is not the same as
+  safe, because a runner runs what it pulls. **Known issue, under repair ([SECURITY.md](../SECURITY.md)):** a machine sends its credential before checking who answered at a peer's address, and a runner runs the jobs that whatever server it pulls from hands it. Until the fix ships, keep to one machine, or carry federation over SSH tunnels (or WireGuard, or Tailscale), and do not treat the LAN as a security boundary.
 - **A CLI that runs local acts only.** `gb post`/`gb submit`/`gb cancel` are never
   network-exposed — the only conductor-side control is a human typing `gb` on that machine
   (CONTRACT §10.2).
@@ -552,6 +552,8 @@ subcommand, every flag, exit codes, real captured output): **[docs/CLI.md](docs/
 
 ## Transport: your LAN, not a tailnet
 
+**Known issue, under repair ([SECURITY.md](../SECURITY.md)):** a machine sends its credential before checking who answered at a peer's address, and a runner runs the jobs that whatever server it pulls from hands it. Until the fix ships, keep to one machine, or carry federation over SSH tunnels (or WireGuard, or Tailscale), and do not treat the LAN as a security boundary.
+
 Settled 2026-08-17 after three review rounds (`CONTRACT.md` §16.1). Two earlier designs were
 superseded and are kept in the contract only for the record: an SSH-reverse-tunnel-to-a-
 rendezvous-host model (§16.1-SSH) and a Tailscale/tailnet-only model (§16.1-OLD). **Neither is
@@ -605,7 +607,8 @@ The properties that *are* enforced in code, verified by this pass's own read wit
 evidence, zero escalations:
 
 - **Every one of the runner's 10 HTTP routes is GET-only and non-mutating** — a pull model, so no
-  inbound request can cause execution (`api.ROUTES`, `api.ALLOWED_METHODS`, and
+  request to a runner can start work (what it pulls is the known issue at the top of
+  [Transport](#transport-your-lan-not-a-tailnet)) (`api.ROUTES`, `api.ALLOWED_METHODS`, and
   `RunnerHandler`'s single 405 sender; `gbd --selftest` checks the live process answers every
   route × every non-GET method with 405).
 - **The credential whitelist never leaks a value** into the bus, an exception, a log line, or

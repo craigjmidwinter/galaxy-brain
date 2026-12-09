@@ -33,10 +33,10 @@ Two honesty notes, stated once:
 trusted LAN**. Every `gbd` binds a LAN address it has declared in a `trusted-networks` file;
 peers read each other's bus directly over the LAN, gated by a bearer: a per-node credential
 today (the captures below used the fleet's one shared token, which main now honours only while
-the legacy switch is on). There is no
+the legacy switch is on). The installer sets up no
 tailnet, no SSH tunnel, and no public port. Roaming in from outside is **your own WireGuard**
 into the LAN — Galaxy Brain neither installs nor manages it; reach the LAN however you already
-do.
+do. **Known issue, under repair ([SECURITY.md](../../SECURITY.md)):** a machine sends its credential before checking who answered at a peer's address, and a runner runs the jobs that whatever server it pulls from hands it. Until the fix ships, keep to one machine, or carry federation over SSH tunnels (or WireGuard, or Tailscale), and do not treat the LAN as a security boundary.
 
 Requirements: python3 ≥ 3.8 (the floor is real), `git`, and `tmux` if you want sessions. No
 pip install; no third-party packages at runtime or in tests.

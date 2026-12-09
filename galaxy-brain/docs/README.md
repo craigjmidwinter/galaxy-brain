@@ -78,7 +78,8 @@ machine that has it.** A conductor places each job; a runner on the chosen machi
 runs it in an isolated git worktree, and reports the outcome. The queue is not a service — it
 is events appended to a text file each machine already keeps, read by byte offset. A runner's
 entire inbound surface is **read-only and GET-only**: jobs arrive because the runner *pulls*
-the conductor's bus, so no inbound request can cause execution or mutation. Nothing is exposed
+the conductor's bus, so no request to a runner can start work. What the runner pulls is
+another matter: see the known issue in [SECURITY.md](../../SECURITY.md). Nothing is exposed
 beyond the trusted LAN declared in `trusted-networks`, and that is enforced by a bind guard in
 code with no flag to override it (CONTRACT §16.1). Alongside jobs, a runner hosts **sessions**
 — tmux sessions whose output the cockpit streams read-only, attaching and detaching as an

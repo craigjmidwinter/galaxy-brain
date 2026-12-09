@@ -26,7 +26,7 @@ legacy switch is on); the bind guard refuses any globally-routable or
 unspecified address unconditionally, with no override flag. There is no tailnet, no VPN
 managed by the installer, and no SSH tunnel or rendezvous host. Roaming in from outside the
 LAN is **your own WireGuard** into it — Galaxy Brain neither installs nor manages that; reach
-the LAN however you already do. Two earlier transport designs — a Tailscale/tailnet model and
+the LAN however you already do. **Known issue, under repair ([SECURITY.md](../../SECURITY.md)):** a machine sends its credential before checking who answered at a peer's address, and a runner runs the jobs that whatever server it pulls from hands it. Until the fix ships, keep to one machine, or carry federation over SSH tunnels (or WireGuard, or Tailscale), and do not treat the LAN as a security boundary. Two earlier transport designs — a Tailscale/tailnet model and
 an SSH-reverse-tunnel-to-host-a model — were considered and superseded before this ruling;
 they are not current and nothing below describes them as instructions. History, if you want
 it: `docs/CONTRACT.md` §16.1-OLD and §16.1-SSH.

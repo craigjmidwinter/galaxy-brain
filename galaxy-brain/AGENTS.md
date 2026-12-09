@@ -55,7 +55,9 @@ socket dir leaves a server that nothing can reach except by PID.
   `open(...,"a").write()` bypasses the cross-process lock. (Any external emitter — including another
   harness's hooks — must call `bus.append`, not append directly.)
 - **Every runner HTTP route is `GET` and non-mutating** (pull model — no inbound request causes
-  execution). No new non-GET route; no `GET` that mutates.
+  execution). No new non-GET route; no `GET` that mutates. This covers requests *to* a runner
+  only: a runner does not yet authenticate the server it pulls from, which is the open known
+  issue in [../SECURITY.md](../SECURITY.md).
 - **A job's `requester` is `"conductor"` or a session subject `fsession/<runner>/<name>`, and
   `spec.parse` checking it is a FORMAT gate — not the authorization gate.** Whether a session
   subject may post, bounded to which operator-authored operations and what budget, is the

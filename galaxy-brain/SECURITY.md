@@ -62,7 +62,7 @@ real report, and a valuable one:
 | promise | where it is stated |
 |---|---|
 | **A credential value never reaches the bus, a log, an artifact, or an error string** — `needs:` carries names only | CONTRACT §0 rule 5 |
-| **Every runner HTTP route is `GET` and non-mutating** — no inbound request causes execution | CONTRACT §10.1 |
+| **Every runner HTTP route is `GET` and non-mutating** — no request *to* a runner causes execution. This does not cover what a runner pulls: it does not yet authenticate the server it pulls from (the known issue in [../SECURITY.md](../SECURITY.md)) | CONTRACT §10.1 |
 | **The daemon refuses to bind an unspecified or globally routable address**, under every configuration, including an operator file that asks for one | `transport.is_allowed_bind`, CONTRACT §5.1 and §16.1 |
 | **Every caller needs a bearer — its per-node credential, or the shared token only while the legacy switch is on. A loopback socket peer confers no identity (bar the anonymous `/api/health` probe and the off-by-default `loopback-trusted` opt-in), and the peer address comes from the socket, never a header** | `api.RunnerHandler._principal`, `api.ANONYMOUS_PATHS`, `transport.loopback_trusted` |
 | **`--ref` is a full 40-hex sha, never a branch**, so a job cannot be redirected by moving a ref | `spec.SHA_RE`, CONTRACT §4.1, `AGENTS.md` |
