@@ -145,6 +145,27 @@
     "domain"
    ],
    "reason": "the RC allow list states, in each entry's reason, the very value it exempts and where the reader is; .gitattributes export-ignores it, so it never ships and the snapshot's own f3 never sees it"
+  },
+  {
+   "glob": "README.md",
+   "reason": "the canonical public repository URL, github.com/<handle>/galaxy-brain: the product's own address in the clone commands and links, public identity and not infrastructure (Daisy, 2026-12-09; the public README, install guide and site link to it on purpose)",
+   "ids": [
+    "handle"
+   ]
+  },
+  {
+   "glob": "docs/INSTALL.md",
+   "reason": "the canonical public repository URL, github.com/<handle>/galaxy-brain: the product's own address in the clone commands and links, public identity and not infrastructure (Daisy, 2026-12-09; the public README, install guide and site link to it on purpose)",
+   "ids": [
+    "handle"
+   ]
+  },
+  {
+   "glob": "galaxy-brain/site/index.html",
+   "reason": "the canonical public repository URL, github.com/<handle>/galaxy-brain: the product's own address in the clone commands and links, public identity and not infrastructure (Daisy, 2026-12-09; the public README, install guide and site link to it on purpose)",
+   "ids": [
+    "handle"
+   ]
   }
  ],
  "pinned": []

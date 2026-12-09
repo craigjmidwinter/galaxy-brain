@@ -2,9 +2,6 @@
  ".github/ISSUE_TEMPLATE/config.yml": {
   "handle": 1
  },
- "README.md": {
-  "handle": 3
- },
  "brainstem/READINESS-REPORT.md": {
   "handle": 1
  },
@@ -37,9 +34,6 @@
  },
  "galaxy-brain/site/README.md": {
   "handle": 2
- },
- "galaxy-brain/site/index.html": {
-  "handle": 13
  },
  "galaxy-brain/tests/test_published_claims.py": {
   "handle": 4

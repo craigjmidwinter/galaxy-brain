@@ -108,7 +108,7 @@ back as they were before your first install, so later edits to them are lost; a 
 |---|---|
 | **Solid** | One machine: sessions and their state, the conductor, the Inbox, jobs. macOS and Linux. |
 | **Works, with care** | Jobs across your own machines. Connect them over SSH tunnels for now: a flaw in machine-to-machine authentication is being fixed ([SECURITY.md](SECURITY.md)). Don't treat the LAN as a security boundary. |
-| **Experimental** | Windows: 31 of 35 features ([docs/WINDOWS.md](docs/WINDOWS.md)). Short-lived cloud machines on your own AWS or DigitalOcean account, under a cost cap: off by default, tested against fakes, not yet on a real account. |
+| **Experimental** | Windows, feature by feature in [docs/WINDOWS.md](docs/WINDOWS.md). Short-lived cloud machines on your own AWS or DigitalOcean account, under a cost cap: off by default, tested against fakes, not yet on a real account. |
 | **Not in this release** | Typing into a session on another machine, ready to turn on: the code is here ([REMOTE-SEND.md](brainstem/docs/REMOTE-SEND.md)), off by default, and not to be turned on until the security fix ships (a signed, reviewed version is built and ships switched off). Adding a cloud machine to the fleet in one step. Autoscaling. Answering a question with one click: the cockpit shows questions; you answer them with `stem-answer-sign` or [a small signed client](brainstem/examples/client/README.md). |
 | **Not what it's for** | Shared machines, other people's code, or untrusted input. Jobs and the conductor run as you, with no sandbox. |
 
