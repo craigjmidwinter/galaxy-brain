@@ -4,7 +4,7 @@ Galaxy Brain, Brainstem and Mind's Eye ship as **one version**: the root [`VERSI
 and one root [`CHANGELOG.md`](CHANGELOG.md). `tools/release.py versions` enforces the one version in every CI cell.
 This file defines what that number promises.
 
-**Status:** adopted for the public preview v0.2.0, from the C2 proposal (2026-11-27). Both parts that were
+**Status:** adopted from the first public release, v0.1.0 (2026-12-07), from the C2 proposal (2026-11-27). Both parts that were
 policy before code are now enforced in CI: the event `schema` marker and the surface gate (`tools/stability.py`).
 Each section below names the job and the test that hold it.
 

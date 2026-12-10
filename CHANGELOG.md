@@ -26,7 +26,7 @@ Each layer's history before the merge stays in its own changelog:
   `backports.zoneinfo`, brainstem run as an unprivileged user).
 - **Stale docs corrected:** `docs/SECURITY-MODEL.md` on `create --join` (on main, off unless enabled, held for
   security review); the galaxy-brain README's status (v0.1.0 released, the current CI cells); STABILITY.md's
-  status line names this release.
+  status line, which named the first public release as v0.2.0 (it was v0.1.0).
 
 ## 0.1.0 (2026-12-07)
 
