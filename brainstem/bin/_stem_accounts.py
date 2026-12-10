@@ -1668,8 +1668,12 @@ def pid_alive(pid):
 
     POSIX: `os.kill(pid, 0)` (no signal is sent): ProcessLookupError is dead, PermissionError is alive (it exists,
     it is another user's). Reading /proc was the old test and it is only true on Linux, so on macOS and Windows it
-    was always False and an account move relaunched before the old claude had exited (F3). A child that has exited
-    but not been reaped by its parent still answers alive, as it does to ps; the parent that owns it reaps it.
+    was always False and an account move relaunched before the old claude had exited (F3).
+    A zombie (exited, not yet reaped) is NOT running: on Linux, where /proc says so, it answers False. It holds
+    no file, lock or terminal, and nothing may ever reap it: in a container whose PID 1 is not an init, an
+    orphan stays a zombie until the container stops, and "alive" there never ends. /proc only ever turns a
+    live answer into "exited"; where it cannot be read (macOS, a hidden /proc) the signal's answer stands,
+    so an unreaped child still answers alive there, as it does to ps.
     Windows: see _pid_alive_windows."""
     try:
         pid = int(pid)
@@ -1684,10 +1688,21 @@ def pid_alive(pid):
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        pass                            # it exists, and it is another user's
     except OSError:
         return False
-    return True
+    return not _is_zombie(pid)
+
+
+def _is_zombie(pid, opener=open):
+    """True only when /proc/<pid>/stat says state Z. The state is the field after the LAST ')': the command
+    name before it may hold spaces and parentheses. No /proc, an unreadable or malformed line: False."""
+    try:
+        with opener("/proc/%d/stat" % pid, "rb") as f:
+            rest = f.read().rpartition(b")")[2].split()
+    except (OSError, ValueError):
+        return False
+    return rest[:1] == [b"Z"]
 
 
 # ----- carrying out one move -------------------------------------------------

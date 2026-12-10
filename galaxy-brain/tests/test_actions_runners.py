@@ -4317,9 +4317,10 @@ class VanishedFilesTest(unittest.TestCase):
                 if os.path.exists(pidfile) and open(pidfile).read().strip():
                     break
                 time.sleep(0.1)
-            if not os.path.exists(pidfile):
-                return                       # killed before sh could even say its pid: not left running
-            pid = int(open(pidfile).read())
+            said = open(pidfile).read().strip() if os.path.exists(pidfile) else ""
+            if not said:                     # no file, or the file sh's redirect made before `echo` could run:
+                return                       # killed before sh could even say its pid, so not left running
+            pid = int(said)
             for _ in range(50):
                 try:
                     with open("/proc/%d/stat" % pid) as h:

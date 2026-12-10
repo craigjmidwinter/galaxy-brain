@@ -269,6 +269,20 @@ def _rev(repo, rev):
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+def _pick_tree(repo, base, ours, theirs):
+    """The merge that picks `theirs` (a commit whose parent is `base`) onto `ours`, as `git merge-tree
+    --write-tree` over three throwaway commits: one root commit carrying base's tree, and one child of it for
+    each side. Their only merge base is that root, so this is the three-way merge of (base, ours, theirs) and
+    nothing else. `--merge-base=` says the same in one flag, but only from git 2.40; git 2.38 and 2.39 (Debian
+    12 ships 2.39) refuse the flag, and that refusal used to be reported as "does not apply cleanly".
+    Nothing references the three commits, and git gc collects them."""
+    def tree_commit(rev, *parent):
+        return _git(repo, "commit-tree", rev + "^{tree}", "-m", "stem-pin plan", *parent).stdout.strip()
+    root = tree_commit(base)
+    return _git(repo, "merge-tree", "--write-tree", "--no-messages",
+                tree_commit(ours, "-p", root), tree_commit(theirs, "-p", root), check=False)
+
+
 def _patch_id(repo, a, b):
     diff = _git(repo, "diff-tree", "-p", "--full-index", a, b).stdout
     if not diff.strip():
@@ -412,11 +426,13 @@ def _plan(env, p, onto, commits, new_links):
             s.reason = R_MERGE_COMMIT
             raise Refused(R_MERGE_COMMIT, "%s has %d parents" % (full[:12], len(parents)))
         s.subject = _git(repo, "log", "-1", "--format=%s", full).stdout.strip()
-        m = _git(repo, "merge-tree", "--write-tree", "--no-messages",
-                 "--merge-base=" + parents[0], cur, full, check=False)
-        if m.returncode != 0:
+        m = _pick_tree(repo, parents[0], cur, full)
+        if m.returncode == 1:                    # merge-tree's own "there were conflicts"
             s.reason = R_CONFLICT
             raise Refused(R_CONFLICT, "%s does not apply cleanly" % full[:12])
+        if m.returncode != 0:                    # git itself failed: never reported as a conflict
+            s.reason = R_GIT
+            raise Refused(R_GIT, "git merge-tree: %s" % m.stderr.strip()[:300])
         tree = m.stdout.split()[0]
         prev_tree = _git(repo, "rev-parse", cur + "^{tree}").stdout.strip()
         s.patch_id = _patch_id(repo, parents[0], full)

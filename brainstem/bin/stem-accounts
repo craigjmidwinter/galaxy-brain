@@ -1817,7 +1817,7 @@ def _selftest():
             assert LiveDeps.alive(None, child.pid), "LiveDeps.alive asks pid_alive"
             assert A.pid_alive(os.getpid()) and A.pid_alive(str(os.getpid()))
             child.terminate()
-            child.wait(timeout=20)                     # reaped: a zombie still answers alive, as it does to ps
+            child.wait(timeout=20)
             assert not A.pid_alive(child.pid), "an exited, reaped child is not alive"
             assert not LiveDeps.alive(None, child.pid)
         finally:
@@ -1825,6 +1825,36 @@ def _selftest():
                 child.kill()
                 child.wait()
         assert not A.pid_alive(0) and not A.pid_alive(-1) and not A.pid_alive(None) and not A.pid_alive("x")
+        # a zombie is not running. _is_zombie reads the state after the LAST ')': a command name may hold ") R ("
+        import io
+
+        def stat_of(line):
+            return lambda path, mode: io.BytesIO(line)
+
+        def no_proc(path, mode):
+            raise FileNotFoundError(path)
+        assert A._is_zombie(7, opener=stat_of(b"7 (sleep) Z 1 7 7 0 -1 4227084 0\n"))
+        assert not A._is_zombie(7, opener=stat_of(b"7 (sleep) S 1 7 7 0 -1 4227084 0\n"))
+        assert not A._is_zombie(7, opener=stat_of(b"7 (a) Z (b) R 1 7 7 0\n")), "the state follows the last ')'"
+        assert A._is_zombie(7, opener=stat_of(b"7 (a) R (b) Z 1 7 7 0\n"))
+        assert not A._is_zombie(7, opener=stat_of(b"")) and not A._is_zombie(7, opener=stat_of(b"7 (x)"))
+        assert not A._is_zombie(7, opener=no_proc), "no /proc (macOS): the signal's answer stands"
+        if os.name != "nt":
+            # a real one: exited, deliberately not reaped. Signal 0 still reaches it; only /proc says it is over.
+            z = subprocess.Popen([sys.executable, "-c", "pass"])
+            try:
+                for _ in range(100):
+                    if A._is_zombie(z.pid) or not os.path.exists("/proc/%d/stat" % z.pid):
+                        break
+                    time.sleep(0.05)
+                os.kill(z.pid, 0)                              # the pid is still in the table
+                if os.path.exists("/proc/%d/stat" % z.pid):
+                    assert A._is_zombie(z.pid) and not A.pid_alive(z.pid), "an unreaped, exited child is not alive"
+                else:
+                    assert A.pid_alive(z.pid), "without /proc an unreaped child answers alive, as it does to ps"
+            finally:
+                z.wait()
+            assert not A.pid_alive(z.pid)
         if os.name != "nt":
             sent = []
             real_kill = os.kill

@@ -24,6 +24,12 @@ Each layer's history before the merge stays in its own changelog:
 - **Fixes from the public repository's first CI run:** the tests' fake agent works where `sleep` is a coreutils
   multicall binary; ruff cleanups; the Python 3.8 container cell (`safe.directory`, `tzdata`,
   `backports.zoneinfo`, brainstem run as an unprivileged user).
+- **`stem-pin plan` and `install` work with git 2.38 and 2.39** (Debian 12 ships 2.39). The dry-run pick used a
+  `git merge-tree` flag that exists only from git 2.40, and the older git's refusal was reported as "does not apply
+  cleanly". A `merge-tree` failure that is not a conflict is now refused as `git-error`.
+- **brainstem's `pid_alive` answers False for a zombie on Linux.** An exited process that nothing has reaped is no
+  longer "running": in a container whose PID 1 is not an init, an orphan stays a zombie until the container stops.
+  Without `/proc` (macOS) the answer is unchanged.
 - **Stale docs corrected:** `docs/SECURITY-MODEL.md` on `create --join` (on main, off unless enabled, held for
   security review); the galaxy-brain README's status (v0.1.0 released, the current CI cells); STABILITY.md's
   status line, which named the first public release as v0.2.0 (it was v0.1.0).
