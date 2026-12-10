@@ -190,43 +190,49 @@ jobs:
   suite-py38:
     if: github.event.repository.private == false || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    container: python:3.8-bookworm
+    # --init: the runner starts a job container with a PID 1 that only sleeps and never calls wait(), so a step's
+    # orphaned processes stay in the process table as zombies until the job ends. An init as PID 1 reaps them, as
+    # PID 1 does on every real host. This container only; the other jobs run on the runner itself.
+    container:
+      image: python:3.8-bookworm
+      options: --init
     steps:
       - name: install git and tmux
         run: apt-get update && apt-get install -y --no-install-recommends git tmux tzdata
       - uses: actions/checkout@v4
-      # The container runs as root over a checkout the runner's user owns, so git refuses it ("dubious ownership")
-      # and every git call in the suites fails. Trust exactly this checkout, nothing wider.
-      - name: trust the checkout (git safe.directory)
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       # zoneinfo is 3.9+; on 3.8 brainstem reads a named zone through this backport when it is installed
       # (brainstem/docs/INSTALL.md, "Python 3.8"). The cell installs it so the zone checks run at the floor too.
       - name: the zoneinfo backport (3.8 only)
         run: python3 -m pip install --no-cache-dir backports.zoneinfo
-      - name: versions
-        run: python3 --version && tmux -V && python3 tools/release.py versions && python3 tools/release.py manifest
-      - name: galaxy-brain
-        run: cd galaxy-brain && ./run-tests.sh -q   # unittest discover + the tmux leak check
-      # brainstem runs as an ordinary user, as it does everywhere else: the container is root, and root is not the
-      # user its selftests model (a file "owned by another uid", a process group a user can signal). The user takes
-      # the checkout's own uid, so nothing is left owned by someone the next step cannot read.
-      - name: brainstem
-        if: ${{ !cancelled() }}
+      # EVERY LAYER RUNS AS AN ORDINARY USER, as it does in the cells above and everywhere else. The container is
+      # root, and root is not the user the suites model: under root galaxy-brain refuses a config below a
+      # world-writable directory (its tests keep theirs under /tmp), and brainstem's selftests need a file "owned by
+      # another uid" and a process group a user can signal. The user takes the checkout's own uid, so nothing is left
+      # owned by someone a later step cannot read. git refuses a checkout its user does not own ("dubious
+      # ownership"), so that user, and no one else, trusts exactly this checkout.
+      - name: an ordinary user for the suites (ci), who trusts the checkout
         run: |
           uid=$(stat -c %u "$GITHUB_WORKSPACE")
           [ "$uid" != 0 ] || uid=1001
           id ci >/dev/null 2>&1 || useradd -m -u "$uid" ci
           chown -R ci "$GITHUB_WORKSPACE"
-          su ci -s /bin/sh -c 'git config --global --add safe.directory "$1" && cd "$1/brainstem" && ./run-tests.sh' sh "$GITHUB_WORKSPACE"
+          su ci -s /bin/sh -c 'git config --global --add safe.directory "$1"' sh "$GITHUB_WORKSPACE"
+      - name: versions
+        run: su ci -s /bin/sh -c 'cd "$1" && python3 --version && tmux -V && python3 tools/release.py versions && python3 tools/release.py manifest' sh "$GITHUB_WORKSPACE"
+      - name: galaxy-brain
+        run: su ci -s /bin/sh -c 'cd "$1/galaxy-brain" && ./run-tests.sh -q' sh "$GITHUB_WORKSPACE"   # unittest discover + the tmux leak check
+      - name: brainstem
+        if: ${{ !cancelled() }}
+        run: su ci -s /bin/sh -c 'cd "$1/brainstem" && ./run-tests.sh' sh "$GITHUB_WORKSPACE"
       - name: minds-eye
         if: ${{ !cancelled() }}
-        run: cd minds-eye && python3 -m unittest discover -s tests -q
+        run: su ci -s /bin/sh -c 'cd "$1/minds-eye" && python3 -m unittest discover -s tests -q' sh "$GITHUB_WORKSPACE"
       - name: boundary gate — proven to fire
         if: ${{ !cancelled() }}
-        run: python3 tools/boundaries.py --selftest
+        run: su ci -s /bin/sh -c 'cd "$1" && python3 tools/boundaries.py --selftest' sh "$GITHUB_WORKSPACE"
       - name: boundary gate — the real tree, citations verified against the map
         if: ${{ !cancelled() }}
-        run: python3 tools/boundaries.py check . --map docs/BOUNDARIES.md
+        run: su ci -s /bin/sh -c 'cd "$1" && python3 tools/boundaries.py check . --map docs/BOUNDARIES.md' sh "$GITHUB_WORKSPACE"
 
   lint:
     if: github.event.repository.private == false || github.event_name == 'workflow_dispatch'
