@@ -255,7 +255,7 @@ spending cap. Nothing is hosted and no account but the operator's is involved
   removed from what the adapter raises or returns (`scrub`, `galaxy-brain/galaxybrain/cloud/aws.py:56`). The provider's
   `repr` never shows the environment (`galaxy-brain/galaxybrain/cloud/aws.py:88`).
 - **No credential is stored in `cloud.json` or the ledger** (`galaxy-brain/galaxybrain/cloud/config.py:23`).
-- **The machine's user-data carries no secret and admits nothing** (`galaxy-brain/galaxybrain/cloud/cloudinit.py:65-67`).
+- **The machine's user-data carries no secret and admits nothing** (`galaxy-brain/galaxybrain/cloud/cloudinit.py:8-10`).
   An image build installs the agent CLI as a pinned package, and nothing logs it in or holds a credential
   (`galaxy-brain/tests/test_cloud_buildinit.py:41`).
 - **The sentinel tests.** A recognisable fake secret is planted in every credential variable. It must reach the CLI's
@@ -316,7 +316,7 @@ spending cap. Nothing is hosted and no account but the operator's is involved
 ### Joining the fleet: built, off by default, held for security review
 
 - **By default a cloud machine joins nothing.** It is up and idle until the operator runs `gb admit` by hand, like any
-  runner (`galaxy-brain/galaxybrain/cloud/cloudinit.py:65-67`).
+  runner (`galaxy-brain/galaxybrain/cloud/cloudinit.py:8-10`).
 - **`gb cloud create --join` is on main and refused unless the operator turns it on:** `cloud.json` needs a `join`
   object with `enabled: true`, and the command needs `--join`, `--name` and `--yes`
   (`galaxy-brain/galaxybrain/cloud/config.py:143-156`). It checks the machine's gb fingerprint over ssh pinned to the
