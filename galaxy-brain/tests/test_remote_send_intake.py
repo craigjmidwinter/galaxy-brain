@@ -15,7 +15,7 @@ import shutil
 import tempfile
 import unittest
 
-from galaxybrain import bus, events, federation, runner as runner_mod
+from galaxybrain import bus, federation, runner as runner_mod
 
 try:
     from . import test_federation as tf

@@ -6,6 +6,28 @@ Each layer's history before the merge stays in its own changelog:
 `galaxy-brain/CHANGELOG.md`, `brainstem/CHANGELOG.md` and
 `minds-eye/CHANGELOG.md`.
 
+## 0.2.0 (unreleased)
+
+### Added
+
+- **`stem-place --exempt`, `--list-exempt` and `--unexempt`.** These shipped in 0.1.0's code but were not recorded
+  in its docs or in `docs/SURFACE.json`; this section and the regenerated surface file record them.
+
+### Changed
+
+- **On Python 3.8, brainstem needs `tzdata` and `backports.zoneinfo` for zone-named reset times.** The standard
+  library's `zoneinfo` is 3.9+, so on 3.8 that one feature is not standard library only; without them the reset time
+  reads as unstated (`brainstem/docs/INSTALL.md`, "Python 3.8").
+- **CI runs on every push to `main` and every pull request on the public repository.** Every GitHub-hosted job is
+  gated to a public repository or a manual run (`workflow_dispatch`), and `tools/workflow_gate_test.py` holds the
+  gate on every job.
+- **Fixes from the public repository's first CI run:** the tests' fake agent works where `sleep` is a coreutils
+  multicall binary; ruff cleanups; the Python 3.8 container cell (`safe.directory`, `tzdata`,
+  `backports.zoneinfo`, brainstem run as an unprivileged user).
+- **Stale docs corrected:** `docs/SECURITY-MODEL.md` on `create --join` (on main, off unless enabled, held for
+  security review); the galaxy-brain README's status (v0.1.0 released, the current CI cells); STABILITY.md's
+  status line names this release.
+
 ## 0.1.0 (2026-12-07)
 
 The first public release of the stack. The branch names and short commit ids in parentheses point

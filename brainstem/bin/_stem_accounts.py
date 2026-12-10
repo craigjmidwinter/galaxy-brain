@@ -1224,7 +1224,10 @@ def parse_reset(text, tz, now):
     next such time after NOW when no date is given), or None."""
     import datetime as dt
     try:
-        from zoneinfo import ZoneInfo
+        try:
+            from zoneinfo import ZoneInfo
+        except ImportError:  # Python 3.8: backports.zoneinfo (docs/INSTALL.md)
+            from backports.zoneinfo import ZoneInfo
         z = ZoneInfo(tz) if tz else None
     except Exception:  # noqa: BLE001 -- an unknown zone is an unstated time
         return None
@@ -1759,7 +1762,10 @@ def parse_until(text, now, tz=None):
     t = (text or "").strip()
     if tz is not None:
         try:
-            from zoneinfo import ZoneInfo
+            try:
+                from zoneinfo import ZoneInfo
+            except ImportError:  # Python 3.8: backports.zoneinfo (docs/INSTALL.md)
+                from backports.zoneinfo import ZoneInfo
             z = ZoneInfo(tz)
         except Exception:  # noqa: BLE001 -- a bad name or a missing database
             return None, "unknown time zone: %r" % tz

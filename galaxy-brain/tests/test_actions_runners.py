@@ -2144,11 +2144,11 @@ class PersonalRepoGateTest(unittest.TestCase):
 
     def setUp(self):
         self.gh = FakeGitHub({
-            "%s/app" % ME_LOGIN: {"private": True, "visibility": "private", "fork": False, "allow_forking": True, "owner": ORG,
+            "%s/app" % ME_LOGIN: {"private": True, "visibility": "private", "fork": False, "allow_forking": True,
                                    "owner": USER, "full_name": "%s/app" % ME_LOGIN},
-            "acme/orgapp": {"private": True, "visibility": "private", "fork": False, "allow_forking": True, "owner": ORG,
+            "acme/orgapp": {"private": True, "visibility": "private", "fork": False, "allow_forking": True,
                             "owner": ORG},
-            "someone/app": {"private": True, "visibility": "private", "fork": False, "allow_forking": True, "owner": ORG,
+            "someone/app": {"private": True, "visibility": "private", "fork": False, "allow_forking": True,
                             "owner": {"login": "someone", "type": "User"}},
             "%s/noowner" % ME_LOGIN: {"private": True, "visibility": "private", "fork": False,
                                        "allow_forking": False},
@@ -3280,8 +3280,6 @@ class NoStarvationTest(unittest.TestCase):
         self.assertEqual(1, len(gh.minted))
 
     def test_a_failed_mint_retries_with_backoff_not_never(self):
-        gh = FakeGitHub(jobs={"acme/private-app": queued(1)})
-
         class Flaky(object):
             def __init__(self):
                 self.calls = []

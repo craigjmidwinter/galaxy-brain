@@ -112,10 +112,14 @@ bstep() {
 }
 gbB() { (cd "$WORK/galaxy-brain" 2>/dev/null; $RUN sh -c ". '$T/env'; $*") 2>&1; }
 
-# ---- 1. the README's first four commands (clone, cd, install, a new shell) ------------------
-awk '/^### One machine/{f=1;next} f&&/^```sh/{b=1;next} b&&/^```/{exit} b{print}' "$HERE/README.md" > "$T/block"
-head -4 "$T/block" > "$T/first4"
-[ "$(wc -l < "$T/first4")" -eq 4 ] || { echo "timed_a3b: README One machine block changed shape" >&2; exit 1; }
+# ---- 1. the One machine block's setup commands (clone, cd, install, a new shell) -----------
+# docs/INSTALL.md's block also runs `gb selftest` before installing (and more after the new shell); B needs only these
+# four, so they are picked by kind, in the block's order, and the block must hold each exactly once, in this order.
+awk '/^##+ One machine/{f=1;next} f&&/^```sh/{b=1;next} b&&/^```/{exit} b{print}' "$HERE/docs/INSTALL.md" > "$T/block"
+awk '/^git clone /||/^cd /||/^sh install\.sh/||/^exec \$SHELL/' "$T/block" > "$T/setup"
+head -4 "$T/setup" > "$T/first4"
+[ "$(sed 's/ .*//' "$T/setup" | tr '\n' ' ')" = "git cd sh exec " ] \
+  || { echo "timed_a3b: docs/INSTALL.md One machine block changed shape (want clone, cd, install, exec \$SHELL)" >&2; exit 1; }
 T_START=$(now)
 while IFS= read -r line; do
   cmd=$(printf '%s' "$line" | sed 's/[[:space:]]*#.*$//; s/[[:space:]]*$//'); run="$cmd"

@@ -49,7 +49,6 @@ sh install.sh          # all three layers, into ~/.local; no sudo (it also start
 exec $SHELL            # a new shell, with ~/.local/bin on your PATH
 gb identity            # creates this machine's token: local jobs need it too, every authenticated route checks it
 gb preflight           # what this machine still needs, one line each (exits 0 when nothing blocks one machine)
-gb selftest            # the same guaranteed local success, now from the installed command
 eye pick --list-only   # your tmux sessions and each one's state, agent ones first (`eye --help` for more)
 ```
 

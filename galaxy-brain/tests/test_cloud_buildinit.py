@@ -1,7 +1,6 @@
 """galaxybrain/cloud/cloudinit.render_build: the user-data of an image-build machine. Its order is the contract (deadline first, scrub and check last, report only on a passed
 check), its values are validated, and it carries no secret.
 """
-import re
 import unittest
 
 from galaxybrain.cloud import cloudinit
@@ -47,7 +46,7 @@ class BuildUserData(unittest.TestCase):
 
     def test_values_are_validated(self):
         for kw in (dict(nonce="x"), dict(nonce=NONCE + "\n"), dict(nonce=NONCE.upper()), dict(claude_code_version="latest"), dict(claude_code_version="1.2"),
-                   dict(claude_code_version="1.2.3\n"), dict(claude_code_version="1.2.3; id"), dict(ref="main"), dict(deadline=0), dict(deadline=True), dict(deadline="1"), dict(repo_url="http://x.test/a/b"), 
+                   dict(claude_code_version="1.2.3\n"), dict(claude_code_version="1.2.3; id"), dict(ref="main"), dict(deadline=0), dict(deadline=True), dict(deadline="1"), dict(repo_url="http://x.test/a/b"),
                    dict(user="root; id")):
             with self.assertRaises(cloudinit.CloudInitError, msg=repr(kw)):
                 build(**kw)

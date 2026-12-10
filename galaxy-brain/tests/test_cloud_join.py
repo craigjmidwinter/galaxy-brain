@@ -451,7 +451,6 @@ class Hardening(unittest.TestCase):
     def test_the_tunnel_is_on_record_before_it_is_started_so_a_failed_start_is_still_closed(self):
         r = Rig(self)
         seen = []
-        real = r.box.tunnel_up
         r.box.tunnel_up = lambda host, user, kh, ctl, fw: (seen.append(dict(r.store.get(r.iid) or {})), (255, "no route"))[1]
         with self.assertRaises(join.JoinFailed):
             r.joiner.join(r.iid, "cloud-box-1")

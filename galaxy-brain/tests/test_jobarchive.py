@@ -13,7 +13,7 @@ import subprocess
 import sys
 import unittest
 
-from galaxybrain import api, claim, jobarchive, jobs_dir
+from galaxybrain import api, jobarchive, jobs_dir
 from tests.test_api import ApiTestCase, raw_request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -287,7 +287,7 @@ class Archive(ApiTestCase):
         self.assertTrue(os.path.isfile(os.path.join(victim, "precious")))
 
     def test_a_teardown_that_leaves_the_directory_is_reported_not_claimed(self):
-        wt = self.wt(DONE_OLD)
+        self.wt(DONE_OLD)
         old = jobarchive._teardown
         jobarchive._teardown = lambda repo, path: None
         self.addCleanup(setattr, jobarchive, "_teardown", old)

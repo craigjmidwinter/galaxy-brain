@@ -3995,8 +3995,11 @@ def limit_reset(why, first_seen, tz_default=None):
     zone = m.group("tz") or tz_default
     if isinstance(zone, str):
         try:
-            import zoneinfo
-            zone = zoneinfo.ZoneInfo(zone)
+            try:
+                from zoneinfo import ZoneInfo
+            except ImportError:       # Python 3.8: backports.zoneinfo (docs/INSTALL.md)
+                from backports.zoneinfo import ZoneInfo
+            zone = ZoneInfo(zone)
         except Exception:             # unknown name, or no tzdata on this host
             return None
 

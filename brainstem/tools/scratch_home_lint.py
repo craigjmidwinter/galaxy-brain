@@ -29,7 +29,9 @@ def _sets(node, key):
     if isinstance(node, (ast.Assign, ast.AugAssign)):
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
         for t in targets:
-            if isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Constant) and t.slice.value == key:
+            # Python 3.8 wraps a subscript's key in ast.Index (gone from 3.9): unwrap it, so the 3.8 floor reads the same.
+            sl = t.slice.value if isinstance(t, ast.Subscript) and type(t.slice).__name__ == "Index" else getattr(t, "slice", None)
+            if isinstance(t, ast.Subscript) and isinstance(sl, ast.Constant) and sl.value == key:
                 return True
     if isinstance(node, ast.Call) and any(k.arg == key for k in node.keywords):
         return True

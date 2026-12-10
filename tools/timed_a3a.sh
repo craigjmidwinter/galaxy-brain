@@ -6,7 +6,7 @@
 #   sh tools/timed_a3a.sh --local         clone from THIS checkout instead of the README's URL
 #                                         (no network); the only substitution, announced below
 #
-# It runs the root README's "One machine" commands VERBATIM (extracted from the sh block, not
+# It runs docs/INSTALL.md's "One machine" commands VERBATIM (extracted from the sh block, not
 # retyped), each timed by wall clock, from a fresh clone in a new directory. `exec $SHELL`, which
 # cannot run in a script, becomes sourcing the rc file the installer edited, in this shell.
 # BEFORE the first command it starts an agent-like tmux pane: a stand-in `claude` process under a
@@ -55,8 +55,8 @@ else
 fi
 WORK="$T/work"; mkdir -p "$WORK"
 
-awk '/^### One machine/{f=1;next} f&&/^```sh/{b=1;next} b&&/^```/{exit} b{print}' "$HERE/README.md" > "$T/block"
-[ -s "$T/block" ] || { echo "timed_a3a: no sh block under '### One machine' in README.md" >&2; exit 1; }
+awk '/^##+ One machine/{f=1;next} f&&/^```sh/{b=1;next} b&&/^```/{exit} b{print}' "$HERE/docs/INSTALL.md" > "$T/block"
+[ -s "$T/block" ] || { echo "timed_a3a: no sh block under '## One machine' in docs/INSTALL.md" >&2; exit 1; }
 
 # the existing tmux session: an agent-like pane (a process whose name is claude)
 mkdir -p "$T/agentbin"; cp "$(command -v sleep)" "$T/agentbin/claude"

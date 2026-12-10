@@ -7,7 +7,6 @@ NO TEST HERE CAN MAKE A REAL CALL: the CLI is given a factory that returns the a
 import json
 import os
 import shutil
-import sys
 import tempfile
 import unittest
 

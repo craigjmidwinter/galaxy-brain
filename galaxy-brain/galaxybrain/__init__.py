@@ -17,7 +17,7 @@ import os
 #: `VERSION` file is the one source of truth for all three layers (tools/release.py); this
 #: literal is a fallback for a copy with no VERSION beside it, and `release.py versions` fails
 #: CI when it disagrees with VERSION.
-_VERSION_FALLBACK = "0.1.0"
+_VERSION_FALLBACK = "0.2.0"
 
 
 def _read_version():

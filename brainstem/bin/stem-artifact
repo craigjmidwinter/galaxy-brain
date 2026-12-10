@@ -1016,9 +1016,10 @@ def _selftest():
         assert token_var("willow-toolbox") == "ARTIFACTS_TOKEN_WILLOW_TOOLBOX"
 
         # ANY error in the push is reported and leaves rc 0 with the id printed
-        # (review R1): a bad config value (a NUL in root) through the CLI...
-        write_cfg(projects={"harbor": {"root": repo3 + "\x00x", "manifest": "artifacts/index.json",
-                                          "token_file": tokf}})
+        # (review R1): a bad config value (a NUL in the client path) through the CLI... Not a NUL in
+        # root: Python 3.8's os.path.realpath keeps one (its islink() swallows the ValueError), so there
+        # it reads as "not the configured root" and no error at all. Copying the client raises on all.
+        write_cfg(client=client + "\x00x")
         failed("internal", False)
         write_cfg()
         # ...and a full TMPDIR, in process

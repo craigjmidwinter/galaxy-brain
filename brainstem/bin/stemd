@@ -10972,7 +10972,10 @@ def _selftest_limit_reset(tmp):
     injected clock throughout; nothing sleeps. Every append is captured or goes
     to the scratch CC_COCKPIT_STATE the selftest runs under."""
     import datetime as _dt
-    import zoneinfo
+    try:
+        import zoneinfo
+    except ImportError:  # Python 3.8: backports.zoneinfo (docs/INSTALL.md)
+        from backports import zoneinfo
     tz_chi = zoneinfo.ZoneInfo("America/Chicago")
 
     def at(*a):
@@ -11123,7 +11126,10 @@ def _selftest_limit_account(tmp):
     banner, and their briefs were typed and bounced. An injected clock; nothing
     sleeps; every append is caught in memory."""
     import datetime as _dt
-    import zoneinfo
+    try:
+        import zoneinfo
+    except ImportError:  # Python 3.8: backports.zoneinfo (docs/INSTALL.md)
+        from backports import zoneinfo
     tz_chi = zoneinfo.ZoneInfo("America/Chicago")
 
     def at(*a):

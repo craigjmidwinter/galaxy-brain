@@ -1119,7 +1119,10 @@ def _selftest():
             # an offset can change under us (Manitoba moved its zone in 2026, tzdata 2026e),
             # so the expected value is zoneinfo's own, never hand arithmetic.
             import datetime as _dt
-            from zoneinfo import ZoneInfo
+            try:
+                from zoneinfo import ZoneInfo
+            except ImportError:  # Python 3.8: backports.zoneinfo (docs/INSTALL.md)
+                from backports.zoneinfo import ZoneInfo
             want = int(_dt.datetime(2026, 11, 13, 6, tzinfo=ZoneInfo("America/Chicago")).timestamp())
             W = "America/Chicago"
             assert A.parse_until("Nov 13, 6am", T0, W) == (want, None)

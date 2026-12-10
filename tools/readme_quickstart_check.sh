@@ -1,6 +1,6 @@
 #!/bin/sh
-# OSS A2: the root README's "One machine" quickstart runs as written (Linux, temp HOME, env -i).
-# The commands are EXTRACTED from the README's sh block under "### One machine", not retyped.
+# OSS A2: the "One machine" quickstart runs as written (Linux, temp HOME, env -i). It lives in docs/INSTALL.md
+# (the README links to it); the commands are EXTRACTED from the sh block under "## One machine", not retyped.
 # Two lines cannot run literally in a script and are replaced, announced below:
 #   git clone <url> ...   the clone comes from this checkout (no network), same target dir
 #   exec $SHELL           a new shell: source the rc file the installer edited, in a fresh bash
@@ -18,9 +18,9 @@ chmod +x "$H/.local/bin/claude"
 # a credentials file for the LOGIN (preflight reads its presence and expiry, never its contents).
 printf '{"claudeAiOauth":{"accessToken":"x","expiresAt":%s}}\n' "$(( ($(date +%s) + 86400 * 30) * 1000 ))" > "$H/.claude/.credentials.json"
 
-# the block: first ```sh fence after the "### One machine" heading
-awk '/^### One machine/{f=1;next} f&&/^```sh/{b=1;next} b&&/^```/{exit} b{print}' "$HERE/README.md" > "$T/block"
-[ -s "$T/block" ] || { echo "FAIL  no sh block under '### One machine' in README.md"; exit 1; }
+# the block: first ```sh fence after the "## One machine" heading of docs/INSTALL.md
+awk '/^##+ One machine/{f=1;next} f&&/^```sh/{b=1;next} b&&/^```/{exit} b{print}' "$HERE/docs/INSTALL.md" > "$T/block"
+[ -s "$T/block" ] || { echo "FAIL  no sh block under '## One machine' in docs/INSTALL.md"; exit 1; }
 
 : > "$T/script"
 echo "cd '$T/work'" >> "$T/script"
@@ -38,7 +38,7 @@ while IFS= read -r line; do
   esac
   printf '%s\n' "echo '--- [$n] $cmd'" "$run" 'rc=$?; echo "rc=$rc"; [ $rc = 0 ] || { echo "FAIL  command '"$n"' exited $rc"; exit $rc; }' >> "$T/script"
 done < "$T/block"
-echo "  $n commands from the README block"
+echo "  $n commands from the docs/INSTALL.md block"
 # a throwaway identity for git (a clone needs none) and a bash rc so the PATH block has a home
 # STEM_LAUNCHCTL / STEM_SYSTEMCTL, when the caller sets them, reach install.sh: a recording stub, so a run on a
 # machine with a user manager or launchd (a Mac: tools/check_macos_rows.sh) installs nothing into either. CI

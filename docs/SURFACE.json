@@ -2113,6 +2113,14 @@
     {
      "action": "StoreTrueAction",
      "flags": [
+      "--exempt"
+     ],
+     "nargs": 0,
+     "required": false
+    },
+    {
+     "action": "StoreTrueAction",
+     "flags": [
       "--json"
      ],
      "nargs": 0,
@@ -2143,6 +2151,14 @@
     {
      "action": "StoreTrueAction",
      "flags": [
+      "--list-exempt"
+     ],
+     "nargs": 0,
+     "required": false
+    },
+    {
+     "action": "StoreTrueAction",
+     "flags": [
       "--list-seed"
      ],
      "nargs": 0,
@@ -2162,6 +2178,14 @@
       "--project"
      ],
      "nargs": null,
+     "required": false
+    },
+    {
+     "action": "StoreTrueAction",
+     "flags": [
+      "--unexempt"
+     ],
+     "nargs": 0,
      "required": false
     },
     {

@@ -37,7 +37,7 @@ def who():
     try:
         import getpass
         user = getpass.getuser()
-    except Exception:                              # noqa: BLE001: no user is not a reason to fail
+    except Exception:                              # noqa: BLE001 -- no user is not a reason to fail
         user = "cli"
     return re.sub(r"[^A-Za-z0-9._-]", "", user)[:64] or "cli"
 

@@ -1,7 +1,7 @@
 #!/bin/sh
 # check_macos_rows.sh: measure the macOS-unknown rows of the platform matrix on a real Mac, all in scratch.
 #
-#   row 1   the root install.sh: the README's "One machine" commands, run as written by
+#   row 1   the root install.sh: docs/INSTALL.md's "One machine" commands, run as written by
 #           tools/readme_quickstart_check.sh (temp HOME, env -i), install.sh included
 #   row 30  stem-grant: its --selftest
 #   row 31  the worker-panes adapter: its selftest runs inside stem-sweep --selftest

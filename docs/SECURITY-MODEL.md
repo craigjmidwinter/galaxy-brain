@@ -313,15 +313,21 @@ spending cap. Nothing is hosted and no account but the operator's is involved
   journal's last lines, a random seed). Times and service names, not credentials
   ([`galaxy-brain/docs/CLOUD.md`](../galaxy-brain/docs/CLOUD.md)).
 
-### Joining the fleet: NOT landed
+### Joining the fleet: built, off by default, held for security review
 
-- **Today a cloud machine joins nothing.** It is up and idle until the operator runs `gb admit` by hand, like any
+- **By default a cloud machine joins nothing.** It is up and idle until the operator runs `gb admit` by hand, like any
   runner (`galaxy-brain/galaxybrain/cloud/cloudinit.py:65-67`).
-- **The planned join is not on main.** `gb cloud create --join` is to check the machine's fingerprint, issue it a
-  per-node credential, and have `destroy` revoke that credential before the machine is destroyed
-  (`docs/ROADMAP.md:33-34`). Until it lands and its security review is done, none of that
-  exists, and the gbd rules above (fingerprint admission, per-node credentials, `gb revoke`) apply to a cloud
-  machine only when the operator admits it by hand.
+- **`gb cloud create --join` is on main and refused unless the operator turns it on:** `cloud.json` needs a `join`
+  object with `enabled: true`, and the command needs `--join`, `--name` and `--yes`
+  (`galaxy-brain/galaxybrain/cloud/config.py:143-156`). It checks the machine's gb fingerprint over ssh pinned to the
+  host keys from the machine's console, refuses a fingerprint the fleet already knows and a firewall that opens the gb
+  port, exchanges per-node credentials by hash only, and reaches the machine through a loopback ssh tunnel; any failure
+  destroys the machine. `destroy`, `reap` and `kill` revoke the credentials, the `runners` line and the admission before
+  the machine is destroyed (`galaxy-brain/galaxybrain/cloud/join.py:1-13`;
+  [`galaxy-brain/docs/CLOUD.md`](../galaxy-brain/docs/CLOUD.md), "First-class nodes").
+- **It is held for security review and not yet measured against a real machine** (`docs/ROADMAP.md:33-34`). Until
+  both are done, treat it as unproven: the gbd rules above (fingerprint admission, per-node credentials, `gb revoke`)
+  are what protect a cloud machine the operator admits by hand.
 
 ### stemd's cloud panel holds no credential
 

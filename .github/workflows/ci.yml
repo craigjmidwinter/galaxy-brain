@@ -10,6 +10,9 @@ on:
   # repository is public, so GitHub-hosted runners cost nothing. `pull_request`, never
   # `pull_request_target`: a fork's code runs with a read-only token and no secrets, and a first-time
   # outside contributor's run waits for a maintainer's approval (a repository setting).
+  # EVERY JOB IS GATED to a public repository or a manual run (`if:` below; tools/workflow_gate_test.py
+  # fails on a job without it): the private tree carries this same file, and there these triggers must
+  # create only skipped jobs, never billed ones. A workflow_call from release.yml sees the caller's event.
   push:
     branches: [main]
   pull_request:
@@ -25,6 +28,7 @@ concurrency:
 
 jobs:
   suite:
+    if: github.event.repository.private == false || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false          # one cell's failure must not hide another's
@@ -93,7 +97,7 @@ jobs:
       - name: the local key holder answers an ask (stem-answer-sign)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: python3 brainstem/bin/stem-answer-sign --selftest && sh brainstem/examples/client/ci_answer_sign_check.sh
-      # OSS A2: the root README's One machine quickstart, extracted and run as written.
+      # OSS A2: the One machine quickstart (docs/INSTALL.md, linked from the README), extracted and run as written.
       - name: the README quickstart runs as written
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: sh tools/readme_quickstart_check.sh
@@ -184,19 +188,36 @@ jobs:
   # takes its interpreter from the official python:3.8 image instead of being
   # dropped (the rule above). Same layers, same order, same !cancelled() rule.
   suite-py38:
+    if: github.event.repository.private == false || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     container: python:3.8-bookworm
     steps:
       - name: install git and tmux
-        run: apt-get update && apt-get install -y --no-install-recommends git tmux
+        run: apt-get update && apt-get install -y --no-install-recommends git tmux tzdata
       - uses: actions/checkout@v4
+      # The container runs as root over a checkout the runner's user owns, so git refuses it ("dubious ownership")
+      # and every git call in the suites fails. Trust exactly this checkout, nothing wider.
+      - name: trust the checkout (git safe.directory)
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      # zoneinfo is 3.9+; on 3.8 brainstem reads a named zone through this backport when it is installed
+      # (brainstem/docs/INSTALL.md, "Python 3.8"). The cell installs it so the zone checks run at the floor too.
+      - name: the zoneinfo backport (3.8 only)
+        run: python3 -m pip install --no-cache-dir backports.zoneinfo
       - name: versions
         run: python3 --version && tmux -V && python3 tools/release.py versions && python3 tools/release.py manifest
       - name: galaxy-brain
         run: cd galaxy-brain && ./run-tests.sh -q   # unittest discover + the tmux leak check
+      # brainstem runs as an ordinary user, as it does everywhere else: the container is root, and root is not the
+      # user its selftests model (a file "owned by another uid", a process group a user can signal). The user takes
+      # the checkout's own uid, so nothing is left owned by someone the next step cannot read.
       - name: brainstem
         if: ${{ !cancelled() }}
-        run: cd brainstem && ./run-tests.sh
+        run: |
+          uid=$(stat -c %u "$GITHUB_WORKSPACE")
+          [ "$uid" != 0 ] || uid=1001
+          id ci >/dev/null 2>&1 || useradd -m -u "$uid" ci
+          chown -R ci "$GITHUB_WORKSPACE"
+          su ci -s /bin/sh -c 'git config --global --add safe.directory "$1" && cd "$1/brainstem" && ./run-tests.sh' sh "$GITHUB_WORKSPACE"
       - name: minds-eye
         if: ${{ !cancelled() }}
         run: cd minds-eye && python3 -m unittest discover -s tests -q
@@ -208,6 +229,7 @@ jobs:
         run: python3 tools/boundaries.py check . --map docs/BOUNDARIES.md
 
   lint:
+    if: github.event.repository.private == false || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -225,6 +247,7 @@ jobs:
   # not fetched, and dated history (katra, receipts, READINESS reports) is left
   # as it was written. The selftest proves the check fires before it is trusted.
   docs:
+    if: github.event.repository.private == false || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -235,6 +258,8 @@ jobs:
         run: python3 tools/linkcheck.py --selftest
       - name: link check — every relative link in the current docs
         run: python3 tools/linkcheck.py
+      - name: workflow gate — every job in ci.yml and pages.yml runs only on the public repository or by hand
+        run: python3 tools/workflow_gate_test.py
       - name: citation check — every path:line in the docs names a file and lines inside it, proven to fire
         run: python3 tools/doc_cites_check.py --selftest && python3 tools/doc_cites_check.py
       - name: 9b note — the checklist's swept-file count never overstates what f3_gate sweeps, proven to fire
@@ -250,6 +275,7 @@ jobs:
   # with the diff. One pinned Python, so argparse's own internals cannot move the file between
   # cells. The fault test (an added flag and an added route both fail) runs first.
   surface:
+    if: github.event.repository.private == false || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -271,6 +297,7 @@ jobs:
   # and below it fails too until the baseline is lowered. Exemptions by design, each with a
   # reason, are tools/f3-allow.json. The fault test runs first.
   f3:
+    if: github.event.repository.private == false || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -288,6 +315,7 @@ jobs:
         run: python3 -I tools/rc_check.py --selftest
 
   minds-eye-brand:
+    if: github.event.repository.private == false || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

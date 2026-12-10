@@ -20,7 +20,6 @@ can never touch the operator's live `~/.cockpit` bus.
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import shutil

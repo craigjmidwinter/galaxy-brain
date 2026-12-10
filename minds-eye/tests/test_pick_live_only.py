@@ -20,6 +20,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GB = os.path.join(os.path.dirname(REPO), "galaxy-brain")
 TMUX = shutil.which("tmux")
 SLEEP = shutil.which("sleep")
+#: The real interpreter, not a launcher or venv shim, so a symlink to it named `claude` still finds its own stdlib.
+PYTHON = os.path.realpath(sys.executable)
 
 
 def own_ps_rows(ps_text, roots):
@@ -68,17 +70,23 @@ class HopListLiveOnlyTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         for d in ("bin", "home", "state"):
             os.makedirs(os.path.join(self.tmp, d))
-        # an agent is recognised by the basename of its command line: a SYMLINK to sleep named
-        # claude. Not a copy: on macOS (arm64) a copied system binary is killed at exec with
-        # SIGKILL (measured on a real Mac, 2026-12-03: rc -9), while a symlink runs the original,
-        # signed binary and still shows `.../claude` as its command line in ps.
+        # an agent is recognised by the basename of its command line: a SYMLINK named claude to the
+        # real Python, running a two-line sleeper (`claude <sleeper> 600`). Not a copy: on macOS (arm64)
+        # a copied system binary is killed at exec with SIGKILL (measured on a real Mac, 2026-12-03:
+        # rc -9), while a symlink runs the original, signed binary and still shows `.../claude` as its
+        # command line in ps. Not a symlink to `sleep`: GitHub's ubuntu runners ship sleep as a Rust
+        # coreutils multicall binary, which refuses to run under any name but its own ("Security
+        # violation: Requested utility `claude` does not match executable name", public CI 2026-12-08).
         self.claude = os.path.join(self.tmp, "bin", "claude")
-        os.symlink(SLEEP, self.claude)
+        os.symlink(PYTHON, self.claude)
+        self.sleeper = os.path.join(self.tmp, "bin", "sleeper.py")
+        with open(self.sleeper, "w", encoding="utf-8") as f:
+            f.write("import sys, time\ntime.sleep(float(sys.argv[1]))\n")
         # Run it once, here, before anything is timed, so a shim that cannot run fails by name
         # rather than reading as "no agent".
-        first = subprocess.run([self.claude, "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        first = subprocess.run([self.claude, self.sleeper, "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                timeout=60)
-        self.assertEqual(0, first.returncode, "the claude shim (a symlink to sleep) cannot run here: rc=%s %r"
+        self.assertEqual(0, first.returncode, "the claude shim (a symlink to python) cannot run here: rc=%s %r"
                          % (first.returncode, first.stderr[-300:]))
         self.env = self.pt.env(HOME=os.path.join(self.tmp, "home"),
                                GB_STATE=os.path.join(self.tmp, "state"),
@@ -123,8 +131,8 @@ class HopListLiveOnlyTest(unittest.TestCase):
     def test_default_lists_live_agents_only_and_all_lists_the_rest(self):
         self.tmux("new-session", "-d", "-s", "plainshell")
         self.tmux("set-option", "-g", "remain-on-exit", "on")   # before the pane can exit
-        self.tmux("new-session", "-d", "-s", "agent1", "sh -c 'claude 600; :'")
-        self.tmux("new-session", "-d", "-s", "directagent", "claude 600")
+        self.tmux("new-session", "-d", "-s", "agent1", "sh -c 'claude %s 600; :'" % self.sleeper)
+        self.tmux("new-session", "-d", "-s", "directagent", "claude %s 600" % self.sleeper)
         self.tmux("new-session", "-d", "-s", "deadpane", "sleep 0.1")
         # Polled, not one fixed sleep: the agents are listed once their processes are up, and a
         # slow host (a first exec, a loaded CI box) gets up to 15 s before that is a failure.

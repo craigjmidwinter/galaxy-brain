@@ -679,15 +679,16 @@ what the project claims just from the test names, per this repo's own standard.
 
 Not yet true, stated plainly:
 
-- **No git tag, no GitHub release.** Consistent with a project whose in-repo rename to Galaxy
-  Brain finished 2026-08-21 and whose first cross-machine proof landed 2026-08-17.
-  (`CONTRIBUTING.md` and `CHANGELOG.md` now exist.) Dates rather than "five days ago", because
-  an elapsed-time claim in a README is false by the following week.
-- **CI runs the full suite on a real Python 3.8 interpreter** (a `python:3.8` container), on
-  3.12 and 3.14, on one macOS cell and in a Windows ratchet job, with `ruff` in its own job — so
+- **One release so far: `v0.1.0` (2026-12-07), the first public one.** It is pre-1.0, and
+  [STABILITY.md](../STABILITY.md) says what a 0.x version does and does not promise. The
+  history before it is private (see the root [CHANGELOG.md](../CHANGELOG.md)).
+- **CI runs the full suite on a real Python 3.8 interpreter** (a `python:3.8` container) and on
+  3.12 and 3.14, all on Linux, with `ruff` in its own job — so
   the declared **3.8 floor is actually exercised**, not just asserted (an earlier CI run exposed a
   genuine argparse bug under 3.8 and a self-test that mis-parsed `match` under <3.10; both fixed
-  2026-08-21). The TUI defect this bullet used to name —
+  2026-08-21). **macOS and Windows are not CI cells** (a cost ruling, 2026-12-03): macOS runs
+  by hand on a maintainer's Mac and Windows as job scripts on a real Windows host
+  ([docs/CI.md](../docs/CI.md)). The TUI defect this bullet used to name —
   `REP_SAFE_FALLBACKS` listing `xterm-256color`, which declares `rep` on modern ncurses — is
   fixed: the list is now only entries measured `rep`-free on macOS and Linux, and
   `test_fallbacks_are_genuinely_rep_free_in_the_live_terminfo_db` passes.

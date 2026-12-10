@@ -150,6 +150,12 @@ def _selftest():
 
 
 def main(argv):
+    if not hasattr(ast, "unparse"):
+        # ast.unparse is 3.9+. This is a maintainers' lint over bin/, not a runtime path: on the 3.8 floor it says so and
+        # passes, and the 3.12 and 3.14 cells run it in full.
+        print("posix_id_lint: skipped on Python %d.%d (needs ast.unparse, 3.9+); the 3.12 and 3.14 cells run it"
+              % sys.version_info[:2])
+        return 0
     if argv[1:2] == ["--selftest"]:
         return _selftest()
     bin_dir = argv[1] if len(argv) > 1 else DEFAULT_BIN

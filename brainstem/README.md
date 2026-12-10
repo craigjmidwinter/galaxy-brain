@@ -280,7 +280,8 @@ Still to come, at the fabric's bar: `ARCHITECTURE`, `CONTRACT`, `EVENTS`,
 | **Mind's Eye** | the interface: tmux layout, the fab navigator, workspace panes |
 | **Brainstem** | this: the orchestration distribution |
 
-Python 3 stdlib only, no dependencies. Every executable carries a `--selftest`,
+Python 3 stdlib only, no dependencies (on Python 3.8, the zone-named reset time needs
+`pip install backports.zoneinfo`; see [docs/INSTALL.md](docs/INSTALL.md#python-38-one-optional-package)). Every executable carries a `--selftest`,
 and `./run-tests.sh` runs all of them. They need no network and no tty, and
 they build their own fake tmux and temp state dir rather than touching yours —
 with one deliberate exception, stated because a blanket claim would be false:
@@ -294,7 +295,7 @@ has never run the cockpit it is skipped without complaint.
 
 [MIT](LICENSE) © 2026 Craig Midwinter.
 
-Python 3 stdlib only — nothing is vendored, so there is no third-party license
+Python 3 stdlib only (plus the optional `backports.zoneinfo` on 3.8, not vendored) — nothing is vendored, so there is no third-party license
 to carry alongside this one. The pane and bus fixtures under `fixtures/` are
 synthetic, written from templates that model only the agent UI's own chrome
 (placeholder prose, sessions and paths); see `fixtures/MANIFEST.json` for the

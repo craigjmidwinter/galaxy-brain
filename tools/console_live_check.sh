@@ -16,14 +16,20 @@ real_tmux=$(command -v tmux) || { echo "console_live_check: tmux is required"; e
 tmp=$(mktemp -d); label="clc-$$-$(date +%s)"
 mkdir -p "$tmp/shim" "$tmp/agentbin"
 printf '#!/bin/sh\nexec "%s" -L %s -f /dev/null "$@"\n' "$real_tmux" "$label" > "$tmp/shim/tmux"; chmod +x "$tmp/shim/tmux"
-cp "$(command -v sleep)" "$tmp/agentbin/claude"
+# The fake agent: a symlink named claude to the REAL python (not a copy of sleep: GitHub's ubuntu runners ship sleep as a
+# Rust coreutils multicall binary that refuses to run under another name; not a copy at all: macOS kills a copied system
+# binary at exec). Its process name (comm, from the symlink's own name) and argv0 both read claude, which is what
+# stemd (tree_agent) and the observer (argv0) recognise.
+py=$(python3 -c 'import os, sys; print(os.path.realpath(sys.executable))') || { echo "console_live_check: python3 is required"; exit 1; }
+ln -s "$py" "$tmp/agentbin/claude"
+printf 'import sys, time\ntime.sleep(float(sys.argv[1]))\n' > "$tmp/agentbin/sleeper.py"
 cleanup() { if [ -n "$pid" ]; then kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; fi; "$real_tmux" -L "$label" kill-server 2>/dev/null; rm -rf "$tmp"; }
 pid=""; trap cleanup EXIT
 export HOME="$tmp" CC_COCKPIT_STATE="$tmp" TMUX_TMPDIR="$tmp" PATH="$tmp/shim:$tmp/agentbin:$PATH"
 unset GB_BUS FABRIC_BUS GB_STATE FABRIC_STATE
 unset TMUX   # its own line: tests/test_tmux_isolation.py looks for exactly this evidence
 fixture="$b/fixtures/panes/prompt-idle-orchard.txt"
-tmux new-session -d -x 160 -y 50 -s chat-target "sh -c 'cat \"$fixture\"; claude 3600; :'" \
+tmux new-session -d -x 160 -y 50 -s chat-target "sh -c 'cat \"$fixture\"; claude \"$tmp/agentbin/sleeper.py\" 3600; :'" \
   || { echo "console_live_check: could not start the private tmux session"; exit 1; }
 # a free port from the kernel, never one derived from the pid (that can be a live daemon's), and refuse to start on one that answers
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])') || { echo "$0: no free port"; exit 1; }

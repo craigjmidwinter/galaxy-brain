@@ -7,6 +7,8 @@ on:
     branches: [main]
     paths: ["galaxy-brain/site/**"]
   workflow_dispatch:
+  # The deploy job is gated to a public repository or a manual run (tools/workflow_gate_test.py): the private
+  # tree carries this file too, and a push there must not start a billed job.
 
 permissions:
   contents: read
@@ -19,6 +21,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.event.repository.private == false || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

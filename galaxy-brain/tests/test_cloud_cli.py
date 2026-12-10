@@ -3,7 +3,6 @@ budget and --yes, the ledger persisted between invocations, no credential in any
 
 NO TEST HERE CAN MAKE A REAL CALL: the CLI is given a provider factory that returns the adapter wired to tests/fake_aws.py.
 """
-import io
 import json
 import os
 import stat
@@ -580,7 +579,6 @@ class Joined(unittest.TestCase):
 
     def test_an_interrupt_during_the_join_destroys_the_machine_and_still_propagates(self):
         r = self.rig()
-        real = r.box.exec
         r.box.exec = lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt())
         with self.assertRaises(KeyboardInterrupt):
             self.go(r, *self.CREATE)
@@ -599,7 +597,7 @@ class Joined(unittest.TestCase):
         r = self.rig()
         transport.admit(r.tj.BOX_FP, "real-node")
         transport.add_inventory_line(r.tj.BOX_FP, "real-node", "os=linux", labels_mod.inventory_path())
-        digest = transport.create_peer_cred(r.tj.BOX_FP)
+        transport.create_peer_cred(r.tj.BOX_FP)
         rc, out, err = self.go(r, *self.CREATE)
         self.assertEqual(1, rc)
         self.assertIn("already knows", err)

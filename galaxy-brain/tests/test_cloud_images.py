@@ -8,7 +8,7 @@ import unittest
 
 from galaxybrain.cloud import aws, images
 from galaxybrain.cloud.fake import FakeProvider
-from galaxybrain.cloud.provider import OWNER_LABEL, Image, NotOwned, Spec
+from galaxybrain.cloud.provider import Spec
 
 try:
     from .fake_aws import FakeAws
@@ -88,7 +88,8 @@ class Behaviour(object):
         self.assertEqual(3, self.snaps(), "two kept + the foreign snapshot")
 
     def test_usable_is_the_newest_image_whose_install_sha_matches_else_none(self):
-        old, new, other = self.build("1" * 64), self.build("1" * 64), self.build("2" * 64)
+        self.build("1" * 64)                                            # an older image with the same install sha
+        new, other = self.build("1" * 64), self.build("2" * 64)
         self.assertEqual(new, images.usable(self.p, "1" * 64).id)
         self.assertEqual(other, images.usable(self.p, "2" * 64).id)
         self.assertIsNone(images.usable(self.p, "3" * 64))

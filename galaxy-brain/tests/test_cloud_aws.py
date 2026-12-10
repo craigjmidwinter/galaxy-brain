@@ -8,8 +8,6 @@ import contextlib
 import io
 import json
 import logging
-import os
-import re
 import unittest
 
 from galaxybrain.cloud import aws

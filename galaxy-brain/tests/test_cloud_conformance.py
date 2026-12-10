@@ -7,7 +7,7 @@ lookup and refuses an unknown size; the spec refuses what it must (no ttl, a bad
 import unittest
 
 from galaxybrain.cloud import fake
-from galaxybrain.cloud.provider import GONE, OWNER_LABEL, RUNNING, Instance, NotOwned, ProviderError, Spec
+from galaxybrain.cloud.provider import GONE, OWNER_LABEL, RUNNING, NotOwned, ProviderError, Spec
 
 
 def spec(**kw):

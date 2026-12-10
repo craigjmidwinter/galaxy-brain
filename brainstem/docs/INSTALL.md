@@ -7,6 +7,14 @@ stem-install --dry-run    # say what it would do
 stem-install --drift      # has a live charter drifted from its template?
 ```
 
+## Python 3.8: one optional package
+
+Brainstem is standard library only, from Python 3.8. One thing is not in 3.8's library: `zoneinfo` (3.9+), which reads
+the reset time an agent prints with a named zone ("resets Nov 13, 6am (America/Chicago)"). On 3.8, without it, that
+time reads as unstated: the account is still marked limited, it just has no known reset. `pip install
+backports.zoneinfo` (with the system time zone database, `tzdata`, which most systems already have) gives 3.8 the same behaviour as 3.9+, and the selftests' zone checks need it on 3.8 (CI's 3.8
+cell installs it).
+
 ## What it does, in order
 
 1. **Preflight, every check by name** — python, tmux, platform, the

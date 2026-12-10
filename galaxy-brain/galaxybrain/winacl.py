@@ -22,7 +22,6 @@ refuses. ctypes, not PowerShell, because the opt-in is read per request. Metadat
 """
 from __future__ import annotations
 
-import os
 
 SYSTEM, ADMINISTRATORS = "S-1-5-18", "S-1-5-32-544"
 TRUSTED_OWNERS = (SYSTEM, ADMINISTRATORS)

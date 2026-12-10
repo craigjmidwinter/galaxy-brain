@@ -112,6 +112,19 @@ def grab(self, *a, **k):
 
 argparse.ArgumentParser.parse_args = grab
 argparse.ArgumentParser.parse_known_args = grab
+# The intermixed pair too: in newer CPython (3.13, and later 3.12 point releases) they no longer go through
+# parse_known_args (they call a private _parse_known_args2), so a tool that parses intermixed read as
+# {"argparse": false} there. Older CPython reached parse_known_args only after setting every positional's
+# nargs to SUPPRESS (its first, optionals-only pass), and that is how docs/SURFACE.json has recorded those
+# positionals since 0.1.0. Recording them the same way on every interpreter keeps the file from changing
+# with the Python that generates it; their real nargs would be a surface change of their own.
+def grab_intermixed(self, *a, **k):
+    for act in self._get_positional_actions():
+        act.nargs = argparse.SUPPRESS
+    grab(self)
+
+argparse.ArgumentParser.parse_intermixed_args = grab_intermixed
+argparse.ArgumentParser.parse_known_intermixed_args = grab_intermixed
 sys.argv = [script, probe]
 sys.path.insert(0, os.path.dirname(os.path.abspath(script)))
 try:
@@ -521,7 +534,8 @@ def _fake_tree(tmp, extra_flag="", extra_route="", extra_state=""):
         os.makedirs(os.path.join(root, d))
     with open(os.path.join(root, "MANIFEST.json"), "w") as f:
         json.dump({"layers": {"brainstem": {"entry_points": ["brainstem/bin/tool",
-                                                              "brainstem/bin/tool-alias"]},
+                                                              "brainstem/bin/tool-alias",
+                                                              "brainstem/bin/tool-mixed"]},
                               "minds-eye": {"entry_points": ["minds-eye/bin/plain"]}}}, f)
     with open(os.path.join(root, "brainstem/bin/tool"), "w") as f:
         f.write(_FAKE_TOOL.replace("#EXTRA", extra_flag))
@@ -531,6 +545,11 @@ def _fake_tree(tmp, extra_flag="", extra_route="", extra_state=""):
         except OSError:
             shutil.copy(os.path.join(root, "brainstem/bin/tool"),
                         os.path.join(root, "brainstem/bin/tool-alias"))
+    with open(os.path.join(root, "brainstem/bin/tool-mixed"), "w") as f:
+        f.write(_FAKE_TOOL.replace("#EXTRA", "").replace('prog="tool"', 'prog="tool-mixed"')
+                .replace("ap.parse_args()", "ap.parse_intermixed_args()")
+                .replace('sub = ap.add_subparsers(dest="cmd")', 'ap.add_argument("rest", nargs="*")')
+                .replace('s = sub.add_parser("show")\n', "").replace('    s.add_argument("what", choices=["a", "b"])\n', ""))
     with open(os.path.join(root, "minds-eye/bin/plain"), "w") as f:
         f.write("import sys\nif sys.argv[1:] == ['--help']:\n    print('usage: plain')\n")
     with open(os.path.join(root, "galaxy-brain/galaxybrain/__init__.py"), "w") as f:
@@ -566,6 +585,11 @@ def selftest():
         alias = s["cli"]["brainstem/bin/tool-alias"]
         assert alias in ({"alias_of": "brainstem/bin/tool"}, tool), alias
         assert s["cli"]["minds-eye/bin/plain"] == {"argparse": False}, s["cli"]
+        mixed = s["cli"]["brainstem/bin/tool-mixed"]     # read on every Python, whatever argparse's internals
+        assert [o["flags"] for o in mixed.get("options", [])] == [["--json"]], mixed
+        assert [(p["name"], p["nargs"]) for p in mixed["positionals"]] == [("rest", argparse.SUPPRESS)], mixed
+        assert not os.path.exists(os.path.join(root, "brainstem/bin/tool-mixed.ran")), \
+            "the intermixed parser was read without the tool acting"
         assert s["routes"]["gbd"] == [{"method": "GET", "path": "/api/bus"},
                                       {"method": "GET", "path": "/api/health"}], s["routes"]
         st = {r["path"]: r.get("unstable", False) for r in s["routes"]["stemd"]}

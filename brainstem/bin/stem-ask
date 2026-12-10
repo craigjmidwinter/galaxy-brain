@@ -77,7 +77,10 @@ def snooze_time(ts, tz=None):
     import datetime as _dt
     try:
         if tz:
-            from zoneinfo import ZoneInfo
+            try:
+                from zoneinfo import ZoneInfo
+            except ImportError:  # Python 3.8: backports.zoneinfo (docs/INSTALL.md)
+                from backports.zoneinfo import ZoneInfo
             when = _dt.datetime.fromtimestamp(ts, ZoneInfo(tz))
         else:
             when = _dt.datetime.fromtimestamp(ts).astimezone()

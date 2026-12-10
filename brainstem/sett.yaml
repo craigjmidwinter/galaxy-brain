@@ -15,7 +15,7 @@ apiVersion: cockpit/v1
 kind: Distribution
 metadata:
   name: cockpit
-  version: 0.1.0
+  version: 0.2.0
   requires:
     # Renamed from `fabric` on 2026-08-21 when that project became Galaxy
     # Brain. The version string is deliberately unchanged: the product was
