@@ -472,6 +472,30 @@ def _selftest_world(w, caught):
 
     refused(w.P, [w.S], P.R_PATCH_ID)
     refused(w.P, [w.D], P.R_CONFLICT)
+    # git itself failing in the dry-run merge is git-error, never a conflict. merge-tree is handed an option
+    # no git knows, so the failure is git's own (a usage error, exit 129: what git 2.39 answered to
+    # --merge-base=), and on the very pick that plans and installs clean above.
+    real_git = P._git
+
+    def unknown_option(repo, *args, **kw):
+        if args[:1] == ("merge-tree",):
+            args = args[:1] + ("--no-such-option",) + args[1:]
+        return real_git(repo, *args, **kw)
+
+    P._git = unknown_option
+    try:
+        k = len(caught)
+        bad = P.make_plan(env, w.P, [w.C1], [])
+        assert bad.reason == P.R_GIT and bad.reason != P.R_CONFLICT, (bad.reason, bad.detail)
+        assert bad.detail.startswith("git merge-tree: ") and "no-such-option" in bad.detail, bad.detail
+        assert [(s.ok, s.reason) for s in bad.steps] == [(False, P.R_GIT)], bad.steps
+        assert bad.build is None and bad.final_tree is None, "nothing is planned past a git failure"
+        assert P.plan_cli(env, w.P, [w.C1], []) == P.EXIT_REFUSED and len(caught) == k
+        refused(w.P, [w.C1], P.R_GIT)
+    finally:
+        P._git = real_git
+    again = P.make_plan(env, w.P, [w.C1], [])
+    assert again.reason is None and [s.ok for s in again.steps] == [True], "with git whole, the same pick plans"
     refused(w.P, ["deadbeef"], P.R_UNKNOWN_COMMIT)
     refused(w.A, [w.C1], P.R_ONTO_MISSING)
     # a dirty --onto pin

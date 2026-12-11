@@ -1674,6 +1674,10 @@ def pid_alive(pid):
     orphan stays a zombie until the container stops, and "alive" there never ends. /proc only ever turns a
     live answer into "exited"; where it cannot be read (macOS, a hidden /proc) the signal's answer stands,
     so an unreaped child still answers alive there, as it does to ps.
+    State Z alone is not that proof. A process whose first thread has exited (pthread_exit) while its other
+    threads run on also shows Z, and it IS running; only Z with one thread left is over (see _proc_state).
+    A zombie can be reaped between the signal and the read. Then /proc has no entry, which must not read as
+    "alive": where /proc works, a pid it cannot describe is asked a second time, and a reaped one is gone.
     Windows: see _pid_alive_windows."""
     try:
         pid = int(pid)
@@ -1691,18 +1695,54 @@ def pid_alive(pid):
         pass                            # it exists, and it is another user's
     except OSError:
         return False
-    return not _is_zombie(pid)
+    state = _proc_state(pid)
+    if state is None and _proc_state(os.getpid()) is not None:
+        # /proc works here and has nothing to say about this pid. Either the entry is hidden, or the process
+        # was a zombie when the signal was answered and its parent reaped it before the read. Only the second
+        # is over, and a second signal tells them apart: a reaped pid no longer answers.
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            pass
+    return state != "zombie"
 
 
-def _is_zombie(pid, opener=open):
-    """True only when /proc/<pid>/stat says state Z. The state is the field after the LAST ')': the command
-    name before it may hold spaces and parentheses. No /proc, an unreadable or malformed line: False."""
+def _proc_state(pid, opener=open):
+    """What /proc says of process `pid`: "zombie" (the whole process has exited and awaits its parent),
+    "running", or None when it cannot say (no /proc, an unreadable or malformed file, no thread count).
+
+    A zombie is state Z in /proc/<pid>/stat AND `Threads: 1` in /proc/<pid>/status. The state in stat is the
+    first thread's own. When that thread exits by itself (pthread_exit) and the others run on, the kernel keeps
+    it as a zombie until the last one ends, so stat reads Z for a process that still holds its files and locks.
+    The thread count tells the two apart: the exited first thread stays counted, so a live process reads 2 or
+    more and a finished one reads 1. A zombie can start no thread, so Z with one thread never goes back to
+    running.
+    The state is the field after the LAST ')': the command name before it may hold spaces and parentheses.
+    (In status the kernel escapes a newline in the name, so a name cannot forge a `Threads:` line.)"""
     try:
         with opener("/proc/%d/stat" % pid, "rb") as f:
             rest = f.read().rpartition(b")")[2].split()
+        if not rest:
+            return None
+        if rest[0] != b"Z":
+            return "running"
+        with opener("/proc/%d/status" % pid, "rb") as f:
+            for line in f.read().splitlines():
+                if line.startswith(b"Threads:"):
+                    count = line[len(b"Threads:"):].split()
+                    if len(count) != 1 or not count[0].isdigit() or int(count[0]) < 1:
+                        return None
+                    return "zombie" if int(count[0]) == 1 else "running"
     except (OSError, ValueError):
-        return False
-    return rest[:1] == [b"Z"]
+        return None
+    return None
+
+
+def _is_zombie(pid, opener=open):
+    """True only when /proc says so (see _proc_state). No /proc, or one that cannot say: False."""
+    return _proc_state(pid, opener) == "zombie"
 
 
 # ----- carrying out one move -------------------------------------------------

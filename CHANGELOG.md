@@ -29,7 +29,9 @@ Each layer's history before the merge stays in its own changelog:
   cleanly". A `merge-tree` failure that is not a conflict is now refused as `git-error`.
 - **brainstem's `pid_alive` answers False for a zombie on Linux.** An exited process that nothing has reaped is no
   longer "running": in a container whose PID 1 is not an init, an orphan stays a zombie until the container stops.
-  Without `/proc` (macOS) the answer is unchanged.
+  Only a process with one thread left counts: one whose first thread has exited while others still run shows the
+  same state Z, and it answers True. A zombie reaped between the signal and the read answers False (it could
+  answer True, once in a few hundred times). Without `/proc` (macOS) the answer is unchanged.
 - **Stale docs corrected:** `docs/SECURITY-MODEL.md` on `create --join` (on main, off unless enabled, held for
   security review); the galaxy-brain README's status (v0.1.0 released, the current CI cells); STABILITY.md's
   status line, which named the first public release as v0.2.0 (it was v0.1.0).

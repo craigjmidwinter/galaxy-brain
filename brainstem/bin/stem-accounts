@@ -1825,21 +1825,62 @@ def _selftest():
                 child.kill()
                 child.wait()
         assert not A.pid_alive(0) and not A.pid_alive(-1) and not A.pid_alive(None) and not A.pid_alive("x")
-        # a zombie is not running. _is_zombie reads the state after the LAST ')': a command name may hold ") R ("
+        # a zombie is not running. _is_zombie reads the state after the LAST ')': a command name may hold ") R (".
+        # And Z counts only with one thread left: an exited first thread whose other threads run on reads Z too.
         import io
+        one_thread = b"Name:\tsleep\nState:\tZ (zombie)\nTgid:\t7\nThreads:\t1\nSigQ:\t0/1\n"
 
-        def stat_of(line):
-            return lambda path, mode: io.BytesIO(line)
+        def proc_of(stat, status=one_thread):
+            def opener(path, mode):
+                data = stat if path.endswith("/stat") else status
+                if data is None:
+                    raise FileNotFoundError(path)
+                return io.BytesIO(data)
+            return opener
 
         def no_proc(path, mode):
             raise FileNotFoundError(path)
-        assert A._is_zombie(7, opener=stat_of(b"7 (sleep) Z 1 7 7 0 -1 4227084 0\n"))
-        assert not A._is_zombie(7, opener=stat_of(b"7 (sleep) S 1 7 7 0 -1 4227084 0\n"))
-        assert not A._is_zombie(7, opener=stat_of(b"7 (a) Z (b) R 1 7 7 0\n")), "the state follows the last ')'"
-        assert A._is_zombie(7, opener=stat_of(b"7 (a) R (b) Z 1 7 7 0\n"))
-        assert not A._is_zombie(7, opener=stat_of(b"")) and not A._is_zombie(7, opener=stat_of(b"7 (x)"))
+        z_stat = b"7 (sleep) Z 1 7 7 0 -1 4227084 0\n"
+        assert A._is_zombie(7, opener=proc_of(z_stat))
+        assert not A._is_zombie(7, opener=proc_of(b"7 (sleep) S 1 7 7 0 -1 4227084 0\n"))
+        assert not A._is_zombie(7, opener=proc_of(b"7 (a) Z (b) R 1 7 7 0\n")), "the state follows the last ')'"
+        assert A._is_zombie(7, opener=proc_of(b"7 (a) R (b) Z 1 7 7 0\n"))
+        assert not A._is_zombie(7, opener=proc_of(b"")) and not A._is_zombie(7, opener=proc_of(b"7 (x)"))
         assert not A._is_zombie(7, opener=no_proc), "no /proc (macOS): the signal's answer stands"
+        for threads in (b"2", b"17", b"0", b"", b"1 1", b"x"):
+            status = one_thread.replace(b"Threads:\t1\n", b"Threads:\t" + threads + b"\n")
+            assert not A._is_zombie(7, opener=proc_of(z_stat, status)), "Z with a thread count of %r" % threads
+        assert not A._is_zombie(7, opener=proc_of(z_stat, None)), "Z, but no status to count threads in: alive"
+        assert not A._is_zombie(7, opener=proc_of(z_stat, b"")), "Z, but no thread count: alive"
+        assert not A._is_zombie(7, opener=proc_of(z_stat, b"Name:\tx\\nThreads:\t1\nThreads:\t2\n")), \
+            "the kernel escapes a newline in the name: the first real Threads line is the count"
+        assert A._proc_state(7, opener=proc_of(z_stat)) == "zombie"
+        assert A._proc_state(7, opener=proc_of(b"7 (sleep) S 1 7 7 0\n")) == "running"
+        assert A._proc_state(7, opener=proc_of(z_stat, one_thread.replace(b"\t1\n", b"\t2\n"))) == "running"
+        for cannot_say in (proc_of(b""), proc_of(z_stat, None), proc_of(z_stat, b""), no_proc,
+                           proc_of(z_stat, one_thread.replace(b"\t1\n", b"\t0\n"))):
+            assert A._proc_state(7, opener=cannot_say) is None
         if os.name != "nt":
+            # reaped between the signal and the read: the signal was answered (it was a zombie then), and /proc,
+            # which works here, has no entry. That is not "alive": the second signal finds nothing. A hidden
+            # entry still answers the second signal, and is alive. With no /proc at all nothing is asked twice.
+            real_kill, real_state = os.kill, A._proc_state
+            for proc_works, second, want in ((True, ProcessLookupError, False), (True, None, True),
+                                             (True, PermissionError, True), (False, ProcessLookupError, True)):
+                asked = []
+
+                def fake_kill(pid, sig):
+                    asked.append((pid, sig))
+                    if len(asked) > 1 and second:
+                        raise second()
+                os.kill = fake_kill
+                A._proc_state = lambda pid, opener=open: "running" if proc_works and pid == os.getpid() else None
+                try:
+                    got = A.pid_alive(4242)
+                finally:
+                    os.kill, A._proc_state = real_kill, real_state
+                assert got is want, (proc_works, second, got)
+                assert asked == [(4242, 0)] * (2 if proc_works else 1), asked
             # a real one: exited, deliberately not reaped. Signal 0 still reaches it; only /proc says it is over.
             z = subprocess.Popen([sys.executable, "-c", "pass"])
             try:
@@ -1855,6 +1896,51 @@ def _selftest():
             finally:
                 z.wait()
             assert not A.pid_alive(z.pid)
+
+            # a real process whose FIRST thread has exited while another runs on. Its stat reads Z, exactly as the
+            # zombie's above does, and it is running. The first thread leaves with pthread_exit (the call holds
+            # no interpreter lock), after the second has said it is up.
+            def first_thread_state(pid):
+                try:
+                    with open("/proc/%d/stat" % pid, "rb") as f:
+                        return f.read().rpartition(b")")[2].split()[:1]
+                except OSError:
+                    return None
+            lt = subprocess.Popen([sys.executable, "-c", (
+                "import ctypes, sys, threading, time\n"
+                "def stay():\n"
+                "    sys.stdout.write('up\\n'); sys.stdout.flush()\n"
+                "    time.sleep(120)\n"
+                "threading.Thread(target=stay).start()\n"
+                "ctypes.CDLL(None).pthread_exit(None)\n")], stdout=subprocess.PIPE)
+            try:
+                assert lt.stdout.readline() == b"up\n", "the second thread never started"
+                has_proc = os.path.exists("/proc/%d/stat" % lt.pid)
+                for _ in range(600):                           # until the first thread is gone (Linux shows it)
+                    if not has_proc or first_thread_state(lt.pid) == [b"Z"] or lt.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                assert lt.poll() is None, "the process ended (%r): its second thread should still run" % lt.returncode
+                if has_proc:
+                    assert first_thread_state(lt.pid) == [b"Z"], "the first thread never exited"
+                    assert not A._is_zombie(lt.pid), "state Z with a thread still running is not a zombie"
+                else:
+                    time.sleep(0.5)                            # no /proc to watch: past the first thread's exit
+                assert A.pid_alive(lt.pid), "a process whose first thread exited while another runs IS alive"
+                assert LiveDeps.alive(None, lt.pid)
+                lt.kill()                                      # now all of it goes: the same pid becomes a real zombie
+                if has_proc:
+                    for _ in range(600):
+                        if A._is_zombie(lt.pid):
+                            break
+                        time.sleep(0.05)
+                    assert A._is_zombie(lt.pid) and not A.pid_alive(lt.pid), "killed whole, unreaped: not alive"
+            finally:
+                if lt.poll() is None:
+                    lt.kill()
+                lt.wait()
+                lt.stdout.close()
+            assert not A.pid_alive(lt.pid)
         if os.name != "nt":
             sent = []
             real_kill = os.kill
