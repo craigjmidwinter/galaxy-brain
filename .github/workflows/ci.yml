@@ -52,7 +52,13 @@ jobs:
         # by hand, from mac.yml on a one-job runner; Windows is covered by the job scripts run on a real
         # Windows host as galaxy-brain jobs, not by Actions. Both are cost rulings, not failures.
     steps:
+      # persist-credentials: false, on every checkout in this file. By default the action leaves the job's token
+      # in the checkout's .git/config until the job ends, where every later step (the suites, and whatever they
+      # run) can read it. No step here talks to the remote after the checkout: every clone a step makes is of
+      # this directory. So the token is not kept.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -199,7 +205,11 @@ jobs:
     steps:
       - name: install git and tmux
         run: apt-get update && apt-get install -y --no-install-recommends git tmux tzdata
+      # persist-credentials: false: the next steps hand the whole checkout, .git/config included, to the `ci`
+      # user, and no step fetches or pushes. The job's token is not left there for the suites to read.
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       # zoneinfo is 3.9+; on 3.8 brainstem reads a named zone through this backport when it is installed
       # (brainstem/docs/INSTALL.md, "Python 3.8"). The cell installs it so the zone checks run at the floor too.
       - name: the zoneinfo backport (3.8 only)
@@ -239,6 +249,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -257,6 +269,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -287,6 +301,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0        # the tags, for the comparison with the last release
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -307,6 +322,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -325,6 +342,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
