@@ -1,0 +1,9 @@
+{
+  "about": "The bytes an eye device credential's digest is taken over (the security review's C1, eye plan SC-03 and EC-13). The digest is sha256 over exactly the bearer's ASCII bytes: no newline, no prefix, nothing added. Both sides test against this vector: galaxy-brain's eyedevices.bearer_digest and the eye's pairing code. The bearer is an obviously fake test value and has never been a credential anywhere.",
+  "bearer": "eye1.fixture-eye.FAKE_test_vector_not_a_real_token_000000000",
+  "device": "fixture-eye",
+  "hashed_bytes": "the bearer's ASCII, 60 bytes, no trailing newline",
+  "hashed_length": 60,
+  "sha256": "39c4ddfcf0b95f28b7e3e48d6a40cee58550ba85c3b6268f3287c31471cde213",
+  "digest_id": "d-30b4824e931b"
+}

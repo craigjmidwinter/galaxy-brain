@@ -610,6 +610,10 @@ class TestConductorRecord(_StateCase):
 
 # ----- fetch-by-cursor ------------------------------------------------------
 
+#: The test servers' identity: peer records pin it and the servers state it (the fingerprint check fails closed).
+SERVER_FP = "SHA256:" + "s" * 43
+
+
 class _BusHandler(BaseHTTPRequestHandler):
     """A stand-in for wave 2's `/api/bus`: bearer-checked, read-only, offset-addressed.
 
@@ -653,6 +657,7 @@ class _BusHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
         self.send_header("Content-Length", str(len(chunk)))
+        self.send_header(transport.FINGERPRINT_HEADER, SERVER_FP)
         if _BusHandler.state_offset is not None:
             self.send_header(transport.OFFSET_HEADER, str(_BusHandler.state_offset))
         self.end_headers()
@@ -677,7 +682,7 @@ class _BusServerCase(_StateCase):
         self.thread.daemon = True
         self.thread.start()
         self.peer = {"name": "test-peer", "host": "127.0.0.1",
-                     "port": self.server.server_address[1]}
+                     "port": self.server.server_address[1], "fingerprint": SERVER_FP}
 
     def tearDown(self):
         self.server.shutdown()
@@ -1111,6 +1116,7 @@ class NetworkFailuresMapToUnreachableTest(unittest.TestCase):
         class _Resp(object):
             def __init__(self, body):
                 self._body = body
+                self.headers = {transport.FINGERPRINT_HEADER: "SHA256:" + "a" * 43}   # it says who it is
 
             def read(self):
                 return self._body
@@ -1155,7 +1161,7 @@ class FetchJobBodyTest(unittest.TestCase):
             self._body = body
             self._pos = 0
             self.requested = 0
-            self.headers = dict(headers or {})
+            self.headers = dict({transport.FINGERPRINT_HEADER: "SHA256:" + "a" * 43}, **dict(headers or {}))
             self.status = status
 
         def read(self, n=-1):
@@ -1283,7 +1289,7 @@ class BearerNeverFollowsARedirectTest(unittest.TestCase):
         with open(transport.__file__, encoding="utf-8") as f:
             src = f.read()
         self.assertEqual(0, src.count("urlopen("), "transport never calls urlopen: every bearer call opens without redirects")
-        self.assertEqual(5, src.count("resp = _open_no_redirect(req, timeout_s)"))
+        self.assertEqual(6, src.count("resp = _open_no_redirect(req, timeout_s)"))   # + fetch_remote_text
 
     # EVERY SITE IN THE MONOREPO THAT TOUCHES urllib'S OPENER API, by (file, outermost function or <module>), and
     # what it is allowed to be (the security review F1 on d398a007 and notes 1, 2 and 7 on 66a4e01f). A reference is any use of
@@ -1311,6 +1317,7 @@ class BearerNeverFollowsARedirectTest(unittest.TestCase):
         ("brainstem/bin/stemd", "_selftest_home"): "selftest",
         ("brainstem/bin/stemd", "_selftest_part_http"): "selftest",
         ("brainstem/bin/stemd", "_selftest_part_rest"): "selftest",
+        ("brainstem/bin/stemd", "_selftest_loopback_only"): "selftest",   # its own subprocess daemon, scratch state
         ("brainstem/examples/client/answer_ask.py", "<module>"): "handler",
         ("brainstem/examples/client/answer_ask.py", "main"): "bearer-http",
         ("brainstem/examples/client/live_feed.py", "<module>"): "handler",
@@ -1318,6 +1325,7 @@ class BearerNeverFollowsARedirectTest(unittest.TestCase):
         ("brainstem/examples/client/sessions_and_asks.py", "<module>"): "handler",
         ("brainstem/examples/client/sessions_and_asks.py", "get"): "bearer-http",
         ("brainstem/tools/monorepo/fleetcount.py", "fleet"): "no-bearer",
+        ("brainstem/tools/surface_free_test.py", "get_json"): "selftest",     # loopback to its own stemd, scratch state
         ("galaxy-brain/galaxybrain/actions_runners.py", "_https_fetch"): "no-bearer",
         ("galaxy-brain/galaxybrain/actions_runners.py", "urllib_transport"): "bearer-https",   # the GitHub token
         ("galaxy-brain/galaxybrain/transport.py", "<module>"): "handler",

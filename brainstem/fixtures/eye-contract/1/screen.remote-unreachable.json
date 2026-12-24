@@ -1,0 +1,9 @@
+{
+  "route": "GET /api/screen/<x>",
+  "case": "remote-unreachable",
+  "request": {"method": "GET", "path": "/api/screen/gamma%40rdown"},
+  "status": 502,
+  "exact": ["$.code"],
+  "body": {"session": "gamma@rdown", "runner": "rdown", "remote": true, "status": 502,
+           "code": "unreachable", "error": "the runner's words, filtered"}
+}

@@ -1,0 +1,8 @@
+{
+  "name": "gb-lane-claude-code",
+  "private": true,
+  "description": "The one npm dependency of the gb lane image (install/runner-image/Dockerfile). Installed with npm ci --ignore-scripts from package-lock.json.",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.341"
+  }
+}

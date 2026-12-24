@@ -21,7 +21,14 @@ that reliably submits a Claude Code composer.
   stem-send fitness "run the pgn parser tests and fix what breaks"
   stem-send fitness --clear-first "new topic: wire the book into the eval loop"
   stem-send fitness --force "…"        # human override, dialog and all
+  stem-send lane-b --kind verdict --re "fix-public a3d8b781" --sha-of fix-public --repo .
+      --verdict "PASS-WITH-NITS (public)" --evidence REPORT.md     # one ENV1 envelope
   stem-send --selftest
+
+--kind sends one ENV1 envelope (_stem_envelope has the rules): at most 400
+characters, refused rather than trimmed, `from` filled by stemd from the
+sender's pane, the sha resolved and the evidence hashed by this tool, and
+nothing reaches the bus when any rule fails (exit 2).
 
 --clear-first sends /clear, waits for the composer to come back FRESH (changed
 pane, bare ❯, token nudge gone), then sends the text — for when the next task
@@ -51,6 +58,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import _stem as C  # noqa: E402
+import _stem_envelope as E  # noqa: E402
 
 PROG = "stem-send"
 SETTLE = 0.2          # pause between the literal text and Enter
@@ -173,7 +181,10 @@ def wait_for(mid, session, timeout, origin=None):
     return 3
 
 
-REMOTE_WAIT_S = 180.0      # a remote send crosses the federation twice (the request out, the answer back): measured 5-8 s one way
+# A remote send crosses the federation twice (the request out, the answer back): measured 5-8 s one way. The default wait
+# outlasts stemd's clock (RSEND.LOST_AFTER_S, 600 s), so a request nobody answers ends on its send-lost line, not on a bare
+# 'no answer' that says nothing about why (the security review on 71e8d1f6).
+REMOTE_WAIT_S = 660.0
 
 
 def wait_remote(rid, session, host, timeout):
@@ -199,7 +210,13 @@ def wait_remote(rid, session, host, timeout):
                 ev = json.loads(raw)
             except ValueError:
                 continue
-            if not isinstance(ev, dict) or ev.get("rid") != rid or ev.get("origin") != host:
+            if not isinstance(ev, dict) or ev.get("rid") != rid:
+                continue
+            if ev.get("state") == "send-lost" and not ev.get("origin"):
+                # this machine's own stemd declared the request lost: the target never answered it
+                sys.stderr.write("%s: %s — %s\n" % (PROG, "send-lost", ev.get("msg", "")))
+                return 2
+            if ev.get("origin") != host:
                 continue
             if ev.get("state") == "send-request-refused":
                 sys.stderr.write("%s: %s REFUSED the send, nothing was typed: %s\n" % (PROG, host, ev.get("msg", "")))
@@ -327,6 +344,131 @@ def send_fyi(a, text):
     return 0
 
 
+def lane_rotate_off():
+    """True when stemd's lane-rotate kill switch is on: anything at ~/.cockpit/lane-rotate.off
+    (lstat, so a symlink or directory counts), or a path that cannot be examined. The same rule as
+    stemd's lane_rotate_off; Windows (no lane rotation there) always reads as on."""
+    if os.name == "nt":
+        return True
+    try:
+        os.lstat(os.path.join(C.state_home(), "lane-rotate.off"))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def envelope_args(a):
+    """The envelope flags as given (None when absent), by flag name."""
+    return {"--re": a.env_re, "--sha-of": a.sha_of, "--sha": a.sha, "--repo": a.repo,
+            "--verdict": a.verdict, "--doing": a.doing, "--next": a.env_next,
+            "--blocked": a.blocked, "--ask-ids": a.ask_ids, "--evidence": a.evidence}
+
+
+def envelope_fields(a):
+    """(fields without `from`, None) or (None, why): resolves the sha and hashes the evidence,
+    the two values a sender never types. No field is trimmed or reworded."""
+    f = {"kind": a.kind, "re": a.env_re, "verdict": a.verdict, "doing": a.doing,
+         "next": a.env_next, "blocked": a.blocked,
+         "ask_ids": None if a.ask_ids is None else a.ask_ids.replace(" ", "")}
+    if a.sha_of is not None or a.sha is not None:
+        if a.repo is None:
+            return None, "--sha-of and --sha resolve in a repository: give --repo PATH"
+        sha, why = E.resolve_sha(a.repo, ref=a.sha_of, typed=a.sha)
+        if why:
+            return None, why
+        f["sha"] = sha
+    elif a.repo is not None:
+        return None, "--repo is only for --sha-of or --sha"
+    if a.evidence is not None:
+        ev, why = E.evidence_field(a.evidence)
+        if why:
+            return None, why
+        f["evidence"] = ev
+    return {k: v for k, v in f.items() if v is not None}, None
+
+
+def send_envelope_mail(a, fields):
+    """An envelope to a Conductor on ANOTHER machine: one `lane-mail` line on this runner's bus
+    carrying `env`, exactly as free text to it becomes lane-mail (send_mail). The check has
+    already run here (send_envelope); this machine's stemd runs it again, fills `from` from the
+    socket peer (the sender's agent pane, never the request) and writes nothing when it fails.
+    Nothing is typed, here or there. Exit 3: the text is not in a pane."""
+    if a.wait:
+        C.die(PROG, "the %s is on another machine: --wait has no `sent` to wait for there. "
+                    "Send without it." % C.CONDUCTOR_NAME)
+    reply, why = C.daemon({"op": "mail", "env": fields, "actor": C.actor()})
+    if reply is None and (why or "").startswith(C.SENT_NO_REPLY):
+        sys.stderr.write("%s: UNCONFIRMED — stemd took the envelope and did not answer (%s). Look for "
+                         "a `%s` line on the bus before sending again.\n" % (PROG, why, C.MAIL_STATE))
+        return 3
+    if not reply:
+        C.die(PROG, "envelope NOT sent: stemd is required (it fills `from`) and did not answer "
+                    "(%s). Nothing was recorded." % (why or "no answer"))
+    if not reply.get("ok"):
+        C.die(PROG, "envelope refused by stemd, nothing sent: %s"
+              % (reply.get("error") or "no reason given"), 2)
+    m = reply["mail"]
+    print("RELAYED, not typed: the %s is on another machine. One `%s` line from %s carrying the "
+          "envelope is on this machine's bus; the federation mirror carries the line (not the "
+          "envelope's fields) to the %s's bus.\n  %s"
+          % (C.CONDUCTOR_NAME, C.MAIL_STATE, m.get("session") or "?", C.CONDUCTOR_NAME,
+             m.get("text") or ""))
+    return 3
+
+
+def send_envelope(a):
+    """--kind: one ENV1 envelope, composed and checked here, sent through stemd.
+
+    stemd is REQUIRED, as for --fyi: it is what fills `from` (from the sender's pane, never from
+    the request) and it runs the same check again before anything reaches the bus. So the paths
+    that skip it are refused, and so is any free text: an envelope has no text outside its fields.
+    The check here is the caller's early answer (sha, evidence, the 400-character limit, the
+    secret patterns) while it still has the arguments; nothing is sent when it fails."""
+    if a.text:
+        C.die(PROG, "an envelope carries no free text outside its fields (got %r): put content in "
+                    "the --evidence file" % " ".join(a.text)[:60])
+    if a.force or a.clear_first or not a.daemon or a.fyi or a.host:
+        C.die(PROG, "an envelope goes through stemd, which fills `from`: --force, --clear-first, "
+                    "--no-daemon, --fyi and --host do not apply")
+    if not a.session:
+        C.die(PROG, "usage: stem-send <to> --kind KIND --re RE [envelope fields…]")
+    fields, why = envelope_fields(a)
+    if why:
+        C.die(PROG, "envelope refused, nothing sent: %s" % why, 2)
+    # The early check renders `from` as this pane's own name when it can say, else as a
+    # one-character placeholder. stemd replaces it with the attributed sender and checks the
+    # whole envelope again, so where the name here is a guess, stemd's answer is the one that
+    # counts (an envelope a long sender name pushes past 400 is refused there, not trimmed).
+    me = C.actor()
+    me = me if E.NAME_RE.match(me or "") else ""
+    _text, why = E.check(dict(fields, **{"from": me or "x"}))
+    if why:
+        C.die(PROG, "envelope refused, nothing sent: %s" % why, 2)
+    if a.session == C.CONDUCTOR_NAME and conductor_elsewhere(C.list_windows()):
+        return send_envelope_mail(a, fields)
+    reply, why = C.daemon({"op": "enqueue", "session": a.session, "env": fields,
+                           "source": PROG, "actor": C.actor()})
+    if reply is None and (why or "").startswith(C.SENT_NO_REPLY):
+        sys.stderr.write("%s: UNCONFIRMED — stemd took the envelope for %s and did not answer (%s). "
+                         "Look for a `queued` line on the bus before sending again.\n"
+                         % (PROG, a.session, why))
+        return 3
+    if not reply:
+        C.die(PROG, "envelope NOT sent: stemd is required (it fills `from`) and did not answer "
+                    "(%s). Nothing was typed." % (why or "no answer"))
+    if not reply.get("queued"):
+        C.die(PROG, "envelope refused by stemd, nothing sent: %s"
+              % (reply.get("error") or "no reason given"), 2)
+    q = reply["queued"]
+    print("QUEUED, not sent — envelope for %s (%s). A `sent` event on the bus is the "
+          "confirmation.\n  %s" % (a.session, q["id"], q.get("text") or ""))
+    if a.wait:
+        return wait_for(q["id"], a.session, a.wait_secs)
+    return 3
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog=PROG, description="guarded send into an agent pane")
     ap.add_argument("--force", action="store_true",
@@ -373,12 +515,52 @@ def main(argv=None):
     ap.add_argument("--host", default="", metavar="HOST",
                     help="a session on ANOTHER machine: record a request that machine's stemd decides (its guard, "
                          "its allow file); nothing is typed from here. With --wait, exits 0 only when it says sent")
+    # HIDDEN, stemd's own: its per-lane rotation runs `--clear-first --require-idle LANE RESUME`, which
+    # refuses (exit 2, nothing typed) unless the pane is prompt-idle with a clear composer. The
+    # ordinary --clear-first types into a working pane; a /clear stemd sends must never.
+    ap.add_argument("--require-idle", action="store_true", help=argparse.SUPPRESS)
+    env = ap.add_argument_group(
+        "envelope", "one ENV1 envelope instead of free text (relay, verdict, handoff, status, ack "
+        "between lanes): at most 400 characters, refused rather than trimmed. `from` is filled by "
+        "stemd from the sender's pane and cannot be typed; content goes by --evidence path")
+    env.add_argument("--kind", choices=E.KINDS, help="the envelope's kind")
+    env.add_argument("--re", dest="env_re", metavar="RE",
+                     help="what it is about: a bundle, ask, ticket or file name (at most 60 characters)")
+    env.add_argument("--sha-of", metavar="REF",
+                     help="the commit, resolved from REF in --repo (a verdict needs this or --sha)")
+    env.add_argument("--sha", metavar="SHA",
+                     help="a typed commit sha: refused unless it resolves in --repo")
+    env.add_argument("--repo", metavar="PATH", help="the repository --sha-of and --sha resolve in")
+    env.add_argument("--verdict", help="verdict only: PASS, PASS-WITH-NITS, PASS-WITH-FIXES, HOLD or FAIL, "
+                                       "with an optional (private), (public) or (merge); PASS-WITH-FIXES needs one")
+    env.add_argument("--doing", help="what the sender is doing now, in one clause")
+    env.add_argument("--next", dest="env_next", metavar="NEXT",
+                     help="the next action, and whose (required for a handoff)")
+    env.add_argument("--blocked", help="what this waits on: a card, a ruling or a lane")
+    env.add_argument("--ask-ids", metavar="IDS", help="stem-ask ids, comma-separated")
+    env.add_argument("--evidence", metavar="FILE",
+                     help="the evidence file; the tool hashes it (required for a verdict and a handoff)")
     ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("session", nargs="?", help="tmux session name")
     ap.add_argument("text", nargs=argparse.REMAINDER, help="the instruction")
     a = ap.parse_args(argv)
     if a.selftest:
         return _selftest()
+    raw = list(sys.argv[1:] if argv is None else argv)
+    # THE ENVELOPE'S OWN ORDER, `stem-send <to> --kind … --re …`: REMAINDER took every flag after
+    # the session as text, so when that text opens with flags and names --kind (and no `--` says
+    # it is text on purpose), it is parsed again as options, the session last. raw is exactly
+    # [options…] + [session] + text, because REMAINDER is the tail after the first positional.
+    if a.kind is None and a.session and a.text and a.text[0].startswith("--") \
+            and "--kind" in a.text and "--" not in raw:
+        a = ap.parse_args(raw[:len(raw) - len(a.text) - 1] + list(a.text) + [a.session])
+    if a.kind is not None:
+        return send_envelope(a)
+    if a.require_idle and not a.clear_first:
+        C.die(PROG, "--require-idle is only for --clear-first")
+    if any(v is not None for v in envelope_args(a).values()):
+        C.die(PROG, "envelope fields (%s) need --kind" % ", ".join(
+            k for k, v in envelope_args(a).items() if v is not None))
 
     # A FLAG IN THE MESSAGE IS AN ERROR, NOT TEXT.
     #
@@ -473,6 +655,13 @@ def main(argv=None):
             "qualified target (=SESSION:INDEX or =SESSION:INDEX.PANE) could be used for %s "
             "(%s), so the id could be a different session's pane. Nothing was typed.\n"
             "  send from inside that session, or read it with `stem-peek %s`.\n" % (PROG, a.session, tgt, a.session))
+        return 2
+
+    # An attached psmux client can receive what was meant for the agent's pane (WN-04a). Ahead of both the enqueue
+    # and a direct type, with no --force; no event (only stemd emits send-refused).
+    attached = C.psmux_attached_refusal(a.session)
+    if attached:
+        sys.stderr.write("%s: refusing: %s. Nothing was typed.\n" % (PROG, attached))
         return 2
 
     # stemd owns the one gate when it is up: enqueue and let the drain loop
@@ -573,6 +762,10 @@ def main(argv=None):
             "  press Enter, or --force if you know that line is yours.\n"
             % (PROG, a.session, why_c))
         return 2
+    if a.require_idle and (a.force or f.state != "prompt-idle" or composer != "clear"):
+        sys.stderr.write("%s: refusing — %s is not idle (%s, composer %s); --require-idle waits, it never "
+                         "types into a turn. Nothing was typed.\n" % (PROG, a.session, f.state, composer))
+        return 2
     if composer == "typed":
         sys.stderr.write("%s: --force: typing onto a composer that already "
                          "holds %s\n" % (PROG, why_c))
@@ -588,6 +781,11 @@ def main(argv=None):
         sys.stderr.write("%s: note: %s died on %r — sending restarts it\n"
                          % (PROG, a.session, f.why))
 
+    if a.clear_first and a.require_idle and lane_rotate_off():
+        # stemd's lane rotation: its kill switch, read once more right before the /clear is typed
+        # (anything at the path, or a path that cannot be examined, means stop). Nothing typed.
+        sys.stderr.write("%s: refusing — the lane-rotate kill switch is on; nothing was typed.\n" % PROG)
+        return 2
     if a.clear_first:
         ok, why = send_text(tgt, "/clear", gap=a.send_gap)
         if not ok:
@@ -634,6 +832,42 @@ def main(argv=None):
 # ----- selftest --------------------------------------------------------------
 
 
+# selftest only (WN-04a): runs this tool with the attached guard told it is on Windows. list-sessions is answered from
+# $FAKE_ATTACHED (the count; "unlisted" or "fail" for unknown) and every tmux verb and enqueue is noted in $FAKE_SEEN.
+_AS_WINDOWS = r'''
+import functools, json, os, runpy, sys
+sys.path.insert(0, %r)
+import _stem as C
+real_tmux, mode = C.tmux, os.environ["FAKE_ATTACHED"]
+
+
+def note(what):
+    with open(os.environ["FAKE_SEEN"], "a") as f:
+        f.write(json.dumps(what) + "\n")
+
+
+def tmux(args, timeout=10):
+    note(args[0])
+    if args[0] != "list-sessions":
+        return real_tmux(args, timeout)
+    assert args == ["list-sessions", "-F", "#{session_name}\t#{session_attached}"], args
+    if mode == "fail":
+        return 1, ""
+    return 0, "other\t0\n" + ("" if mode == "unlisted" else "proj\t%%s\n" %% mode)
+
+
+def daemon(req, *a, **k):
+    note(req["op"])
+    return {"queued": {"id": "q1"}}, ""
+
+
+C.tmux, C.daemon = tmux, daemon
+C.psmux_attached_refusal = functools.partial(C.psmux_attached_refusal, platform=os.environ["FAKE_PLATFORM"])
+sys.argv = [os.environ["FAKE_TOOL"]] + sys.argv[1:]
+runpy.run_path(os.environ["FAKE_TOOL"], run_name="__main__")
+'''
+
+
 def _selftest():
     """Fake tmux, no live server. Covers the dialog refusal (and that NOTHING
     was typed), the never-started refusal, the dead pane that is sent to
@@ -670,6 +904,49 @@ def _selftest():
         return [c for c in C.fake_log(d) if c and c[0] == "send-keys"]
 
     try:
+        # 0-WN-04a) AN ATTACHED PSMUX SESSION IS NOT TYPED AT. The helper first, then the CLI as if on Windows.
+        def never(args):
+            raise AssertionError("tmux must not run off Windows: %r" % (args,))
+        home = os.path.join(tmp, "switch-home")
+        assert C.psmux_attached("proj", run=never, platform="linux") is False
+        assert C.psmux_attached_refusal("proj", home, "linux", never) == ""
+        answer = lambda out, rc=0: (lambda args: (rc, out))
+        for out, rc, want in (("proj\t2\n", 0, True), ("proj\t0\n", 0, False), ("projx\t1\n", 0, None),
+                              ("proj\t\n", 0, None), ("proj\t0\n", 1, None)):
+            assert C.psmux_attached("proj", answer(out, rc), "win32") is want, (out, rc, want)
+        sentence = ("psmux session is attached (or its state is unknown); typing could land in the "
+                    "operator's pane")
+        assert C.psmux_attached_refusal("proj", home, "win32", answer("proj\t1\n")) == sentence
+        wrapper = os.path.join(tmp, "as-windows.py")
+        with open(wrapper, "w", encoding="utf-8") as f:
+            f.write(_AS_WINDOWS % os.path.dirname(me))
+
+        def windows(attached, args, switch=False, platform="win32"):
+            d, env = fake({"@4": idle})
+            env.update(CC_COCKPIT_STATE=os.path.join(d, "cockpit"), FAKE_TOOL=me, FAKE_ATTACHED=attached,
+                       FAKE_PLATFORM=platform, FAKE_SEEN=os.path.join(d, "seen"))
+            os.makedirs(env["CC_COCKPIT_STATE"])
+            if switch:
+                open(os.path.join(env["CC_COCKPIT_STATE"], "psmux-attached-ok"), "w").close()
+            rc, out, err = C.run_tool(wrapper, args, env)
+            with open(env["FAKE_SEEN"], encoding="utf-8") as f:
+                seen = [json.loads(l) for l in f]
+            return rc, err, keys(d), seen
+
+        queued, direct = ["proj", "hello"], ["--no-daemon", "proj", "hello"]
+        for attached in ("1", "unlisted", "fail"):
+            for args in (queued, direct, ["--force", "proj", "hello"], ["--clear-first", "proj", "hello"]):
+                rc, err, typed, seen = windows(attached, args)
+                assert rc == 2 and typed == [] and "enqueue" not in seen, (attached, args, rc, err, typed, seen)
+                assert "stem-send: refusing: " + sentence + ". Nothing was typed." in err, err
+        for attached, switch in (("1", True), ("unlisted", True), ("0", False)):
+            rc, err, typed, seen = windows(attached, queued, switch)
+            assert rc == 3 and "enqueue" in seen and typed == [], (attached, switch, rc, err, seen)
+            rc, err, typed, seen = windows(attached, direct, switch)
+            assert rc == 0 and [c[-1] for c in typed] == ["hello", "Enter"], (attached, switch, rc, err, typed)
+        rc, err, typed, seen = windows("1", direct, platform="linux")
+        assert rc == 0 and "list-sessions" not in seen, (rc, err, seen)
+
         # 0) IDS THAT REPEAT ACROSS SESSIONS (psmux): two sessions that both have @4.
         #    a) the WINDOW-level qualified form =SESSION:INDEX is the one proven on real psmux (review, 2026-11-29): the
         #       send goes ahead, to =alpha:1 and to NOTHING else (not the bare @4, not beta), literal text then Enter;
@@ -1018,6 +1295,34 @@ def _selftest():
                            ["send-keys", "-t", "@4", "Enter"],
                            ["send-keys", "-t", "@4", "-l", "--", "new topic: wire the book in"],
                            ["send-keys", "-t", "@4", "Enter"]], keys(d)
+        # 4r) --require-idle (stemd's lane rotation): the same handshake on an idle pane, and on a WORKING pane,
+        #     a typed composer or a dialog it refuses with NOTHING typed (the plain --clear-first would type into the
+        #     working one). With --force, or without --clear-first, it refuses too.
+        d, env = fake({"@4": [stale, stale, idle, idle]})
+        rc, out, err = C.run_tool(me, ["--clear-first", "--require-idle", "--poll", "0.05", "--timeout", "2",
+                                       "proj", "stem-event: resume"], env)
+        assert rc == 0 and [k[-1] for k in keys(d)] == ["/clear", "Enter", "stem-event: resume", "Enter"], (rc, err)
+        for pane_text in (SPIN + idle, typing, dialog, shell):
+            d, env = fake({"@4": pane_text})
+            rc, out, err = C.run_tool(me, ["--clear-first", "--require-idle", "proj", "stem-event: resume"], env)
+            assert rc == 2 and keys(d) == [], (pane_text[:40], rc, err, keys(d))
+        d, env = fake({"@4": dialog})
+        rc, out, err = C.run_tool(me, ["--clear-first", "--require-idle", "--force", "proj", "x"], env)
+        assert rc == 2 and keys(d) == [] and "not idle" in err, (rc, err)
+        # ...and the lane-rotate kill switch, read again right before /clear is typed: on, nothing is typed
+        d, env = fake({"@4": [stale, stale, idle, idle]})
+        os.makedirs(env["CC_COCKPIT_STATE"], exist_ok=True)
+        _off = os.path.join(env["CC_COCKPIT_STATE"], "lane-rotate.off")
+        open(_off, "w", encoding="utf-8").close()
+        try:
+            rc, out, err = C.run_tool(me, ["--clear-first", "--require-idle", "--poll", "0.05", "--timeout", "2",
+                                           "proj", "stem-event: resume"], env)
+            assert rc == 2 and keys(d) == [] and "kill switch" in err, (rc, err, keys(d))
+        finally:
+            os.remove(_off)
+        d, env = fake({"@4": idle})
+        rc, out, err = C.run_tool(me, ["--require-idle", "proj", "x"], env)
+        assert rc == 1 and keys(d) == [] and "only for --clear-first" in err, (rc, err)
 
         # 4z) A DAEMON THAT TAKES THE REQUEST AND DOES NOT ANSWER IS ASKED ONCE,
         #     and nothing is typed. Measured on the laptop 2026-10-21: a slow
@@ -1429,6 +1734,7 @@ def _selftest():
             else:
                 os.environ[_k] = _v
         shutil.rmtree(_rtmp, ignore_errors=True)
+    _selftest_envelope()
     # THE OPERATOR-QUESTION LINT (plan E2, v1 warning only)
     # (the name is operator.json's; passed here as the vectors' operator, explicitly)
     for t, want in (("Zed, should we ship tonight?", True),
@@ -1445,6 +1751,187 @@ def _selftest():
     assert operator_question_lint("operator, ship it?", "operator"), "the neutral default"
     print("selftest ok")
     return 0
+
+
+def _selftest_envelope():
+    """--kind: the envelope's composer (the spec's tests). In-process with a FAKE daemon that records every request,
+    so "nothing reaches the bus" is "no request was made": the envelope path writes no bus line itself, and the temp
+    state home below means even a stray append could not reach the live one. A real git repo for the sha, a real file
+    for the evidence hash, both in a temp dir."""
+    import contextlib
+    import hashlib
+    import io
+    import subprocess
+    tmp = tempfile.mkdtemp(prefix="stem-send-env-")
+    keys = ("CC_COCKPIT_STATE", "COCKPIT_TMUX", "KATRA_AUTHOR", "STEM_SHARED_DOCS", "TMUX_PANE")
+    old = {k: os.environ.get(k) for k in keys}
+    real_daemon = C.daemon
+    reqs = []
+
+    def fake_daemon(req, **_kw):
+        reqs.append(req)
+        text, why = E.check(dict(req["env"], **{"from": "lane-a"}))   # what stemd does, with lane-a attributed
+        return ({"queued": {"id": "m%d" % len(reqs), "text": text}} if text else {"error": why, "refused": True}), ""
+
+    def run(*argv):
+        o, e = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+            try:
+                c = main(list(argv))
+            except SystemExit as x:
+                c = x.code if isinstance(x.code, int) else 1
+        return c, o.getvalue(), e.getvalue()
+    try:
+        os.environ["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit")
+        os.environ["KATRA_AUTHOR"] = "lane-a"
+        os.environ.pop("TMUX_PANE", None)
+        shared = os.path.join(tmp, "shared")
+        os.makedirs(os.path.join(shared, "x"))
+        os.environ["STEM_SHARED_DOCS"] = shared
+        C.daemon = fake_daemon
+        repo = os.path.join(tmp, "repo")
+        os.makedirs(repo)
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+               "-C", repo]
+        subprocess.run(git + ["init", "-q"], check=True)
+        with open(os.path.join(repo, "f"), "w", encoding="utf-8") as fh:
+            fh.write("one\n")
+        subprocess.run(git + ["add", "f"], check=True)
+        subprocess.run(git + ["commit", "-q", "-m", "one"], check=True)
+        head = subprocess.run(git + ["rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        ev_path = os.path.join(shared, "x", "REPORT.md")
+        with open(ev_path, "wb") as fh:
+            fh.write(b"findings live here, not in the message\n")
+        if shutil.which("sha256sum"):
+            want_hash = subprocess.run(["sha256sum", ev_path], capture_output=True, text=True,
+                                       check=True).stdout.split()[0][:12]
+        else:
+            want_hash = hashlib.sha256(open(ev_path, "rb").read()).hexdigest()[:12]
+        verdict = ["--kind", "verdict", "--re", "fix-public a3d8b781", "--sha-of", "HEAD", "--repo", repo,
+                   "--verdict", "PASS-WITH-NITS (public)", "--evidence", ev_path]
+
+        # 1) A CLEAN VERDICT, flags after the session as the spec writes it: one request, no free text, no `from`
+        #    in it (stemd fills that), the sha resolved from --sha-of, the evidence hashed, the envelope printed.
+        rc, out, err = run("lane-b", *verdict)
+        assert rc == 3 and len(reqs) == 1, (rc, out, err, reqs)
+        r = reqs[-1]
+        assert r["op"] == "enqueue" and "text" not in r and "from" not in r["env"], r
+        assert r["env"]["sha"] == head[:12], (r["env"], head)
+        assert r["env"]["evidence"].endswith(" sha256:" + want_hash), (r["env"], want_hash)
+        sent = E.check(dict(r["env"], **{"from": "lane-a"}))[0]
+        assert sent and sent in out and "from: lane-a" in out, (out, sent)
+        # ...and the same with the flags before the session
+        rc, out, err = run(*(verdict + ["lane-b"]))
+        assert rc == 3 and len(reqs) == 2 and reqs[-1]["env"] == r["env"], (rc, err)
+
+        def refused(argv, why):
+            n = len(reqs)
+            rc, out, err = run(*argv)
+            assert rc == 2 and why in err and len(reqs) == n, ("refused, NOTHING sent", argv, rc, out, err)
+
+        # 2) OVER THE LIMIT: 401 characters is refused, not trimmed, and no request is made; 400 goes.
+        base = len(E.check(dict(r["env"], **{"from": "lane-a"}))[0])
+        pad = 401 - base - len(" | doing: ")
+        refused(["lane-b"] + verdict + ["--doing", "d" * pad], "Refused, not trimmed")
+        rc, out, err = run("lane-b", *(verdict + ["--doing", "d" * (pad - 1)]))
+        assert rc == 3 and len(E.check(dict(reqs[-1]["env"], **{"from": "lane-a"}))[0]) == 400, (rc, err)
+
+        # 3) A TYPED SHA must resolve in --repo: a made-up one is refused, the real one (any 12+ prefix) is taken.
+        typed = ["lane-b", "--kind", "verdict", "--re", "r10a", "--repo", repo, "--verdict", "FAIL",
+                 "--evidence", ev_path, "--sha"]
+        refused(typed + ["deadbeefdead"], "does not resolve")
+        refused(typed + ["DEADBEEF"], "12 to 40")
+        rc, out, err = run(*(typed + [head[:16]]))
+        assert rc == 3 and reqs[-1]["env"]["sha"] == head[:12], (rc, err)
+        refused(["lane-b", "--kind", "verdict", "--re", "r10a", "--sha", head, "--verdict", "FAIL",
+                 "--evidence", ev_path], "give --repo")
+        refused(["lane-b", "--kind", "verdict", "--re", "r10a", "--sha-of", "no-such-ref", "--repo", repo,
+                 "--verdict", "FAIL", "--evidence", ev_path], "does not resolve")
+
+        # 4) EVIDENCE: a missing path is refused; a file outside the shared tree and any git work tree is refused.
+        refused(["lane-b", "--kind", "handoff", "--re", "r10a", "--next", "lane-c gates it",
+                 "--evidence", os.path.join(shared, "x", "missing.md")], "does not exist")
+        outside = os.path.join(tmp, "loose.md")
+        with open(outside, "w", encoding="utf-8") as fh:
+            fh.write("x\n")
+        refused(["lane-b", "--kind", "handoff", "--re", "r10a", "--next", "lane-c gates it", "--evidence", outside],
+                "neither under")
+
+        # 5) THE RULES PER KIND AND PER VALUE, each refused with nothing sent
+        refused(["lane-b", "--kind", "verdict", "--re", "r10a", "--sha-of", "HEAD", "--repo", repo,
+                 "--verdict", "PASS-WITH-FIXES", "--evidence", ev_path], "must carry a scope")
+        refused(["lane-b", "--kind", "verdict", "--re", "r10a", "--sha-of", "HEAD", "--repo", repo,
+                 "--verdict", "SHIP IT", "--evidence", ev_path], "verdict must be one of")
+        refused(["lane-b", "--kind", "verdict", "--re", "r10a", "--sha-of", "HEAD", "--repo", repo,
+                 "--verdict", "PASS"], "needs evidence")
+        refused(["lane-b", "--kind", "status", "--re", "r10a", "--verdict", "PASS"], "only on a verdict")
+        refused(["lane-b", "--kind", "handoff", "--re", "r10a", "--evidence", ev_path], "needs next")
+        refused(["lane-b", "--kind", "status", "--re", "two\nlines"], "one plain line")
+        refused(["lane-b", "--kind", "status", "--re", "a | b"], "one plain line")
+        refused(["lane-b", "--kind", "status", "--re", "r" * 61], "at most 60")
+        refused(["lane-b", "--kind", "status", "--re", "r10a", "--ask-ids", "not an id"], "ask_ids")
+        refused(["lane-b", "--kind", "status", "--re", "r10a", "--doing", "key sk-" + "A1b2" * 6], "secret pattern")
+        # free text beside the fields, and the paths that skip stemd (which fills `from`), are refused
+        n = len(reqs)
+        rc, out, err = run("--kind", "ack", "--re", "r10a", "lane-b", "and", "some", "words")
+        assert rc != 0 and len(reqs) == n and "no free text" in err, (rc, err)
+        rc, out, err = run("--no-daemon", "--kind", "ack", "--re", "r10a", "lane-b")
+        assert rc != 0 and len(reqs) == n and "goes through stemd" in err, err
+        # there is no --from: the sender cannot type it
+        rc, out, err = run("lane-b", "--kind", "ack", "--re", "r10a", "--from", "lane-z")
+        assert rc != 0 and len(reqs) == n, (rc, err)
+        # an envelope field without --kind is refused rather than typed as text or ignored
+        rc, out, err = run("--blocked", "card ea940f", "lane-b", "hello")
+        assert rc != 0 and "need --kind" in err and len(reqs) == n, (rc, err)
+        # an ack with ids and a blocked, ask ids with spaces after the commas (normalised, not refused)
+        rc, out, err = run("lane-b", "--kind", "ack", "--re", "r10a", "--blocked", "card ea940f",
+                           "--ask-ids", "ea940f, 20261211-abc123", "--doing", "reading it", "--next", "lane-c")
+        assert rc == 3 and reqs[-1]["env"]["ask_ids"] == "ea940f,20261211-abc123", (rc, err, reqs[-1])
+        # stemd's own refusal is reported as one, exit 2
+        C.daemon = lambda req, **_kw: (reqs.append(req) or {"error": "envelope refused: stemd could not attribute "
+                                                                     "the sender (no pane ancestor)"}, "")
+        rc, out, err = run("lane-b", "--kind", "ack", "--re", "r10a")
+        assert rc == 2 and "could not attribute" in err, (rc, err)
+        # no stemd at all: nothing is typed directly
+        C.daemon = lambda req, **_kw: (None, "no daemon")
+        rc, out, err = run("lane-b", "--kind", "ack", "--re", "r10a")
+        assert rc == 1 and "stemd is required" in err, (rc, err)
+        # TO A CONDUCTOR ON ANOTHER MACHINE (a runner): the envelope goes as lane-mail, as free text does: op `mail`
+        # with the fields and no text and no `from` (that machine's stemd fills it from the socket peer); the same
+        # check first, so a 401-character one sends nothing; --wait has nothing to wait for there.
+        real_else, real_lw = globals()["conductor_elsewhere"], C.list_windows
+        globals()["conductor_elsewhere"] = lambda wins: True
+        C.list_windows = lambda: []
+        C.daemon = lambda req, **_kw: (reqs.append(req) or (
+            {"ok": True, "mail": {"session": "lane-a", "sender_how": "peer",
+                                  "text": E.check(dict(req["env"], **{"from": "lane-a"}))[0]}}
+            if req.get("op") == "mail" else {"error": "not the mail op"}), "")
+        try:
+            n = len(reqs)
+            rc, out, err = run("conductor", "--kind", "status", "--re", "r10a", "--blocked", "card ea940f")
+            assert rc == 3 and len(reqs) == n + 1, (rc, out, err)
+            m = reqs[-1]
+            assert m["op"] == "mail" and "text" not in m and "session" not in m and "from" not in m["env"] \
+                and m["env"] == {"kind": "status", "re": "r10a", "blocked": "card ea940f"}, m
+            assert "RELAYED, not typed" in out and "ENV1 | kind: status | from: lane-a | re: r10a" in out, out
+            refused(["conductor", "--kind", "status", "--re", "r10a", "--doing", "d" * 380], "Refused, not trimmed")
+            rc, out, err = run("--wait", "conductor", "--kind", "ack", "--re", "r10a")
+            assert rc != 0 and len(reqs) == n + 1 and "--wait" in err, (rc, err)
+        finally:
+            globals()["conductor_elsewhere"], C.list_windows = real_else, real_lw
+        assert E.MAIL_STATE == C.MAIL_STATE
+        # the pure layer: parse is the exact inverse of check, and refuses anything else
+        assert E.parse(sent) == dict(r["env"], **{"from": "lane-a"}), E.parse(sent)
+        assert E.parse(sent + " ") is None and E.parse(sent.replace("ENV1", "ENV2")) is None
+        print("envelope composer: sha, evidence, 400 limit, per-kind rules, no from, stemd required ok")
+    finally:
+        C.daemon = real_daemon
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

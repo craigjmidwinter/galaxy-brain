@@ -10,6 +10,10 @@
                     [--conditions TEXT] [--enforced-at WHERE] [--requires TEXT ...]
                     [--expires-at ISO] [--record PATH] [--recorded-by WHO]
   stem-grant revoke GRANT_ID --by WHO --reason TEXT
+  stem-grant check ACTOR CAPABILITY [TARGET] [--at ISO] [--json]
+                   [--emit-clearance] [--ttl SECS]
+                                            does a live grant cover this? SIGNED|ATTESTED <id>
+                                            [ADVISORY], or NONE; TARGET defaults to '*'
 
 Reads this machine's bus ($CC_COCKPIT_STATE/events.jsonl), judging only lines
 that carry a "grant- or "ruling- marker; a marker line that does not parse is
@@ -37,16 +41,30 @@ this bus verifies with Overview's answer signature and its typed text is the
 grant's words, and no earlier grant already cites that card; otherwise
 "attested". A RECORD IS NOT A GRANT: nothing here
 mints a key or opens a path, and a grant with no enforced_at is advisory.
-Matching an actor, capability and target is fleet-grant check's, not this
-tool's.
+Matching is `check`; a record is still not a grant, and an ADVISORY verdict
+has no enforcement point.
 
-Exit: 0 ok, 1 validate found refused lines not voided, 2 refused or unreadable.
+`check` counts only a live grant (not revoked, not expired, not BLOCKED)
+whose principal, capability and a target match. Several match: signed over
+attested, then non-advisory, then the newest. `--emit-clearance` (exit 0
+only; this machine's own bus only, so refused with --bus or --file; not
+with --at) appends ONE grant-clearance line that expires in --ttl seconds
+(default 900, 60..3600) and prints `clearance <id> expires <iso>`. TARGET
+must then be a concrete name ([A-Za-z0-9._/@-], at most 128). An ATTESTED
+grant clears only project-wake; anything else needs SIGNED, else
+`clearance refused: <capability> needs a signed grant`, exit 1, nothing
+written.
+
+Exit: 0 ok (check: signed or attested), 1 validate found refused lines not
+voided (check: none, or a clearance refused), 2 refused or unreadable.
 """
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import _stem as C  # noqa: E402
@@ -221,6 +239,96 @@ def cmd_revoke(a, out, append=None):
     return 0
 
 
+def _check_args(a):
+    """Shape errors before anything is read: GrantError (exit 2)."""
+    if a.at is not None and not G.ISO_RE.match(a.at):
+        raise G.GrantError("--at must be YYYY-MM-DDTHH:MM:SSZ")
+    if not a.emit_clearance:
+        if a.ttl is not None:
+            raise G.GrantError("--ttl needs --emit-clearance")
+        return
+    if a.bus or a.file:
+        raise G.GrantError("refused: --emit-clearance reads and writes this machine's own bus only, "
+                           "not --bus or --file")
+    if a.at is not None:
+        raise G.GrantError("refused: --emit-clearance judges now, not --at")
+    ttl = G.TTL_DEFAULT if a.ttl is None else a.ttl
+    if not G.TTL_MIN <= ttl <= G.TTL_MAX:
+        raise G.GrantError("--ttl must be %d..%d seconds" % (G.TTL_MIN, G.TTL_MAX))
+    if not G.CLEARANCE_TARGET_RE.match(a.target):
+        raise G.GrantError("a clearance needs a concrete TARGET matching ^[A-Za-z0-9._/@-]{1,128}$")
+    if not G.NAME_RE.match(a.actor) or not G.CAP_RE.match(a.capability):
+        raise G.GrantError("a clearance needs ACTOR and CAPABILITY in id shape")
+    a.ttl = ttl
+
+
+def _check_source(a):
+    """check fails closed: a --bus or --file it was told to read must exist."""
+    path = a.file or a.bus
+    if path and not os.path.isfile(path):
+        raise G.GrantError("cannot read %s" % path)
+
+
+def cmd_check(a, out, append=None, keys=None, now=None, path=None):
+    """`stem-grant check`. `append`, `keys`, `now` and `path` (this machine's
+    bus) are the selftest's injection points; None is the real thing."""
+    _check_args(a)
+    _check_source(a)
+    if not a.emit_clearance:
+        at = a.at or G.now_iso(now)
+        if a.file or a.bus or not path:
+            f = load(a, keys, now)
+        else:
+            items, asks = read_bus(path)
+            f = G.fold(G.parse(items, bus=True), asks, keys, now)
+        v = G.view(f, at)
+        return _report(a, out, v, G.check(v, a.actor, a.capability, a.target))
+    path = path or C.events_path()
+    append = append or (lambda line: append_once(path, line))
+    lock_path = os.path.join(os.path.dirname(os.path.abspath(path)), "grants.lock")
+    try:
+        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+        fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+    except OSError as e:
+        raise G.GrantError("cannot open %s (%s); no clearance was written" % (lock_path, e.strerror))
+    try:
+        FL.lock_ex(fd)                     # the lock record/revoke take: no revoke lands mid-check
+        t = time.time() if now is None else now
+        items, asks = read_bus(path)
+        v = G.view(G.fold(G.parse(items, bus=True), asks, keys, t), G.now_iso(t))
+        r = G.check(v, a.actor, a.capability, a.target)
+        rc = _report(a, out, v, r)
+        if rc != 0:
+            return rc
+        note = out if not a.json else sys.stderr
+        why = G.clearance_refusal(r["verdict"], a.capability)
+        if why:
+            note.write(why + "\n")
+            return 1
+        try:
+            line = G.build_clearance(a.actor, a.capability, a.target, r["grant_id"], a.ttl, t,
+                                     r["verdict"])
+        except ValueError as e:
+            raise G.GrantError("refused: %s" % e)
+        G.encode_line(line)
+        if not append(line):
+            raise G.GrantError("the bus write failed; no clearance was written")
+        cl = line["clearance"]
+        note.write("clearance %s expires %s\n" % (cl["id"], G.now_iso(cl["expires_at"])))
+        return 0
+    finally:
+        FL.unlock(fd)
+        os.close(fd)
+
+
+def _report(a, out, v, r):
+    out.write((json.dumps(r) if a.json else G.verdict_line(r)) + "\n")
+    warn = G.revoke_warning(v)
+    if warn:
+        sys.stderr.write(warn + "\n")
+    return 0 if r["verdict"] in ("signed", "attested") else 1
+
+
 def parser():
     p = argparse.ArgumentParser(prog="stem-grant", description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -272,6 +380,18 @@ def parser():
     v.add_argument("--by", required=True)
     v.add_argument("--reason", required=True)
     v.set_defaults(fn=cmd_revoke)
+
+    ck = sub.add_parser("check", help="does a live grant cover ACTOR, CAPABILITY, TARGET")
+    ck.add_argument("actor")
+    ck.add_argument("capability")
+    ck.add_argument("target", nargs="?", default="*")
+    ck.add_argument("--at", help="judge state as of this time (YYYY-MM-DDTHH:MM:SSZ; default now)")
+    ck.add_argument("--json", action="store_true", help="print the verdict dict")
+    ck.add_argument("--emit-clearance", action="store_true",
+                    help="on exit 0, append one short-lived grant-clearance line to this machine's bus")
+    ck.add_argument("--ttl", type=int, default=None,
+                    help="clearance lifetime in seconds (default 900, 60..3600)")
+    ck.set_defaults(fn=cmd_check)
     return p
 
 
@@ -687,6 +807,86 @@ def _t_signed():
     cq = ask(cid, kind="choose", options=["yes", "no"])
     v = verified([cq, answer(cid, [cq], choice=0)], grant("card:46493e", words="yes"))
     assert v == ("attested", cid + ": signed, but a click, not typed words"), v
+    # CARD DISMISS (2026-12-23): the operator's SIGNED "Dismiss / not needed" on a grant
+    # card is a no. It never folds signed, whatever words the grant claims, and the
+    # grant's state is "dismissed", so check() never matches it (not even project-wake,
+    # which an attested grant may otherwise cut a clearance for).
+    did = "20261127-5d15aa"
+    dq = ask(did)
+    dit = {i["id"]: R.public_item(i) for i in R.collect([dq], board=[])}[did]
+    dev = C.ask_event(did, C.ASK_RESOLVED, "orchard", C.DISMISS_SUMMARY, now=T - 300)
+    dev["ask"].update(TK.test_signed_fields(seed, dit, answered_at=T - 300, seq=1, dismiss=True),
+                      resolver=TK.RESOLVER, outcome="dismissed", why="dismissed", verdict="no")
+    dl = [dq, json.dumps(dev)]
+    ok_d, _l, _n, ans_d = R.verified_answer(did, dl, now=T, keys=TP, lapse=False)
+    assert ok_d and R.is_dismissal(ans_d), "the dismissal itself verifies, as a dismissal"
+    for words in ("yes give the key", C.DISMISS_LABEL, C.DISMISS_SUMMARY, "dismissed"):
+        for claim in ("attested", "signed"):
+            v = verified(dl, grant("card:5d15aa", words=words, verified=claim))
+            assert v[0] == "attested" and v[1].endswith(did + ": dismissed by the operator, not a grant"), v
+    # the dismissal is a structured FLAG from signed_check, not a match on the note's wording
+    assert G.signed_check(grant("card:5d15aa"), dl, keys=TP, now=T)[2] is True
+    assert G.signed_check(grant("card:36dd53"), base, keys=TP, now=T)[::2] == ("signed", False)
+    assert G.signed_check(grant("card:46493e", words="yes"), [cq, answer(cid, [cq], choice=0)],
+                          keys=TP, now=T)[2] is False, "a click is not a dismissal"
+    at_ = "2026-11-27T13:00:00Z"
+    for cap, tgt in (("pane-gate", "farm-a:orchard-L1"), ("project-wake", "farm-a:orchard-L1")):
+        gd = grant("card:5d15aa", capability=cap)
+        vd = G.view(G.fold(G.parse([_bus_line(gd)] + dl, bus=True), dl, keys=TP, now=T), at_)
+        assert [g["state"] for g in vd["grants"]] == ["dismissed"], vd["grants"]
+        assert G.check(vd, "orchard", cap, tgt) == {"verdict": "none", "grant_id": "", "advisory": False}
+        assert G.clearance_refusal(G.check(vd, "orchard", cap, tgt)["verdict"], cap) is not None
+    # AN UNVERIFIED DISMISSAL IS ADVISORY (the security re-read of the follow-ups):
+    # unsigned, or a signature that does not verify. Alone it is NOT GRANTED (attested,
+    # pane-gate refused) and NOT the final "dismissed" state; a later SIGNED answer or
+    # signed dismissal decides. A grant line that itself claims dismissed=True is not
+    # believed either way: the state is computed.
+    def gstate(lns, cap="pane-gate"):
+        vv = G.view(G.fold(G.parse([_bus_line(grant("card:5d15aa", capability=cap))] + lns, bus=True),
+                           lns, keys=TP, now=T), at_)
+        return vv, [(g["verified"], g["state"]) for g in vv["grants"]]
+    forged_d = dict(dev, ask={k: v for k, v in dev["ask"].items() if k not in ("attest",)})
+    badsig = json.loads(json.dumps(dev))
+    badsig["ask"]["attest"]["sig"] = TK.test_signed_fields(
+        other, dit, answered_at=T - 300, seq=1, dismiss=True)["attest"]["sig"]
+    yes_after = answer(did, [dq], text="yes give the key")
+    assert R.verified_answer(did, [dq, yes_after], now=T, keys=TP, lapse=False)[0] is True
+    for label, adv in (("unsigned", forged_d), ("bad signature", badsig)):
+        al = [dq, json.dumps(adv)]
+        # alone: not granted, not "dismissed" final, labelled unverified in the note
+        v = verified(al, grant("card:5d15aa"))
+        assert v == ("attested", did + ": a dismissal, unverified, not a grant"), (label, v)
+        assert G.signed_check(grant("card:5d15aa"), al, keys=TP, now=T)[2] is False, label
+        vv, st = gstate(al)
+        assert st == [("attested", "live")], (label, st)
+        assert G.clearance_refusal(G.check(vv, "orchard", "pane-gate", "farm-a:orchard-L1")["verdict"],
+                                   "pane-gate") is not None, label
+        # then the operator's SIGNED typed answer: it is the one taken, granted and signed
+        sl = al + [yes_after]
+        ok_y, _l, _n, ans_y = R.verified_answer(did, sl, now=T, keys=TP, lapse=False)
+        assert ok_y and not R.is_dismissal(ans_y), (label, _l)
+        assert verified(sl, grant("card:5d15aa")) == \
+            ("signed", did + ": signed answer, typed text is these words"), label
+        assert gstate(sl)[1] == [("signed", "live")], label
+        # then the operator's SIGNED dismissal: dismissed, final
+        dl2 = al + [json.dumps(dev)]
+        assert gstate(dl2)[1] == [("attested", "dismissed")], label
+        assert G.signed_check(grant("card:5d15aa"), dl2, keys=TP, now=T)[2] is True, label
+    for claim in ({"outcome": "dismissed"}, {"why": "dismissed"}):
+        bare = C.ask_event(did, C.ASK_RESOLVED, "orchard", "x", now=T - 400)
+        bare["ask"].update(claim, resolver=TK.RESOLVER)
+        fcl = [dq, json.dumps(bare), yes_after]
+        assert verified(fcl, grant("card:5d15aa"))[0] == "signed", claim
+        assert gstate(fcl)[1] == [("signed", "live")], claim
+    # a SIGNED dismissal is final: the operator's signed answer after it is never taken
+    sd = [dq, json.dumps(dev), yes_after]
+    ok_s, _l, notes_s, ans_s = R.verified_answer(did, sd, now=T, keys=TP, lapse=False)
+    assert ok_s and R.is_dismissal(ans_s) and notes_s == ["ignored 1 later answer line(s)"], notes_s
+    assert gstate(sd)[1] == [("attested", "dismissed")], gstate(sd)[1]
+    assert G.check(gstate(sd)[0], "orchard", "pane-gate", "farm-a:orchard-L1")["verdict"] == "none"
+    vs = G.view(G.fold(G.parse([_bus_line(grant("card:36dd53", dismissed=True))] + base, bus=True),
+                       base, keys=TP, now=T), at_)
+    assert [(g["verified"], g["state"]) for g in vs["grants"]] == [("signed", "live")], vs["grants"]
     # no ask, no answer, and an ambiguous suffix
     assert "no ask with that id" in verified([], grant("card:36dd53"))[1]
     assert "no answer that verifies" in verified([q], grant("card:36dd53"))[1]
@@ -1096,6 +1296,171 @@ def _t_cli(tmp, me):
     assert run()[0] == 2
 
 
+def _t_check(ctx, tmp, me):
+    """KA-01: `check` and the clearance line. In process every append is
+    injected and the bus is a temp file; the CLI cases run as subprocesses
+    against a temp state home."""
+    grant, TP = ctx["grant"], ctx["TP"]
+    att = "attested:/home/you/x.md"
+    tgt = ["farm-a/orchard-L*"]
+    gs = [grant(att, gid="g-20261127-ka000001", capability="lane-up", targets=tgt),
+          grant(att, gid="g-20261127-ka000002", capability="project-wake", targets=["proj-*"],
+                enforced_at="farm-a"),
+          grant("card:36dd53", gid="g-20261127-ka000003", targets=tgt),          # pane-gate, signed
+          grant(att, gid="g-20261127-ka000004", capability="tell", targets=["*"]),
+          grant(att, gid="g-20261127-ka000005", capability="spend", targets=["*"],
+                expires_at="2026-11-01T00:00:00Z"),
+          grant(att, gid="g-20261127-ka000006", capability="deploy", targets=["*"],
+                requires=["a time window"]),
+          grant(att, gid="g-20261127-ka000007", principal="orch*", capability="glob-cap",
+                targets=["*"])]
+    rv = {"kind": "grant-revoked", "schema": 2, "source": "fleet-grant", "grant_id": "g-20261127-ka000004",
+          "by": "maple", "at": "2026-11-27T02:00:00Z", "reason": "selftest"}
+    home = os.path.join(tmp, "check")
+    os.makedirs(home)
+    bus = os.path.join(home, "events.jsonl")
+    body = "\n".join([_bus_line(g) for g in gs] + [_bus_line(rv)] + ctx["base"]) + "\n"
+    with open(bus, "w", encoding="utf-8") as fh:
+        fh.write(body)
+
+    def run_in(*args):
+        import io
+        caught = []
+        buf = io.StringIO()
+        a = parser().parse_args(["check"] + list(args))
+        try:
+            rc = cmd_check(a, buf, append=lambda line: caught.append(line) or True, keys=TP, now=T,
+                           path=bus)
+        except G.GrantError:
+            rc = 2
+        return rc, buf.getvalue(), caught
+
+    assert run_in("orchard", "lane-up", "farm-a/orchard-L1")[:2] == (0, "ATTESTED g-20261127-ka000001 ADVISORY\n")
+    assert run_in("orchard", "project-wake", "proj-x")[:2] == (0, "ATTESTED g-20261127-ka000002\n")
+    assert run_in("orchard", "pane-gate", "farm-a/orchard-L1")[:2] == (0, "SIGNED g-20261127-ka000003 ADVISORY\n")
+    rc, out, _ = run_in("orchard", "pane-gate", "farm-a/orchard-L1", "--json")
+    assert rc == 0 and json.loads(out) == {"verdict": "signed", "grant_id": "g-20261127-ka000003",
+                                           "advisory": True}, out
+    for cap in ("tell", "spend", "deploy"):                 # revoked, expired, BLOCKED
+        assert run_in("orchard", cap)[:2] == (1, "NONE\n"), cap
+    assert run_in("orchard", "lane-up", "elsewhere")[:2] == (1, "NONE\n"), "target must match"
+    assert run_in("maple", "lane-up", "farm-a/orchard-L1")[0] == 1, "principal must match"
+    assert run_in("orchardist", "glob-cap")[:2] == (0, "ATTESTED g-20261127-ka000007 ADVISORY\n"), "glob"
+    assert run_in("orchard", "tell", "--at", "2026-11-27T01:50:00Z")[0] == 1, "revoke has no time"
+    assert run_in("orchard", "spend", "--at", "2026-10-01T00:00:00Z")[0] == 0, "--at before expiry"
+    assert run_in("orchard", "tell", "--at", "yesterday")[0] == 2
+    # the clearance: refused on ATTESTED for lane-up, writing nothing
+    rc, out, caught = run_in("orchard", "lane-up", "farm-a/orchard-L1", "--emit-clearance")
+    assert rc == 1 and out.endswith("clearance refused: lane-up needs a signed grant\n") and not caught, out
+    assert run_in("orchard", "tell", "x", "--emit-clearance")[::2] == (1, []), "NONE writes nothing"
+    # SIGNED: exactly one line, expires_at - ts == ttl
+    for ttl in ("60", "900", "3600"):
+        rc, out, caught = run_in("orchard", "pane-gate", "farm-a/orchard-L1", "--emit-clearance", "--ttl", ttl)
+        assert rc == 0 and len(caught) == 1, (rc, out, caught)
+        ln, cl = caught[0], caught[0]["clearance"]
+        assert cl["expires_at"] - ln["ts"] == int(ttl) and ln["ts"] == T, ln
+        assert set(ln) == {"ts", "session", "window", "state", "msg", "cwd", "ntype", "source", "last_msg",
+                           "clearance"}, ln
+        assert (ln["state"], ln["source"], ln["session"]) == ("grant-clearance", "stem-grant", "orchard")
+        assert re.match(r"c-[0-9a-f]{12}\Z", cl["id"]) and ln["msg"] == \
+            "clearance %s for pane-gate on farm-a/orchard-L1" % cl["id"], ln
+        assert {k: cl[k] for k in ("capability", "target", "actor", "grant_id", "verified")} == \
+            {"capability": "pane-gate", "target": "farm-a/orchard-L1", "actor": "orchard",
+             "grant_id": "g-20261127-ka000003", "verified": "signed"}, cl
+        assert out.splitlines()[-1] == "clearance %s expires %s" % (cl["id"], G.now_iso(T + int(ttl))), out
+        assert G.encode_line(ln) and '"grant-recorded"' not in json.dumps(ln)
+    # the clearance line folds to nothing (no kind), so it never grants
+    assert not G.fold(G.parse([json.dumps(caught[0])], bus=True))["grants"]
+    # ATTESTED project-wake is cleared
+    rc, out, caught = run_in("orchard", "project-wake", "proj-x", "--emit-clearance")
+    assert rc == 0 and caught[0]["clearance"]["verified"] == "attested" \
+        and caught[0]["clearance"]["expires_at"] - caught[0]["ts"] == 900, (out, caught)
+    # shape refusals, before anything is read or written: exit 2
+    for args in (("--ttl", "30"), ("--ttl", "3601"), ("--ttl", "59"), ("--at", "2026-11-27T05:00:00Z")):
+        assert run_in("orchard", "project-wake", "proj-x", "--emit-clearance", *args)[::2] == (2, []), args
+    assert run_in("orchard", "project-wake", "--emit-clearance")[::2] == (2, []), "'*' is not a target"
+    assert run_in("orchard", "project-wake", "proj x", "--emit-clearance")[::2] == (2, [])
+    assert run_in("orchard", "project-wake", "proj-x", "--ttl", "60")[0] == 2, "--ttl alone"
+    assert open(bus, encoding="utf-8").read() == body, "in process, nothing reached the bus file"
+    # build_clearance on its own
+    for bad in (dict(target="a b"), dict(target="*"), dict(target="x" * 129), dict(ttl_s=30),
+                dict(verified="none"), dict(actor="who are you"), dict(capability="Lane Up")):
+        kw = dict(actor="orchard", capability="lane-up", target="t", grant_id_="g-1", ttl_s=900,
+                  now=T + 0.9, verified="signed")
+        kw.update(bad)
+        try:
+            G.build_clearance(**kw)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+    c = G.build_clearance("orchard", "lane-up", "x" * 128, "g-1", 900, T + 0.9, "signed")
+    assert c["ts"] == T and c["clearance"]["expires_at"] == T + 900
+    # the tie-break: signed, then non-advisory, then newest
+    def row(i, ver, adv, state="live"):
+        return {"id": "g-%d" % i, "principal": "*", "capability": "c", "targets": ["*"],
+                "verified": ver, "advisory": adv, "state": state}
+    chk = lambda rows: G.check({"grants": rows}, "a", "c", "t")["grant_id"]
+    assert chk([row(1, "signed", True), row(2, "attested", False)]) == "g-1"
+    assert chk([row(1, "attested", False), row(2, "attested", True)]) == "g-1"
+    assert chk([row(1, "attested", True), row(2, "attested", True)]) == "g-2"
+    assert chk([row(1, "signed", False), row(2, "signed", False, "blocked")]) == "g-1"
+    assert G.check({"grants": []}, "a", "c", "t") == {"verdict": "none", "grant_id": "", "advisory": False}
+    assert G.verdict_line({"verdict": "attested", "grant_id": "g-1", "advisory": False}) == "ATTESTED g-1"
+
+    # the CLI, as subprocesses against a temp state home
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("GB_BUS", "FABRIC_BUS", "GB_STATE", "FABRIC_STATE", "TMUX", "TMUX_PANE")}
+    env.update(C.scratch_home(home))
+    env.update(CC_COCKPIT_STATE=home, TMUX_TMPDIR=home)
+    _write_operator(home)
+
+    def run(*args):
+        return C.run_tool(me, list(args), env)
+
+    def nlines():
+        return len(open(bus, encoding="utf-8").read().splitlines())
+    n0 = nlines()
+    rc, out, err = run("check", "orchard", "lane-up", "farm-a/orchard-L1")
+    assert (rc, out) == (0, "ATTESTED g-20261127-ka000001 ADVISORY\n"), (rc, out, err)
+    rc, out, err = run("check", "orchard", "pane-gate", "farm-a/orchard-L1")
+    assert (rc, out) == (0, "ATTESTED g-20261127-ka000003 ADVISORY\n"), "the real pin refuses the TEST key"
+    assert run("check", "orchard", "tell")[:2] == (1, "NONE\n")
+    rc, out, err = run("check", "orchard", "lane-up", "farm-a/orchard-L1", "--emit-clearance")
+    assert rc == 1 and "clearance refused: lane-up needs a signed grant" in out and nlines() == n0, (rc, out)
+    assert run("check", "orchard", "project-wake", "proj-x", "--emit-clearance", "--ttl", "30")[0] == 2
+    assert run("--bus", bus, "check", "orchard", "project-wake", "proj-x")[0] == 0
+    rc, out, err = run("--bus", bus, "check", "orchard", "project-wake", "proj-x", "--emit-clearance")
+    assert rc == 2 and "own bus" in err and nlines() == n0, (rc, err)
+    assert run("--file", bus, "check", "orchard", "project-wake", "proj-x", "--emit-clearance")[0] == 2
+    assert nlines() == n0, "refusals wrote nothing"
+    # unreadable --file (missing, not a registry) and --bus (missing): exit 2, fail closed
+    assert run("--file", os.path.join(home, "nope.jsonl"), "check", "orchard", "lane-up")[0] == 2
+    assert run("--file", bus, "check", "orchard", "lane-up", "farm-a/orchard-L1")[0] == 2, "not a registry"
+    assert run("--bus", os.path.join(home, "nope.jsonl"), "check", "orchard", "lane-up")[0] == 2
+    reg = os.path.join(home, "registry.jsonl")
+    with open(reg, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(gs[0]) + "\n")
+    assert run("--file", reg, "check", "orchard", "lane-up", "farm-a/orchard-L1")[:2] == \
+        (0, "ATTESTED g-20261127-ka000001 ADVISORY\n")
+    # ATTESTED project-wake: one real line on the temp bus, through append_once
+    rc, out, err = run("check", "orchard", "project-wake", "proj-x", "--emit-clearance", "--ttl", "120")
+    assert rc == 0 and out.startswith("ATTESTED g-20261127-ka000002\nclearance c-"), (rc, out, err)
+    assert nlines() == n0 + 1
+    ln = json.loads(open(bus, encoding="utf-8").read().splitlines()[-1])
+    assert ln["state"] == "grant-clearance" and ln["clearance"]["expires_at"] - ln["ts"] == 120, ln
+    rc, out, err = run("check", "orchard", "project-wake", "proj-x", "--json")
+    assert rc == 0 and json.loads(out)["verdict"] == "attested", out
+    # a lock file that cannot be opened (a directory stands there): exit 2, one line, nothing written
+    lock = os.path.join(home, "grants.lock")
+    os.remove(lock)
+    os.mkdir(lock)
+    n1 = nlines()
+    rc, out, err = run("check", "orchard", "project-wake", "proj-x", "--emit-clearance")
+    assert rc == 2 and "cannot open" in err and "Traceback" not in err and len(err.splitlines()) == 1 \
+        and nlines() == n1, (rc, out, err)
+    os.rmdir(lock)
+
+
 def _opn():
     """The selftest's operator name: the shared N5 vectors' (testkit), never a real person."""
     import _stem_answersig_testkit as TK
@@ -1194,10 +1559,11 @@ def _selftest():
         _t_neg_signed_only_via_answersig(ctx, tmp, me)
         _t_write(tmp)
         _t_cli(tmp, me)
+        _t_check(ctx, tmp, me)
     print("selftest ok — %d frozen v2 cases (file and bus), kind filter, registry seed, "
           "answersig hook, one card one grant, mirrored, caps, secretish, single write, "
           "NEG-1 signed only via answersig, NEG-2 exact answer bytes, NEG-3 revoke never grants, "
-          "record/revoke, CLI" % n)
+          "record/revoke, CLI, check and clearance" % n)
     return 0
 
 

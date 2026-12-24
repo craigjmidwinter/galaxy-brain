@@ -267,6 +267,7 @@ def _selftest(tmp, check):
         {"runner": "laptop", "name": "heldproj", "state": "started"},
         {"runner": "falcon", "name": "Bad Name", "state": "started"},
         {"runner": "falcon", "name": "alpha", "state": "started"},
+        {"runner": "falcon", "name": "FAKE0SERIAL0", "state": "started"},
     ]
 
     # --- 1. Activity keeps four fields; the half-written line is not consumed
@@ -337,6 +338,9 @@ def _selftest(tmp, check):
     check("20261023-cccccc" not in asks_out and counts["dropped_ts"] >= 1, "6 bad ts dropped")
     check("20261023-dddddd" not in asks_out, "6 resolved ask gone")
     check(counts["dropped_id"] >= 1, "6 bad ask id dropped")
+    check(counts["session_dropped"] == 1 and "fake0serial0" not in blob
+          and "FAKE0SERIAL0" not in blob and not errs,
+          "6 a session named like a device id is dropped and counted; the board still validates")
 
     # --- 5. status rules
     check(inits["alpha"]["status"] == "waiting_on_owner"
@@ -670,6 +674,20 @@ def _selftest(tmp, check):
     loop = json.loads(blob)
     loop["initiatives"][0]["blocked_by"] = [loop["initiatives"][0]["id"]]
     check(("dangling", "initiatives[0].blocked_by[0]") in F.validate(loop, now), "9 self-ref dangling")
+    # A lane name is a word with a short number on its end, not a device id: one
+    # such name (worker-1:lane-landmarks2) refused the whole board for six hours
+    # once. Real identifiers keep tripping "alnum".
+    lane = json.loads(blob)
+    lane["sessions"][0]["name"] = "worker-1:lane-landmarks2"
+    check(not [r for r, _ in F.validate(lane, now) if r.startswith("device:")],
+          "9 a lane name is not a device id")
+    for ok in ("lane-landmarks2", "landmarks12", "castsmith007", "worker-1",
+               "panel-platform-steward3"):
+        check(not F.string_problems(ok) and F.plain(ok, 64) == ok, "9 lane name passes %r" % ok)
+    for dev in ("FAKE0SERIAL0", "09UZ7K3M2PQ", "A1B2C3D4E5", "landmarks1234",
+                "51201cf7777b", "ABCD1EFGHIJ"):
+        check("device:alnum" in F.string_problems(dev) and "[device-id]" in F.plain(dev, 64),
+              "9 still a device id %r" % dev)
 
     # --- 8. config, url, token
     env = {}
@@ -1183,7 +1201,9 @@ def _selftest(tmp, check):
     def mk(asks_):
         return F.Feed(lambda: asks_, lambda: (rows, "falcon"), home=home2, put=put2,
                       activity=F.Activity(lambda: bus), log=lambda m: None, env=env,
-                      emit=lambda ev: events.append(ev) or True)
+                      emit=lambda ev: (drops if ev["state"] == F.DROPPED_STATE
+                                       else events).append(ev) or True)
+    drops = []      # board-feed-dropped lines, kept apart from the down alert's
     cfg2, off2 = F.load_config(home2, env)
     check(off2 is None and cfg2["alert_after_hours"] == 1, "14 alert_after_hours read: %r" % off2)
     t2 = now + 10
@@ -1200,6 +1220,54 @@ def _selftest(tmp, check):
     ask2 = [a for a in bodies[-1]["asks"] if a["ask_id"] == "20261026-81e9ba"][0]
     check(r == "ok" and "text_excerpt" not in ask2 and snap_counts.get("excerpt_dropped") == 1,
           "14 an excerpt the cleaner missed is dropped, not a refusal: %r %r" % (r, snap_counts))
+    # the dropped-session line: once when it appears, never again while steady
+    check(len(drops) == 1 and drops[0]["board_feed"] == {"session_dropped": 1, "runners": {"falcon": 1}}
+          and drops[0]["msg"] == "board-feed: 1 session dropped by privacy filter on falcon"
+          and "fake0serial0" not in json.dumps(drops).lower(),
+          "14 one dropped line, count and runner only: %r" % drops)
+    home3 = os.path.join(tmp, "dropped")
+    os.makedirs(home3)
+    d3 = []
+    rows3 = rows + [{"runner": "worker-1", "name": "A1B2C3D4E5", "state": "started"}]
+    cur_rows = {"r": rows}
+    fd3 = F.Feed(lambda: asks, lambda: (cur_rows["r"], "falcon"), home=home3, put=put2,
+                 activity=F.Activity(lambda: bus), log=lambda m: None, env=env,
+                 emit=lambda ev: (d3.append(ev) if ev["state"] == F.DROPPED_STATE else None) or True)
+    t0 = now + 20
+    fd3.publish(t0, cfg2, rows, "falcon")
+    check(len(d3) == 1, "14 a drop is one line: %r" % d3)
+    cur_rows["r"] = rows3                       # changed inside the hour: held
+    fd3.publish(t0 + 60, cfg2, rows3, "falcon")
+    check(len(d3) == 1, "14 a change inside the hour waits")
+    fd3.publish(t0 + 3600, cfg2, rows3, "falcon")
+    check(len(d3) == 2 and d3[1]["board_feed"] == {"session_dropped": 2,
+                                                   "runners": {"falcon": 1, "worker-1": 1}}
+          and d3[1]["msg"] == "board-feed: 2 sessions dropped by privacy filter on falcon, worker-1"
+          and "a1b2c3d4e5" not in json.dumps(d3).lower(),
+          "14 a changed count is a new line once the hour is up: %r" % d3[1:])
+    for k in range(1, 4):                       # steady across hours: no repeat
+        fd3.publish(t0 + 3600 + k * 7200, cfg2, rows3, "falcon")
+    check(len(d3) == 2, "14 a steady drop count does not repeat: %d" % len(d3))
+    cur_rows["r"] = rows14 = [x for x in rows if x["name"] != "FAKE0SERIAL0"]
+    fd3.publish(t0 + 40000, cfg2, rows14, "falcon")      # back to zero: silent
+    cur_rows["r"] = rows
+    fd3.publish(t0 + 50000, cfg2, rows, "falcon")        # and back: news again
+    check(len(d3) == 3 and d3[2]["board_feed"]["session_dropped"] == 1,
+          "14 zero is silent, and a drop after it is a new line: %r" % d3[2:])
+    # a runner whose own name trips a rule is never named
+    home4 = os.path.join(tmp, "dropped-host")
+    os.makedirs(home4)
+    d4 = []
+    rows4 = [x for x in rows if x["name"] != "FAKE0SERIAL0"] + [
+        {"runner": "FAKE0SERIAL0", "name": "alpha", "state": "started"}]
+    fd4 = F.Feed(lambda: asks, lambda: (rows4, "falcon"), home=home4, put=put2,
+                 activity=F.Activity(lambda: bus), log=lambda m: None, env=env,
+                 emit=lambda ev: (d4.append(ev) if ev["state"] == F.DROPPED_STATE else None) or True)
+    fd4.publish(now + 30, cfg2, rows4, "falcon")
+    check(len(d4) == 1 and d4[0]["msg"] == "board-feed: 1 session dropped by privacy filter on an unnamed runner"
+          and d4[0]["board_feed"]["runners"] == {"an unnamed runner": 1}
+          and "fake0serial0" not in json.dumps(d4).lower(),
+          "14 a host that trips a rule is 'an unnamed runner': %r" % d4)
     for bad in (0, 169, True, "6"):
         _write(F.config_path(home2), json.dumps({"enabled": True, "url": good_url,
                                                  "alert_after_hours": bad}))

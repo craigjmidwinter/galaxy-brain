@@ -141,6 +141,12 @@ def main(argv=None):
             % (PROG, why))
         return 2
 
+    # An attached psmux client can receive the Esc meant for the agent's pane (WN-04a). No event is emitted here.
+    attached = C.psmux_attached_refusal(a.session)
+    if attached:
+        sys.stderr.write("%s: refusing: %s. Nothing was typed.\n" % (PROG, attached))
+        return 2
+
     harness = C.target_harness(wid, panes_s)
     rows = C.capture(tgt, C.CAPTURE_FOOTER, esc=True)
     f = C.classify(rows, harness)
@@ -206,6 +212,42 @@ def main(argv=None):
 # ----- selftest --------------------------------------------------------------
 
 
+# selftest only (WN-04a): runs this tool with the attached guard told it is on Windows. list-sessions is answered from
+# $FAKE_ATTACHED (the count; "unlisted" or "fail" for unknown) and every tmux verb and enqueue is noted in $FAKE_SEEN.
+_AS_WINDOWS = r'''
+import functools, json, os, runpy, sys
+sys.path.insert(0, %r)
+import _stem as C
+real_tmux, mode = C.tmux, os.environ["FAKE_ATTACHED"]
+
+
+def note(what):
+    with open(os.environ["FAKE_SEEN"], "a") as f:
+        f.write(json.dumps(what) + "\n")
+
+
+def tmux(args, timeout=10):
+    note(args[0])
+    if args[0] != "list-sessions":
+        return real_tmux(args, timeout)
+    assert args == ["list-sessions", "-F", "#{session_name}\t#{session_attached}"], args
+    if mode == "fail":
+        return 1, ""
+    return 0, "other\t0\n" + ("" if mode == "unlisted" else "proj\t%%s\n" %% mode)
+
+
+def daemon(req, *a, **k):
+    note(req["op"])
+    return {"queued": {"id": "q1"}}, ""
+
+
+C.tmux, C.daemon = tmux, daemon
+C.psmux_attached_refusal = functools.partial(C.psmux_attached_refusal, platform=os.environ["FAKE_PLATFORM"])
+sys.argv = [os.environ["FAKE_TOOL"]] + sys.argv[1:]
+runpy.run_path(os.environ["FAKE_TOOL"], run_name="__main__")
+'''
+
+
 def _selftest():
     """Fake tmux, no live server.
 
@@ -253,6 +295,34 @@ def _selftest():
 
     try:
         # ----- the quiet cases, first and in this order ----------------------
+
+        # 0-WN-04a) AN ATTACHED PSMUX SESSION IS NOT STOPPED, run as if on Windows: no Escape and no bus line.
+        wrapper = os.path.join(tmp, "as-windows.py")
+        with open(wrapper, "w", encoding="utf-8") as f:
+            f.write(_AS_WINDOWS % os.path.dirname(me))
+
+        def windows(attached, switch=False, platform="win32"):
+            d, env = fake({"@4": [busy, idle]})
+            env.update(FAKE_TOOL=me, FAKE_ATTACHED=attached, FAKE_PLATFORM=platform,
+                       FAKE_SEEN=os.path.join(d, "seen"))
+            os.makedirs(env["CC_COCKPIT_STATE"])
+            if switch:
+                open(os.path.join(env["CC_COCKPIT_STATE"], "psmux-attached-ok"), "w").close()
+            rc, out, err = C.run_tool(wrapper, ["proj", "--settle", "0"], env)
+            with open(env["FAKE_SEEN"], encoding="utf-8") as f:
+                seen = [json.loads(l) for l in f]
+            return rc, err, keys(d), seen, bus(env)
+
+        for attached in ("1", "unlisted", "fail"):
+            rc, err, typed, seen, events = windows(attached)
+            assert rc == 2 and typed == [] and events == [], (attached, rc, err, typed, events)
+            assert ("stem-stop: refusing: psmux session is attached (or its state is unknown); typing could land "
+                    "in the operator's pane. Nothing was typed.") in err, err
+        for attached, switch in (("1", True), ("unlisted", True), ("0", False)):
+            rc, err, typed, seen, events = windows(attached, switch)
+            assert rc == 0 and typed == [["send-keys", "-t", "@4", "Escape"]], (attached, switch, rc, err, typed)
+        rc, err, typed, seen, events = windows("1", platform="linux")
+        assert rc == 0 and "list-sessions" not in seen, (rc, err, seen)
 
         # 0) IDS THAT REPEAT ACROSS SESSIONS (psmux): two working sessions that both have @4.
         #    a) the WINDOW-level qualified form =SESSION:INDEX is the one proven on real psmux (2026-11-29): the

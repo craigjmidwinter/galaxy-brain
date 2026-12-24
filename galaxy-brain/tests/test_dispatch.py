@@ -71,7 +71,8 @@ class DispatchTestCase(unittest.TestCase):
         # guard below a guarantee rather than a hope.
         self.keys = ("GB_STATE", "GB_BUS", "FABRIC_STATE", "FABRIC_BUS",
                      "FABRIC_AGENT_CREDENTIALS",
-                     "CLAUDE_CONFIG_DIR", "CC_COCKPIT_STATE", "FABRIC_TMUX_SOCKET", "GB_TMUX_SOCKET")
+                     "CLAUDE_CONFIG_DIR", "CC_COCKPIT_STATE", "FABRIC_TMUX_SOCKET", "GB_TMUX_SOCKET",
+                     "GB_CONDUCTOR", "FABRIC_CONDUCTOR")
         self._saved = {k: os.environ.get(k) for k in self.keys}
         for key in ("GB_STATE", "FABRIC_STATE"):
             os.environ[key] = self.tmp
@@ -80,6 +81,9 @@ class DispatchTestCase(unittest.TestCase):
         os.environ["FABRIC_AGENT_CREDENTIALS"] = os.path.join(self.tmp, "credentials.json")
         os.environ.pop("CLAUDE_CONFIG_DIR", None)
         os.environ.pop("CC_COCKPIT_STATE", None)
+        # Cleared so this machine is the conductor (no conductor.json under self.tmp): a runner refuses to dispatch (F7).
+        os.environ.pop("GB_CONDUCTOR", None)
+        os.environ.pop("FABRIC_CONDUCTOR", None)
         # Cleared so `attach` prints CONTRACT §11's bare literal: with a tmux socket label set,
         # `sessions.attach_hint` correctly adds `-L <label>` and this file asserts the exact
         # string.
@@ -535,6 +539,11 @@ class TestRefusals(DispatchTestCase):
         self.assertEqual("unassigned", result["outcome"])
         self.assertIn("agent auth refuses placement on relay", result["reason"])
         self.assertIn(EXPIRED_DAY, result["reason"])
+        # the gate's own words (a target's /api/health strings, on that path) stay in the result
+        # and the local payload; the msg crosses machines (federation.foreign_line): ids only
+        self.assertEqual("job unassigned: agent auth refuses placement on relay (injected) [selectors os=linux]",
+                         result["event"]["msg"])
+        self.assertNotIn(EXPIRED_DAY, result["event"]["msg"])
         self.assertEqual("injected", result["auth_source"])
         self.assertEqual(["job-unassigned"], self.states())
 

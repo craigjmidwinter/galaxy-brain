@@ -54,7 +54,7 @@ Three categories:
 | An ask cannot be minted without a question | `stem-ask` | exits non-zero on empty text |
 | `resolved` is absorbing | `_stem.fold_asks` | rank-monotone fold; an ask cannot reopen |
 | The viewer is read-only | `stem` selftest | scans its own source for mutation verbs — typing, POSTing, the filesystem, the network and tmux state, each token checked against the body before it was added |
-| The daemon is on loopback unless a LAN token exists | `stemd` `bind_host()` — `LAN_HOST if token else LOCAL_HOST` | the one place the bind address is decided; `--revoke-lan` deletes the file and the next start is `127.0.0.1` again |
+| The daemon is on loopback unless a LAN token exists | `stemd` `bind_host()` — `LAN_HOST if token else LOCAL_HOST` | the one place the bind address is decided; `--revoke-lan` deletes the file and the next start is `127.0.0.1` again; `--loopback-only` can only narrow it, never widen |
 | Local access is decided on the SOCKET PEER | `stemd` `_from_loopback()` — `self.client_address` | `X-Forwarded-For` is never consulted, so a header cannot buy local — the nginx in front is a LAN client and presents the token like any other |
 | The bus is append-only | `stemd` `bus_guard` | **detector, not a refusal** — see below |
 | Only the Director's cursor is written | `stem-events` selftest | no component but `stem-events --ack` calls `write_cursor`, asserted by a scan of `bin/`. This said "by construction" until 2026-08-25, which is an honest way of writing "nothing checks this" |

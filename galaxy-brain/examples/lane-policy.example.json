@@ -1,0 +1,10 @@
+{"version": 1,
+ "classes": {"agent": {"select": {"lane-class": "agent"}, "isolation": "none", "permission_mode": "default",
+                       "may_run": [], "max_lanes": 4,
+                       "floors": {"disk_free_bytes": 8589934592, "mem_available_bytes": 1073741824}}},
+ "nodes": {"fleet-worker-1": {"max_lanes": 3, "never": false,
+                              "windows": [{"from": "2026-12-22T00:00:00Z", "until": "2026-12-23T00:00:00Z",
+                                           "reason": "release"}]},
+           "laptop": {"never": true}},
+ "reserve": {"commercial": 1},
+ "defaults": {"ttl": "14d", "idle_reap": "24h", "max_ttl": "30d"}}

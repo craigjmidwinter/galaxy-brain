@@ -151,13 +151,14 @@ class AskWake(object):
         self.home, self.env = home, env
         self.log = log or (lambda m: sys.stderr.write("stemd: ask-wake: %s\n" % m))
         self.ino, self.offset, self.head = None, 0, b""
+        self.kept = C.KeptFd()  # the bus descriptor, kept between polls (C.KeptFd)
         self.resolved = {}      # ask id -> resolution text
         self.woke = set()       # (ask id, session)
         self.off_reason = None
 
     def poll(self):
         try:
-            with open(self.path_fn(), "rb") as f:
+            with self.kept.open(self.path_fn()) as f:
                 st = os.fstat(f.fileno())
                 head = f.read(4096)
                 if (st.st_ino != self.ino or st.st_size < self.offset
@@ -181,6 +182,10 @@ class AskWake(object):
         if not isinstance(ask, dict) or not isinstance(ask.get("id"), str):
             return
         if state == b"ask-resolved":
+            if C.advisory_dismissal(ask):
+                # an UNSIGNED "dismissed" closes nothing (card dismiss): the ask is
+                # still open, so its waiter is not woken by it
+                return
             self.resolved[ask["id"]] = ask.get("text") if isinstance(ask.get("text"), str) else ""
         elif isinstance(ev.get("session"), str):
             self.woke.add((ask["id"], ev["session"]))

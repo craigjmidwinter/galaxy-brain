@@ -79,7 +79,7 @@ const S = {
 // for both so the rail, the jump and the session view cannot disagree.
 const isRemote = (key) => (key || "").includes("@");
 // The runner is after the LAST @ — a mirrored name can carry one of its own
-// (host-b lists `pac-dashboard@laptop`).
+// (host-b lists `demo-frontend@laptop`).
 const splitKey = (key) => {
   const i = key.lastIndexOf("@");
   return [key.slice(0, i), key.slice(i + 1)];
@@ -847,37 +847,43 @@ const ASK_STATUS = { open: "open", seen: "open · seen", answered: "answered", r
 // This page's own link to one ask: the same page with #ask=<id>, which a cold load or a hashchange opens (showAsk).
 const askHref = (id) => location.origin + location.pathname + location.search + "#ask=" + id;
 
-// COPY LINK. The clipboard API needs a secure context and a permission; where it is refused, the link is put in a
+// COPY. The clipboard API needs a secure context and a permission; where it is refused, the text is put in a
 // read-only box, selected, so the operator copies it by hand. Either way the button says what happened.
-function copyAskLink(id, btn) {
-  const url = askHref(id);
+function copyText(text, btn, label, boxLabel) {
   const said = (t) => {
     btn.textContent = t;
-    setTimeout(() => { if (btn.isConnected) btn.textContent = "copy link"; }, 2000);
+    setTimeout(() => { if (btn.isConnected) btn.textContent = label; }, 2000);
   };
   const byHand = () => {
     let box = btn.parentNode && btn.parentNode.querySelector(".ac-copybox");
     if (!box) {
       box = el("input", "ac-copybox");
       box.readOnly = true;
-      box.setAttribute("aria-label", `link to ask ${id}`);
+      box.setAttribute("aria-label", boxLabel);
       btn.after(box);
     }
-    box.value = url;
+    box.value = text;
     box.focus();
     box.select();
     said("copy it from the box");
   };
   try {
     if (!navigator.clipboard || !window.isSecureContext) { byHand(); return; }
-    navigator.clipboard.writeText(url).then(() => said("copied"), byHand);
+    navigator.clipboard.writeText(text).then(() => said("copied"), byHand);
   } catch { byHand(); }
 }
 
+// COPY LINK: this page's own #ask=<id> link.
+function copyAskLink(id, btn) { copyText(askHref(id), btn, "copy link", `link to ask ${id}`); }
+
+// The terminal command that answers an ask: stem-answer-sign signs on the operator's own machine with a key they
+// enrolled. The copy button copies it up to the choice, which the operator types.
+const answerCmd = (id) => `stem-answer-sign ${id} `;
+
 // THE CARD. What the ask record carries: the question, who asked, its status and when; its own #ask link and a copy
-// button; and, for an open ask, where to answer it. READ-ONLY: this page has no ask-answer write (an answer needs a
-// signature by a key the operator enrolled, which Overview holds), so the foot links to THAT ask on Overview when
-// /api/asks names Overview's origin, and otherwise names the id to search for there. Never Overview's front page.
+// button; and, for an open ask, how to answer it. READ-ONLY: this page has no ask-answer write (an answer needs a
+// signature by a key the operator enrolled), so the foot shows the terminal command that answers THIS ask
+// (stem-answer-sign, or the example client), with a copy button. It links nowhere.
 // askCard(ask) -> element, pure DOM from an ask record (askIndex's shape) and nothing else. Its `.ac-media` slot is
 // empty; whoever mounts the card fills it (fillAskMedia) for an open ask.
 function askCard(ask) {
@@ -907,18 +913,15 @@ function askCard(ask) {
   if (!open) {
     foot = line("ac-foot", "Closed. Nothing to answer.");
   } else {
-    const url = window.ConsoleModel && window.ConsoleModel.overviewAskUrl(S.asks && S.asks.overview_origin, ask.id);
-    if (url) {
-      const a = el("a", "ac-ov", "Answer this on Overview →");
-      a.href = url;
-      a.target = "_blank";
-      a.rel = "noopener noreferrer";
-      a.dataset.fkey = "ov:" + ask.id;
-      foot = el("div", "ac-foot", a);
-    } else {
-      foot = line("ac-foot", `Answer this on Overview: search there for ask:${ask.id}. This page cannot answer an ask, `
-        + "and no Overview address is configured here (answer-keys.json's keys_url).");
-    }
+    const cmd = el("code", "ac-cmd", answerCmd(ask.id) + "<choice>");
+    const cbtn = el("button", "abtn ac-copy", "copy command");
+    cbtn.type = "button";
+    cbtn.dataset.fkey = "cmd:" + ask.id;
+    cbtn.setAttribute("aria-label", `copy the command that answers ask ${ask.id}`);
+    cbtn.onclick = () => copyText(answerCmd(ask.id), cbtn, "copy command", `command that answers ask ${ask.id}`);
+    foot = el("div", "ac-foot",
+      el("div", "", "This page cannot answer an ask. Answer it from a terminal (or with the example client):"),
+      el("div", "ac-cmdrow", cmd, cbtn));
   }
   card.append(head, status, q, media, foot);
   return card;
@@ -976,7 +979,8 @@ async function loadAskMedia(id, host) {
 // THE INBOX, NOT THE LEDGER. ledger.md is legacy prose; an ask is minted with
 // stem-ask, is a fold over the bus, and closes only when it is resolved. So an
 // open ask is waiting on the operator by construction, and this panel shows every one
-// of them, oldest first — the oldest is the one ignored longest. A dialog on a
+// of them: the ones opened in the last 24 h first, newest first and marked "New",
+// then the rest oldest first — the oldest is the one ignored longest. A dialog on a
 // pane that nobody has minted yet still leads, because the pane is already true.
 //
 // FIND IT (cockpit asks, Part A). The Inbox is where an ask lives: every click on an ask opens it here, at that card,
@@ -1112,7 +1116,7 @@ function focusAsk(id) {
   }
   S.findNote = r === "unknown"
     ? `ask:${id} is not in this page's records: it is not open here, and not among the newest 1000 closed asks `
-      + "/api/decided lists. An ask minted on another machine is not loaded by this page either; search Overview for it."
+      + "/api/decided lists. An ask minted on another machine is not loaded by this page either; read it on that machine."
     : "that link does not name an ask.";
   renderAsks(true);
   const note = $("asks-note");
@@ -1144,6 +1148,8 @@ function inboxCard(row) {
     // not colour alone: an outline AND words
     wrap.prepend(el("div", "ac-mark", "◆ the ask you opened"));
   }
+  // not colour alone: the band of asks opened in the last 24 h (console-model.js filterAsks) says so in words
+  if (row.fresh) card.insertBefore(el("div", "ac-new", "New · asked in the last 24 hours"), card.children[1]);
   if (row.kept) card.insertBefore(el("div", "ac-kept", "shown because you opened it: the search or filter would hide it"), card.children[1]);
   const q = card.querySelector(".ac-q");
   if (!S.askOpen[rec.id]) q.classList.add("clamp");
@@ -1201,7 +1207,7 @@ function renderAsks(force) {
   // the scroll position is not pulled out from under the operator. The minute is in it, so the ages move.
   const sig = [S.askIdx ? S.askIdx.key : "-", asks ? asks.available : "-", openList.map((a) => a.id + ":" + a.state + ":" + (a.snoozed_until || 0)).join(","),
     dialogs.map((a) => a.session + ":" + (a.why || "")).join("|"), JSON.stringify(S.find), currentSession(),
-    (asks && asks.overview_origin) || "", S.reqs ? (S.reqs.generated || "") : S.reqsErr, S.findNote,
+    S.reqs ? (S.reqs.generated || "") : S.reqsErr, S.findNote,
     Math.floor(Date.now() / 60000)].join("\u0001");
   if (!force && sig === S.asksSig) return;
   S.asksSig = sig;

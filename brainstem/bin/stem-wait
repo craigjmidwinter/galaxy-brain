@@ -136,6 +136,20 @@ def selftest():
         # the hook's own events are on the bus, one per wake
         woke = [json.loads(l) for l in open(bus, encoding="utf-8") if '"ask-woke"' in l]
         assert len(woke) == 3 and {w["mid"] for w in woke} == {"m1", "m2", "m3"}, woke
+        # card dismiss: an UNSIGNED "dismissed" closes nothing, so it wakes nobody; the
+        # signed close after it wakes the waiter with ITS text
+        W.add_wait("waiter", "20261023-eeeeee")
+        with open(bus, "a", encoding="utf-8", newline="") as f:
+            f.write(_ev(ts=3, session="x", state="ask-resolved",
+                        ask={"id": "20261023-eeeeee", "text": "dismissed (not needed)",
+                             "outcome": "dismissed", "why": "dismissed"}))
+        assert hook.step(enqueue) == [], "an advisory dismissal wakes nobody"
+        with open(bus, "a", encoding="utf-8", newline="") as f:
+            f.write(_ev(ts=4, session="x", state="ask-resolved",
+                        ask={"id": "20261023-eeeeee", "text": "approve", "outcome": "answered",
+                             "attest": {"alg": "ed25519", "kid": "0" * 16, "sig": "x"}}))
+        assert [w[0] for w in hook.step(enqueue)] == ["20261023-eeeeee"]
+        assert sent[-1] == ("waiter", "[ask:20261023-eeeeee resolved] approve"), sent[-1]
         # the CLI
         assert main(["20261023-dddddd", "--session", "cli-waiter"]) == 0
         assert W.read_waits()[0]["cli-waiter"] == ["20261023-dddddd"]

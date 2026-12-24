@@ -7,5 +7,5 @@
     "note": "two lines:\nallowed here"
   },
   "params.note": "two lines:\nnot allowed here",
-  "from": "pac-dashboard"
+  "from": "demo-frontend"
 }

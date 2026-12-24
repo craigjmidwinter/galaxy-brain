@@ -36,6 +36,7 @@ uses it for ~/.claude/cockpit).
 ponytail: no daemon, no deps — the bus is a file and the cursor is an integer.
 """
 import hashlib
+import io
 import json
 import os
 import threading
@@ -139,6 +140,20 @@ STALL_GAP = 1.5                 # seconds between freeze-probe captures
 # `--no-probe` is there for when even 4.5s is too much. Do not read the two
 # numbers as one threshold that drifted.
 STALL_ROUNDS = 3
+# THE DAEMON'S SURVEY RE-READS A QUIET PANE AT MOST THIS OFTEN (2026-12-23, the
+# coordinator host's idle CPU). A survey every 2 s used to capture every pane every pass:
+# about 12 `capture-pane` forks per pass for a fleet sitting at finished prompts,
+# most of the daemon's idle CPU and much of the tmux server's. A pane's screen
+# changes only when its program writes, and tmux stamps every write on
+# `#{window_activity}`, which the survey's `list-windows` already returns. So
+# `survey(memo=...)` reuses the last capture of a pane whose window clock has not
+# moved since that capture, and captures it anyway once the capture is this old.
+# The backstop covers anything that redraws without output (a resize tmux reflows
+# itself), and 30 s is its bound: at 10 s the backstop alone came to about 1.4 captures a
+# second for 14 quiet panes (tools/stemd_idle_bench.sh). A working pane repaints every
+# second, so it is captured every pass, as before. Only the daemon passes a memo: every
+# CLI survey still captures everything.
+SURVEY_RECAPTURE = 30.0
 
 # ----- per-harness liveness --------------------------------------------------
 #
@@ -208,7 +223,15 @@ PANE_FMT = ("#{pane_id}|#{session_name}|#{window_id}|#{@perch-home-session}"
             "|#{pane_current_command}|#{@stem_harness}"
             "|#{@mindseye-home-session}|#{@stem_claim}|#{@stem_author_role}"
             "|#{pane_pid}|#{@stem_account}|#{session_created}|#{@cc_role}"
-            "|#{window_index}|#{pane_index}")
+            "|#{window_index}|#{pane_index}"
+            # eye-contract/1 (SC-01), APPENDED for the reason above: what an attach needs to
+            # know (clients on the session, its window-size option, the multiplexer's version)
+            # and what a screen needs (the pane's size and cursor), all from this one call so
+            # neither /api/fleet nor /api/screen forks tmux again. `#{window-size}` is an
+            # OPTION read as a format variable; a multiplexer that cannot expand one leaves it
+            # empty or (WezTerm's shim) as the literal `#{...}`, and both read as "not reported".
+            "|#{session_attached}|#{window-size}|#{version}"
+            "|#{pane_width}|#{pane_height}|#{cursor_x}|#{cursor_y}|#{cursor_flag}")
 
 
 # ----- state home ------------------------------------------------------------
@@ -470,8 +493,90 @@ def list_panes():
                       # where the pane sits inside its session (trailing): the only unambiguous way to name it
                       # on a server whose window and pane ids repeat from one session to the next (psmux)
                       "win_index": parts[13] if len(parts) > 13 else "",
-                      "pane_index": parts[14] if len(parts) > 14 else ""})
+                      "pane_index": parts[14] if len(parts) > 14 else "",
+                      # eye-contract/1 (SC-01), trailing: raw strings, read through
+                      # pane_clients / pane_window_size / mux_info / pane_size / pane_cursor
+                      "clients": parts[15] if len(parts) > 15 else "",
+                      "window_size": parts[16] if len(parts) > 16 else "",
+                      "mux_version": parts[17] if len(parts) > 17 else "",
+                      "width": parts[18] if len(parts) > 18 else "",
+                      "height": parts[19] if len(parts) > 19 else "",
+                      "cursor_x": parts[20] if len(parts) > 20 else "",
+                      "cursor_y": parts[21] if len(parts) > 21 else "",
+                      "cursor_flag": parts[22] if len(parts) > 22 else ""})
     return panes
+
+
+# ----- what the eye needs to attach and draw (eye-contract/1, SC-01) ---------
+#
+# Every value below comes from list_panes()'s one call. A value the multiplexer did not report is
+# None, NEVER a guess: on psmux some of these formats may not expand, and an eye that reads None
+# for `clients` must assume another client may be attached (EPIC-stemd-contracts decision 12).
+
+#: tmux's `window-size` option values. Anything else is not reported.
+WINDOW_SIZES = ("latest", "largest", "smallest", "manual")
+_MUX_VERSION = re.compile(r"\A[A-Za-z0-9._+-]{1,32}\Z")
+
+
+def _reported(value):
+    """The format's value, or "" when the multiplexer did not expand it."""
+    v = (value or "").strip()
+    return "" if v.startswith("#{") else v
+
+
+def _count(value):
+    v = _reported(value)
+    return int(v) if v.isdigit() and len(v) <= 9 else None
+
+
+def pane_clients(pane):
+    """How many clients are attached to the pane's session (`#{session_attached}`), or None."""
+    return _count((pane or {}).get("clients"))
+
+
+def pane_window_size(pane):
+    """The session's effective `window-size` option, one of WINDOW_SIZES, or None."""
+    v = _reported((pane or {}).get("window_size"))
+    return v if v in WINDOW_SIZES else None
+
+
+def mux_name():
+    """Which multiplexer `tmux()` drives: WezTerm on native Windows without $COCKPIT_TMUX,
+    psmux on Windows with it, tmux everywhere else. Decided from the platform, never asked."""
+    if os.name == "nt" and not os.environ.get("COCKPIT_TMUX"):
+        return "wezterm"
+    if sys.platform == "win32":
+        return "psmux"
+    return "tmux"
+
+
+def mux_info(pane):
+    """{name, version}: version is `#{version}` when reported and plausible, else None."""
+    v = _reported((pane or {}).get("mux_version"))
+    return {"name": mux_name(), "version": v if _MUX_VERSION.match(v) else None}
+
+
+def pane_size(pane):
+    """(cols, rows) of the pane, each an int or None."""
+    p = pane or {}
+    return _count(p.get("width")), _count(p.get("height"))
+
+
+def pane_cursor(pane):
+    """{x, y, visible} when the multiplexer reported all three, else None."""
+    p = pane or {}
+    x, y, flag = _count(p.get("cursor_x")), _count(p.get("cursor_y")), _reported(p.get("cursor_flag"))
+    if x is None or y is None or flag not in ("0", "1"):
+        return None
+    return {"x": x, "y": y, "visible": flag == "1"}
+
+
+def screen_pane(wid, session, wins, panes):
+    """The list_panes() row of `session`'s agent pane `wid` (a pane id, or the window id whose
+    pane it is), scoped to that session as survey() scopes it, or {} when the list has none."""
+    _wins_s, panes_s = session_scope(session, wins or [], panes or [])
+    return next((p for p in panes_s if p.get("id") == wid), None) or \
+        next((p for p in panes_s if p.get("window") == wid), None) or {}
 
 
 def ids_collide(wins, panes):
@@ -504,6 +609,40 @@ def qualified_target(target, session, wins, panes):
         if p and p.get("win_index", "") != "" and p.get("pane_index", "") != "":
             return "=%s:%s.%s" % (session, p["win_index"], p["pane_index"])
     return target
+
+
+PSMUX_ATTACHED_REFUSAL = ("psmux session is attached (or its state is unknown); typing could land in the "
+                          "operator's pane")
+
+
+def psmux_attached(session, run=None, platform=None):
+    """Is a client attached to `session`? True / False, or None when that cannot be told (the session is not listed,
+    or the command fails). False off Windows, without running anything: the threat is psmux resolving a target to
+    the attached client's active pane. `run` and `platform` are test seams (default C.tmux and sys.platform)."""
+    if (platform or sys.platform) != "win32":
+        return False
+    rc, out = (run or tmux)(["list-sessions", "-F", "#{session_name}\t#{session_attached}"])
+    if rc != 0:
+        return None
+    for line in out.splitlines():
+        name, _, count = line.rpartition("\t")
+        if name == session:
+            try:
+                return int(count) > 0
+            except ValueError:
+                return None
+    return None
+
+
+def psmux_attached_refusal(session, state_home=None, platform=None, run=None):
+    """"" when typing at `session` is allowed, else PSMUX_ATTACHED_REFUSAL. Allowed: not Windows, or nobody is
+    attached, or the operator's switch file `psmux-attached-ok` is in the state home. Unknown refuses."""
+    if psmux_attached(session, run=run, platform=platform) is False:
+        return ""
+    home = state_home or globals()["state_home"]()      # the parameter shadows the function of the same name
+    if os.path.exists(os.path.join(home, "psmux-attached-ok")):
+        return ""
+    return PSMUX_ATTACHED_REFUSAL
 
 
 _WINDOW_FORM = re.compile(r"=[^:=]+:[0-9]+\Z")
@@ -587,7 +726,7 @@ def session_target(session, wins=None, panes=None):
 # `stem-codex-hook` writes `@stem_harness`, only ever to "codex", and there is
 # no un-stamp path anywhere in bin/ — so a pane that once ran Codex and is
 # later reused for Claude Code keeps saying "codex" for the rest of its life.
-# Measured 2026-08-24: galaxy-brain (%12), pod-studio (%10) and
+# Measured 2026-08-24: galaxy-brain (%12), audio-studio (%10) and
 # total-connect-client (%8) were all stamped codex while running Claude. The
 # Codex grammar matches nothing on a Claude footer, so all three classified
 # `unknown` — and `unknown` is not a cosmetic problem. gate() then looks for a
@@ -1256,9 +1395,36 @@ def unowned_exempt(ev, exempt=None):
     return ""
 
 
+def memo_capture(memo, tgt, wid, win, lines, now=None, recapture=SURVEY_RECAPTURE):
+    """The pane rows for `tgt`: a fresh `capture`, or, from `memo`, the last capture of
+    the same window when tmux says nothing was written to that window since. `memo` is
+    {target: {"wid", "act", "at", "rows"}}, owned by one caller (the daemon's survey
+    loop); None means capture, always.
+
+    REUSED ONLY WHEN ALL HOLD: the window clock (`activity`, whole seconds) is non-zero
+    and unchanged; it is BELOW the whole second the last capture started in, so output in
+    that same second cannot hide behind an equal stamp (the racy-stat rule); and that
+    capture is younger than `recapture` by `now`. `at` is taken BEFORE the capture, so
+    anything written during or after it carries a stamp at or past `at`'s second and
+    forces the next read. A clock that steps backwards also forces it."""
+    act = (win or {}).get("activity") or 0
+    now = time.time() if now is None else now
+    m = memo.get(tgt) if memo is not None else None
+    if (m is not None and m["wid"] == wid and act and m["act"] == act
+            and act < int(m["at"]) and 0 <= now - m["at"] < recapture):
+        return m["rows"]
+    rows = capture(tgt, lines)
+    if memo is not None:
+        memo[tgt] = {"wid": wid, "act": act, "at": now, "rows": rows}
+    return rows
+
+
 def survey(lines=CAPTURE_FOOTER, probe=True, gap=STALL_GAP, rounds=STALL_ROUNDS,
-           sleep=None):
+           sleep=None, memo=None):
     """[{session, state, activity, pane, note, why, wid}] — one row per session.
+
+    `memo` (the daemon's survey loop only): reuse a quiet pane's last capture, see
+    `memo_capture` and SURVEY_RECAPTURE. Absent, every pane is captured, as always.
 
     Two passes, because one of the seven verdicts cannot be read off a single
     frame: everything is classified from one capture, then the panes that
@@ -1288,7 +1454,7 @@ def survey(lines=CAPTURE_FOOTER, probe=True, gap=STALL_GAP, rounds=STALL_ROUNDS,
                         "pane": "-", "note": "no agent window", "why": "",
                         "wid": None, "harness": "claude"})
             continue
-        pane = capture(tgt, lines)
+        pane = memo_capture(memo, tgt, wid, win, lines)
         harness = target_harness(wid, panes_s)
         f = classify(pane, harness)
         # `win` is whatever window the target is in NOW, and it can be None for
@@ -1338,10 +1504,17 @@ def survey(lines=CAPTURE_FOOTER, probe=True, gap=STALL_GAP, rounds=STALL_ROUNDS,
                     "why": f.why, "wid": wid, "harness": harness,
                     "viewer": viewer, "pane_id": _p.get("id", ""),
                     "pane_pid": _p.get("pid", ""), "created": _p.get("created", ""),
-                    "cc_role": _p.get("cc_role", "")})
+                    "cc_role": _p.get("cc_role", ""),
+                    # eye-contract/1 (SC-01): from the same list-panes row, so no extra fork
+                    "clients": pane_clients(_p), "window_size": pane_window_size(_p),
+                    "mux": mux_info(_p)})
         if f.state == "working" and not viewer:
             live[tgt] = pane
 
+    if memo is not None:
+        seen = set(targets.values())
+        for gone in [k for k in memo if k not in seen]:
+            del memo[gone]               # a pane that left keeps nothing here
     if probe and live:
         waited = fmt_secs(gap * max(1, rounds))
         for frozen in frozen_batch(live, gap, rounds, lines=lines, sleep=sleep):
@@ -1695,6 +1868,21 @@ INPUT_ECHO = ("pressed",)
 # A runner saying it is still there. Its ABSENCE is the signal; its presence
 # means precisely nothing changed. Emitted every 300s per runner.
 RUNNER_STEADY = ("runner-health",)
+# A HOST'S RECORD STEP SAYING IT IS STILL THERE (the Conductor, 2026-12-12): one
+# `host-pass` per host per 5 min (fleet RFC S2), local and mirrored from every peer,
+# about 12.6k on the live bus. The same terms as runner-health: its ABSENCE is the
+# signal, and the record view reads it off the bus directly (_stem_records), never
+# through this filter. Its transition is `host-unreachable` (_stem_liveness), its
+# own line, which wakes. See host_steady for the exact test.
+HOST_STEADY = ("host-pass",)
+# A RUNNER THE OPERATOR PAUSED (2026-12-17): stemd's outbound route check withholds the
+# bearer from a runner whose `runners` line carries `paused=<why>`, and writes one
+# `fed-bearer-withheld` line per peer per 6 h with reason `paused` (_stem_fedbearer). The
+# pause is the operator's own deliberate state, so the line says nothing changed. Every
+# OTHER withhold reason (not-granted, bad-label, not-private, ...) is a finding and wakes.
+# See runner_paused for the exact test.
+RUNNER_PAUSED_STATE = "fed-bearer-withheld"
+RUNNER_PAUSED_REASON = "paused"
 # QUIET INFORMATION (2026-11-11, fix B on the operator's card 20261111-691dc3). These
 # are lines that are real news but need nobody to ACT: progress on work the
 # Conductor itself dispatched, a report already on Overview, a daemon's own
@@ -1782,9 +1970,72 @@ QUIET_PLACEMENT = ("session-placement-changed",)
 QUIET_LEDGER = ("task-opened", "task-moved", "task-beat", "task-blocked", "task-unblocked",
                 "task-handoff", "task-claimed", "task-nudged", "task-late",
                 "lease-wanted", "lease-taken", "lease-released", "lease-overdue")
+# PER-LANE ROTATION'S BOOKKEEPING (stemd, LANE_ROTATE_ALLOW): each step of a lane's rotation is one
+# line under the lane's name, from source stemd only. Quiet: the Conductor did not ask for it and
+# acts on none of it. NOT here: `lane-rotate-stuck`, the third abandon in a row, which wakes.
+QUIET_LANE_ROTATE = ("lane-rotate-asked", "lane-rotate-deferred", "lane-rotate-cleared",
+                     "lane-rotate-abandoned", "lane-rotate-halted", "lane-rotate-refused",
+                     "lane-rotate-failed", "lane-rotate-skipped")
+# FABRIC OPERATIONS (2026-12-22): the routine lane, project, link, hook, tell and grant
+# lines. NOT here: `join-accepted` (the Conductor audits every join), and every other new kind,
+# so they wake.
+QUIET_FABRIC_OPS = ("lane-observed", "lane-requested", "lane-up", "lane-hold", "lane-unhold",
+                    "lane-down-requested", "lane-reaped", "project-registered", "project-opened",
+                    "project-evicted", "link-up", "join-invited",
+                    "grant-clearance", "hooks-present", "tell-requested", "tell-relayed",
+                    "lane-grant-instantiated")
+# THE KEY LEDGER (security review ruling L2 (2026-12-22)): key-added and key-revoked are quiet ONLY from this
+# machine's keys-access ledger: source exactly KEY_LEDGER_SOURCE and no `origin` key at all (a
+# mirrored line carries its peer's node name there). Every other key-* line wakes.
+KEY_LEDGER_SOURCE = "gb-keys"
+QUIET_KEY_LEDGER = ("key-added", "key-revoked")
+# THE BOARD FEED'S DROP COUNT (security review ruling, 2026-12-22): `board-feed-dropped` says how
+# many sessions the privacy filter left off the board, count and runner only. It is news for the
+# record, not a Conductor turn, so it is quiet from source board-feed only. Its sibling
+# `board-feed-refused` (the board is not publishing) is not listed, so it still wakes.
+BOARD_FEED_SOURCE = "board-feed"
+QUIET_BOARD_FEED = ("board-feed-dropped",)
+# THE EYE DOOR'S REPEATED ROUTE MISSES (2026-12-23): a viewer polling a GET route the
+# read-only eye door does not serve put one waking `eye-door-refused` line on the bus a
+# minute. stemd's tally now marks a GET `route` refusal `door.repeat: true` when its route
+# shape is one of the exact paths the eye polls (EYE_DOOR_POLL_SHAPES, interim) and already
+# woke the Conductor in the last hour, and ONLY that line is quiet: source exactly stemd, no
+# `origin` key (local, never mirrored), session empty, method GET, reason route, route one of
+# EYE_DOOR_POLL_SHAPES, the marker exactly True, an int count from 1 to
+# EYE_DOOR_QUIET_COUNT_MAX, no `keys`. The first line per shape per hour, every other shape
+# (7431's own routes, write routes, the `/api/*`, `/`, `/*` and `*` buckets), every other
+# method or reason (`host` included: the door checks the Host
+# before the route, so DNS rebinding always wakes; `segment`, `deadline`), a flood line, the
+# overflow line and eye-door-down all wake. See eye_door_route_repeat.
+EYE_DOOR_REFUSED_STATE = "eye-door-refused"
+QUIET_EYE_DOOR = (EYE_DOOR_REFUSED_STATE,)
+#: INTERIM (security review ruling, 2026-12-23): the EXACT paths the eye viewer polls that the
+#: door does not serve, each its own literal route shape (stemd's eye_door_class), and the only
+#: shapes whose GET `route` repeats may be quiet. Exact means exact: no trailing slash, no
+#: case folding, no extra segment; a near miss is the `/api/*` bucket, which always wakes.
+#: DROP THESE once SC-05's routes are on the pin (the door then serves them) or the eye stops
+#: polling unserved routes.
+EYE_DOOR_POLL_SHAPES = ("/api/sessions-index", "/api/focus")
+#: A repeat line counting more refusals than this (one line per key per minute) is a flood,
+#: not a poll, and wakes (security review: ~120 a minute).
+EYE_DOOR_QUIET_COUNT_MAX = 120
+# A WORKER VM NOT READ (2026-12-23, the infra steward's report): when the worker-panes adapter
+# cannot read a VM, it writes ONE `host-not-read` line for the host, in place of one
+# `session-state ... -> unknown (host not read)` per pane, and ONE `host-read-again` when a
+# read succeeds. Both are quiet, and only from the adapter's own source (WORKER_PANES_SOURCE,
+# _stem_workerpanes.SOURCE) with no `origin` key at all, with a `liveness` naming the host and
+# a failed-pass count. A failure that persists is `host-unreachable`, which wakes, once.
+WORKER_PANES_SOURCE = "adapter:worker-panes"
+QUIET_HOST_READ = ("host-not-read", "host-read-again")
 QUIET_STATES = QUIET_JOB_PROGRESS + QUIET_JOB_CANCELS + QUIET_SELF_REPORTS + (
     "job-done", DAEMON_START, FYI_STATE) + QUIET_GATE_RUNS + QUIET_LIVENESS + QUIET_SUPERSEDED + QUIET_PLACEMENT \
-    + QUIET_LEDGER
+    + QUIET_LEDGER \
+    + QUIET_LANE_ROTATE \
+    + QUIET_FABRIC_OPS \
+    + QUIET_KEY_LEDGER \
+    + QUIET_BOARD_FEED \
+    + QUIET_EYE_DOOR \
+    + QUIET_HOST_READ
 # THE ONE FABRIC STATE THE FLEET WRITES ABOUT ITSELF. Every other `job-*` line
 # on this bus comes from a `runner/*` source with no requester at all — that is
 # the fabric TALKING BACK, and it is news by definition. `job-queued` is the
@@ -1907,6 +2158,41 @@ class NoiseCtx(object):
         return self.projections.steady(ev)
 
 
+def host_steady(ev):
+    """True for a well-formed `host-pass` heartbeat, local or mirrored: the exact state,
+    a daemon source, no session, and a `liveness` payload whose `records` is a count
+    (the only shape host_pass_event writes). Anything else, a line that reads as a
+    question included, is not steady and keeps waking: ambiguity fails toward the
+    Conductor. Every host-pass is steady, first or not, as every runner-health is:
+    a host coming back is not news this line carries (a failure is host-unreachable)."""
+    if not isinstance(ev, dict) or ev.get("state") not in HOST_STEADY:
+        return False
+    if ev.get("source") not in DAEMON_SOURCES or ev.get("session"):
+        return False
+    lv = ev.get("liveness")
+    if not isinstance(lv, dict):
+        return False
+    n = lv.get("records")
+    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+        return False
+    return not ask_shaped("%s %s" % (ev.get("last_msg") or "", ev.get("msg") or ""))
+
+
+def runner_paused(ev):
+    """True for stemd's withheld line about a PAUSED runner, local or mirrored: the exact
+    state, source exactly `stemd`, reason exactly `paused`, a non-empty peer, session
+    `runner/<peer>` (the only shape withheld_event writes), and nothing that reads as a
+    question. Anything else keeps waking: ambiguity fails toward the Conductor."""
+    if not isinstance(ev, dict) or ev.get("state") != RUNNER_PAUSED_STATE:
+        return False
+    if ev.get("source") != "stemd" or ev.get("reason") != RUNNER_PAUSED_REASON:
+        return False
+    peer = ev.get("peer")
+    if not isinstance(peer, str) or not peer or ev.get("session") != "runner/%s" % peer:
+        return False
+    return not ask_shaped("%s %s" % (ev.get("last_msg") or "", ev.get("msg") or ""))
+
+
 def event_noise(ev, ctx=None):
     """Why this event is not worth a Conductor turn, or None if it is.
 
@@ -1984,6 +2270,12 @@ def event_noise(ev, ctx=None):
         # A placement nobody here can make: a viewer, or a listed session on a host
         # this machine does not serve. See UNOWNED_EXEMPT.
         return "unowned-exempt"
+    if host_steady(ev):
+        # A host's record step, still alive (HOST_STEADY): absence is the signal.
+        return "host-steady"
+    if runner_paused(ev):
+        # A runner the operator paused in the runners file (RUNNER_PAUSED): nothing changed.
+        return "runner-paused"
     if state == "sweep-tick" and src == "sweep":
         # The sweep's own heartbeat: its absence is the signal, never its
         # presence. A finding travels as its own event, which is not noise.
@@ -2699,6 +2991,14 @@ def fold_asks(lines, out=None):
                 # not hide an ask for longer than the operator themselves could.
                 rec["snoozed_until"] = min(until, ts + SNOOZE_MAX) if until > 0 else ts
             continue
+        if ev.get("state") == ASK_RESOLVED and advisory_dismissal(payload):
+            # AN UNSIGNED "DISMISSED" IS ADVISORY: it closes nothing, changes no
+            # text (the card the operator answers stays the card that was asked),
+            # and never creates a record. An open ask only gains the label, so
+            # it is shown open AND labelled with the unverified dismissal.
+            if rec is not None and rec["state"] != ASK_RESOLVED:
+                rec["dismissal"] = DISMISSAL_UNVERIFIED
+            continue
         if rec is None:
             rec = out[aid] = {"id": aid, "project": payload.get("project") or "",
                               "text": "", "state": ASK_OPEN,
@@ -2729,6 +3029,7 @@ def fold_asks(lines, out=None):
         elif payload.get("project") and not rec.get("tagged"):
             rec["project"] = payload["project"]
         state = ev.get("state")
+        first_close = state == ASK_RESOLVED and rec["state"] != ASK_RESOLVED
         # Monotone: `resolved` absorbs. See ASK_RANK.
         if ASK_RANK[state] >= ASK_RANK[rec["state"]]:
             rec["state"] = state
@@ -2740,6 +3041,20 @@ def fold_asks(lines, out=None):
             # absent means "nothing could say", never "nobody".
             if "resolved_by" not in rec and isinstance(payload.get("by"), str) and payload["by"]:
                 rec["resolved_by"] = payload["by"]
+            if first_close and claims_dismissal(payload):
+                # THE OPERATOR SAID "NOT NEEDED" (card dismiss), as a SIGNED
+                # close line writes it (an unsigned one never reaches here: it
+                # is advisory, above). A display fact, never a verification:
+                # its verdict is no; whether the signature verifies is
+                # `stem-ask --verify`'s question, not this fold's.
+                rec["why"], rec["verdict"] = DISMISS_WHY, DISMISS_VERDICT
+                # LABELLED (review follow-up): a signature this fold did not check
+                # is "unchecked". Only a signature check (stem-ask --verify, the
+                # /api/decided feed) may say "verified" or "unverified".
+                rec["dismissal"] = DISMISSAL_UNCHECKED
+            elif first_close:
+                # an advisory dismissal before a real answer is superseded by it
+                rec.pop("dismissal", None)
     return out
 
 
@@ -2748,6 +3063,125 @@ def ask_snoozed(rec, now=None):
     until = (rec or {}).get("snoozed_until") or 0
     now = time.time() if now is None else now
     return until if until > now else 0
+
+
+class _PreadRaw(io.RawIOBase):
+    """A raw reader over its OWN descriptor (a dup) with its OWN position, read with
+    os.pread. A dup shares the kept descriptor's file offset, so reading it with os.read
+    would start where the previous reader stopped and race any other reader; pread never
+    touches that offset, so every file KeptFd hands out starts at byte 0 and is
+    independent of the others. Closing it closes the dup only."""
+
+    def __init__(self, fd):
+        io.RawIOBase.__init__(self)
+        self._fd, self._pos = fd, 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def fileno(self):
+        return self._fd
+
+    def readinto(self, b):
+        data = os.pread(self._fd, len(b), self._pos)
+        n = len(data)
+        b[:n] = data
+        self._pos += n
+        return n
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if whence == os.SEEK_SET:
+            pos = offset
+        elif whence == os.SEEK_CUR:
+            pos = self._pos + offset
+        elif whence == os.SEEK_END:
+            pos = os.fstat(self._fd).st_size + offset
+        else:
+            raise ValueError("whence %r" % (whence,))
+        if pos < 0:
+            raise ValueError("negative seek position %d" % pos)
+        self._pos = pos
+        return pos
+
+    def tell(self):
+        return self._pos
+
+    def close(self):
+        if not self.closed:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+        io.RawIOBase.close(self)
+
+
+class KeptFd(object):
+    """ONE LONG-LIVED READER'S OPEN HANDLE on a file, kept between reads (2026-12-23, the
+    coordinator host's idle CPU: every loop re-opened a 536 MB bus on every pass).
+
+    `open(path)` stats the PATH and hands back a fresh binary file object on a dup of the
+    kept descriptor, read with pread from its own position starting at byte 0 (_PreadRaw):
+    a dup shares the kept descriptor's file offset, so plain reads would start where the last
+    reader stopped. The caller's `with` closes the dup and never the kept one, and no
+    read-ahead buffer outlives a call (a buffer kept across calls could serve bytes from
+    before an in-place rewrite). The kept descriptor is replaced only when the path names
+    another file (device and inode): a rotated or replaced bus is opened afresh, and
+    truncation in place is seen through the same descriptor, exactly as through a new one.
+    A path that cannot be stat'ed raises OSError, as `open` did, and lets go of the kept
+    descriptor, so a deleted bus is never held open. The swap and the dup happen under one
+    lock, and each file handed out holds its own dup and position, so readers on one KeptFd
+    do not disturb each other.
+
+    WINDOWS KEEPS NOTHING: a file held open there cannot be replaced or renamed by
+    another process, so on nt every call opens the path and the caller's `with` closes
+    it, which is the behaviour every reader had before."""
+    KEEP = os.name != "nt"
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.fd, self.key = None, None
+        self.opens = 0              # descriptors opened on a path, for the selftest
+
+    def open(self, path, st=None):
+        with self._lock:
+            if st is None:
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    self._close()
+                    raise
+            if self.fd is not None and self.key != (path, st.st_dev, st.st_ino):
+                self._close()
+            if not self.KEEP:
+                self.opens += 1
+                return open(path, "rb")
+            if self.fd is None:
+                fd = os.open(path, os.O_RDONLY)
+                fst = os.fstat(fd)
+                self.fd, self.key = fd, (path, fst.st_dev, fst.st_ino)
+                self.opens += 1
+            return io.BufferedReader(_PreadRaw(os.dup(self.fd)))
+
+    def _close(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+        self.fd, self.key = None, None
+
+    def close(self):
+        with self._lock:
+            self._close()
+
+    def __del__(self):
+        try:
+            self._close()
+        except Exception:           # noqa: BLE001 - interpreter teardown
+            pass
 
 
 class BusTail(object):
@@ -2769,12 +3203,24 @@ class BusTail(object):
     whole prefix on every read is the full scan this class exists to avoid (review N1 on
     90db0c0). stemd's `bus-rewritten` check reads size and head too, so it would not see one
     either. Raises OSError when the bus cannot be
-    opened; a missing bus is not an empty one."""
+    opened; a missing bus is not an empty one.
+
+    AN UNTOUCHED FILE IS NOT READ AT ALL (2026-12-23, idle CPU). The descriptor is kept
+    between reads (KeptFd), and a read whose `stat` of the path shows the same file, size
+    and mtime as the end of the last read returns at once, without the head read or the two
+    hashes. It is remembered only when that last read began at least RACY_NS after the
+    file's mtime (git's racy-stat rule): a write in the same timestamp tick as the read
+    could otherwise hide behind an unchanged mtime. Any write moves the size or the mtime,
+    so the checks above still run on the first read after one."""
     HEAD = 4096
     TAIL = 4096
+    RACY_NS = 2 * 10 ** 9
 
     def __init__(self):
         self._forget(None, None)
+        self._kept = KeptFd()
+        self._seen = None           # (path, dev, ino, size, mtime_ns) a read may skip on
+        self.skips = 0              # reads answered by the stat alone, for the selftest
 
     def _forget(self, path, ino):
         self.path, self.ino, self.offset, self.head, self.tail = path, ino, 0, b"", ""
@@ -2801,25 +3247,44 @@ class BusTail(object):
     def read(self, path, on_line, on_reset=None):
         """Call on_line(bytes) for each complete line past the offset, in order, after
         on_reset() if the file is not the one read before. Returns True on a reset."""
-        with open(path, "rb") as f:
-            st = os.fstat(f.fileno())
-            head = f.read(self.HEAD)
-            reset = not self._same_file(f, path, st, head)
-            if reset:
-                self._forget(path, st.st_ino)
-                if on_reset:
-                    on_reset()
-            f.seek(self.offset)
-            for line in f:
-                if not line.endswith(b"\n"):
-                    break
-                self.offset += len(line)
-                on_line(line)
-            # Only bytes already read are remembered: those are the ones an append-only log
-            # can never change.
-            self.head = head[:min(len(head), self.offset)]
-            start = max(0, self.offset - self.TAIL)
-            self.tail = self._sha(f, start, self.offset - start)
+        try:
+            pst = os.stat(path)
+        except OSError:
+            self._kept.close()
+            raise
+        if self._seen is not None and self._seen == (path, pst.st_dev, pst.st_ino,
+                                                     pst.st_size, pst.st_mtime_ns):
+            self.skips += 1
+            return False
+        self._seen = None
+        began = time.time_ns()
+        with self._kept.open(path, pst) as f:
+            reset = self._read(f, path, on_line, on_reset)
+            fst = os.fstat(f.fileno())
+        if fst.st_mtime_ns + self.RACY_NS <= began:
+            self._seen = (path, fst.st_dev, fst.st_ino, fst.st_size, fst.st_mtime_ns)
+        return reset
+
+    def _read(self, f, path, on_line, on_reset):
+        """The checks and the fold of one read, on an open `f` (the body `read` always had)."""
+        st = os.fstat(f.fileno())
+        head = f.read(self.HEAD)
+        reset = not self._same_file(f, path, st, head)
+        if reset:
+            self._forget(path, st.st_ino)
+            if on_reset:
+                on_reset()
+        f.seek(self.offset)
+        for line in f:
+            if not line.endswith(b"\n"):
+                break
+            self.offset += len(line)
+            on_line(line)
+        # Only bytes already read are remembered: those are the ones an append-only log
+        # can never change.
+        self.head = head[:min(len(head), self.offset)]
+        start = max(0, self.offset - self.TAIL)
+        self.tail = self._sha(f, start, self.offset - start)
         return reset
 
 
@@ -2909,6 +3374,47 @@ def ask_shaped(text, who=None):
     return None
 
 
+# ----- the eye's acts (eye plan decision 10, SC-09; the ruling of 2026-12-23, Q3) -----------
+#
+# Every accepted eye write (an answer, an unlock, a send through the eye door) is one `eye-act`
+# line, written by stemd (_stem_eyewrite), never by the eye. Identifiers only: never text, a
+# label or an option. UNTIL S1 AND S2 CLOSE EVERY ONE WAKES: the quiet case (the port door, not
+# protected, not attached) is kept behind EYE_ACT_QUIET_ALLOWED, so closing them is a one-line
+# change made by the security reviewer, with its selftest already written. A line whose `door`
+# is anything but "port", or is missing, is loud for good.
+EYE_ACT = "eye-act"
+EYE_ACT_QUIET_ALLOWED = False
+
+
+def eye_act_event(device, verb, session="", host="", mid="", request="", protected=False, attached=False,
+                  via=None, door="port", now=None):
+    """One eye-act line: {door, device, verb, protected, attached} and, when given, session, host,
+    mid, request and via. No session at the top: the act is the device's, not the target's turn."""
+    eye = {"door": door, "device": device, "verb": verb, "protected": bool(protected),
+           "attached": bool(attached)}
+    for k, v in (("session", session), ("host", host), ("mid", mid), ("request", request), ("via", via)):
+        if v:
+            eye[k] = v
+    what = mid or request or session or "-"
+    return {"ts": int(time.time() if now is None else now), "session": "", "window": "", "state": EYE_ACT,
+            "msg": "eye %s by %s (%s%s)" % (verb, device, what, ", protected" if protected else ""),
+            "cwd": "", "ntype": "", "source": "stemd", "mid": "", "last_msg": "", "eye": eye}
+
+
+def eye_act_quiet(e, allowed=None):
+    """"eye-act-unprotected" when an eye-act line may be quiet, else "". Only with the constant (or
+    `allowed`, for its selftest) true, and only for the port door, not protected, not attached."""
+    allowed = EYE_ACT_QUIET_ALLOWED if allowed is None else allowed
+    if not allowed or not isinstance(e, dict) or e.get("state") != EYE_ACT:
+        return ""
+    eye = e.get("eye")
+    if not isinstance(eye, dict):
+        return ""
+    if eye.get("door") == "port" and eye.get("protected") is False and eye.get("attached") is False:
+        return "eye-act-unprotected"
+    return ""
+
+
 def quiet_info(e, conductor=CONDUCTOR_NAME):
     """The QUIET_STATES rule a bus line matches, or "" when it is not quiet.
 
@@ -2920,6 +3426,8 @@ def quiet_info(e, conductor=CONDUCTOR_NAME):
     if not isinstance(e, dict):
         return ""
     state = e.get("state")
+    if state == EYE_ACT:
+        return eye_act_quiet(e)
     if state not in QUIET_STATES:
         return ""
     prose = "%s %s" % (e.get("last_msg") or "", e.get("msg") or "")
@@ -2933,6 +3441,19 @@ def quiet_info(e, conductor=CONDUCTOR_NAME):
         return "clean-restart" if e.get("after") == CLEAN_STOP else ""
     if state == FYI_STATE:
         return "fyi"
+    if state in QUIET_LANE_ROTATE:
+        return "lane-rotate" if e.get("source") == "stemd" else ""
+    if state in QUIET_BOARD_FEED:
+        return "board-feed-dropped" if e.get("source") == BOARD_FEED_SOURCE else ""
+    if state in QUIET_KEY_LEDGER:
+        return "key-ledger" if e.get("source") == KEY_LEDGER_SOURCE and "origin" not in e else ""
+    if state in QUIET_HOST_READ:
+        lv = e.get("liveness")
+        if e.get("source") != WORKER_PANES_SOURCE or "origin" in e or not isinstance(lv, dict):
+            return ""
+        host, fails = lv.get("host"), lv.get("fails")
+        ok = (isinstance(host, str) and host != "" and type(fails) is int and fails >= 1)
+        return state if ok else ""
     if state in QUIET_GATE_RUNS:
         return gate_run_quiet(e)
     if state in QUIET_PLACEMENT:
@@ -2956,11 +3477,33 @@ def quiet_info(e, conductor=CONDUCTOR_NAME):
             return "task-late-rung%d" % p["rung"] if p.get("rung") in (1, 2) \
                 and not isinstance(p.get("rung"), bool) else ""
         return "ledger"
+    if state in QUIET_FABRIC_OPS:
+        return "fabric-ops"
+    if state in QUIET_EYE_DOOR:
+        return eye_door_route_repeat(e)
     job = e.get("job") if isinstance(e.get("job"), dict) else {}
     if state == "job-done":
         clean = job.get("outcome") == "done" and str(job.get("exit_code")) == "0"
         return "job-done-clean" if clean else ""
     return ""
+
+
+def eye_door_route_repeat(e):
+    """quiet_info's answer for eye-door-refused (QUIET_EYE_DOOR): "eye-door-route-repeat"
+    for stemd's own local repeat of a GET `route` refusal on an EYE_DOOR_POLL_SHAPES shape,
+    counting at most EYE_DOOR_QUIET_COUNT_MAX, inside that shape's waking hour, else "" (it
+    wakes). Every field is checked on the line itself; a field missing,
+    of the wrong type or with any other value wakes."""
+    d = e.get("door")
+    if e.get("source") != "stemd" or "origin" in e or e.get("session") != "" \
+            or not isinstance(d, dict):
+        return ""
+    route, count = d.get("route"), d.get("count")
+    ok = (d.get("method") == "GET" and d.get("reason") == "route" and d.get("repeat") is True
+          and "keys" not in d and isinstance(route, str) and route in EYE_DOOR_POLL_SHAPES
+          and isinstance(count, int) and not isinstance(count, bool)
+          and 1 <= count <= EYE_DOOR_QUIET_COUNT_MAX)
+    return "eye-door-route-repeat" if ok else ""
 
 
 def gate_run_quiet(e):
@@ -3095,6 +3638,59 @@ BOARD_ALL_KINDS = BOARD_KINDS + (BOARD_DECISION,)
 # a menu: the pane is one column of a workspace and the number keys 1-6 are the
 # keyboard fallback, so the ceiling is the width of the fallback, not a taste.
 BOARD_MIN_OPTIONS, BOARD_MAX_OPTIONS = 2, 6
+
+# THE RESERVED FINAL OPTION ON EVERY CARD (card dismiss, the security ruling of
+# 2026-12-23). The operator once clicked a real option on a stale card just to
+# get rid of it, and a reader could take that click for a grant. So every card
+# kind carries one more answer, always last, with exactly this label, and it
+# means "not needed": the ask resolves with why=dismissed, verdict=no, and it
+# never satisfies a gate, a grant or a yes. It is an ANSWER, signed like any
+# click (docs/INTERACTION-REQUESTS.md, "Dismiss / not needed"). An asker can
+# never supply this label as one of its own options: `reserved_option_in`.
+DISMISS_LABEL = "Dismiss / not needed"
+DISMISS_WHY = "dismissed"                 # ask.why on the resolving line
+DISMISS_VERDICT = "no"                    # ask.verdict on the resolving line
+DISMISS_OUTCOME = "dismissed"             # the signed object's outcome, and ask.outcome
+DISMISS_SUMMARY = "dismissed (not needed)"   # what the asking session reads
+# How a dismissal's close line is labelled wherever it is shown (`dismissal`):
+DISMISSAL_VERIFIED = "verified"          # its signature was checked against the pin
+DISMISSAL_UNCHECKED = "unchecked"        # it carries a signature nobody here checked
+DISMISSAL_UNVERIFIED = "unverified"      # unsigned, or a signature that does not verify
+
+
+def claims_dismissal(payload):
+    """True for a close line's `ask` payload that SAYS it is a dismissal
+    (outcome or why "dismissed"), signed or not. A CLAIM, not a ruling: only a
+    dismissal whose signature verifies (_stem_request.verified_answer) is the
+    operator's final no. An unverified one is advisory (advisory_dismissal)."""
+    return isinstance(payload, dict) and (payload.get("outcome") == DISMISS_OUTCOME
+                                          or payload.get("why") == DISMISS_WHY)
+
+
+def advisory_dismissal(payload):
+    """True for a dismissal claim that carries NO signature at all. It is
+    ADVISORY ONLY (the security re-read of the card dismiss follow-ups): it
+    never closes the ask, never reads as a no or a yes, and the card stays
+    open and answerable, labelled with the unverified dismissal. A later
+    signed answer or signed dismissal is the one acted on. Any session can
+    write such a line, so letting it close the card would let any session
+    veto the operator's later signed answer."""
+    return claims_dismissal(payload) and not isinstance(payload.get("attest"), dict)
+
+
+def _option_fold(label):
+    return "".join(ch for ch in str(label or "").casefold() if ch.isalnum())
+
+
+def reserved_option_in(options):
+    """The first option that spells the reserved dismiss label (case, spacing
+    and punctuation ignored), else None. Callers refuse it: an asker's own
+    option must never look like the operator's dismissal."""
+    want = _option_fold(DISMISS_LABEL)
+    for opt in options or ():
+        if _option_fold(opt) == want:
+            return opt
+    return None
 
 #: How long an ANSWERED decision keeps its place on the board. Long enough that
 #: the operator sees their own click land and can read the ruling back; short enough that
@@ -3534,9 +4130,14 @@ def decided_history(board=None, bus=None, asks=None):
                     "decided_at": r.get("answered"), "dismissed": not r.get("open")})
     for r in (fold_asks(bus) if asks is None else asks).values():
         if r["state"] == ASK_RESOLVED:
-            out.append({"type": "ask-resolved", "id": r["id"], "text": r.get("text") or "",
-                        "project": r.get("project") or "", "asked_at": r.get("opened"),
-                        "decided_at": r.get("changed")})
+            item = {"type": "ask-resolved", "id": r["id"], "text": r.get("text") or "",
+                    "project": r.get("project") or "", "asked_at": r.get("opened"),
+                    "decided_at": r.get("changed")}
+            if r.get("why") == DISMISS_WHY:
+                # dismissed, not answered: verdict no, never a label or a yes
+                item["why"], item["verdict"] = DISMISS_WHY, DISMISS_VERDICT
+                item["dismissal"] = r.get("dismissal") or DISMISSAL_UNVERIFIED
+            out.append(item)
     out.sort(key=lambda d: (-(d.get("decided_at") or 0), d["id"]))
     return out
 
@@ -3721,7 +4322,7 @@ def composer_state(rows, harness="claude", klass="unknown"):
 # `sent` used to mean "tmux accepted the keystrokes", and on 2026-10-23 that
 # was not the same thing three times in one day: the text sat UNSUBMITTED in
 # the target's composer while the bus said `sent` (operator-b-commercial-steward
-# twice, ai-wordpress-lab once). Measured on operator-b's pane: the whole 731-char
+# twice, web-lab once). Measured on operator-b's pane: the whole 731-char
 # message in the composer, scrolled one line down, which is what an Enter
 # taken as a NEWLINE leaves behind. A fast burst of typed characters reads to
 # the TUI as a paste, and an Enter that lands inside the paste window is
@@ -4970,7 +5571,7 @@ def groom_ask_verdict(rec, fleet, panes, now, grace=GROOM_GRACE):
 
 
 def groom_pin_verdict(rec, fleet, panes, now, usage=None, grace=GROOM_GRACE,
-                      isdir=None):
+                      isdir=None, local_names=(), fleet_hosts=()):
     """(rule, evidence) if this pin's condition is measurably gone, else None.
 
     A pin is not owned by a session the way an ask is, so the session it is
@@ -4984,7 +5585,11 @@ def groom_pin_verdict(rec, fleet, panes, now, usage=None, grace=GROOM_GRACE,
     already self-limiting in a way a pin is not. Flagging one would put a
     second thing on the bus about a question that was going to clear itself,
     and the question a decision asks is the operator's to answer, not this code's to
-    call moot."""
+    call moot.
+
+    THE DISK RULE IS LOCAL: `usage` measures this machine only. A disk claim
+    whose text names, as a whole word in any case, one of `fleet_hosts` that is
+    not one of `local_names` is about another box, so it is not measured."""
     if rec.get("kind") == BOARD_DECISION:
         return None
     if now - (rec.get("pinned") or 0) < grace:
@@ -4992,6 +5597,10 @@ def groom_pin_verdict(rec, fleet, panes, now, usage=None, grace=GROOM_GRACE,
     text = rec.get("text") or ""
     claim = groom_disk_claim(text, isdir=isdir)
     if claim:
+        mine = {n.lower() for n in local_names}
+        if any(re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(h), text, re.I)
+               for h in fleet_hosts if h and h.lower() not in mine):
+            return None                  # another box's disk
         path, pct = claim
         try:
             u = (usage or shutil.disk_usage)(path)
@@ -5085,7 +5694,7 @@ def groom_mark_quote(kind, iid, text, sess, panes, state, now, dry=False):
 
 def groom_findings(asks, pins, fleet, panes, state, now, source="sweep",
                    dry=False, usage=None, isdir=None, grace=GROOM_GRACE, snoozed=None,
-                   memory_lost=False):
+                   memory_lost=False, local_names=(), fleet_hosts=()):
     """Re-check the open inbox and board against the machine. Mutates `state`.
 
     Returns the list of events written, newest last. Three rules it shares with
@@ -5193,7 +5802,9 @@ def groom_findings(asks, pins, fleet, panes, state, now, source="sweep",
                          groom_named_session(rec.get("text") or "", fleet),
                          panes, state, now, dry)
         verdict = groom_pin_verdict(rec, fleet, panes, now, usage=usage,
-                                    grace=grace, isdir=isdir)
+                                    grace=grace, isdir=isdir,
+                                    local_names=local_names,
+                                    fleet_hosts=fleet_hosts)
         if verdict and verdict[0] == "quote-gone" and \
                 not state.get(groom_quote_seen_key(GROOM_PIN_STALE, pid)):
             verdict = None               # never seen there: it cannot have gone
@@ -7114,6 +7725,18 @@ if cmd == "list-windows":
         sys.stdout.write(slurp("windows") or "")
 elif cmd == "list-panes":
     sys.stdout.write(slurp("panes") or "")
+elif cmd == "list-sessions":
+    # the psmux attached guard's question (WN-04a/04b, asked on Windows only):
+    # every session the fake knows is DETACHED, so a selftest's ordinary send is
+    # typed there as it is elsewhere. A guard case that wants attached/unknown
+    # answers that question itself. Other formats keep the old empty answer.
+    if any("session_attached" in a for a in argv):
+        known = []
+        for row in (slurp("windows") or "").splitlines():
+            name = row.split("|", 1)[0]
+            if name and name not in known:
+                known.append(name)
+        sys.stdout.write("".join("%s\t0\n" % n for n in known))
 elif cmd == "split-window":
     if "-P" in argv:
         sys.stdout.write("%99\n")

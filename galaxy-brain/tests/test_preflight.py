@@ -540,12 +540,28 @@ class TestStrangerReadable(PreflightTestCase):
         self.assertTrue(check.ok)
         self.assertIn("jobs-only", check.detail)
 
-    def test_windows_firewall_absent_is_a_failure_that_names_elevation(self):
+    def test_windows_firewall_absent_on_a_lan_bind_is_a_failure_that_names_elevation(self):
+        self.write_private(transport.trusted_networks_path(),
+                           "127.0.0.1/32\n192.168.0.0/16\n", mode=0o644)
         check = preflight.check_windows_firewall(
             platform_name="nt", inspector=lambda: {})
         self.assertEqual(preflight.FAIL, check.status)
         self.assertIn("absent", check.detail)
+        self.assertIn("-Bind lan -Elevated", check.action)
         self.assertIn("elevated PowerShell", check.action)
+
+    def test_windows_firewall_absent_on_loopback_is_a_note(self):
+        for text in (None, "", "# supervisor, loopback bind\n127.0.0.1/32\n"):
+            if text is not None:
+                self.write_private(transport.trusted_networks_path(), text, mode=0o644)
+            check = preflight.check_windows_firewall(platform_name="nt", inspector=lambda: {})
+            self.assertEqual(preflight.NOTE, check.status, repr(text))
+            self.assertIn("loopback only", check.detail)
+
+    def test_windows_firewall_absent_and_bind_unreadable_is_a_failure(self):
+        os.mkdir(transport.trusted_networks_path())        # exists, cannot be read
+        check = preflight.check_windows_firewall(platform_name="nt", inspector=lambda: {})
+        self.assertEqual(preflight.FAIL, check.status)
 
     def test_windows_firewall_requires_ports_network_and_current_python(self):
         self.write_private(transport.trusted_networks_path(), "192.168.0.0/16\n", mode=0o644)
@@ -821,6 +837,57 @@ class TestConductorCheck(PreflightTestCase):
             self.assertNotIn(SENTINEL, line)
             self.assertNotIn(SENTINEL[:16], line)
         self.assertNotIn(SENTINEL, json.dumps(result))
+
+
+class TestRemoteSendIsTunnelOnly(PreflightTestCase):
+    """Remote send is supported only over a tunnel (the conductor link at a loopback address, the local end of an ssh forward)
+    until the responder at the conductor's address is authenticated. A runner that would take requests in over a plain LAN
+    HTTP link must not read PASS: the check FAILS and names the link."""
+
+    def runner_on(self, **link):
+        from galaxybrain import remotesig
+        record = {"name": "cond-a", "fingerprint": FP}
+        record.update(link)
+        # Written as the file, not through `gb conductor set`: a LAN address needs a declared trusted network there, and
+        # this check reads whatever record is on disk.
+        self.write_private(transport.conductor_path(), json.dumps(record))
+        if not transport.read_peer_cred(FP):
+            transport.create_peer_cred(FP)
+        open(os.path.join(self.tmp, remotesig.INTAKE_FILE), "w").close()    # the per-pair opt-in (the shipped default is off)
+
+    def test_on_over_a_loopback_tunnel_passes_and_says_tunnelled(self):
+        self.runner_on(host="127.0.0.1", port=18787)
+        entry = preflight.check_remote_send()
+        self.assertEqual(preflight.PASS, entry.status, entry.detail)
+        self.assertIn("tunnelled to 127.0.0.1:18787", entry.detail)
+
+    def test_on_over_lan_http_fails_and_names_the_link(self):
+        self.runner_on(host="192.168.1.20", port=8787)
+        entry = preflight.check_remote_send()
+        self.assertEqual(preflight.FAIL, entry.status, entry.detail)
+        self.assertIn("not tunnelled", entry.detail)
+        self.assertIn("192.168.1.20:8787", entry.detail)
+        self.assertIn("ssh tunnel", entry.action)
+
+    def test_a_lan_url_fails_too_http_or_https(self):
+        for url in ("http://10.0.0.7:8787", "https://10.0.0.7:8787", "http://conductor.lan:8787"):
+            self.runner_on(url=url)
+            entry = preflight.check_remote_send()
+            self.assertEqual(preflight.FAIL, entry.status, url)
+            self.assertIn(url, entry.detail)
+        self.runner_on(url="http://127.0.0.1:18787")
+        entry = preflight.check_remote_send()
+        self.assertEqual(preflight.PASS, entry.status, "an http url to the loopback end of a tunnel passes")
+        self.assertIn("tunnelled to http://127.0.0.1:18787", entry.detail)
+        self.runner_on(url="http://[::1]:8787")
+        self.assertEqual(preflight.PASS, preflight.check_remote_send().status, "IPv6 loopback is a tunnel end too")
+
+    def test_off_over_lan_http_is_still_only_a_note(self):
+        from galaxybrain import remotesig
+        self.runner_on(host="192.168.1.20")
+        os.unlink(os.path.join(self.tmp, remotesig.INTAKE_FILE))
+        entry = preflight.check_remote_send()
+        self.assertEqual(preflight.NOTE, entry.status, "off on a LAN link is a legitimate choice, never a failure")
 
 
 # ----- the CLI surface ------------------------------------------------------

@@ -114,6 +114,12 @@ def worktree_path(job_id):
     return os.path.join(jobs_dir(), _safe_job_id(job_id))
 
 
+def _acl_applies():
+    """True where the claim, child and done records get the win32 owner-only ACL. A function, not
+    an inline `os.name` test, so a POSIX test can drive the ACL-helper call paths with a fake."""
+    return os.name == "nt"
+
+
 def claim_problems(record):
     """Human-readable problems with a claim record; [] if it is complete.
 
@@ -163,18 +169,26 @@ def claim(job_id, record):
         if exc.errno == errno.EEXIST:
             return False
         raise
-    if os.name == "nt" and not _proc.restrict_windows_acl(path):
+    if _acl_applies() and not _proc.restrict_windows_acl(path):
         os.close(fd)
         try:
             os.unlink(path)
         except OSError:
             pass
-        raise OSError("could not protect Windows claim ACL")
+        raise OSError("could not protect Windows claim ACL" + _proc.acl_error_detail())
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(body)
         f.flush()
         os.fsync(f.fileno())
     return True
+
+
+class ChildRecordUnprotected(OSError):
+    """`record_child` could not make the child record owner-only (the win32 ACL step failed).
+
+    Its own type so the runner can tell "the job's files are not protected" (fail closed: kill
+    the child's tree and fail the job) from any other OSError by type rather than by message.
+    """
 
 
 def record_child(job_id, pid, pid_start, extra=None):
@@ -203,13 +217,14 @@ def record_child(job_id, pid, pid_start, extra=None):
         if exc.errno == errno.EEXIST:
             return False
         raise
-    if os.name == "nt" and not _proc.restrict_windows_acl(path):
+    if _acl_applies() and not _proc.restrict_windows_acl(path):
         os.close(fd)
         try:
             os.unlink(path)
         except OSError:
             pass
-        raise OSError("could not protect Windows child-record ACL")
+        raise ChildRecordUnprotected("could not protect Windows child-record ACL"
+                                     + _proc.acl_error_detail())
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(body)
         f.flush()
@@ -286,16 +301,17 @@ def write_done(job_id, record):
     record.setdefault("ended_at", now())
     fd, tmp = tempfile.mkstemp(dir=parent, prefix=".done-")
     try:
-        if os.name == "nt" and not _proc.restrict_windows_acl(tmp):
-            raise OSError("could not protect temporary Windows done-record ACL")
+        if _acl_applies() and not _proc.restrict_windows_acl(tmp):
+            raise OSError("could not protect temporary Windows done-record ACL"
+                          + _proc.acl_error_detail())
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n")
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
-        if os.name == "nt" and not _proc.restrict_windows_acl(path):
-            raise OSError("could not protect Windows done-record ACL")
+        if _acl_applies() and not _proc.restrict_windows_acl(path):
+            raise OSError("could not protect Windows done-record ACL" + _proc.acl_error_detail())
     except OSError:
         try:
             os.unlink(tmp)
@@ -328,7 +344,7 @@ def claim_ids():
 def reconcile(alive_fn=None):
     """Decide, for every claim with no done record, whether it was adopted or failed.
 
-    Returns `[{"job_id", "outcome": "adopted"|"failed", "evidence": {...}}]` and **writes
+    Returns `[{"job_id", "outcome": "adopted"|"unknown"|"failed", "evidence": {...}}]` and **writes
     nothing** — not a done record, not a bus event. The runner daemon owns emission
     (CONTRACT §4.3); this function is safe to call from a test, a CLI, or twice in a row.
 
@@ -343,51 +359,75 @@ def reconcile(alive_fn=None):
     A claim with a done record is skipped entirely: the outcome is already recorded, and
     re-deciding it would manufacture a second outcome for a finished job.
     """
-    is_alive = alive_fn or _proc.alive
     outcomes = []
     for job_id in claim_ids():
-        if has_done(job_id):
-            continue
-        record = read_claim(job_id)
-        pid = record.get("pid")
-        want_start = record.get("pid_start") or ""
-        source = "claim"
-        if not want_start:
-            # The claim was created before the child existed (module docstring); the winner
-            # recorded the identity in the sidecar. Falling back is what lets a claim-first
-            # runner still be reconciled instead of always reading as unverifiable.
-            child = read_child(job_id)
-            if child.get("pid_start"):
-                pid = child.get("pid")
-                want_start = child.get("pid_start") or ""
-                source = "child"
-        evidence = {
-            "pid": pid,
-            "pid_start": want_start,
-            "pid_source": source,
-            "started_at": record.get("started_at"),
-            "worktree": record.get("worktree"),
-            "assignee": record.get("assignee"),
-            "spec_sha256": record.get("spec_sha256"),
-            "claim": claim_path(job_id),
-            "log": log_path(job_id),
-        }
-        if source == "child":
-            evidence["child"] = child_path(job_id)
-        if is_alive(pid, want_start):
-            evidence["reason"] = "pid and start-time still match the claim"
-            outcomes.append({"job_id": job_id, "outcome": "adopted", "evidence": evidence})
-            continue
-        evidence["observed_pid_start"] = _observed_start(pid)
-        if not want_start:
-            evidence["reason"] = "claim recorded no pid_start, so it can never be verified"
-        elif evidence["observed_pid_start"]:
-            evidence["reason"] = ("pid %s exists but started at a different time: it is a "
-                                 "different process (pid reuse)" % (pid,))
-        else:
-            evidence["reason"] = "pid %s is gone" % (pid,)
-        outcomes.append({"job_id": job_id, "outcome": "failed", "evidence": evidence})
+        outcome = reconcile_one(job_id, alive_fn=alive_fn)
+        if outcome is not None:
+            outcomes.append(outcome)
     return outcomes
+
+
+def reconcile_one(job_id, alive_fn=None):
+    """`reconcile()` for ONE claim: the adopted/failed outcome, or None if it has a done record.
+
+    The same decision, the same evidence and the same no-writes rule as the startup pass. The
+    runner also calls it for a claim it meets AFTER startup with nothing running for it (a
+    replayed `job-queued`, or a cancel), so an orphaned claim is decided in place instead of
+    waiting for the next daemon restart (fix/runner-orphan-after-spawn).
+    """
+    if has_done(job_id):
+        return None
+    record = read_claim(job_id)
+    pid = record.get("pid")
+    want_start = record.get("pid_start") or ""
+    source = "claim"
+    if not want_start:
+        # The claim was created before the child existed (module docstring); the winner
+        # recorded the identity in the sidecar. Falling back is what lets a claim-first
+        # runner still be reconciled instead of always reading as unverifiable.
+        child = read_child(job_id)
+        if child.get("pid_start"):
+            pid = child.get("pid")
+            want_start = child.get("pid_start") or ""
+            source = "child"
+    evidence = {
+        "pid": pid,
+        "pid_start": want_start,
+        "pid_source": source,
+        "started_at": record.get("started_at"),
+        "worktree": record.get("worktree"),
+        "assignee": record.get("assignee"),
+        "spec_sha256": record.get("spec_sha256"),
+        "claim": claim_path(job_id),
+        "log": log_path(job_id),
+    }
+    if source == "child":
+        evidence["child"] = child_path(job_id)
+    if alive_fn is not None:                     # an injected two-valued probe (tests)
+        state = _proc.PID_ALIVE if alive_fn(pid, want_start) else _proc.PID_GONE
+    elif not want_start:
+        state = _proc.PID_GONE                   # nothing to verify against: the old answer
+    else:
+        state = _proc.alive_state(pid, want_start)
+    if state == _proc.PID_ALIVE:
+        evidence["reason"] = "pid and start-time still match the claim"
+        return {"job_id": job_id, "outcome": "adopted", "evidence": evidence}
+    if state == _proc.PID_UNKNOWN:
+        # A TIMEOUT OR ERROR IS NOT A DEATH. The process could not be checked (on win32 a
+        # PowerShell/WMI timeout, an access-denied pid): the job is kept and watched, never
+        # failed on that, and decided when an answer is definitive.
+        evidence["reason"] = ("pid %s could not be checked (no definitive answer): kept and "
+                              "watched, not failed" % (pid,))
+        return {"job_id": job_id, "outcome": "unknown", "evidence": evidence}
+    evidence["observed_pid_start"] = _observed_start(pid)
+    if not want_start:
+        evidence["reason"] = "claim recorded no pid_start, so it can never be verified"
+    elif evidence["observed_pid_start"]:
+        evidence["reason"] = ("pid %s exists but started at a different time: it is a "
+                             "different process (pid reuse)" % (pid,))
+    else:
+        evidence["reason"] = "pid %s is gone" % (pid,)
+    return {"job_id": job_id, "outcome": "failed", "evidence": evidence}
 
 
 def _observed_start(pid):

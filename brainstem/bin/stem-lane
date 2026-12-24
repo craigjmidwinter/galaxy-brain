@@ -1,0 +1,678 @@
+#!/usr/bin/env python3
+"""stem-lane — which lanes are idle, and where the lane views disagree. Closes nothing.
+
+  stem-lane report [--json] [--emit] [--fab PATH]
+  stem-lane inventory [--json] [--placed-dir DIR] [--protect FILE] [--fab PATH]
+
+`report` reads `fab lanes --json` (fab's table, {"resource": "lanes", "rows": [...]}, each row's lane
+record under "record"; a list of records or {"lanes": [...]} also do). The records are the ones
+gb's lane fold makes: lane, project, name, node, state, session, holds, observed, idle_reap_s,
+ttl_until), the open asks and the work lines on this machine's bus, and prints one line per lane:
+LANE NODE IDLE(h) VERDICT WHY. WHY is `idle` for a candidate, else the first of: not-running,
+hold, ask, unobservable, active, unsafe:<rule>. A passed TTL is flagged, and by itself makes no
+lane a candidate.
+
+--emit appends one `lane-reap-candidate` line per candidate not announced in the last 24 h
+(remembered in <state home>/lane-report.json). This command never closes, ends, types into or
+removes anything, and has no flag that would.
+
+Exit codes: 0 reported; 1 the lanes or the bus could not be read; 3 a candidate line or the
+memory of it could not be written.
+
+`inventory` is read-only: it never appends to the bus. It joins the rows of `fab lanes --json`
+with the placement fold, as `stem-place --list` makes it, and prints LANE NODE STATE PLACED HOLDS
+DRIFT, then `lanes=<n> drift=<n>` (lane rows, and drift findings over all rows). PLACED is the
+placement's kind; HOLDS the reasons of the holds live now (until 0 or in the future). A live lane
+is one in state requested, seeding, running or reaping; a host hosts lanes when it is the node of
+a live lane. A row's own `drift` list is carried through, and these are added:
+
+  session-no-placement  a live lane whose (node, session) has no placement
+  placement-no-lane     a loop or interactive placement, on a host that hosts lanes, of no live lane
+  placed-file-no-lane   with --placed-dir: a PLACED-<x>.md where <x> is no live lane's session,
+                        name, <project>-<name> or <project>--<name>. Only file names are read
+  protect-no-hold       with --protect: a `machine:session [until YYYY-MM-DD]` line, not yet
+                        expired (through the end of that UTC day), with no live lane of that node and
+                        session under a live hold. Other lines are counted on stderr, not used
+
+A finding that belongs to no lane row is a row of its own, its LANE `-:<session, file name or
+machine:session>`.
+
+Exit codes: 0 printed (drift or not); 2 the lanes, the bus, DIR or FILE could not be read.
+"""
+import argparse
+import calendar
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _stem as C  # noqa: E402
+import _stem_laneidle as I  # noqa: E402
+import _stem_liveness as L  # noqa: E402
+import _stem_project as P  # noqa: E402
+
+PROG = "stem-lane"
+STATE_FILE = "lane-report.json"
+ANNOUNCE_EVERY = 24 * 3600
+CANDIDATE = "lane-reap-candidate"
+# as galaxy-brain/galaxybrain/lanes.py LANE_ID_RE: nothing else reaches the bus
+LANE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+LIVE_STATES = ("requested", "seeding", "running", "reaping")
+PLACEMENT_KINDS = ("loop", "interactive")     # the kinds a lane session is expected to back
+PROTECT_RE = re.compile(r"^([a-z0-9][a-z0-9-]{0,39}):([A-Za-z0-9][A-Za-z0-9._-]{0,63})"
+                        r"(?:\s+until\s+(\d{4}-\d{2}-\d{2}))?\Z")
+
+
+class Unreadable(Exception):
+    pass
+
+
+def shown(value):
+    """A row's field as one printable token."""
+    return re.sub(r"[^!-~]", "?", str(value))[:80] or "-"
+
+
+def fab_lanes(fab):
+    path = shutil.which(fab) or fab
+    argv = [path, "lanes", "--json"]
+    try:
+        with open(path, "rb") as f:           # a python program runs under this one (no shebang on Windows)
+            first = f.readline(200)
+        if first.startswith(b"#!") and b"python" in first:
+            argv.insert(0, sys.executable)
+    except OSError:
+        pass
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as e:
+        raise Unreadable("fab lanes did not run (%s)" % type(e).__name__)
+    if r.returncode != 0:
+        raise Unreadable("fab lanes exited %d" % r.returncode)
+    try:
+        data = json.loads(r.stdout)
+    except ValueError:
+        raise Unreadable("fab lanes did not print JSON")
+    if isinstance(data, dict) and data.get("resource") == "lanes" \
+            and isinstance(data.get("rows"), list):
+        data = [r.get("record") if isinstance(r, dict) else None for r in data["rows"]]
+        if not all(isinstance(r, dict) for r in data):
+            raise Unreadable("fab lanes printed a row with no lane record")
+    elif isinstance(data, dict):
+        data = data.get("lanes")
+    if not isinstance(data, list):
+        raise Unreadable("fab lanes printed no list of lanes")
+    return data
+
+
+def read_bus():
+    """(work times, ask records) from one pass each over the bus. No bus file is an empty bus;
+    any other failure is raised, so an unreadable bus is never read as one with no open ask."""
+    try:
+        with open(C.events_path(), "rb") as f:
+            times = I.bus_work_times(f)
+            f.seek(0)
+            asks = C.fold_asks([ln.decode("utf-8", "replace") for ln in f if C.is_ask_line(ln)])
+    except FileNotFoundError:
+        return {}, {}
+    except OSError as e:
+        raise Unreadable("the bus could not be read (%s)" % type(e).__name__)
+    return times, asks
+
+
+def ask_names(asks, reg):
+    """Every session and project name an open ask stands for."""
+    names = set()
+    for rec in asks.values():
+        if rec.get("state") == C.ASK_RESOLVED:
+            continue
+        project = str(rec.get("project") or "")
+        names.update((project, str(rec.get("by") or ""), P.resolve(project, reg) or ""))
+    names.discard("")
+    return names
+
+
+def evaluate(lanes, times, names, projects, now):
+    rows = []
+    for row in lanes:
+        if not isinstance(row, dict) or not isinstance(row.get("lane"), str) \
+                or not LANE_ID_RE.match(row["lane"]):
+            continue
+        ts, _why = I.activity(row, times, now)
+        candidate, skip = I.verdict(row, ts, now, names, projects)
+        until = row.get("ttl_until")
+        rows.append({"lane": row["lane"], "node": str(row.get("node") or ""),
+                     "session": I.session_of(row),
+                     "idle_s": None if ts is None else max(0, int(now - ts)),
+                     "verdict": "candidate" if candidate else "skip",
+                     "why": "idle" if candidate else skip,
+                     "ttl_expired": isinstance(until, (int, float)) and 0 < until <= now})
+    return rows
+
+
+def candidate_event(r, now):
+    hours = r["idle_s"] // 3600
+    return {"ts": int(now), "session": r["session"], "window": "", "state": CANDIDATE,
+            "msg": "%s: %s is idle %dh" % (CANDIDATE, r["lane"], hours), "cwd": "", "ntype": "",
+            "source": PROG, "last_msg": "",
+            "lanereap": {"lane": r["lane"], "node": r["node"], "idle_s": r["idle_s"],
+                         "ttl_expired": r["ttl_expired"]}}
+
+
+def announce(rows, now, home, emit):
+    """Emit the candidates not announced in the last 24 h. Returns (lanes emitted, all written)."""
+    path = os.path.join(home, STATE_FILE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            said = json.load(f)["announced"]
+        said = {k: v for k, v in said.items()
+                if isinstance(v, (int, float)) and now - v < ANNOUNCE_EVERY}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        said = {}
+
+    def save():
+        try:
+            os.makedirs(home, exist_ok=True)
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump({"announced": said}, f, sort_keys=True)
+            os.replace(path + ".tmp", path)
+        except OSError:
+            return False
+        return True
+
+    sent = []
+    for r in rows:
+        if r["verdict"] != "candidate" or r["lane"] in said:
+            continue
+        if not NAME_RE.match(r["session"]) or (r["node"] and not NAME_RE.match(r["node"])):
+            continue
+        # memory first: if it cannot be kept, say nothing rather than repeat it on every run
+        said[r["lane"]] = int(now)
+        if not save():
+            return sent, False
+        if not emit(candidate_event(r, now)):
+            del said[r["lane"]]
+            save()
+            return sent, False
+        sent.append(r["lane"])
+    return sent, True
+
+
+def stem_place():
+    """The sibling stem-place, loaded as a module: its placements() is what --list shows."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "stem-place")
+    loader = importlib.machinery.SourceFileLoader("stem_place_for_lane", path)
+    module = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader(loader.name, loader))
+    old, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = old
+    return module
+
+
+def read_placements():
+    """{(host, session): placement}. stem-place reads an unreadable bus as an empty one, which
+    here would call every lane unplaced; so the bus is read here and the failure raised."""
+    try:
+        with open(C.events_path(), "rb") as f:
+            lines = [ln for ln in f
+                     if b'"session-placed"' in ln or b'"session-unplaced"' in ln]
+    except FileNotFoundError:
+        lines = []
+    except OSError as e:
+        raise Unreadable("the bus could not be read (%s)" % type(e).__name__)
+    return stem_place().placements(lines)
+
+
+def placed_files(path):
+    try:
+        names = os.listdir(path)
+    except OSError as e:
+        raise Unreadable("--placed-dir could not be read (%s)" % type(e).__name__)
+    return sorted(n for n in names if n.startswith("PLACED-") and n.endswith(".md"))
+
+
+def protect_entries(path, now):
+    """([(machine, session)] not expired, count of lines that are not entries). `until` a date
+    holds through the end of that UTC day, as `gb lane import-protect` reads it."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        raise Unreadable("--protect could not be read (%s)" % type(e).__name__)
+    entries, bad = [], 0
+    for line in lines:
+        text = line.split("#", 1)[0].strip()
+        if not text:
+            continue
+        m = PROTECT_RE.match(text)
+        try:
+            until = calendar.timegm(time.strptime(m.group(3), "%Y-%m-%d")) + 86400 \
+                if m and m.group(3) else 0
+        except ValueError:
+            m = None
+        if m is None:
+            bad += 1
+        elif (not until or until > now) and m.group(1, 2) not in entries:
+            entries.append(m.group(1, 2))
+    return entries, bad
+
+
+def hold_reasons(row, now):
+    """The reasons of the row's live holds; "?" for a hold that cannot be read (it holds)."""
+    holds = row.get("holds")
+    if holds is None:
+        return []
+    if not isinstance(holds, list):
+        return ["?"]
+    return [str(h.get("reason") or "?") if isinstance(h, dict) else "?"
+            for h in holds if I.held({"holds": [h]}, now)]
+
+
+def inventory(lanes, placements, files, protect, now):
+    """The joined rows: the lanes in fab's order, then what matches no lane."""
+    rows, live, names, held = [], set(), set(), set()
+    for row in lanes:
+        if not isinstance(row, dict) or not isinstance(row.get("lane"), str) \
+                or not LANE_ID_RE.match(row["lane"]):
+            continue
+        node, session = str(row.get("node") or ""), I.session_of(row)
+        state = str(row.get("state") or "")
+        placed = placements.get((node, session))
+        own = row.get("drift")
+        drift = [str(d) for d in own] if isinstance(own, list) else []
+        if state in LIVE_STATES:
+            live.add((node, session))
+            project, name = row["lane"].split("/", 1)
+            names.update((session, name, "%s-%s" % (project, name),
+                          "%s--%s" % (project, name)))
+            if I.held(row, now):
+                held.add((node, session))
+            if placed is None:
+                drift.append("session-no-placement")
+        rows.append({"lane": row["lane"], "subject": row["lane"], "node": node,
+                     "session": session, "state": state,
+                     "placed": placed and {"kind": placed["kind"], "project": placed["project"]},
+                     "holds": hold_reasons(row, now), "drift": drift})
+
+    def orphan(subject, drift, node="", session="", placed=None):
+        rows.append({"lane": None, "subject": subject, "node": node, "session": session,
+                     "state": "", "placed": placed, "holds": [], "drift": [drift]})
+
+    hosts = {node for node, _session in live if node}
+    for (host, session), p in sorted(placements.items()):
+        if host in hosts and p["kind"] in PLACEMENT_KINDS and (host, session) not in live:
+            orphan(session, "placement-no-lane", host, session,
+                   {"kind": p["kind"], "project": p["project"]})
+    for name in files:
+        if name[len("PLACED-"):-len(".md")] not in names:
+            orphan(name, "placed-file-no-lane")
+    for machine, session in protect:
+        if (machine, session) not in held:
+            orphan("%s:%s" % (machine, session), "protect-no-hold", machine, session)
+    return rows
+
+
+def run_inventory(a, now, out, err):
+    try:
+        lanes = fab_lanes(a.fab)
+        placements = read_placements()
+        files = [] if a.placed_dir is None else placed_files(a.placed_dir)
+        protect, bad = ([], 0) if a.protect is None else protect_entries(a.protect, now)
+    except Unreadable as e:
+        err.write("%s: %s\n" % (PROG, e))
+        return 2
+    rows = inventory(lanes, placements, files, protect, now)
+    n_lanes = sum(1 for r in rows if r["lane"])
+    n_drift = sum(len(r["drift"]) for r in rows)
+    if n_lanes != len(lanes):
+        err.write("%s: %d row(s) without a lane id were left out\n" % (PROG, len(lanes) - n_lanes))
+    if bad:
+        err.write("%s: %d protect line(s) are not machine:session [until YYYY-MM-DD]\n"
+                  % (PROG, bad))
+    if a.json:
+        json.dump({"rows": rows, "lanes": n_lanes, "drift": n_drift}, out, indent=2,
+                  sort_keys=True)
+        out.write("\n")
+        return 0
+    fmt = "%-34s %-14s %-10s %-11s %-12s %s\n"
+    out.write(fmt % ("LANE", "NODE", "STATE", "PLACED", "HOLDS", "DRIFT"))
+    for r in rows:
+        out.write(fmt % (
+            r["lane"] or "-:" + shown(r["subject"]), shown(r["node"] or "-"),
+            shown(r["state"] or "-"), r["placed"]["kind"] if r["placed"] else "-",
+            ",".join(shown(h) for h in r["holds"]) or "-",
+            ",".join(shown(d) for d in r["drift"]) or "-"))
+    out.write("lanes=%d drift=%d\n" % (n_lanes, n_drift))
+    return 0
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog=PROG, description="report on lanes; closes nothing",
+                                 allow_abbrev=False)
+    sub = ap.add_subparsers(dest="verb", metavar="{report,inventory}")
+    sub.required = True
+    rep = sub.add_parser("report", help="which lanes are reap candidates", allow_abbrev=False)
+    rep.add_argument("--json", action="store_true")
+    rep.add_argument("--emit", action="store_true",
+                     help="append one %s line per new candidate" % CANDIDATE)
+    rep.add_argument("--fab", default="fab", help="the fab program to read lanes from")
+    inv = sub.add_parser("inventory", help="lanes joined with placements (read-only)",
+                         allow_abbrev=False)
+    inv.add_argument("--json", action="store_true")
+    inv.add_argument("--placed-dir", metavar="DIR", help="also list PLACED-*.md files of no lane")
+    inv.add_argument("--protect", metavar="FILE",
+                     help="also list protect entries that no live hold covers")
+    inv.add_argument("--fab", default="fab", help="the fab program to read lanes from")
+    return ap
+
+
+def run(argv, now=None, home=None, emit=None, out=sys.stdout, err=sys.stderr):
+    a = build_parser().parse_args(argv)
+    now = time.time() if now is None else now
+    if a.verb == "inventory":
+        return run_inventory(a, now, out, err)
+    home = home or C.state_home()
+    try:
+        lanes = fab_lanes(a.fab)
+        times, asks = read_bus()
+    except Unreadable as e:
+        err.write("%s: %s\n" % (PROG, e))
+        return 1
+    rows = evaluate(lanes, times, ask_names(asks, P.registry(home)), P.read_projects(), now)
+    if len(rows) != len(lanes):
+        err.write("%s: %d row(s) without a lane id were left out\n" % (PROG, len(lanes) - len(rows)))
+    sent, ok = announce(rows, now, home, emit or C.append_event) if a.emit else ([], True)
+    if a.json:
+        json.dump({"lanes": rows, "emitted": sent}, out, indent=2, sort_keys=True)
+        out.write("\n")
+    else:
+        out.write("%-34s %-14s %7s %-9s %s\n" % ("LANE", "NODE", "IDLE(h)", "VERDICT", "WHY"))
+        for r in rows:
+            idle = "-" if r["idle_s"] is None else "%.1f" % (r["idle_s"] / 3600.0)
+            out.write("%-34s %-14s %7s %-9s %s%s\n" % (
+                r["lane"], shown(r["node"]), idle, r["verdict"], shown(r["why"]),
+                " (ttl expired)" if r["ttl_expired"] else ""))
+    if not ok:
+        err.write("%s: a candidate could not be announced\n" % PROG)
+        return 3
+    return 0
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv == ["--selftest"]:
+        return selftest()
+    return run(argv)
+
+
+# ----- selftest ----------------------------------------------------------------
+
+
+def selftest():
+    tmp = tempfile.mkdtemp(prefix="stem-lane-test.")
+    old = os.environ.get("CC_COCKPIT_STATE")
+    os.environ["CC_COCKPIT_STATE"] = tmp
+    fails = []
+
+    def check(c, what):
+        if not c:
+            fails.append(what)
+    try:
+        _selftest(tmp, check)
+    finally:
+        if old is None:
+            os.environ.pop("CC_COCKPIT_STATE", None)
+        else:
+            os.environ["CC_COCKPIT_STATE"] = old
+        shutil.rmtree(tmp, ignore_errors=True)
+    for f in fails:
+        print("FAIL:", f)
+    if fails:
+        return 1
+    print("selftest ok")
+    return 0
+
+
+def _selftest(tmp, check):
+    now = 1_800_000_000
+    hour = 3600
+
+    def row(name, idle=30 * hour, obs_age=100, state="running", holds=(), rules=(), **kw):
+        r = {"lane": "proj/" + name, "project": "proj", "name": name, "node": "node-a",
+             "state": state, "session": "proj--" + name, "holds": list(holds),
+             "idle_reap_s": 24 * hour, "ttl_until": 0,
+             "observed": {"ts": now - obs_age, "rules": list(rules), "session_live": True,
+                          "stream_mtime": now - idle, "last_commit_ts": now - 40 * hour,
+                          "bytes": 1}}
+        r.update(kw)
+        return r
+
+    fake = os.path.join(tmp, "fab")
+    data = os.path.join(tmp, "lanes.json")
+    with open(fake, "w", encoding="utf-8") as f:
+        f.write("#!/usr/bin/env python3\nimport sys\n"
+                "assert sys.argv[1:] == ['lanes', '--json']\n"
+                "sys.stdout.write(open(%r).read())\n" % data)
+    os.chmod(fake, 0o755)
+    sent = []
+
+    def emit(ev):
+        sent.append(ev)
+        return True
+
+    def lanes(rows, wrap=True):
+        with open(data, "w", encoding="utf-8") as f:
+            json.dump({"lanes": rows} if wrap else rows, f)
+
+    def bus(*evs):
+        with open(C.events_path(), "a", encoding="utf-8", newline="") as f:
+            for ev in evs:
+                f.write(json.dumps(ev) + "\n")
+
+    def go(*argv, **kw):
+        out, err = io.StringIO(), io.StringIO()
+        rc = run(["report", "--fab", fake] + list(argv), now=kw.get("at", now), home=tmp,
+                 emit=kw.get("emit", emit), out=out, err=err)
+        return rc, out.getvalue(), err.getvalue()
+
+    def whys():
+        rc, out, err = go("--json")
+        check(rc == 0, ("report", rc, err))
+        return {r["lane"].split("/")[1]: r["why"] for r in json.loads(out or '{"lanes": []}')["lanes"]}
+
+    # STALE_S is 2700 (the story's older "31 minutes is unobservable" predates it): 31 min is
+    # still observable, and only an observation older than 2700 s is not.
+    lanes([row("t31", obs_age=31 * 60), row("stale", obs_age=I.STALE_S + 1),
+           row("never", observed=None),
+           row("nosignal", observed={"ts": now, "rules": [], "stream_mtime": None,
+                                     "last_commit_ts": None}),
+           row("held", holds=[{"hold_id": "h-00000001", "until": 0}]),
+           row("lapsed", holds=[{"hold_id": "h-00000002", "until": now - 1}]),
+           row("asked"), row("young", idle=2 * hour,
+                             observed={"ts": now, "rules": [], "stream_mtime": None,
+                                       "last_commit_ts": now - 2 * hour}),
+           row("dirty", rules=["uncommitted", "unpushed"]),
+           row("down", state="reaping"), row("busy"), row("swept")])
+    bus({"ts": now - 50, "session": "proj--asked", "state": "ask-opened", "source": "stem-ask",
+         "ask": {"id": "a1", "project": "proj--asked", "text": "?"}},
+        {"ts": now - 60, "session": "proj--busy", "state": "working", "source": "cc-flag",
+         "origin": "node-a"},
+        {"ts": now - 60, "session": "proj--swept", "state": "working", "source": "sweep"},
+        {"ts": now - 60, "session": "proj--swept", "state": "done", "source": "gb-lane"})
+    got = whys()
+    want = {"t31": "idle", "stale": "unobservable", "never": "unobservable",
+            "nosignal": "unobservable", "held": "hold", "lapsed": "idle", "asked": "ask",
+            "young": "active", "dirty": "unsafe:uncommitted", "down": "not-running",
+            "busy": "active", "swept": "idle"}
+    check(got == want, ("verdicts", got))
+
+    # an ask filed under the lane's project skips every lane of it; resolved, it no longer does
+    bus({"ts": now - 40, "session": "proj", "state": "ask-opened", "source": "stem-ask",
+         "ask": {"id": "a2", "project": "proj", "text": "?"}})
+    check(whys()["t31"] == "ask", "an open ask on the project skips")
+    bus({"ts": now - 30, "session": "proj", "state": "ask-resolved", "source": "stem-ask",
+         "ask": {"id": "a2", "project": "proj"}})
+    check(whys()["t31"] == "idle", "a resolved ask does not")
+
+    # --emit: one line, then none for 24 h
+    lanes([row("t30", ttl_until=now - 5), row("stale", obs_age=2 * I.STALE_S)], wrap=False)
+    rc, out, err = go("--emit")
+    check(rc == 0 and len(sent) == 1, ("first emit", rc, out, err, sent))
+    check(sent and sent[0]["state"] == CANDIDATE and sent[0]["source"] == PROG
+          and sent[0]["session"] == "proj--t30" and sent[0]["lanereap"] == {
+              "lane": "proj/t30", "node": "node-a", "idle_s": 30 * hour, "ttl_expired": True},
+          ("the line", sent))
+    check("proj/t30" in out and "30.0" in out and "candidate" in out, ("table", out))
+    rc, _, _ = go("--emit")
+    check(rc == 0 and len(sent) == 1, ("second run writes none", sent))
+    lanes([row("t30", obs_age=-24 * hour)])
+    go("--emit", at=now + ANNOUNCE_EVERY)
+    check(len(sent) == 2, ("announced again after 24 h", sent))
+
+    # a failed append is not remembered
+    lanes([row("lost")])
+    rc, _, _ = go("--emit", emit=lambda ev: False)
+    check(rc == 3, ("failed emit", rc))
+    go("--emit")
+    check(len(sent) == 3, ("retried", sent))
+
+    # without --emit nothing is written
+    lanes([row("quiet")])
+    go()
+    check(len(sent) == 3, "report alone emits nothing")
+
+    # the shape `fab la --json` prints: the lane record is under each row's "record"
+    def table(*rows):
+        with open(data, "w", encoding="utf-8") as f:
+            json.dump({"resource": "lanes", "columns": ["PIN", "LANE"], "rows": list(rows)}, f)
+
+    record = row("fabrow", holds=[{"hold_id": "h-00000003", "until": 0}])
+    table({"id": "proj/fabrow@node-a", "status": "ok", "fresh_ts": now - 100,
+           "cells": {"PIN": "-", "LANE": "proj/fabrow"}, "record": record})
+    check(whys() == {"fabrow": "hold"}, "fab's table shape is read")
+    table()
+    check(whys() == {}, "an empty fab table is no lanes")
+    table({"id": "proj/fabrow@node-a", "cells": {}})
+    rc, _, err = go()
+    check(rc == 1 and "no lane record" in err, ("a row without a record", rc, err))
+
+    for bad in ("not json", "{}"):
+        with open(data, "w", encoding="utf-8") as f:
+            f.write(bad)
+        rc, _, err = go("--emit")
+        check(rc == 1 and err.startswith("stem-lane:"), ("bad fab output", bad, rc, err))
+
+    # there is no way to ask for a close
+    for argv in (["report", "--close"], ["close"]):
+        old, sys.stderr = sys.stderr, io.StringIO()
+        try:
+            build_parser().parse_args(argv)
+            check(False, ("accepted", argv))
+        except SystemExit as e:
+            check(e.code == 2, ("rejected", argv, e.code))
+        finally:
+            sys.stderr = old
+
+    _selftest_inventory(tmp, check, fake, lanes, row, now)
+
+
+def _selftest_inventory(tmp, check, fake, lanes, row, now):
+    def place(*entries):
+        with open(C.events_path(), "w", encoding="utf-8", newline="") as f:
+            for host, session, kind in entries:
+                ev = L.placed_event(now, host, session, "proj", kind, "stem-place")
+                ev["origin"] = host                   # the fold takes a peer's own host
+                f.write(json.dumps(ev) + "\n")
+
+    def go(*argv, **kw):
+        out, err = io.StringIO(), io.StringIO()
+        rc = run(["inventory", "--fab", kw.get("fab", fake)] + list(argv), now=now,
+                 out=out, err=err)
+        return rc, out.getvalue(), err.getvalue()
+
+    def found(*argv):
+        rc, out, err = go("--json", *argv)
+        check(rc == 0, ("inventory", rc, err))
+        doc = json.loads(out or '{"rows": [], "lanes": 0, "drift": 0}')
+        check(doc["drift"] == sum(len(r["drift"]) for r in doc["rows"]), ("drift count", doc))
+        return {r["subject"]: r["drift"] for r in doc["rows"]}, doc
+
+    hold = {"hold_id": "h-00000001", "until": 0, "reason": "protect"}
+    lapsed = {"hold_id": "h-00000002", "until": now - 1, "reason": "review"}
+    lanes([row("placed", holds=[hold, lapsed]), row("bare", state="seeding", holds=[lapsed]),
+           row("gone", state="down", holds=[hold]), row("odd", drift=["running-no-session"]),
+           {"lane": "bad id"}])
+    place(("node-a", "proj--placed", "loop"), ("node-a", "proj--odd", "interactive"),
+          ("node-a", "stray", "loop"), ("node-a", "proj--gone", "interactive"),
+          ("node-a", "a-job", "job"), ("node-b", "elsewhere", "loop"))
+    with open(C.events_path(), "rb") as f:
+        before = f.read()
+
+    # neither flag: the join of the rows and the placements, nothing else
+    got, doc = found()
+    check(got == {"proj/placed": [], "proj/bare": ["session-no-placement"], "proj/gone": [],
+                  "proj/odd": ["running-no-session"], "stray": ["placement-no-lane"],
+                  "proj--gone": ["placement-no-lane"]}, ("join", got))
+    check(doc["lanes"] == 4 and doc["drift"] == 4, ("counts", doc))
+    first = doc["rows"][0]
+    check(first["placed"] == {"kind": "loop", "project": "proj"} and first["holds"] == ["protect"]
+          and first["node"] == "node-a" and first["state"] == "running", ("a row", first))
+
+    placed = os.path.join(tmp, "placed")
+    os.mkdir(placed)
+    for name in ("PLACED-proj--placed.md", "PLACED-bare.md", "PLACED-proj-odd.md",
+                 "PLACED-gone.md", "PLACED-old-thing.md", "notes.md"):
+        with open(os.path.join(placed, name), "w", encoding="utf-8") as f:
+            f.write("never read\n")
+    with_files, _doc = found("--placed-dir", placed)
+    check({k: v for k, v in with_files.items() if k not in got} == {
+        "PLACED-gone.md": ["placed-file-no-lane"],
+        "PLACED-old-thing.md": ["placed-file-no-lane"]}, ("placed files", with_files))
+
+    protect = os.path.join(tmp, "protect.txt")
+    with open(protect, "w", encoding="utf-8") as f:
+        f.write("# a comment\nnode-a:proj--placed\nnode-a:proj--bare  # lapsed hold\n"
+                "node-a:proj--gone until 2099-01-01\nnode-b:proj--placed\n"
+                "node-a:expired until 2000-01-01\nnot an entry\n"
+                "node-a:baddate until 2099-13-01\n")
+    with_protect, _doc = found("--protect", protect)
+    check({k: v for k, v in with_protect.items() if k not in got} == {
+        "node-a:proj--bare": ["protect-no-hold"], "node-a:proj--gone": ["protect-no-hold"],
+        "node-b:proj--placed": ["protect-no-hold"]}, ("protect", with_protect))
+    rc, out, err = go("--protect", protect, "--placed-dir", placed)
+    lines = out.splitlines()
+    check(rc == 0 and lines[0].split() == ["LANE", "NODE", "STATE", "PLACED", "HOLDS", "DRIFT"]
+          and lines[-1] == "lanes=4 drift=9" and "-:stray" in out
+          and "-:PLACED-old-thing.md" in out, ("table", rc, out))
+    check("2 protect line(s)" in err, ("bad protect lines are said", err))
+    with open(C.events_path(), "rb") as f:
+        check(f.read() == before, "inventory appends nothing")
+
+    # a date holds through the end of that UTC day
+    with open(protect, "w", encoding="utf-8") as f:
+        f.write("node-a:today until 2026-12-22\nnode-a:over until 2026-12-21\n")
+    for at in (1797897600, 1797983999):     # 2026-12-22 00:00:00 and 23:59:59 UTC
+        check(protect_entries(protect, at) == ([("node-a", "today")], 0), ("protect day", at))
+    check(protect_entries(protect, 1797984000) == ([], 0), "protect day is over")
+
+    for argv in (["--protect", os.path.join(tmp, "none")],
+                 ["--placed-dir", os.path.join(tmp, "none")]):
+        rc, out, err = go(*argv)
+        check(rc == 2 and not out and err.startswith("stem-lane:"), ("unreadable", argv, rc, err))
+    rc, out, err = go(fab=os.path.join(tmp, "no-fab"))
+    check(rc == 2 and not out, ("no fab", rc, err))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

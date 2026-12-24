@@ -59,6 +59,10 @@ import time
 _V4_STRICT = re.compile(r"\A(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}\Z")
 PIN_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 LABEL = "bearer"
+# A runners line the operator has PAUSED (`paused=<why>`, e.g. `paused=until-fix`): withheld with
+# reason `paused`, whatever else the line grants. Paused wins over `bearer=`: a bearer is never sent
+# to a paused runner. It changes only the reason word, never what is granted.
+PAUSED_LABEL = "paused"
 LAN_HTTP = "lan-http"
 TAILNET_HTTP = "tailnet-http"
 PIN_PREFIX = "pin:"
@@ -74,7 +78,7 @@ WITHHELD_EVERY = 6 * 3600          # security-review ruling 4: 6 h, in memory, o
 FP_SHOW = 16                       # C4: hex digits of a fingerprint any output may carry
 EVENT = "fed-bearer-withheld"
 # The fixed vocabulary of a withheld line's `reason`.
-REASONS = ("not-listed", "not-granted", "bad-label", "not-private", "runners-unsafe",
+REASONS = ("not-listed", "not-granted", "paused", "bad-label", "not-private", "runners-unsafe",
            "tls-failed", "pin-mismatch", "redirect", "not-tailnet", "no-credential")
 #: Test seam for the runners file's Windows ACL read (_stem_winacl.trust_problem's runner).
 _RUNNERS_ACL_RUNNER = None
@@ -397,14 +401,19 @@ def legacy_event(peer, now=None, source="stemd"):
 
 # ----- the decision ----------------------------------------------------------------
 
-def bearer_route(name, host, port, label, file_ok=True):
+def bearer_route(name, host, port, label, file_ok=True, paused=False):
     """{name, mode, reason, url, host, port, pin}. mode is "pin", "lan-http",
     "tailnet-http" or "withheld"; reason is "" unless withheld. Decided before any socket opens.
+    `paused` (the line carries a non-empty `paused=` label) withholds with reason `paused`,
+    with or without a `bearer=` label: paused wins.
     `pin` is internal (never printed: see public())."""
     r = {"name": name, "mode": "withheld", "reason": "", "url": "", "host": str(host or ""),
          "port": port, "pin": ""}
     if not file_ok:
         r["reason"] = "runners-unsafe"
+        return r
+    if paused:
+        r["reason"] = "paused"
         return r
     if label is None or label == "":
         r["reason"] = "not-granted"
@@ -455,12 +464,19 @@ def _hostport(h):
     return "[%s]" % h if ":" in h else h
 
 
+def is_paused(labels):
+    """True when a runners line's labels carry a non-empty `paused=` (parse_labels drops an
+    empty value, so `paused=` alone is no pause)."""
+    return bool((labels or {}).get(PAUSED_LABEL))
+
+
 def route_for(peer, file_ok=True):
     """bearer_route for a parsed runners entry ({name, fingerprint, labels}); the route
     carries the line's fingerprint, which picks the per-node credential (#4b)."""
     lab = peer.get("labels") or {}
     host = lab.get("host") or lab.get("addr") or lab.get("address") or ""
-    r = bearer_route(peer["name"], host, lab.get("port") or 8787, lab.get(LABEL), file_ok)
+    r = bearer_route(peer["name"], host, lab.get("port") or 8787, lab.get(LABEL), file_ok,
+                     paused=is_paused(lab))
     r["fingerprint"] = peer.get("fingerprint") or ""
     r["legacy"] = legacy_opt_in(lab)
     return r
@@ -808,6 +824,21 @@ def selftest(log=None):
     assert route_for(peers[0])["mode"] == "lan-http", "the first bearer= wins"
     assert route_for(peers[1])["mode"] == "lan-http", "an empty value is no key"
     assert route_for(peers[2]) ["reason"] == "not-granted"
+    # PAUSED (`paused=<why>` on the line): its own reason word, refused like not-granted, and it
+    # wins over a bearer= grant on the same line (a paused runner is never sent a bearer).
+    pz = parse_runners("fpA peerA host=10.0.0.5,paused=until-fix\n"
+                       "fpB peerB host=10.0.0.6,paused=until-fix,bearer=lan-http\n"
+                       "fpC peerC host=10.0.0.7,bearer=lan-http,paused=until-fix\n"
+                       "fpD peerD host=10.0.0.8\n"
+                       "fpE peerE host=10.0.0.9,paused=,bearer=lan-http\n")
+    assert [route_for(p)["reason"] for p in pz] == ["paused", "paused", "paused", "not-granted", ""]
+    assert [route_for(p)["mode"] for p in pz] == ["withheld"] * 4 + ["lan-http"], \
+        "an EMPTY paused= is no pause; any non-empty one withholds"
+    assert route_for(pz[0], file_ok=False)["reason"] == "runners-unsafe", "an unsafe file says so first"
+    assert bearer_route("p", "10.0.0.1", 8787, "lan-http", paused=True)["mode"] == "withheld"
+    assert "paused" in REASONS and refusal_text("paused") == "bearer withheld: paused"
+    assert summary([route_for(pz[1])])["withheld"] == [{"name": "peerB", "reason": "paused"}]
+    assert withheld_event("peerA", "paused")["reason"] == "paused", "a known word, not bad-label"
     # public() and summary() never carry the pin (C4)
     rp = route_for({"name": "z", "labels": {"host": "10.0.0.9", "bearer": "pin:" + P}})
     assert P not in repr(public(rp)) and P not in repr(summary([rp]))
@@ -1046,7 +1077,7 @@ def selftest(log=None):
             assert PJ.infra_members(big) == PJ.INFRA_ALL
             assert PJ.is_infra("anything", {}, big) and PJ.infra_over_cap(big)
             assert not PJ.infra_over_cap(tmp)
-            assert RS.read_allow(plant("send-hosts", "host-a.example.org\n")) == set()
+            assert RS.read_allow(plant("send-hosts", "host-a.example.org alpha\n")) == {}
             assert TK._read_relays(plant("lease-relays", "box1 relay-a.example.org\n")) == {}
             # over 64 KiB in BYTES but not in characters (2-byte UTF-8): still refused, the cap is in bytes
             multi = os.path.join(big, "send-hosts")
@@ -1055,7 +1086,7 @@ def selftest(log=None):
             os.chmod(multi, 0o600)
             WACL.fixture_owner_only(multi)
             assert os.path.getsize(multi) > 65536 and len(open(multi, encoding="utf-8").read()) <= 65536
-            assert RS.read_allow(multi) == set()
+            assert RS.read_allow(multi) == {}
             os.environ.pop("STEM_SE_CUT", None)
             plant(SE.FILE, "STEM_SE_CUT=/a/long/value/cut\n")
             assert SE.load(big) == [] and "STEM_SE_CUT" not in os.environ
@@ -1143,6 +1174,9 @@ def selftest(log=None):
         try:
             st_, _b, ex, _a = call(bearer_route("p", "127.0.0.1", L.port, None))
             assert isinstance(ex, BearerRefused) and ex.reason == "not-granted"
+            for _lab in (None, "lan-http"):     # paused, alone or over a grant: refused, no connect
+                st_, _b, ex, _a = call(bearer_route("p", "127.0.0.1", L.port, _lab, paused=True))
+                assert isinstance(ex, BearerRefused) and ex.reason == "paused", _lab
             st_, _b, ex, _a = call(bearer_route("p", "127.0.0.1", L.port, "lan-http", False))
             assert ex.reason == "runners-unsafe"
             time.sleep(0.3)

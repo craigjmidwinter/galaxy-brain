@@ -40,8 +40,12 @@ date.
 | `stack` | `{"over": "<slot id>", "size": <percent>}` — put this slot in the TOP part of that slot's column instead of beside it. See below. |
 
 A `session` slot whose `node` is not this machine is the **remote** case: its pane cannot be
-moved here, so it runs `ssh -t <host> tmux attach -t =<name>` instead, with `<host>` read from
-the runner inventory's `host=` label. This is the one place a nested attach still applies, and it
+moved here, so it runs `ssh -t -- <target> tmux attach -t =<name>` instead. `<target>` is the
+`ssh=` label on the node's line in the runner inventory (`ssh=alias` or `ssh=user@host`), or the
+node's name when the line has none, so a node name that is an ssh alias needs no label. It is
+never the `host=` label: that is where the node's API answers, and behind a tunnel it is
+`127.0.0.1`. A loopback target, or one that is not a plain `[user@]host`, is refused and eye
+says which node needs an `ssh=` label. This is the one place a nested attach still applies, and it
 is safe there because the two tmux servers share neither a prefix nor a client.
 
 **A command is an argv list, not a string.** It is composed into a shell command for tmux, and
@@ -151,8 +155,8 @@ doing nothing to a live workspace that is now one panel short. Joining first als
 refusals somewhere to stand.
 
 **Refusals leave the panel exactly as it was, never blank.** A target that is not running, a
-session whose only window holds only its pane (§2.3), a remote node with no `host=` label in the
-runner inventory: each says so on stderr and repoints nothing.
+session whose only window holds only its pane (§2.3), a remote node with no ssh target (not in the
+runner inventory, or its `ssh=` label or name was refused): each says so on stderr and repoints nothing.
 
 **A stacked layout survives an apply.** The re-even is skipped when anything is stacked, for the
 same reason it runs before the stacks at build time: `even-horizontal` puts every pane in one row
@@ -229,9 +233,20 @@ the typing one. A session panel stays read-only whatever the entry says. Typing 
 host's key is an access grant: add the flag only where the operator has granted it.
 
 The file names a route and holds no credential; the via host's own key does the far hop. A broken file or entry is
-said out loud and the row is refused as before. A session name or socket outside `A-Za-z0-9_@%+,./=-` is
-never passed through a relay (on Windows, PowerShell and ssh.exe parse the argv before any POSIX
-shell does), and the relay argv never carries a double quote. The file is executable argv: it has
+said out loud and the row is refused as before. A session name outside `A-Za-z0-9_@+-` (or a socket outside those and `.`) is
+never put into a command for another host, relayed or direct (on Windows, PowerShell and ssh.exe parse the argv before any POSIX
+shell does, and a Windows far end has no POSIX quoting at all): the slot or jump is refused and says so without repeating the name.
+No such argv ever carries a double quote, so a **command** slot on another node whose argv holds one is refused too.
+Names are printed only after every character a terminal would act on has been replaced with `?`, and a
+refusal never repeats a name that is not plain.
+
+**A remote slot assumes a POSIX shell at the far end.** The attach line is `PATH=$PATH:… tmux attach -t '=<name>'`.
+A Windows node's sshd hands that to cmd.exe (or to PowerShell when `DefaultShell` is set), where it is not a
+command: the slot fails to attach and its pane shows the ssh error and retries. Nothing is injected, and
+nothing is guessed: to support a Windows far end, first measure on that node (1) which shell sshd runs
+(`reg query HKLM\SOFTWARE\OpenSSH /v DefaultShell`), (2) which of `tmux attach -t =<name>`,
+`tmux attach -t '=<name>'` and `psmux attach -t <name>` reaches the session when sent as the ssh command,
+and (3) whether a session attached that way from another machine lands in the right pane. The file is executable argv: it has
 exactly the trust of the state home it sits in, so keep that directory the operator's own. A
 **command** slot on such a node is never relayed: a command run through a relay is not a lane
 attach, and no entry grants it.

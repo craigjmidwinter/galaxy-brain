@@ -849,7 +849,7 @@ MANIFEST = [
     {"id": "danger.zap", "effect": "dangerous", "dry_run": True, "summary": "Zap", "params": _params({"note": NOTE})},
     {"id": "records.wipe", "effect": "write", "dry_run": True, "summary": "Clear", "params": _params({"note": NOTE})},
 ]
-CALLERS = ("pac-dashboard", "ratey", "peer2", "uploader")
+CALLERS = ("demo-frontend", "ratey", "peer2", "uploader")
 FAMILIES = ("shopping", "expense", "file", "big", "slow", "limit", "redirect", "agent", "danger", "records",
             "unserved", "legacy")
 
@@ -975,7 +975,7 @@ def _selftest():
                     "redirect.me", "agent.message", "danger.zap", "records.wipe", "unserved.thing",
                     "legacy.file"]
         registry = {"schema": O.SCHEMA_CALLERS, "callers": {
-            "pac-dashboard": {"panels": {"pac": all_caps}, "rate": {"per_min": 1000, "per_hour": 10000},
+            "demo-frontend": {"panels": {"pac": all_caps}, "rate": {"per_min": 1000, "per_hour": 10000},
                               "stdin_cap": {"expense.record": 128 * 1024, "file.upload": 4096}},
             "ratey": {"panels": {"pac": ["shopping.add", "limit.hit"]},
                       "rate": {"per_min": 2, "per_hour": 100}},
@@ -1050,7 +1050,7 @@ def _selftest():
             return raw
 
         # sanity: a plain request round-trips with THIS caller's family token
-        code, res, err = submit("pac-dashboard", req("shopping.add"))
+        code, res, err = submit("demo-frontend", req("shopping.add"))
         # logs[-3:] names the exception CLASS behind an "internal" (never its text)
         assert code == 0 and res["status"] == "ok" and res["ids"], (code, res, err, logs[-3:])
 
@@ -1073,29 +1073,29 @@ def _selftest():
                 raise AssertionError("peer_uid accepted %r on %s" % (bad[:8], plat))
             except OSError:
                 pass
-        assert panel.auth_seen[-1] == tokens[("pac-dashboard", "shopping")]
-        assert panel.posts[-1][2] == "pac-dashboard"
+        assert panel.auth_seen[-1] == tokens[("demo-frontend", "shopping")]
+        assert panel.posts[-1][2] == "demo-frontend"
         assert not K.ops_check(vendor, "ops-result", res), "the broker passed on an invalid ops-result"
 
         # --- test 1: stdin cap (manifest max_bytes, callers.json fallback, 16 MiB ceiling) --
         n0 = posts()
-        code, _, err = submit("pac-dashboard", sized("shopping.add", O.DEFAULT_CAP + 1))
+        code, _, err = submit("demo-frontend", sized("shopping.add", O.DEFAULT_CAP + 1))
         assert code == 2 and "too_large" in err, (code, err)
-        code, _, err = submit("pac-dashboard", sized("file.upload", 1024 * 1024 + 1))
+        code, _, err = submit("demo-frontend", sized("file.upload", 1024 * 1024 + 1))
         assert code == 2 and "too_large" in err, (code, err)
-        code, _, err = submit("pac-dashboard", sized("expense.record", 128 * 1024 + 1, "note"))
+        code, _, err = submit("demo-frontend", sized("expense.record", 128 * 1024 + 1, "note"))
         assert code == 2 and "too_large" in err, (code, err)
-        code, _, err = submit("pac-dashboard", b"{" + b" " * (2 * 1024 * 1024))
+        code, _, err = submit("demo-frontend", b"{" + b" " * (2 * 1024 * 1024))
         assert code == 2 and "too_large" in err, (code, err)
         assert posts() == n0, "an over-cap request was forwarded"
-        code, res, err = submit("pac-dashboard", sized("file.upload", 1024 * 1024))
+        code, res, err = submit("demo-frontend", sized("file.upload", 1024 * 1024))
         assert code == 0 and res["status"] == "ok", (code, err)
         assert posts() == n0 + 1 and len(json.dumps(panel.posts[-1][1])) > 1000000
-        code, res, err = submit("pac-dashboard", sized("expense.record", 128 * 1024, "note"))
+        code, res, err = submit("demo-frontend", sized("expense.record", 128 * 1024, "note"))
         assert code == 0, (code, err)
-        code, res, err = submit("pac-dashboard", sized("shopping.add", O.DEFAULT_CAP))
+        code, res, err = submit("demo-frontend", sized("shopping.add", O.DEFAULT_CAP))
         assert code == 0, (code, err)
-        crow = broker.registry["pac-dashboard"]
+        crow = broker.registry["demo-frontend"]
         assert O.HARD_CAP == K.OPS_MAX_BYTES_LIMIT == 16 * 1024 * 1024, O.HARD_CAP
         assert broker.cap_for("uploader", {"stdin_cap": {}}, "pac", "big.upload") == 14 * 1024 * 1024
         n1 = posts()
@@ -1125,30 +1125,30 @@ def _selftest():
             except O.ConfigError:
                 loaded = False
             assert loaded is ok, ("stdin_cap", n, loaded)
-        assert broker.cap_for("pac-dashboard", crow, "pac", "file.upload") == 1024 * 1024
-        assert broker.cap_for("pac-dashboard", crow, "pac", "agent.message") == O.MESSAGE_CAP
+        assert broker.cap_for("demo-frontend", crow, "pac", "file.upload") == 1024 * 1024
+        assert broker.cap_for("demo-frontend", crow, "pac", "agent.message") == O.MESSAGE_CAP
         assert panel.posts[-1][0] == "/api/ops/call"
         print("test 1 (stdin cap): over-cap is exit 2 and never forwarded; the manifest's max_bytes, else "
               "callers.json, else 64 KiB, never over 16 MiB; a declared 14 MiB passes")
 
         # --- S2: the capability comes from the ssh command, and caps the read --------------
         n0 = posts()
-        code, _, err = submit("pac-dashboard", req("expense.record"), cap="shopping.add")
+        code, _, err = submit("demo-frontend", req("expense.record"), cap="shopping.add")
         assert code == 2 and "capability_mismatch" in err, (code, err)
-        code, _, err = submit("pac-dashboard", req("shopping.add"), cap="lookup")
+        code, _, err = submit("demo-frontend", req("shopping.add"), cap="lookup")
         assert code == 2 and "capability_mismatch" in err, (code, err)
-        code, _, err = submit("pac-dashboard", req("shopping.add"), cap="agent.message")
+        code, _, err = submit("demo-frontend", req("shopping.add"), cap="agent.message")
         assert code == 2 and "capability_mismatch" in err, (code, err)
         # the read is held to the HEADER's capability (64 KiB), not the caller's largest (1 MiB)
-        code, _, err = submit("pac-dashboard", sized("file.upload", 512 * 1024), cap="shopping.add")
+        code, _, err = submit("demo-frontend", sized("file.upload", 512 * 1024), cap="shopping.add")
         assert code == 2 and "too_large" in err, (code, err)
         # a header capability this caller may not use is refused before the body is read
-        code, _, err = submit("pac-dashboard", req("big.upload"), cap="big.upload")
+        code, _, err = submit("demo-frontend", req("big.upload"), cap="big.upload")
         assert code == 5 and "not_allowed" in err, (code, err)
         # ops.audit is reconcile's alone, even if a registry somehow allowed it (belt and braces)
         crow["panels"]["pac"].add(O.OPS_AUDIT)
         try:
-            code, _, err = submit("pac-dashboard", req(O.OPS_AUDIT), cap=O.OPS_AUDIT)
+            code, _, err = submit("demo-frontend", req(O.OPS_AUDIT), cap=O.OPS_AUDIT)
             assert code == 5 and "not_allowed" in err, (code, err)
         finally:
             crow["panels"]["pac"].discard(O.OPS_AUDIT)
@@ -1170,13 +1170,13 @@ def _selftest():
         r0 = panel.requests_seen()
         for v in bad:
             raw = vendor.read("test/fixtures/ops/" + v["file"])
-            code, _, err = submit("pac-dashboard", raw, cap=hcap.get(v["kind"]))
+            code, _, err = submit("demo-frontend", raw, cap=hcap.get(v["kind"]))
             assert code == 2, "invalid vector %s was not exit 2 (%d %s)" % (v["file"], code, err)
         assert panel.requests_seen() == r0, "the fake panel saw an invalid vector"
         for v in good:
             doc = json.loads(vendor.read("test/fixtures/ops/" + v["file"]).decode("utf-8"))
             assert O.validate(vendor, doc) == doc["schema"], v["file"]
-            code, res, err = submit("pac-dashboard", doc)
+            code, res, err = submit("demo-frontend", doc)
             assert code == 0, "valid vector %s refused: %s" % (v["file"], err)
         kinds = {}
         for v in index["vectors"]:
@@ -1212,34 +1212,34 @@ def _selftest():
                   len(PATTERN_VERDICTS)))
 
         # --- test 3: label (A3') ----------------------------------------------------------
-        code, res, err = submit("pac-dashboard", req("shopping.add", **{
+        code, res, err = submit("demo-frontend", req("shopping.add", **{
             "from": "conductor", "priority": {"level": "high", "basis": "advisory", "asserted_by": "conductor"}}))
         assert code == 0, err
         sent = panel.posts[-1][1]
-        assert sent["from"] == "pac-dashboard", sent["from"]
-        assert sent["priority"]["asserted_by"] == "pac-dashboard", sent["priority"]
+        assert sent["from"] == "demo-frontend", sent["from"]
+        assert sent["priority"]["asserted_by"] == "demo-frontend", sent["priority"]
         assert "conductor" not in json.dumps(sent)
         msg = json.loads(vendor.read("test/fixtures/ops/panel-agent-message--valid--text-exactly-4000-bytes-"
                                      "multibyte.json").decode("utf-8"))
         msg["request_id"] = "msg-label-0001"
-        assert submit("pac-dashboard", msg)[0] == 0
-        assert panel.posts[-1][0] == "/api/ops/agent/messages" and panel.posts[-1][1]["from"] == "pac-dashboard"
+        assert submit("demo-frontend", msg)[0] == 0
+        assert panel.posts[-1][0] == "/api/ops/agent/messages" and panel.posts[-1][1]["from"] == "demo-frontend"
         print("test 3 (label): from and priority.asserted_by reach the panel as the argv label (requests "
               "and agent messages)")
 
         # --- one token per (panel, CALLER, family) (spec section 12 amendment) -----------------
         rid = "same-id-00000001"
-        code_a, res_a, err_a = submit("pac-dashboard", req("shopping.add", rid=rid))
+        code_a, res_a, err_a = submit("demo-frontend", req("shopping.add", rid=rid))
         code_b, res_b, err_b = submit("peer2", req("shopping.add", rid=rid))
         assert code_a == 0 and code_b == 0, (err_a, err_b)
         for r in (res_a, res_b):
             assert r["status"] == "ok" and not r.get("replayed") and r.get("reason") != "id_reuse", r
         assert res_a["ids"] != res_b["ids"], (res_a, res_b)
-        assert [a for p, b, a in panel.posts[-2:]] == ["pac-dashboard", "peer2"], panel.posts[-2:]
-        assert panel.writes[("pac-dashboard", rid)] == 1 and panel.writes[("peer2", rid)] == 1, panel.writes
+        assert [a for p, b, a in panel.posts[-2:]] == ["demo-frontend", "peer2"], panel.posts[-2:]
+        assert panel.writes[("demo-frontend", rid)] == 1 and panel.writes[("peer2", rid)] == 1, panel.writes
         assert panel.auth_seen[-1] == tokens[("peer2", "shopping")]
         look = {"schema": O.SCHEMA_LOOKUP, "panel": "pac", "request_id": rid}
-        assert submit("pac-dashboard", look)[1]["ids"] == res_a["ids"]
+        assert submit("demo-frontend", look)[1]["ids"] == res_a["ids"]
         assert submit("peer2", look)[1]["ids"] == res_b["ids"]
         n0 = posts()
         code, _, err = submit("notoken", req("shopping.add"))
@@ -1252,9 +1252,9 @@ def _selftest():
         n0 = posts()
         code, _, err = submit("nobody", req("shopping.add"))
         assert code == 5, (code, err)
-        code, _, err = submit("pac-dashboard", req("shopping.tick"))
+        code, _, err = submit("demo-frontend", req("shopping.tick"))
         assert code == 5, (code, err)
-        code, _, err = submit("pac-dashboard", req("shopping.add", panel="other"))
+        code, _, err = submit("demo-frontend", req("shopping.add", panel="other"))
         assert code == 5, (code, err)
         code, _, err = submit("ratey", req("expense.record"))
         assert code == 5, (code, err)
@@ -1265,7 +1265,7 @@ def _selftest():
         b2 = Broker(p2, expect, me + 1, creds, code_files=code_files, log=logs.append, trust_root=tmp)
         b2.start()
         threading.Thread(target=b2.bind().serve_forever, daemon=True).start()
-        code, _, err = submit("pac-dashboard", req("shopping.add"), sock=p2.socket_path)
+        code, _, err = submit("demo-frontend", req("shopping.add"), sock=p2.socket_path)
         assert code == 5 and "peer_not_allowed" in err, (code, err)
         assert posts() == n0, "a refused caller was forwarded"
         print("test 4 (caller not allowed): unlisted caller, capability, panel or peer uid is exit 5, no forward")
@@ -1277,7 +1277,7 @@ def _selftest():
         code, _, err = submit("ratey", req("shopping.add"))
         assert code == 4 and "door_rate_limited" in err, (code, err)
         assert posts() == n0 + 2
-        code, res, err = submit("pac-dashboard", req("limit.hit"))
+        code, res, err = submit("demo-frontend", req("limit.hit"))
         assert code == 0 and res["status"] == "rate_limited", (code, res, err)
         print("test 5 (rate limits): the door limit is exit 4, no forward; a panel's rate_limited is exit 0")
 
@@ -1294,13 +1294,13 @@ def _selftest():
             s.connect(p3.socket_path)
             s.sendall((json.dumps({"v": 1, "caller": caller, "capability": cap}) + "\n").encode())
             return s
-        c1, c2 = stall("pac-dashboard"), stall("peer2")
-        assert _wait(lambda: set(b3.caller_slots) == {"pac-dashboard", "peer2"}), b3.caller_slots
+        c1, c2 = stall("demo-frontend"), stall("peer2")
+        assert _wait(lambda: set(b3.caller_slots) == {"demo-frontend", "peer2"}), b3.caller_slots
         code, _, err = submit("uploader", req("big.upload"), sock=p3.socket_path)
         assert code == 4 and "broker_busy" in err, (code, err)
         c2.close()
         assert _wait(lambda: "peer2" not in b3.caller_slots)
-        code, _, err = submit("pac-dashboard", req("shopping.add"), sock=p3.socket_path)
+        code, _, err = submit("demo-frontend", req("shopping.add"), sock=p3.socket_path)
         assert code == 4 and "caller_busy" in err, (code, err)
         t0 = time.monotonic()
         c1.settimeout(10)
@@ -1316,7 +1316,7 @@ def _selftest():
         assert O.MAX_HANDLES == 4 and O.PER_CALLER == 1 and O.READ_TIMEOUT < 60
         # lookups use the in-memory index and never read the audit file
         watch[0], opened[:] = True, []
-        code, res, err = submit("pac-dashboard", {"schema": O.SCHEMA_LOOKUP, "panel": "pac", "request_id": rid})
+        code, res, err = submit("demo-frontend", {"schema": O.SCHEMA_LOOKUP, "panel": "pac", "request_id": rid})
         watch[0] = False
         assert code == 0 and res["ids"] == res_a["ids"], (code, res, err)
         audit_dir = os.path.realpath(paths.audit_dir)
@@ -1324,7 +1324,7 @@ def _selftest():
         # ...and the index is rebuilt at startup from the kept audit files
         b4 = Broker(p3, expect, me, creds, code_files=code_files, log=logs.append, trust_root=tmp)
         b4.start()
-        assert b4.audit.find("pac-dashboard", "pac", rid) == "shopping.add"
+        assert b4.audit.find("demo-frontend", "pac", rid) == "shopping.add"
         assert b4.audit.find("peer2", "pac", "never-sent-0001") is None
         print("S3: the N+1th concurrent connection is exit 4 broker_busy; a second from one caller is exit 4 "
               "caller_busy; a stalled read ends at its deadline (2 s here, %g s in production); lookups never "
@@ -1335,46 +1335,46 @@ def _selftest():
             "slow.thing needs the 1 s timeout, not the 14 MiB case's"
         panel.hang = 3.0                     # longer than SHORT_FORWARD_TIMEOUT: it must time out
         r6 = req("slow.thing")
-        code, res, err = submit("pac-dashboard", r6)
+        code, res, err = submit("demo-frontend", r6)
         assert code == 0 and res["status"] == "unknown", (code, res, err)
         panel.hang = 0.0
         look = {"schema": O.SCHEMA_LOOKUP, "panel": "pac", "request_id": r6["request_id"]}
-        code, res, err = submit("pac-dashboard", look)
+        code, res, err = submit("demo-frontend", look)
         assert code == 0 and res["status"] == "ok" and res["request_id"] == r6["request_id"], (code, res, err)
-        code, res, err = submit("pac-dashboard", dict(look, request_id="never-sent-0001"))
+        code, res, err = submit("demo-frontend", dict(look, request_id="never-sent-0001"))
         assert code == 0 and res["status"] == "not_seen", (code, res)
         assert not K.ops_check(vendor, "ops-result", res)
         code, res, err = submit("peer2", look)
         assert code == 0 and res["status"] == "not_seen", "a caller saw another caller's request"
-        code, _, err = submit("pac-dashboard", dict(look, extra="x"))
+        code, _, err = submit("demo-frontend", dict(look, extra="x"))
         assert code == 2, "an ops-lookup/1 with an extra field passed (the schema is closed)"
         print("test 6 (timeout): a hung panel is exit 0 unknown; the ops-lookup/1 returns the stored result")
 
         # --- test 7: same-id resend -----------------------------------------------------------
         r7 = req("shopping.add")
-        code, first, err = submit("pac-dashboard", r7)
+        code, first, err = submit("demo-frontend", r7)
         assert code == 0 and first["status"] == "ok" and not first.get("replayed"), (first, err)
-        code, again, err = submit("pac-dashboard", r7)
+        code, again, err = submit("demo-frontend", r7)
         assert code == 0 and again.get("replayed") is True and again["ids"] == first["ids"], (again, err)
-        assert panel.writes[("pac-dashboard", r7["request_id"])] == 1, panel.writes
+        assert panel.writes[("demo-frontend", r7["request_id"])] == 1, panel.writes
         r7b = dict(r7, params={"note": BODY_MARKER, "qty": 2})
-        code, res, err = submit("pac-dashboard", r7b)
+        code, res, err = submit("demo-frontend", r7b)
         assert code == 0 and res["status"] == "refused" and res["reason"] == "id_reuse", res
         print("test 7 (same-id resend): replayed true, the panel wrote once; a changed body is id_reuse")
 
         # --- test 8: kill switch ----------------------------------------------------------------
         n0 = posts()
         _write(paths.disabled, "# test\npac/shopping.add\n")
-        code, res, err = submit("pac-dashboard", req("shopping.add"))
+        code, res, err = submit("demo-frontend", req("shopping.add"))
         assert code == 0 and res["status"] == "disabled", (code, res)
         assert not K.ops_check(vendor, "ops-result", res)
-        assert submit("pac-dashboard", req("slow.thing"))[1]["status"] == "ok"
+        assert submit("demo-frontend", req("slow.thing"))[1]["status"] == "ok"
         _write(paths.disabled, "pac\n")
-        assert submit("pac-dashboard", req("slow.thing"))[1]["status"] == "disabled"
-        assert submit("pac-dashboard", dict(msg, request_id="msg-killed-0001"))[1]["status"] == "disabled"
+        assert submit("demo-frontend", req("slow.thing"))[1]["status"] == "disabled"
+        assert submit("demo-frontend", dict(msg, request_id="msg-killed-0001"))[1]["status"] == "disabled"
         os.chmod(paths.disabled, 0o000)
         if os.geteuid() != 0:
-            assert submit("pac-dashboard", req("shopping.add"))[1]["status"] == "disabled", \
+            assert submit("demo-frontend", req("shopping.add"))[1]["status"] == "disabled", \
                 "an unreadable kill switch failed open"
         os.unlink(paths.disabled)
         assert posts() == n0 + 1, "a disabled op was forwarded"
@@ -1383,13 +1383,13 @@ def _selftest():
         # extra: manifest refusals, K3, redirects, plain http, gate 404, secrets in error text
         n0 = posts()
         for cap in ("unserved.thing", "danger.zap", "records.wipe"):
-            code, res, _ = submit("pac-dashboard", req(cap))
+            code, res, _ = submit("demo-frontend", req(cap))
             assert code == 0 and res["status"] == "refused" and res["reason"] == "no_such_capability", (cap, res)
         assert posts() == n0, "an unserved or opsCheck-dropped capability was forwarded"
         assert any("dropped by opsCheck" in line for line in logs)
         # 0.1.4: a served params FILE NAME is refused BY NAME, not as an unknown
         # capability or a bare schema error, and nothing is sent.
-        code, res, err = submit("pac-dashboard", req("legacy.file"))
+        code, res, err = submit("demo-frontend", req("legacy.file"))
         assert code == 3 and res is None and K.PARAMS_FILE_NAME in err, (code, res, err)
         assert posts() == n0, "a capability served with a params file name was forwarded"
         line = [l for l in logs if "legacy.file" in l]
@@ -1407,14 +1407,14 @@ def _selftest():
         why = K.served_params_problem(odd)
         assert why and "240-character string" in why and "../a b" not in why, why
         b64 = "AIza" + "B" * 35 + "C" * 5       # a secret shape that random base64 hits by chance
-        code, res, err = submit("pac-dashboard", req("file.upload", params={"content": b64}))
+        code, res, err = submit("demo-frontend", req("file.upload", params={"content": b64}))
         assert code == 0 and res["status"] == "ok", ("a declared base64 field was scanned", err)
         # F2: an exempt base64 field is still held to its node: the alphabet and padding
-        code, _, err = submit("pac-dashboard", req("file.upload", params={"content": "QUJD" + "!"}))
+        code, _, err = submit("demo-frontend", req("file.upload", params={"content": "QUJD" + "!"}))
         assert code == 2 and "not base64" in err and "$.params.content" in err, (code, err)
-        code, _, err = submit("pac-dashboard", req("file.upload", params={"note": b64}))
+        code, _, err = submit("demo-frontend", req("file.upload", params={"note": b64}))
         assert code == 2 and "secret" in err and "$.params.note" in err and "AIza" not in err, err
-        code, res, _ = submit("pac-dashboard", req("redirect.me"))
+        code, res, _ = submit("demo-frontend", req("redirect.me"))
         assert code == 0 and res["status"] == "unknown", res
         assert len(panel.posts) == n0 + 2, "a redirect was followed"
         try:
@@ -1422,18 +1422,18 @@ def _selftest():
             raise AssertionError("plain http to a non-loopback host was accepted")
         except O.ConfigError:
             pass
-        _write(os.path.join(creds, O.credential_name("pac", "pac-dashboard", "limit")), "not-a-valid-token\n",
+        _write(os.path.join(creds, O.credential_name("pac", "demo-frontend", "limit")), "not-a-valid-token\n",
                0o600)
-        code, res, _ = submit("pac-dashboard", req("limit.hit"))
+        code, res, _ = submit("demo-frontend", req("limit.hit"))
         assert code == 0 and res["status"] == "refused" and res["reason"] == "unauthorized_scope", res
         assert not K.ops_check(vendor, "ops-result", res)
         sec = req("shopping.add")
         sec["params"]["k"] = "sk-" + "a" * 30 + BODY_MARKER
-        code, _, err = submit("pac-dashboard", sec)
+        code, _, err = submit("demo-frontend", sec)
         assert code == 2 and "$.params.k" in err and BODY_MARKER not in err, err
         sec2 = req("shopping.add")
         sec2["params"]["x y " + BODY_MARKER] = "\u200b"
-        code, _, err = submit("pac-dashboard", sec2)
+        code, _, err = submit("demo-frontend", sec2)
         assert code == 2 and BODY_MARKER not in err and "$.params…" in err, err
         tampered = _tree(os.path.join(tmp, "tampered"), sockdir)
         _copy_cfg(paths, tampered)
@@ -1462,7 +1462,7 @@ def _selftest():
         au = O.Audit(os.path.join(arot, "audit.jsonl"), max_bytes=1500)
         proto = {k: None for k in O.AUDIT_KEYS}
         for i in range(40):
-            au.write(dict(proto, ts=O.utc_iso(), caller="pac-dashboard", panel="pac", capability="shopping.add",
+            au.write(dict(proto, ts=O.utc_iso(), caller="demo-frontend", panel="pac", capability="shopping.add",
                           request_id="rq-rot-%04d" % i, exit=0, status="ok"))
         files = O.Audit.files_of(au.path)
         assert len(files) >= 4, files
@@ -1471,7 +1471,7 @@ def _selftest():
         t_old = time.time() - 49 * 3600
         os.utime(old, (t_old, t_old))
         for i in range(40, 80):
-            au.write(dict(proto, ts=O.utc_iso(), caller="pac-dashboard", panel="pac", capability="shopping.add",
+            au.write(dict(proto, ts=O.utc_iso(), caller="demo-frontend", panel="pac", capability="shopping.add",
                           request_id="rq-rot-%04d" % i, exit=0, status="ok"))
         assert not os.path.exists(old) and all(os.path.exists(p) for p in files[1:-1]), "a kept file went"
         assert au.rebuild_index() == len(au.rows()) > 70
@@ -1526,7 +1526,7 @@ def _selftest():
                     r.pop("ids", None)
             panel.last_at = max(time.time(), panel.last_at + 0.001)
             panel.audit.append({"at": O.utc_iso(panel.last_at), "request_id": "panel-only-0001",
-                                "capability": "shopping.add", "actor": "pac-dashboard", "status": "ok",
+                                "capability": "shopping.add", "actor": "demo-frontend", "status": "ok",
                                 "bytes": 10, "body_sha256": None, "_seq": panel.next_seq})
             panel.next_seq += 1
             panel.last_at += 0.001
@@ -1605,7 +1605,7 @@ def _selftest():
               "capped at 20; the bus never opened")
 
         # --- test 9: bus pin --------------------------------------------------------------------
-        broker.spool.agent_reply("pac-dashboard", "pac", r7["request_id"], O.utc_iso())
+        broker.spool.agent_reply("demo-frontend", "pac", r7["request_id"], O.utc_iso())
         os.chmod(bus, 0o600)
         os.unlink(bus)
         os.environ["CC_COCKPIT_STATE"] = state
@@ -1744,13 +1744,13 @@ def _selftest():
                 assert why in str(e), e
             _write(paths.registry, {"schema": O.SCHEMA_CALLERS, "callers": bad_reg})
             n_logs = len(logs)
-            assert broker.reload() is False and broker.registry.get("pac-dashboard")
+            assert broker.reload() is False and broker.registry.get("demo-frontend")
             assert len(logs) == n_logs + 1 and why in logs[-1], logs[-1]
         _write(reg, {"schema": O.SCHEMA_CALLERS, "callers": {"x": {"panels": {"pac": ["shopping.add"]},
                                                                    "rate": {"per_min": 1, "per_hour": 1}}}})
         assert list(O.load_registry(reg)) == ["x"]
         _write(paths.registry, "{not json")
-        assert broker.reload() is False and broker.registry.get("pac-dashboard")
+        assert broker.reload() is False and broker.registry.get("demo-frontend")
         print("registry: a door caller listing ops.audit, or named stem-ops, is refused at load and a SIGHUP "
               "keeps the previous registry")
         print("selftest ok — 11 spec tests + S2-S6%s" % note)

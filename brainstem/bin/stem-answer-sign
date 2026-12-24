@@ -2,6 +2,7 @@
 """stem-answer-sign: the operator's LOCAL KEY HOLDER for answering an ask. Never a browser.
 
     stem-answer-sign <ask id> <choice index | approve|deny|grant | answer text...>
+    stem-answer-sign <ask id> --dismiss   the reserved "Dismiss / not needed": a signed no
     stem-answer-sign --check          what is configured, with reason words only
     stem-answer-sign --selftest
 
@@ -72,6 +73,7 @@ import _stem_answersig as AS  # noqa: E402
 import _stem_operator as OP  # noqa: E402
 
 SEED_CAP = 4096
+DISMISS_ARG = "--dismiss"           # the whole answer tail: the reserved "Dismiss / not needed"
 TOKEN_CAP = 512
 WINDOWS = "SKIPPED on Windows: the seed's owner and mode are not checked (no /dev/fd either)"
 # PKCS#8 header of an Ed25519 private key: the 32 seed bytes follow. Only the SHAPE is checked here;
@@ -257,7 +259,13 @@ def build_body(key, item, operator, resolver, *, answer, now, seq=1):
     """The /respond body for `item`, signed by `key`. `answer` is the argv tail."""
     kw = {}
     out = {}
-    if item["kind"] == "choose":
+    if list(answer) == [DISMISS_ARG]:
+        # the card's reserved option, "Dismiss / not needed": signed as outcome
+        # "dismissed", with no choice, verb or text (any kind, enter-secret too)
+        kw["dismiss"] = True
+    elif item["kind"] == "enter-secret":
+        raise ValueError("a secret ask is never answered here, only dismissed")
+    elif item["kind"] == "choose":
         kw["choice"] = int(answer[0])
     elif item["kind"] == "answer":
         kw["text"] = " ".join(answer).strip()
@@ -276,6 +284,8 @@ def build_body(key, item, operator, resolver, *, answer, now, seq=1):
         out["decision"] = kw["decision"]
     if "text" in kw:
         out["text"] = kw["text"]
+    if kw.get("dismiss"):
+        out["dismiss"] = True
     out.update(resolver=resolver, version=item["version"], kind=item["kind"],
                attest={"alg": "ed25519", "kid": kid, "sig": base64.urlsafe_b64encode(sig).rstrip(b"=").decode()},
                answered_at=now, seq=seq, ask_sha256=h, **{"class": obj["class"]})
@@ -411,6 +421,25 @@ def selftest():
                 spec.loader.exec_module(ref)
                 for msg in (b"x", AS.DOMAIN + b'{"a":1}'):
                     assert key.sign(msg) == ref.sign(seed, msg), "openssl and the RFC 8032 reference differ"
+            # card dismiss: --dismiss signs outcome "dismissed" with no answer field; it verifies only
+            # as a dismissal, never as approve. A secret ask is never ANSWERED here.
+            item = {"id": "20991231-abcdef", "kind": "approve", "store": "ask", "project": "p", "text": "q?",
+                    "opened": "2099-12-31T00:00:00Z", "version": "0123456789abcdef",
+                    "dismiss": "Dismiss / not needed"}
+            body = build_body(key, item, "op-test", "board:op-test", answer=[DISMISS_ARG], now=1, seq=1)
+            assert body["dismiss"] is True and not {"choice", "decision", "text"} & set(body), body
+            pin = {AS.kid_of(key.public()): {"alg": "ed25519", "status": "active",
+                                             "pub": AS._b64url(key.public())}}
+            sig_kw = dict(answered_at=1, seq=1, keys=pin, for_="op-test", resolver="board:op-test")
+            assert AS.verify_answer(item, body["attest"], dismiss=True, **sig_kw)[0], "a signed dismissal"
+            assert not AS.verify_answer(item, body["attest"], decision="approve", **sig_kw)[0], \
+                "a dismissal never verifies as approve"
+            try:
+                build_body(key, dict(item, kind="enter-secret"), "op-test", "board:op-test",
+                           answer=["hunter2"], now=1)
+                assert False, "a secret ask took an answer"
+            except ValueError:
+                pass
         except _Skip:
             pass
         finally:

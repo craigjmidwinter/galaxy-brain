@@ -26,7 +26,7 @@ Brainstem's `stemd` gets two read-only routes:
 | route | body |
 |---|---|
 | `GET /api/board` | `{"at": <epoch>, "count": N, "board": [...]}`, which is `_stem.open_board()` as-is |
-| `GET /api/asks`  | `{"at": <epoch>, "count": N, "asks": [...]}`, which is `_stem.open_asks()` as-is, plus `overview_origin` when `keys_url` is set (an origin only) |
+| `GET /api/asks`  | `{"at": <epoch>, "count": N, "asks": [...]}`, which is `_stem.open_asks()` as-is |
 
 Both go through `handle()` as ops `board` and `asks`, so the unix socket and
 `--rig` see them too. The folds are reused, not re-derived. Both are GET only:

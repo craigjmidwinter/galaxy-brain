@@ -259,6 +259,8 @@ def usage_for(events, requesters, now):
         if not jid:
             continue
         ts = ev.get("ts", 0)
+        if state in events_mod.TERMINAL_JOB_STATES and not events_mod.is_terminal_job_event(ev):
+            continue                           # a forgery notice naming a live job ends nothing (A'' C1, N5)
         if state == "job-queued":
             requester = (job.get("spec") or job).get("requester") or job.get("requester")
             if requester in want:

@@ -605,6 +605,92 @@ def c2_selftest(ui):
     return len(planted) + 2
 
 
+# ---- no private panel in the cockpit (UX item 0, 2026-12-09) -----------------------------------------------------
+# The author's private panel is not part of the product. The cockpit's files (every text file under web/ui, comments
+# included) may not name it, its domain, or the link-out it used to have; and stemd's /api/asks may not grow an origin
+# for one. Narrow on purpose: the generic English word "overview" in lower case passes, a capitalised "Overview" (the
+# panel's proper name) does not, and there is none in the cockpit today.
+#
+# The author's domain is not written here (Bosun's nit N-a on 53e2ecb5: a regex-escaped domain is a form f3 does not catch,
+# so this file would carry it into a public port). It is read at run time from the ONE place the tree records it,
+# tools/f3_gate.py's READABLE pattern "domain" (with its fault-test plant), so this check refuses exactly what f3 calls the
+# domain, case-insensitively, and fails loudly if that pattern is ever gone rather than silently checking less.
+def _f3_domain():
+    """(compiled domain pattern, a planted string it matches), both from tools/f3_gate.py."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_f3_gate_terms", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                                                  "f3_gate.py"))
+    f3 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(f3)
+    rx = dict(f3.READABLE).get("domain")
+    plant = f3.PLANTS.get("domain")
+    if rx is None or not plant or not rx.search(plant) or not (rx.flags & re.I):
+        raise SystemExit("console_check: tools/f3_gate.py no longer records the author's domain as READABLE['domain'] "
+                         "(case-insensitive, with a matching plant); the no-private-panel check cannot run without it")
+    return rx, plant
+
+
+DOMAIN_RX, DOMAIN_PLANT = _f3_domain()
+PANEL_TERMS = (
+    (DOMAIN_RX, "the author's domain"),
+    (re.compile(r"\bOverview\b"), "the private panel's name"),
+    (re.compile(r"overview_origin|overviewAskUrl", re.I), "the link out to the private panel"),
+)
+
+
+def panel_findings(ui_texts, stemd_src):
+    """[str]. `ui_texts` {name: text} for every web/ui file; `stemd_src` stemd's source."""
+    out = []
+    for name, text in sorted(ui_texts.items()):
+        for rx, what in PANEL_TERMS:
+            m = rx.search(text)
+            if m:
+                out.append("%s:%d names %s (%r): the cockpit links to nothing outside the product"
+                           % (name, text[:m.start()].count("\n") + 1, what, m.group(0)))
+    m = re.search(r'\n    if op == "asks":\n(.*?)\n    if op == ', stemd_src, re.S)
+    if not m:
+        out.append("stemd: the asks op (`if op == \"asks\":` in handle()) was not found")
+    elif re.search(r"origin|dict\(", m.group(1)):
+        out.append("stemd: /api/asks adds a field to the asks fold (an origin, or dict(...)); it serves the fold as-is")
+    return out
+
+
+def read_panel(ui_files):
+    texts = {}
+    for n in sorted(ui_files):
+        p = os.path.join(UI, n)
+        if os.path.isfile(p) and n.endswith((".js", ".css", ".html")):
+            with open(p, encoding="utf-8") as f:
+                texts[n] = f.read()
+    with open(STEMD, encoding="utf-8") as f:
+        return texts, f.read()
+
+
+def panel_selftest(ui):
+    texts, src = read_panel(ui)
+    clean = panel_findings(texts, src)
+    assert clean == [], clean
+    asks = re.search(r'\n    if op == "asks":\n(.*?)\n    if op == ', src, re.S).group(1)
+    planted = {
+        "a link label": (dict(texts, **{"app.js": texts["app.js"] + '\nel("a", "x", "Answer this on Overview");'}), src,
+                         "private panel's name"),
+        "a comment": (dict(texts, **{"app.css": texts["app.css"] + "\n/* as Overview draws it */"}), src, "private panel's name"),
+        "the domain": (dict(texts, **{"index.html": texts["index.html"] + "\n<!-- %s -->" % DOMAIN_PLANT}), src, "domain"),
+        "the domain, case changed": (dict(texts, **{"index.html": texts["index.html"] + "\n<!-- %s -->" % DOMAIN_PLANT.swapcase()}),
+                                     src, "domain"),
+        "the helper": (dict(texts, **{"console-model.js": texts["console-model.js"] + "\nfunction overviewAskUrl() {}"}), src,
+                       "link out"),
+        "an origin on /api/asks": (texts, src.replace(asks, asks.replace("return read_fold(", "return dict(origin=o) or read_fold(", 1), 1),
+                                   "serves the fold as-is"),
+    }
+    for what, (t, sv, expect) in planted.items():
+        got = panel_findings(t, sv)
+        assert any(expect in g for g in got), "planted panel fault not caught (%s): %s" % (what, got)
+    assert panel_findings(dict(texts, **{"app.js": texts["app.js"] + "\n// an overview of the rail"}), src) == [], \
+        "the generic word passes"
+    return len(planted) + 1
+
+
 def cockpit_innerhtml(files):
     return sum(len(re.findall(INNERHTML, strip_code(n, t))) for n, t in files.items())
 
@@ -799,9 +885,11 @@ def selftest():
     assert any("console.html is missing" in g for g in findings(f, docs, ui, posts)), "missing file reported"
     n = cockpit_selftest(docs, posts, ui)
     c2 = c2_selftest(ui)
+    pn = panel_selftest(ui)
     print("console_check selftest: ok (the console's one write is pinned; 29 planted faults caught; the cockpit's six "
           "writes and innerHTML ceiling are pinned; %d planted cockpit faults caught; the CSP, the ask paths and the "
-          "signing call (C2): %d planted faults caught; the clean tree is clean)" % (n, c2))
+          "signing call (C2): %d planted faults caught; no private panel in the cockpit: %d planted faults caught; the "
+          "clean tree is clean)" % (n, c2, pn))
     return 0
 
 
@@ -894,13 +982,14 @@ def main(argv):
     bad += cockpit_findings(cockpit, docs, posts, ui)
     bad += cockpit_cloud_findings(cockpit, docs)
     bad += c2_findings(*read_c2(ui))
+    bad += panel_findings(*read_panel(ui))
     for b in bad:
         print("console_check: " + b)
     print("console_check: %s" % ("FAIL (%d)" % len(bad) if bad else
                                  "ok (one write, POST /api/send from a click; documented routes only; same-origin; the cockpit: "
                                  "POSTs only to its six, innerHTML %d of a ceiling of %d, documented routes only; C2: the "
                                  "CSP on every stemd response, no innerHTML on an ask/thread path, crypto.subtle only in "
-                                 "the signing module)"
+                                 "the signing module; no private panel named in web/ui or added to /api/asks)"
                                  % (cockpit_innerhtml(cockpit), COCKPIT_INNERHTML_MAX)))
     return 1 if bad else 0
 

@@ -17,11 +17,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from galaxybrain import lanes, projects
 from galaxybrain.tui import busfold
 from galaxybrain.tui import model
 from galaxybrain.tui import screen
@@ -104,6 +106,34 @@ class FoldMetricFieldTests(unittest.TestCase):
         fj = busfold.fold(line + "\n", {}, {}, now=1000).jobs["j9"]
         self.assertEqual(fj.requester, "conductor")
         self.assertEqual(fj.ref, "7c8f2ad33d185ba91fb71864462af5d1ea6a20ac")
+
+    def test_a_forgery_notice_does_not_end_a_job_or_rename_its_assignee(self):
+        """A'' review C1: the TUI folds the same notice the budget does."""
+        lines = [json.dumps({"ts": 1000, "session": "job/j7", "state": "job-running",
+                             "job": {"job_id": "j7", "assignee": {"name": "box"}}}),
+                 json.dumps({"ts": 1001, "session": "job/j7", "state": "job-refused",
+                             "job": {"job_id": "j7", "recorded": False, "signature": "unsigned",
+                                     "assignee": {"name": "forger"}}})]
+        fj = busfold.fold("\n".join(lines) + "\n", {}, {}, now=1001).jobs["j7"]
+        self.assertEqual(("job-running", "box"), (fj.state, fj.assignee))
+        self.assertEqual("ok", model._job_status(fj))
+
+    def test_a_retryable_session_refusal_leaves_the_request_pending(self):
+        """A'' review C2: seen-set-full is not a final answer; the request is still pending, not a red row."""
+        lines = [json.dumps({"ts": 1000, "session": "fsession/box/s1", "state": "session-requested",
+                             "sess": {"name": "s1", "runner": "box"}}),
+                 json.dumps({"ts": 1001, "session": "fsession/box/s1", "state": "session-refused",
+                             "sess": {"name": "s1", "runner": "box", "outcome": "refused",
+                                      "signature": "seen-set-full", "retryable": True}})]
+        fs = busfold.fold("\n".join(lines) + "\n", {}, {}, now=1001).sessions["box/s1"]
+        self.assertEqual("session-requested", fs.state)
+        self.assertFalse(fs.errored)
+        self.assertEqual("warn", model._session_status(fs))
+        final = json.dumps({"ts": 1002, "session": "fsession/box/s1", "state": "session-refused",
+                            "sess": {"name": "s1", "runner": "box", "reason": "probe failed"}})
+        fs = busfold.fold("\n".join(lines + [final]) + "\n", {}, {}, now=1002).sessions["box/s1"]
+        self.assertEqual("session-refused", fs.state)
+        self.assertTrue(fs.errored)
 
     def test_job_ref_requester_default_empty(self):
         line = json.dumps({
@@ -268,7 +298,8 @@ class RegistryTests(unittest.TestCase):
         names = [r.name for r in model.all_resources()]
         # `agents` is FIRST and therefore the landing view: `fab` opens on the conversations,
         # not the control plane.
-        self.assertEqual(names, ["agents", "runners", "sessions", "jobs", "peers", "projects"])
+        self.assertEqual(names, ["agents", "runners", "sessions", "jobs", "peers", "projects",
+                                 "lanes"])
 
     def test_aliases_resolve(self):
         for alias, name in (("ru", "runners"), ("se", "sessions"),
@@ -434,6 +465,80 @@ class CliTests(unittest.TestCase):
 
 
 
+class CursesFreeCliTests(unittest.TestCase):
+    """`fab --json` / `--once` must work where the curses module is missing (Windows without
+    windows-curses). A sitecustomize stub makes `import curses` raise ImportError in the child,
+    and the child runs against scratch GB_STATE / GB_BUS, never the real ones."""
+
+    def setUp(self):
+        self.scratch = tempfile.mkdtemp(prefix="fab-nocurses-")
+        self.addCleanup(shutil.rmtree, self.scratch, True)
+        stub = os.path.join(self.scratch, "stub")
+        os.mkdir(stub)
+        with open(os.path.join(stub, "sitecustomize.py"), "w", encoding="utf-8") as f:
+            f.write("import sys\nsys.modules['curses'] = None  # import curses -> ImportError\n")
+        self.stub = stub
+        self.state = os.path.join(self.scratch, "state")
+        os.mkdir(self.state)
+        self.bus = os.path.join(self.scratch, "events.jsonl")
+        with open(self.bus, "w", encoding="utf-8") as f:
+            f.write("")
+
+    def _run(self, *args):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = self.stub + os.pathsep + env.get("PYTHONPATH", "")
+        env["GB_STATE"] = env["FABRIC_STATE"] = self.state
+        env["GB_BUS"] = env["FABRIC_BUS"] = self.bus
+        env["PYTHONUTF8"] = "1"
+        return subprocess.run(
+            [sys.executable, os.path.join(REPO_ROOT, "bin", "fab")] + list(args),
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace")
+
+    def test_the_stub_really_hides_curses(self):
+        proc = subprocess.run(
+            [sys.executable, "-c", "import curses"],
+            env=dict(os.environ, PYTHONPATH=self.stub), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("curses halted", proc.stderr)
+
+    def test_runners_json_exits_zero_without_curses(self):
+        proc = self._run("runners", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        json.loads(proc.stdout)
+
+    def test_projects_once_exits_zero_without_curses(self):
+        proc = self._run("projects", "--once")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_live_screen_without_curses_says_so_and_exits_2(self):
+        # Reach run_on_fabric past the tty guard by faking a tty, with curses unimportable.
+        # The screen must refuse with the one-line message, never a traceback.
+        code = (
+            "import sys, io\n"
+            "class T(io.StringIO):\n"
+            "    def isatty(self): return True\n"
+            "sys.stdout = T()\n"
+            "from galaxybrain.tui import screen\n"
+            "rc = screen.run_on_fabric('runners')\n"
+            "sys.__stdout__.write('RC=%d\\n' % rc)\n"
+            "sys.exit(0 if rc == 2 else 1)\n")
+        env = dict(os.environ, PYTHONPATH=self.stub + os.pathsep + REPO_ROOT)
+        env["GB_STATE"] = env["FABRIC_STATE"] = self.state
+        env["GB_BUS"] = env["FABRIC_BUS"] = self.bus
+        proc = subprocess.run([sys.executable, "-c", code], env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, universal_newlines=True,
+                              encoding="utf-8", errors="replace")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("RC=2", proc.stdout)
+        self.assertIn("fab: the live screen needs the windows-curses package; "
+                      "--once and --json work without it", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+
 class FingerprintCoalescingTests(unittest.TestCase):
     """One physical host is ONE row, however many names it has answered to.
 
@@ -569,6 +674,31 @@ class ProjectsViewTests(unittest.TestCase):
     fold every other table uses, with no filesystem and no network.
     """
 
+    def setUp(self):
+        # The projects builder reads the registry and the bus: never the real ones.
+        self.tmp = tempfile.mkdtemp(prefix="fab-projects-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bus = os.path.join(self.tmp, "events.jsonl")
+        env = mock.patch.dict(os.environ, {
+            "GB_STATE": self.tmp, "FABRIC_STATE": self.tmp,
+            "GB_BUS": self.bus, "FABRIC_BUS": self.bus})
+        env.start()
+        self.addCleanup(env.stop)
+        model._REGISTRY_CACHE.clear()
+        self.addCleanup(model._REGISTRY_CACHE.clear)
+
+    def _register(self, pid, lanes=0):
+        doc = {"version": 1, "project": pid, "remote": "https://example.com/x/%s.git" % pid,
+               "roles": {"dev": {"instructions": "dev.md"}},
+               "sessions": [{"name": "l%d" % i, "kind": "lane", "role": "dev"}
+                            for i in range(lanes)]
+               or [{"name": "web", "command": ["sh"]}]}
+        path = os.path.join(self.tmp, pid + ".fabric.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(doc, handle)
+        with mock.patch.object(projects.federation, "is_conductor", return_value=True):
+            projects.register(path, "tester")
+
     def _sess(self, ts, runner, name, state, project, kind="pinned"):
         payload = {"kind": kind, "tmux": name, "needs": []}
         if project:
@@ -676,9 +806,144 @@ class ProjectsViewTests(unittest.TestCase):
         self.assertEqual(match_cell, "PROJECT")
         self.assertEqual([c for c, _owner in children], ["sessions"])
 
+    def test_a_registered_project_with_no_sessions_appears(self):
+        self._register("orchard", lanes=2)
+        row = self._rows(self._fold([]))["orchard"]
+        self.assertEqual(row.cells["REGISTERED"], "yes")
+        self.assertEqual(row.cells["STATE"], "active")
+        self.assertEqual(row.cells["LANES"], "2")
+        self.assertEqual(row.cells["REMOTE"], "https://example.com/x/orchard.git")
+        self.assertEqual((row.cells["SESSIONS"], row.cells["RUNNING"]), ("0", "0"))
+        self.assertEqual((row.status, row.fresh_ts, row.cells["AGE"]), ("inert", 0, "-"))
+        self.assertIn("no sessions", row.cells["DETAIL"])
+
+    def test_the_lifecycle_state_is_shown(self):
+        self._register("orchard")
+        with mock.patch.object(projects.federation, "is_conductor", return_value=True):
+            projects.set_state("orchard", "dormant", "tester")
+        state = self._fold([self._sess(100, "host-b", "a", "session-started", "orchard")])
+        row = self._rows(state)["orchard"]
+        self.assertEqual(row.cells["STATE"], "dormant")
+        self.assertEqual((row.cells["REGISTERED"], row.cells["SESSIONS"]), ("yes", "1"))
+
+    def test_a_label_only_project_still_appears_unregistered(self):
+        self._register("orchard")
+        state = self._fold([self._sess(100, "host-b", "a", "session-started", "stray")])
+        rows = self._rows(state)
+        self.assertEqual(sorted(rows), ["orchard", "stray"])
+        cells = rows["stray"].cells
+        self.assertEqual([cells[c] for c in ("REGISTERED", "STATE", "LANES", "REMOTE")],
+                         ["no", "-", "0", "-"])
+
+    def test_registry_or_bus_failure_degrades_to_label_only_rows(self):
+        self._register("orchard")
+        state = self._fold([self._sess(100, "host-b", "a", "session-started", "stray")])
+        for name in ("list_all", "read_states"):
+            model._REGISTRY_CACHE.clear()
+            with mock.patch.object(projects, name, side_effect=OSError("boom")):
+                rows = self._rows(state)
+            self.assertEqual(sorted(rows), ["stray"], name)
+            self.assertEqual(rows["stray"].cells["REGISTERED"], "no")
+
+    def test_the_registry_is_read_once_and_cached_for_five_seconds(self):
+        state = self._fold([])
+        with mock.patch.object(model.time, "monotonic", return_value=50.0), \
+                mock.patch.object(projects, "list_all", return_value=[]) as listing:
+            self._rows(state)
+            self._rows(state)
+            self.assertEqual(listing.call_count, 1)
+            model.time.monotonic.return_value = 55.0
+            self._rows(state)
+            self.assertEqual(listing.call_count, 2)
+
+    def test_json_row_shape_is_unchanged_and_new_values_are_string_cells(self):
+        self._register("orchard", lanes=1)
+        proc = subprocess.run(
+            [sys.executable, os.path.join(REPO_ROOT, "bin", "fab"), "projects", "--json"],
+            env=dict(os.environ), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["columns"], [
+            "PIN", "PROJECT", "STATE", "SESSIONS", "RUNNING", "LANES", "RUNNERS", "AGE",
+            "REGISTERED", "REMOTE", "DETAIL"])
+        (row,) = payload["rows"]
+        self.assertEqual(sorted(row), ["cells", "fresh_ts", "id", "status"])
+        self.assertEqual(sorted(row["cells"]), sorted(payload["columns"]))
+        self.assertTrue(all(isinstance(v, str) for v in row["cells"].values()))
+        self.assertEqual((row["cells"]["LANES"], row["cells"]["REGISTERED"]), ("1", "yes"))
+
     def test_project_label_constant_is_imported_not_hardcoded(self):
         from galaxybrain import fabup
         self.assertEqual(model.PROJECT_LABEL, fabup.PROJECT_LABEL)
+
+class LanesResourceTest(unittest.TestCase):
+    """`fab lanes`: the inventory as a table and as JSON, over a seeded temp bus."""
+
+    COLUMNS = ["PIN", "LANE", "PROJECT", "STATE", "NODE", "ROLE", "PUSH", "HOLDS", "TTL", "DRIFT",
+               "AGE"]
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.bus = os.path.join(self.tmp, "events.jsonl")
+        env = mock.patch.dict(os.environ, {
+            "GB_STATE": self.tmp, "GB_BUS": self.bus, "FABRIC_STATE": self.tmp,
+            "FABRIC_BUS": self.bus, "CC_COCKPIT_STATE": self.tmp, "PYTHONUTF8": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        model._LANES_CACHE.clear()
+        self.addCleanup(model._LANES_CACHE.clear)
+        with open(self.bus, "w", encoding="utf-8") as handle:
+            for number, name in enumerate(("alpha", "beta")):
+                event = lanes.requested_event(
+                    "proj/" + name, node="n1", role="dev", push="none", isolation="none",
+                    template="", spec_sha8="0123abcd", ttl_until=0, idle_reap_s=3600,
+                    on_merged="keep", worktree_owner="self", by="op",
+                    req_id="r-%012d" % number)
+                event["ts"] = 1000
+                handle.write(json.dumps(event) + "\n")
+
+    def _build(self):
+        res = model.resource_by_name_or_alias("la")
+        return res, res.build(busfold.fold("", {}, {}, now=1060))
+
+    def test_two_lanes_make_the_table(self):
+        res, rows = self._build()
+        self.assertEqual((res.name, list(res.columns)), ("lanes", self.COLUMNS))
+        self.assertEqual([r.id for r in rows], ["proj/alpha@n1", "proj/beta@n1"])
+        cells = rows[0].cells
+        self.assertEqual(sorted(cells), sorted(self.COLUMNS))
+        self.assertEqual(
+            [cells[c] for c in self.COLUMNS],
+            ["-", "proj/alpha", "proj", "requested", "n1", "dev", "none", "-", "-", "undeclared",
+             "1m"])
+        self.assertEqual((rows[0].status, rows[0].fresh_ts), ("warn", 1000))
+
+    def test_fab_la_json_carries_the_cells_and_the_whole_inventory_row(self):
+        proc = subprocess.run(
+            [sys.executable, os.path.join(REPO_ROOT, "bin", "fab"), "la", "--json"],
+            env=dict(os.environ), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual((payload["resource"], payload["columns"]), ("lanes", self.COLUMNS))
+        self.assertEqual(len(payload["rows"]), 2)
+        row = payload["rows"][0]
+        self.assertEqual(sorted(row), ["cells", "fresh_ts", "id", "record", "status"])
+        _res, built = self._build()
+        self.assertEqual(sorted(row["record"]), sorted(built[0].record))
+        for key in ("lane", "project", "name", "node", "state", "session", "holds", "observed",
+                    "idle_reap_s", "ttl_until", "drift", "declared", "project_state"):
+            self.assertIn(key, row["record"])
+        self.assertEqual((row["record"]["holds"], row["record"]["observed"]), ([], None))
+
+    def test_a_read_that_raises_gives_an_empty_table(self):
+        for target, name in ((lanes, "read"), (projects, "list_all")):
+            model._LANES_CACHE.clear()
+            with mock.patch.object(target, name, side_effect=OSError("boom")):
+                self.assertEqual(self._build()[1], [], name)
+
 
 class RenderJsonFallbackTest(unittest.TestCase):
     """The missing-cell fallback, which the fixture-driven tests cannot reach.

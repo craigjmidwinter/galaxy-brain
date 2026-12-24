@@ -155,3 +155,115 @@ def teardown(repo, path):
         shutil.rmtree(path, ignore_errors=True)
     if repo and os.path.isdir(repo):
         _git(["worktree", "prune"], cwd=repo)
+
+
+#: Why `removal_blocker` keeps a worktree: a closed set, so a report reader can count them.
+BLOCK_LOCKED = "locked"
+BLOCK_DIRTY = "dirty"
+BLOCK_UNCHECKED = "unchecked"
+BLOCK_CODES = (BLOCK_LOCKED, BLOCK_DIRTY, BLOCK_UNCHECKED)
+
+#: How long one check or one plain removal may take. A git that does not answer in this time
+#: makes the worktree `unchecked`, which keeps it.
+SAFE_TIMEOUT_S = 60
+
+#: `evict._PINNED`, for the unattended pair below: the worktree's own config cannot run a hook or
+#: a file-system monitor, or change what git reports through a commit graph.
+PINNED = ("-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
+          "-c", "core.commitGraph=false")
+
+
+def _git_pinned(args, cwd, timeout_s):
+    return _git(list(PINNED) + args, cwd=cwd, timeout_s=timeout_s)
+
+
+def _same_path(a, b):
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def removal_blocker(repo, path, timeout_s=SAFE_TIMEOUT_S):
+    """Why the worktree at `path` must NOT be removed unattended: `(code, detail)`, or `("", "")`.
+
+    For unattended callers only (the runner's housekeeping, LN-14). The code is one of
+    `BLOCK_CODES`:
+
+    * `locked` — `git worktree list --porcelain` shows it locked;
+    * `dirty` — `git status --porcelain --ignored --untracked-files=all` prints anything. Ignored
+      files count: a plain `git worktree remove` deletes them, and they may be the only copy of
+      a build or a note. Also dirty: any tracked file `git ls-files -v` tags assume-unchanged
+      (lowercase) or skip-worktree (`S`), and a sparse checkout (`core.sparseCheckout` true),
+      because git's status and its own clean check do not see an edit to such a file and a
+      plain remove deletes it;
+    * `unchecked` — anything that stops the questions above being answered: no repo, a git
+      error or timeout (`worktree list`, `rev-parse`, `status`, `config`, `ls-files`), a path
+      git does not list as one of the repo's worktrees, or a status that answers for some
+      other repository than this worktree.
+
+    Reads only. Never raises.
+    """
+    try:
+        if not path or not repo or not os.path.isdir(repo):
+            return BLOCK_UNCHECKED, "the repo is not a directory"
+        if os.path.islink(path) or not os.path.isdir(path):
+            return BLOCK_UNCHECKED, "the worktree is not a plain directory"
+        code, out, err = _git_pinned(["worktree", "list", "--porcelain"], cwd=repo, timeout_s=timeout_s)
+        if code != 0:
+            return BLOCK_UNCHECKED, "git worktree list failed (%s): %s" % (code, err[:200])
+        block = None
+        for chunk in out.replace("\r\n", "\n").split("\n\n"):
+            lines = [line for line in chunk.split("\n") if line]
+            if lines and lines[0].startswith("worktree ") and _same_path(lines[0][len("worktree "):], path):
+                block = lines
+                break
+        if block is None:
+            return BLOCK_UNCHECKED, "git does not list it as a worktree of %s" % repo
+        if any(line == "locked" or line.startswith("locked ") for line in block):
+            return BLOCK_LOCKED, "git worktree list shows it locked"
+        if any(line == "prunable" or line.startswith("prunable ") for line in block):
+            return BLOCK_UNCHECKED, "git worktree list shows it prunable"
+        code, top, err = _git_pinned(["rev-parse", "--show-toplevel"], cwd=path, timeout_s=timeout_s)
+        if code != 0 or not top or not _same_path(top, path):
+            return BLOCK_UNCHECKED, "git does not answer for this worktree itself (%s)" % (err[:200] or top)
+        code, out, err = _git_pinned(["status", "--porcelain", "--ignored", "--untracked-files=all"],
+                              cwd=path, timeout_s=timeout_s)
+        if code != 0:
+            return BLOCK_UNCHECKED, "git status failed (%s): %s" % (code, err[:200])
+        if out.strip():
+            return BLOCK_DIRTY, "%d path(s) changed, untracked or ignored" % len(out.strip().splitlines())
+        # `git status` and git's own clean check do not look at a file flagged assume-unchanged
+        # (lowercase tag) or skip-worktree (`S`, which sparse checkout also sets): an edit to one is
+        # invisible to both and a plain remove deletes it. Any such flag holds the worktree.
+        code, out, err = _git_pinned(["config", "--bool", "--get", "core.sparseCheckout"], cwd=path, timeout_s=timeout_s)
+        if code not in (0, 1):
+            return BLOCK_UNCHECKED, "git config failed (%s): %s" % (code, err[:200])
+        if code == 0 and out.strip() == "true":
+            return BLOCK_DIRTY, "a sparse checkout (core.sparseCheckout is true)"
+        code, out, err = _git_pinned(["ls-files", "-v", "-z"], cwd=path, timeout_s=timeout_s)
+        if code != 0:
+            return BLOCK_UNCHECKED, "git ls-files failed (%s): %s" % (code, err[:200])
+        flagged = [e for e in out.split("\0") if e and (e[0].islower() or e[0] == "S")]
+        if flagged:
+            return BLOCK_DIRTY, "%d tracked file(s) flagged assume-unchanged or skip-worktree" % len(flagged)
+        return "", ""
+    except Exception as exc:                              # noqa: BLE001 - unverifiable is kept
+        return BLOCK_UNCHECKED, "the check raised %s" % type(exc).__name__
+
+
+def remove_plain(repo, path, timeout_s=SAFE_TIMEOUT_S):
+    """`git worktree remove <path>`, nothing more: `(True, "")` when the directory is gone,
+    else `(False, why)`.
+
+    NEVER FORCES. No `--force`, no deleting the directory by hand, no `prune`: when git refuses
+    (a change appeared since `removal_blocker` looked, a submodule, a lock), the worktree stays
+    exactly as it was and the caller reports it. Unlike `teardown`, which is the start-failure and
+    operator path. Never raises.
+    """
+    try:
+        code, _out, err = _git_pinned(["worktree", "remove", path], cwd=repo, timeout_s=timeout_s)
+    except Exception as exc:                              # noqa: BLE001
+        return False, "git worktree remove raised %s" % type(exc).__name__
+    if code != 0:
+        return False, "git worktree remove refused (%s): %s" % (code, err[:200])
+    if os.path.lexists(path):
+        return False, "the directory is still present after git worktree remove"
+    return True, ""

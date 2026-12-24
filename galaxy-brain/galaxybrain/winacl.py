@@ -75,7 +75,10 @@ def read(path):
     advapi.GetTokenInformation.argtypes = [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD,
                                            ctypes.POINTER(W.DWORD)]
     k32.GetCurrentProcess.restype = W.HANDLE
+    k32.LocalFree.restype = ctypes.c_void_p
     k32.LocalFree.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = W.BOOL
+    k32.CloseHandle.argtypes = [W.HANDLE]
 
     def sid_text(psid):
         s = ctypes.c_wchar_p()

@@ -1,0 +1,17 @@
+{
+  "route": "GET /api/bus",
+  "case": "ok",
+  "note": "How far the Conductor's cursor is behind the bus. watch_age is null when nothing has swept yet.",
+  "request": {"method": "GET", "path": "/api/bus"},
+  "status": 200,
+  "body": {
+    "unconsumed": 3,
+    "cursor": 0,
+    "size": 900,
+    "behind": 900,
+    "watching": false,
+    "watch_every": 10.0,
+    "watch_age": null,
+    "silent_found": 0
+  }
+}

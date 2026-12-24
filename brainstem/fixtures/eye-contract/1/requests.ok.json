@@ -1,0 +1,31 @@
+{
+  "route": "GET /api/requests",
+  "case": "ok",
+  "note": "Every open request: an ask (store ask) and an unanswered board decision (store board). `opened` is ISO 8601 here, epoch in /api/asks. `version` is what an answer must echo.",
+  "request": {"method": "GET", "path": "/api/requests"},
+  "status": 200,
+  "body": {
+    "generated": "2023-11-14T22:13:20Z",
+    "requests": [
+      {
+        "id": "20261201-a1b2c3",
+        "kind": "answer",
+        "store": "ask",
+        "project": "alpha",
+        "text": "ship the parser?",
+        "opened": "2023-11-14T22:13:20Z",
+        "version": "0123456789abcdef"
+      },
+      {
+        "id": "20261201-1a1b1c",
+        "kind": "choose",
+        "store": "board",
+        "project": "board",
+        "text": "burn or hold?",
+        "opened": "2023-11-14T22:13:20Z",
+        "version": "0123456789abcdef",
+        "options": ["burn"]
+      }
+    ]
+  }
+}

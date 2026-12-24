@@ -33,7 +33,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from galaxybrain import api, transport  # noqa: E402
+from galaxybrain import api, federation, transport  # noqa: E402
 
 FP_A = "SHA256:" + "A" * 43
 FP_B = "SHA256:" + "B" * 43
@@ -1271,6 +1271,195 @@ class HeldEventsF1F2(PeerTokenCase):
         self.assertEqual(1, len(refused))
         self.assertIn('"reason": "unknown"', json.dumps(refused[0]))
         self.assertNotIn("ff" * 32, self.bus_text())
+
+    # -- which request was refused (method, path, User-Agent), never the bearer ----------------
+
+    def refused_get(self, path, secret, ua=None, peer="192.0.2.50", method="GET"):
+        headers = {"Authorization": "Bearer %s" % secret, "Cookie": "sid=COOKIE-MARKER",
+                   "X-Other": "HEADER-MARKER"}
+        if ua is not None:
+            headers["User-Agent"] = ua
+        handler = _Handler(peer, path, headers)
+        handler.command = method
+        handler.do_GET()
+        return handler.answers[0][0]
+
+    def refused(self, state="auth-refused"):
+        return [e for e in self.events() if e.get("state") == state]
+
+    def test_an_unknown_bearer_refusal_names_the_request(self):
+        self.assertEqual(401, self.refused_get("/api/jobs/abc/log", "ff" * 32, ua="probe/1.0"))
+        fab = self.refused()[0]["fab"]
+        self.assertEqual("GET", fab["method"])
+        self.assertEqual("/api/jobs/abc/log", fab["path"])
+        self.assertEqual("probe/1.0", fab["ua"])
+        self.assertIs(False, fab["query"])
+        self.assertEqual("unknown", fab["reason"])
+        self.assertEqual("192.0.2.50", fab["source_ip"])
+        self.assertNotIn("path_cut", fab)
+        self.assertNotIn("ua_cut", fab)
+        self.assertEqual("refused an unrecognised bearer from 192.0.2.50",
+                         self.refused()[0]["msg"], "the msg keeps its federation template")
+
+    def test_a_refusal_never_carries_the_bearer_or_another_header(self):
+        bearer = "BEARER-MARKER-" + "ab" * 24
+        self.assertEqual(401, self.refused_get(
+            "/api/health?token=%s&x=1#%s" % (bearer, bearer), bearer, ua="probe/1.0"))
+        fab = self.refused()[0]["fab"]
+        self.assertEqual("/api/health", fab["path"])
+        self.assertIs(True, fab["query"])
+        text = self.bus_text()
+        for marker in (bearer, bearer[:20], bearer[-12:], "Bearer", "COOKIE-MARKER",
+                       "HEADER-MARKER", "token=", sha(bearer)[:16]):
+            self.assertNotIn(marker, text)
+
+    def test_a_refusal_cleans_and_bounds_the_callers_words(self):
+        esc = "\x1b[2J"
+        path = "/api/a\nb\r{\"state\":\"job-done\"}" + esc + "\u00e9 x" + "p" * 400
+        ua = "agent\n" + esc + "\u2603\x00\x7f" + "u" * 400
+        self.assertEqual(401, self.refused_get(path, "ff" * 32, ua=ua))
+        fab = self.refused()[0]["fab"]
+        self.assertEqual(api.REFUSED_PATH_MAX, len(fab["path"]))
+        self.assertEqual(api.REFUSED_UA_MAX, len(fab["ua"]))
+        self.assertIs(True, fab["path_cut"])
+        self.assertIs(True, fab["ua_cut"])
+        self.assertTrue(fab["path"].startswith('/api/a?b?{"state":"job-done"}?[2J??x'), fab["path"])
+        self.assertTrue(fab["ua"].startswith("agent??[2J???"), fab["ua"])
+        for value in (fab["path"], fab["ua"]):
+            self.assertTrue(all(" " <= c <= "~" for c in value), value)
+        self.assertNotIn(" ", fab["path"])
+        raw = self.bus_text()
+        self.assertEqual(1, len([ln for ln in raw.splitlines() if ln.strip()]),
+                         "one request, one bus line")
+        self.assertNotIn("\x1b", raw)
+        self.assertNotIn("\\u001b", raw)
+
+    def test_a_refusal_with_no_user_agent_or_an_odd_method(self):
+        self.assertEqual(401, self.refused_get("/api/health", "ff" * 32, method="get\nX"))
+        fab = self.refused()[0]["fab"]
+        self.assertEqual("?", fab["method"])
+        self.assertEqual("", fab["ua"])
+        self.assertEqual({"method": "?", "path": "", "query": False, "ua": ""},
+                         api.refusal_request_detail(None, None, None))
+        self.assertEqual("?", api.refusal_request_detail("G" * 17, "/", "")["method"])
+
+    def test_varying_the_path_or_agent_does_not_multiply_refusals(self):
+        for n in range(50):
+            self.assertEqual(401, self.refused_get("/api/p%d?q=%d" % (n, n), "ff" * 32,
+                                                   ua="agent-%d" % n))
+        self.assertEqual(1, len(self.refused()), "still one line per source per minute")
+        self.assertEqual("/api/p0", self.refused()[0]["fab"]["path"])
+        self.assertEqual([("auth-refused", "192.0.2.50|unknown")], list(api._EVENT_LAST))
+        slot = api._EVENT_LAST[("auth-refused", "192.0.2.50|unknown")]
+        self.assertEqual(1, api.flush_held_events(now=slot["last"] + 61))
+        last = self.refused()[-1]["fab"]
+        self.assertEqual(49, last["suppressed"])
+        self.assertEqual("/api/p49", last["path"], "the held line names the latest held request")
+        self.assertEqual("agent-49", last["ua"])
+
+    def test_a_revoked_credential_refusal_names_the_request_too(self):
+        self.admit(FP_A, "pi-1")
+        transport.accept_peer_token("pi-1", sha(SECRET_A))
+        transport.revoke_peer_tokens(FP_A)
+        self.assertEqual(401, self.refused_get("/api/jobs?x=%s" % SECRET_A, SECRET_A,
+                                               ua="runner-client/2"))
+        fab = self.refused()[0]["fab"]
+        self.assertEqual(("revoked", "GET", "/api/jobs", True, "runner-client/2"),
+                         (fab["reason"], fab["method"], fab["path"], fab["query"], fab["ua"]))
+        self.assertNotIn(SECRET_A, self.bus_text())
+
+    def test_a_legacy_refusal_names_the_request_too(self):
+        shared = self.write_shared_token()
+        self.assertEqual(401, self.refused_get("/api/runners?t=%s" % shared, shared,
+                                               ua="old-tool/0.9"))
+        fab = self.refused("legacy-auth-refused")[0]["fab"]
+        self.assertEqual(("GET", "/api/runners", True, "old-tool/0.9"),
+                         (fab["method"], fab["path"], fab["query"], fab["ua"]))
+        self.assertNotIn(shared, self.bus_text())
+
+    # -- only the path component of the request target (review N2 on 429728f3) ---------------
+
+    def test_an_absolute_form_target_loses_its_scheme_and_authority(self):
+        pw = "PW-MARKER-9f3a"
+        cases = [
+            ("http://user:%s@host.example/api/health" % pw, "/api/health"),
+            ("HTTPS://USER:%s@HOST.EXAMPLE:8787/api/jobs/a?t=1" % pw, "/api/jobs/a"),
+            ("hTtP://user:%s@host.example" % pw, "/"),
+            ("http://user:%s@host.example?x=1" % pw, "/"),
+            ("http://user:%s@[2001:db8::1]:8787/api/x#frag" % pw, "/api/x"),
+            ("svn+ssh://user:%s@host.example/api/x" % pw, "/api/x"),
+            ("//user:%s@host.example/api/x" % pw, "/api/x"),
+            ("//user:%s@host.example" % pw, "/"),
+            ("/user:%s@host.example/api/x" % pw, "/?/api/x"),
+            ("http:///user:%s@host.example/api/x" % pw, "/?/api/x"),
+            ("HTTP:///user:%s@host.example/api/x" % pw, "/?/api/x"),
+            ("http:////user:%s@host.example/api/x" % pw, "/?/api/x"),
+            ("http://front.example//user:%s@host.example/api/x" % pw, "/?/api/x"),
+            ("///user:%s@host.example/api/x" % pw, "/?/api/x"),
+            ("////user:%s@host.example" % pw, "/?"),
+            ("http:///\\\\user:%s@host.example/api/x" % pw, "/?/api/x"),
+            ("http:///api/x", "/api/x"),
+            ("http://front.example//api//x", "/api//x"),
+            ("/\\user:%s@host.example/api/x" % pw, "/?/api/x"),
+            ("user:%s@host.example:443" % pw, "<authority>"),
+            ("host.example:443", "<authority>"),
+            ("http:/user:%s@host.example/api/x" % pw, "?"),
+            ("http:user:%s@host.example/api/x" % pw, "?"),
+            ("user:%s@host.example/api/x" % pw, "?"),
+            ("://user:%s@host.example/api/x" % pw, "?"),
+            ("\\\\user:%s@host.example\\x" % pw, "?"),
+            ("1http://user:%s@host.example/x" % pw, "?"),
+            ("*", "*"),
+            ("", ""),
+            ("/api/sessions/name@host/attach", "/api/sessions/name@host/attach"),
+        ]
+        for n, (target, want) in enumerate(cases):
+            with self.subTest(target=target):
+                api._EVENT_LAST.clear()
+                before = len(self.refused())
+                self.assertEqual(401, self.refused_get(target, "ff" * 32, ua="probe/1.0",
+                                                       peer="192.0.2.%d" % (60 + n)))
+                events_now = self.refused()
+                self.assertEqual(before + 1, len(events_now))
+                self.assertEqual(want, events_now[-1]["fab"]["path"])
+                self.assertEqual("?" in target, events_now[-1]["fab"]["query"])
+        text = self.bus_text()
+        for marker in (pw, "PW-MARKER", "user:", "USER:", "host.example", "HOST.EXAMPLE",
+                       "2001:db8"):
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker, text.replace("name@host", ""))
+        self.assertEqual("<authority>", api.REFUSED_AUTHORITY_FORM)
+
+    def test_a_refusal_msg_never_quotes_the_path_or_the_agent(self):
+        # review N3: whatever mints an ask or a notice from a refusal copies identifiers only
+        shared = self.write_shared_token()
+        self.admit(FP_A, "pi-1")
+        transport.accept_peer_token("pi-1", sha(SECRET_A))
+        transport.revoke_peer_tokens(FP_A)
+        for secret in ("ff" * 32, SECRET_A, shared):
+            self.assertEqual(401, self.refused_get("/PATH-MARKER/x", secret, ua="UA-MARKER/1"))
+        lines = self.refused() + self.refused("legacy-auth-refused")
+        self.assertEqual(3, len(lines))
+        for ev in lines:
+            self.assertEqual("/PATH-MARKER/x", ev["fab"]["path"])
+            self.assertEqual("UA-MARKER/1", ev["fab"]["ua"])
+            outside = dict(ev)
+            del outside["fab"]
+            self.assertNotIn("PATH-MARKER", json.dumps(outside))
+            self.assertNotIn("UA-MARKER", json.dumps(outside))
+            self.assertTrue(ev["msg"] and federation.FOREIGN_MSG_TEMPLATES[ev["state"]])
+            self.assertEqual(ev["msg"], federation.foreign_line(ev)["msg"],
+                             "the msg is still its fixed federation template")
+
+    def test_the_request_detail_does_not_cross_machines(self):
+        self.assertEqual(401, self.refused_get("/api/secret-looking/path", "ff" * 32,
+                                               ua="UA-STAYS-HOME"))
+        line = federation.foreign_line(self.refused()[0])
+        self.assertEqual("192.0.2.50", line["fab"]["source_ip"])
+        for key in ("method", "path", "query", "ua", "path_cut", "ua_cut"):
+            self.assertNotIn(key, line["fab"])
+        self.assertNotIn("UA-STAYS-HOME", json.dumps(line))
+        self.assertNotIn("secret-looking", json.dumps(line))
 
     def test_the_limiter_memory_is_bounded(self):
         saved = api._EVENT_LAST_MAX

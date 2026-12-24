@@ -513,12 +513,35 @@ class ViewStack(object):
 # ===== header composition (pure) =============================================
 
 
+def _remote_quote(part):
+    """One word of a command for another host, quoted for the shell there (the same rule as
+    minds-eye's `workspace._remote_quote`). A word `shlex.quote` would leave bare stays bare,
+    except one starting with `=`, which is ALWAYS quoted: zsh, the macOS login shell, expands
+    a leading `=` as a command lookup. Everything else is single-quoted with `'` written as
+    `'\\''`, never as `shlex.quote`'s `'"'"'`: a double quote does not survive a Windows
+    client's argument handling."""
+    import shlex
+    part = str(part)
+    if shlex.quote(part) == part and not part.startswith("="):
+        return part
+    return "'" + part.replace("'", "'\\''") + "'"
+
+
+def _no_double_quote(argv):
+    """`argv`, or None when any element holds a `"` (or `argv` is None). The last check on a
+    command for another host, as in minds-eye: the name rule already keeps a `"` out, and this
+    holds whatever the rule becomes."""
+    if argv is None or any('"' in part for part in argv):
+        return None
+    return argv
+
+
 def attach_argv(node, session_name, socket_label, local_node, host="", tmux_env=None,
                 tty=None):
     """The command that puts you INSIDE a session, or None when it cannot be built.
 
     The operator's ask: "just hit ENTER and have a wrapped Claude Code session open". The wrapping is
-    tmux's — `tmux attach` on the local machine, `ssh -t <host> tmux attach` on another — and
+    tmux's — `tmux attach` on the local machine, `ssh -t -- <host> tmux attach` on another — and
     `fab` runs it in the FOREGROUND with curses suspended rather than emulating a terminal inside
     a pane. That is not a shortcut, it is the better design: the child gets the real terminal, so
     typing, resize, mouse, colour, bracketed paste and every key Claude Code binds work exactly
@@ -532,6 +555,9 @@ def attach_argv(node, session_name, socket_label, local_node, host="", tmux_env=
     `ssh -t` forces a TTY, without which tmux refuses to attach at all. Returns None rather than
     a half-built command when a remote node has no known address: an Enter that does nothing
     visible is bad, but an Enter that opens the wrong machine's session is worse.
+    None too when a remote session's name or socket is not a plain name
+    (`labels.remote_name_problem`; a session name may not hold `.`, which is tmux target syntax):
+    the remote command is parsed by a shell on the far host, and the name comes off the bus.
     """
     if not session_name:
         return None
@@ -541,9 +567,23 @@ def attach_argv(node, session_name, socket_label, local_node, host="", tmux_env=
     if node and local_node and node != local_node:
         # Remote. `ssh -t` forces a TTY, without which tmux refuses to attach at all. The remote
         # shell has no `$TMUX`, so plain `attach` is right there however we got here.
-        if not host:
+        # `host` is checked HERE as well as where it was chosen (`node_host`): loopback would
+        # attach to this machine's session under the remote one's name, and `--` keeps ssh from
+        # ever reading the target as an option.
+        if not host or labels_mod.ssh_target_problem(host):
             return None
-        return ["ssh", "-t", host, " ".join(base + ["attach", "-t", target])]
+        # THE REMOTE COMMAND IS A STRING A SHELL ON THE FAR HOST PARSES, and the session name
+        # and socket come off the bus, from whoever reported the session. So they are checked
+        # first (`labels.remote_name_problem`) and anything else is refused (None), and then every
+        # word is quoted (`_remote_quote`). Both, because the far shell is not known here: a
+        # POSIX shell honours the quoting, but a Windows node's ssh hands the string to cmd.exe
+        # or PowerShell, where POSIX quotes are not quotes. The names the check lets through
+        # carry no character any of those shells acts on.
+        if labels_mod.remote_name_problem(session_name, socket_label):
+            return None
+        return _no_double_quote(
+            ["ssh", "-t", "--", host,
+             " ".join(_remote_quote(part) for part in base + ["attach", "-t", target])])
 
     # Local, and this is the case that decides whether the feature works for the operator at all: they
     # lives in tmux, and `tmux attach` INSIDE tmux refuses ("sessions should be nested with
@@ -610,28 +650,29 @@ def _inside_tmux_server(socket_label, tmux_env):
     return current == (socket_label or "default")
 
 
-def node_host(state, node):
-    """The address to ssh to for `node`, from the runner inventory's `host=` label, or "".
+def node_host(state, node, inventory=None):
+    """The ssh target for `node`: its `runners` line's `ssh=` label, else its name, or "".
 
-    The inventory is the fleet's human-verified record (D-20), which makes it the right place to
-    learn where a machine is; guessing from a bind address seen on the bus would follow a runner
-    to whatever interface it last announced.
+    NEVER the `host=` label, the bind address or an address the runner reported: those say where
+    the node's API answers, and behind a tunnel that is `127.0.0.1`, where `ssh -t` lands on
+    this machine. A target that is loopback or not a plain `[user@]host` is refused
+    (`labels.ssh_target`), and "" makes `attach_argv` build nothing.
+
+    Read from the INVENTORY (`inventory`, else the `runners` file), not from `state`: a runner
+    the bus has heard but the operator never admitted carries labels it reported itself, and a
+    machine must not choose where this one's ssh goes. Such a node has no target.
     """
-    runner = (getattr(state, "runners", None) or {}).get(node)
-    if runner is None:
+    if not node:
         return ""
-    labels = runner.labels or {}
-    static = labels.get("host", "") or runner.bind or ""
-    fingerprint = getattr(runner, "fingerprint", "") or ""
-    if not fingerprint:
-        return static
-    # On the conductor, the address the runner last reported (or last answered at) beats a
-    # label the dock has made stale; elsewhere the book is empty and this is the label.
-    try:
-        from galaxybrain import addresses
-        return addresses.preferred(fingerprint, static) or static
-    except Exception:
-        return static
+    if inventory is None:
+        try:
+            inventory = labels_mod.read_inventory()
+        except Exception:
+            inventory = {}
+    for record in (inventory or {}).values():
+        if isinstance(record, dict) and record.get("name") == node:
+            return labels_mod.ssh_target(node, record.get("labels") or {})[0]
+    return ""
 
 
 def describe_rows(resource_name, row, now=None):
@@ -1449,6 +1490,17 @@ def run_on_fabric(resource_name=None):
             "fab: the live screen needs an interactive terminal. "
             "Use `fab %s --once` (text) or `fab %s --json` when not on a tty.\n"
             % (resource.name, resource.name))
+        return 2
+
+    # Windows (and any Python without the curses module) has no `curses` in the stdlib. The
+    # --once and --json paths never reach here, so only the live screen needs the package. Say
+    # so in one line rather than letting the ImportError surface as a traceback.
+    try:
+        import curses  # noqa: F401  (probe only: the real use is below, after the locale)
+    except ImportError:
+        sys.stderr.write(
+            "fab: the live screen needs the windows-curses package; --once and --json work "
+            "without it\n")
         return 2
 
     # setlocale BEFORE curses.initscr, or ncurses runs in the C locale and cannot emit the

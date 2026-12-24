@@ -1,0 +1,39 @@
+{
+  "route": "GET /api/board",
+  "case": "ok",
+  "note": "What is standing on the board, priority first, then newest. Read only: the eye has no route that answers a board decision (PRODUCT decision 12).",
+  "request": {"method": "GET", "path": "/api/board"},
+  "status": 200,
+  "exact": ["$.available"],
+  "body": {
+    "available": true,
+    "at": 1700000000,
+    "count": 2,
+    "board": [
+      {
+        "id": "20261201-0a0b0c",
+        "kind": "todo",
+        "text": "renew the cert",
+        "priority": 0,
+        "options": [],
+        "choice": null,
+        "answered": null,
+        "pinned": 1700000000,
+        "changed": 1700000000,
+        "open": true,
+        "seq": 0,
+        "owner": "alpha"
+      },
+      {
+        "id": "20261201-1a1b1c",
+        "kind": "decision",
+        "text": "burn or hold?",
+        "priority": 0,
+        "options": ["burn"],
+        "choice": null,
+        "answered": null,
+        "open": true
+      }
+    ]
+  }
+}

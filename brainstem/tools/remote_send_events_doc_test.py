@@ -18,6 +18,16 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 BRAINSTEM = os.path.dirname(HERE)
 os.environ["CC_COCKPIT_STATE"] = tempfile.mkdtemp(prefix="remote-send-doc-test-")
+os.environ["GB_STATE"] = os.environ["CC_COCKPIT_STATE"]              # galaxy-brain's state: the identity and the kept text
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+_kg = shutil.which("ssh-keygen")                                    # the sender signs with galaxy-brain's identity (condition 2)
+if not _kg:
+    print("remote_send_events_doc_test: SKIP (no ssh-keygen: the sender records nothing without a signature)")
+    sys.exit(0)
+os.makedirs(os.path.join(os.environ["GB_STATE"], "peer"))
+subprocess.run([_kg, "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", os.path.join(os.environ["GB_STATE"], "peer", "key")], check=True)
+os.replace(os.path.join(os.environ["GB_STATE"], "peer", "key.pub"), os.path.join(os.environ["GB_STATE"], "peer", "pub"))
 sys.path.insert(0, os.path.join(BRAINSTEM, "bin"))
 import _stem as C  # noqa: E402
 import _stem_remote_send as R  # noqa: E402
@@ -43,7 +53,7 @@ def documented():
     for line in text[start:end].splitlines():
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
         if len(cells) >= 3 and cells[0].startswith("`send-"):
-            out[cells[0].strip("`")] = set(re.findall(r"`([a-z_]+)`", cells[1]))
+            out[cells[0].strip("`")] = set(re.findall(r"`([a-z][a-z0-9_]*)`", cells[1]))   # digits too: `text_sha256`
     return out
 
 
@@ -65,22 +75,33 @@ def written():
         C.append_event = real
     out = {evs[-1]["state"]: evs[-1]}
     now = 1_800_000_000.0
-    req = {"ts": now - 5, "state": R.REQUESTED, "rid": "0123456789ab", "to_host": "box-b", "session": "alpha", "last_msg": "hi",
-           "origin": "box-a", "sender": "operator-b"}
+    req = {"ts": now - 5, "state": R.REQUESTED, "rid": "0123456789ab", "to_host": "box-b", "session": "alpha", "last_msg": "",
+           "text_sha256": R.text_sha256("hi"), "origin": "box-a", "sender": "operator-b"}
     seen = R.Seen(os.path.join(tempfile.mkdtemp(), "seen"))
     answers, oc = [], R.Outcomes()
-    R.step([json.dumps(req)], "box-b", {"box-a"}, seen, lambda s, t, a: {"queued": {"id": "m.1"}}, answers.append, now=now, outcomes=oc)
-    R.step([json.dumps(dict(req, rid="0123456789ac", origin="box-q"))], "box-b", {"box-a"}, seen, lambda s, t, a: {}, answers.append, now=now)
+    allow = {"box-a": {"alpha"}}
+    R.step([json.dumps(req)], "box-b", allow, seen, lambda s, t, a: {"queued": {"id": "m.1"}}, answers.append, now=now, outcomes=oc,
+           guard=lambda s: "", verifier=lambda e: "", texts=lambda r: "hi")
+    R.step([json.dumps(dict(req, rid="0123456789ac", origin="box-q"))], "box-b", allow, seen, lambda s, t, a: {}, answers.append, now=now,
+           guard=lambda s: "", verifier=lambda e: "", texts=lambda r: "hi")
     for ev in answers:
         out[ev["state"]] = ev
     done = []
     oc.step([json.dumps({"state": "sent", "mid": "m.1", "msg": "submitted", "verified": True})], "box-b", done.append)
     out[done[0]["state"]] = done[0]
+    # the sender's clock: an unanswered request of this machine's own becomes one send-lost line
+    w = R.Watch()
+    w.feed([json.dumps({"ts": now, "state": R.REQUESTED, "rid": "0123456789ad", "to_host": "box-b", "session": "alpha",
+                        "sender": "operator-b"})])
+    rid, q = w.due(now + R.LOST_AFTER_S)[0]
+    lost = R.lost_event(rid, q, now + R.LOST_AFTER_S)
+    out[lost["state"]] = lost
     return out
 
 
 doc, wrote = documented(), written()
-check("the documented states are exactly the states the code writes", set(doc) == set(wrote) == set(R.STATES), (sorted(doc), sorted(wrote), R.STATES))
+check("the documented states are exactly the states the code writes", set(doc) == set(wrote) == set(R.STATES) | {R.LOST},
+      (sorted(doc), sorted(wrote), R.STATES))
 for state in sorted(set(doc) & set(wrote)):
     keys, ev = doc[state], wrote[state]
     missing = keys - set(ev) - CARRIER

@@ -11,7 +11,10 @@ Vendored: 2026-11-28, by brainstem (Claude), for the stem-ops broker
 WHAT IS VENDORED: contract/schemas/ (the 8 schemas the broker validates with: ops-*, panel-agent-*,
 priority), server/{jsonschema,panel-ops,secretscan,secret-help}.js (the source of truth that
 bin/_stem_opscheck.py mirrors), and test/fixtures/ops/ (the shared parity vectors). Every file is
-byte-identical to the same path in the tarball. Not vendored: contract/PANEL-OPS.md (the contract
+byte-identical to the same path in the tarball, except 18 vectors in test/fixtures/ops/ where one example
+client name was replaced by "demo-frontend" on 2026-12-24 (a name only: no field, length rule or expected
+result depends on it). SHA256SUMS holds the hashes of the files as they are here. Not vendored:
+contract/PANEL-OPS.md (the contract
 prose; read it upstream) and sdk/.
 
 Since 0.1.5 a schema's $id and $ref are URNs, urn:panel-ops:contract:1:<name>, which name the file

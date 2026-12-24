@@ -37,11 +37,14 @@ class EnterFromInsideTmuxTest(unittest.TestCase):
 
     def test_the_client_lands_on_the_workspace(self):
         done = os.path.join(self.tmp, "rc")
+        go = os.path.join(self.tmp, "go")
+        # _enter runs only once the client is attached, as when somebody types `eye` in a pane they are looking at.
+        # Started sooner it finds no client, rightly attaches inside the pane, and never returns.
         code = ("from mindseye import cli; rc = cli._enter('work'); "
                 "open(%r, 'w').write(str(rc))" % done)
         self.tmux("new-session", "-d", "-s", "work", "-x", "100", "-y", "30")
         self.tmux("new-session", "-d", "-s", "home", "-x", "100", "-y", "30",
-                  "%s -c \"%s\"; sleep 30" % (sys.executable, code))
+                  "while [ ! -e %s ]; do sleep 0.05; done; %s -c \"%s\"; sleep 30" % (go, sys.executable, code))
         # attach a real client to `home`, on a pty we hold open
         master, slave = pty.openpty()
         client = subprocess.Popen([self.pt.bin, "attach", "-t", "=home"],
@@ -50,11 +53,15 @@ class EnterFromInsideTmuxTest(unittest.TestCase):
         self.addCleanup(lambda: (client.kill(), client.wait(), os.close(master), os.close(slave)))
         deadline = time.time() + 20
         while time.time() < deadline and not os.path.exists(done):
-            select.select([master], [], [], 0.2)     # drain, so the client never blocks on output
+            if not os.path.exists(go) and self.tmux("list-clients", "-F", "#{client_session}").stdout.split() == ["home"]:
+                open(go, "w", encoding="utf-8").close()
+            if not select.select([master], [], [], 0.2)[0]:   # drain, so the client never blocks on output
+                continue
             try:
                 os.read(master, 65536)
             except OSError:
                 pass
+        self.assertTrue(os.path.exists(go), "the client never attached to home")
         self.assertTrue(os.path.exists(done), "eye never returned from _enter")
         sessions = self.tmux("list-clients", "-F", "#{client_session}").stdout.split()
         self.assertEqual(["work"], sessions, "the client did not land on the workspace")

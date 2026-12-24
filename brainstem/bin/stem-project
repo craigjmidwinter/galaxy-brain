@@ -5,6 +5,7 @@
   stem-project snooze PROJECT [--reason TEXT] [--dry-run] [--json] [--infra]
   stem-project wake PROJECT [--json]
   stem-project snooze|wake PROJECT --origin wire --action-ts TS [--json]
+  stem-project export PROJECT
 
 A snooze names a project from the Conductor's registry
 (briefs/conductor-holds.yml `projects:`) and covers all of its member
@@ -15,6 +16,16 @@ STEP 1 OF THE BUILD (spec §7): this records state and quiets nothing yet,
 and it ends no session. Sessions are listed in the event as kept. The sweep,
 stem-status, the router and the Hop panel learn about snoozes in step 2;
 stemd's auto-wake is step 3; ending and resuming sessions is step 4.
+
+`list` also reads Galaxy Brain's registry, through `fab projects --json`:
+`--json` rows carry `registered`, `lanes` and `remote` (all three null, and one
+stderr line, when fab is missing, fails or does not parse), and a project that
+only gb has registered is listed after the others.
+
+`export` prints a `.fabric.yml` skeleton for one registry project to stdout: one
+`kind: lane` session per member whose name fits galaxy-brain's session rules; the
+others are listed in a trailing `# skipped:` comment. It writes nothing and emits
+no event.
 
 Exit codes, which the overview's worker relies on: 0 done; 2 refused, with
 one line on stderr saying why (unknown, already in that state, not snoozable,
@@ -30,6 +41,7 @@ import argparse
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -42,6 +54,13 @@ import _stem_boardfeed as F  # noqa: E402
 import _stem_project as P  # noqa: E402
 
 PROG = "stem-project"
+
+# galaxybrain/sessions.py NAME_RE, copied because brainstem never imports galaxybrain. A
+# lane's full session name is `<project>--<name>` and must fit the same 64 characters.
+# Matched with fullmatch, so a trailing newline cannot slip through `$`.
+SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+LANE_NAME_MAX = 64
+SKELETON_ROLE = "worker"
 
 
 def bus_asks(path=None):
@@ -75,32 +94,125 @@ def live_sessions():
     return set(out.split())
 
 
+FAB_TIMEOUT = 10
+GB_KEYS = ("registered", "lanes", "remote")
+
+
+def fab_projects(err):
+    """{project id: {registered, lanes, remote}} from `fab projects --json`, or
+    None with one line on `err`. fab's own output is never repeated."""
+    exe = shutil.which("fab")
+    if not exe:
+        why = "fab is not on PATH"
+    else:
+        try:
+            p = subprocess.run([exe, "projects", "--json"], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=FAB_TIMEOUT)
+            if p.returncode:
+                why = "fab exited %d" % p.returncode
+            else:
+                found = {}
+                for row in json.loads(p.stdout.decode("utf-8"))["rows"]:
+                    cells = row["cells"]
+                    registered, remote = cells["REGISTERED"], cells["REMOTE"]
+                    if registered not in ("yes", "no") or not isinstance(remote, str):
+                        raise ValueError("unexpected cell")
+                    found[str(row["id"])] = {"registered": registered == "yes",
+                                             "lanes": int(cells["LANES"]),
+                                             "remote": None if remote == "-" else remote}
+                return found
+        except subprocess.TimeoutExpired:
+            why = "fab timed out after %ds" % FAB_TIMEOUT
+        except OSError:
+            why = "fab could not be run"
+        except (ValueError, KeyError, TypeError):
+            why = "fab output did not parse"
+    err.write("%s: note: %s; %s are unknown\n" % (PROG, why, ", ".join(GB_KEYS)))
+    return None
+
+
+def list_rows(reg, states, asks, now, home, err):
+    """The `list` rows: this registry and the bus, then what only gb has registered."""
+    gb = fab_projects(err)
+    ids = sorted(set(reg) | set(states))
+    only_gb = sorted(pid for pid, g in (gb or {}).items()
+                     if g["registered"] and pid not in reg and P.ID_RE.match(pid))
+    rows = []
+    for pid in ids + [p for p in only_gb if p not in states]:
+        row = summary(pid, reg, states, asks, now, home)
+        if pid in only_gb:
+            row["members"] = []
+        if gb is None:
+            row.update(dict.fromkeys(GB_KEYS))
+        else:                       # fab lists every registered project: no row is "not registered"
+            row.update(gb.get(pid) or {"registered": False, "lanes": 0, "remote": None})
+        rows.append(row)
+    return rows
+
+
 class Refused(Exception):
     pass
 
 
-def refuse(pid, origin, reason, action, now, emit, err):
+def refuse(pid, origin, reason, action, now, emit, err, say=None):
+    """`reason` goes on the bus; `say`, if given, is what stderr shows instead."""
     emit(P.event(P.REFUSED, pid or "unknown",
                  {"origin": origin, "reason": reason, "wire_action": action}, now,
                  "%s refused for %s: %s" % (PROG, pid or "?", reason)))
-    err.write("%s: refused: %s\n" % (PROG, reason))
+    err.write("%s: refused: %s\n" % (PROG, say or reason))
     return 2
 
 
 def summary(pid, reg, states, asks, now, home=None):
     st = states.get(pid) or {"state": "active"}
     rec = reg.get(pid) or {"owner": "", "members": [pid], "snoozable": True, "aliases": [pid]}
-    return {"id": pid, "state": st["state"], "since": st.get("since"), "by": st.get("by"),
+    return {"id": pid, "state": st["state"], "lifecycle": st.get("lifecycle") or "active",
+            "since": st.get("since"), "by": st.get("by"),
             "reason": st.get("reason"), "owner": rec["owner"], "members": rec["members"],
             "aliases": rec["aliases"], "snoozable": rec["snoozable"],
             "infra": P.is_infra(pid, reg, home),
             "open_asks": [str(r["id"]) for r in P.open_project_asks(pid, asks, reg)]}
 
 
+def export_skeleton(project, members):
+    """The `.fabric.yml` skeleton text for `project` (already normalised), from its registry members."""
+    lanes, skipped = [], []
+    for name in dict.fromkeys(str(m) for m in members):
+        if SESSION_NAME_RE.fullmatch(name) and "--" not in name \
+                and len("%s--%s" % (project, name)) <= LANE_NAME_MAX:
+            lanes.append(name)
+        else:
+            skipped.append("".join(c if c.isprintable() else "?" for c in name))
+    lines = ["version: 1", "project: %s" % project, "remote: git@REPLACE:ME.git",
+             "roles:", "  %s:" % SKELETON_ROLE, "    instructions: AGENTS.md",
+             "sessions:" if lanes else "sessions: []"]
+    for name in lanes:
+        lines += ["  - name: %s" % name, "    kind: lane", "    role: %s" % SKELETON_ROLE]
+    if skipped:
+        lines.append("# skipped: %s" % ", ".join(skipped))
+    return "\n".join(lines) + "\n"
+
+
+def run_export(raw, reg, out, err):
+    """`export PROJECT`: exit 2 for a bad or unknown project, else the skeleton on `out`."""
+    if not P.ID_RE.match(raw):
+        err.write("%s: refused: not a project name\n" % PROG)
+        return 2
+    if raw not in reg:
+        err.write("%s: refused: unknown project %r (not in the registry)\n" % (PROG, raw))
+        return 2
+    project = P.gb_id(raw)
+    if not SESSION_NAME_RE.fullmatch(project):
+        err.write("%s: refused: %r cannot be a fabric project name\n" % (PROG, raw))
+        return 2
+    out.write(export_skeleton(project, reg[raw]["members"]))
+    return 0
+
+
 def run(argv, now=None, home=None, emit=None, out=sys.stdout, err=sys.stderr,
         caller=None, live=None):
     ap = argparse.ArgumentParser(prog=PROG, description="snooze or wake a whole project")
-    ap.add_argument("verb", choices=("list", "snooze", "wake"))
+    ap.add_argument("verb", choices=("list", "snooze", "wake", "export"))
     ap.add_argument("project", nargs="?")
     ap.add_argument("--reason", default="")
     ap.add_argument("--dry-run", action="store_true")
@@ -114,21 +226,23 @@ def run(argv, now=None, home=None, emit=None, out=sys.stdout, err=sys.stderr,
     home = home or C.state_home()
     emit = emit or C.append_event
     reg = P.registry(home)
-    states = P.read_projects()
+    if a.verb == "export":                  # reads the registry only: no bus, no event, no file
+        return run_export(a.project or "", reg, out, err)
+    states = P.read_projects(ids=reg)
     asks = bus_asks()
 
     if a.verb == "list":
-        ids = sorted(set(reg) | set(states))
-        rows = [summary(pid, reg, states, asks, now, home) for pid in ids]
+        rows = list_rows(reg, states, asks, now, home, err)
         if a.json:
             json.dump({"projects": rows}, out, indent=2, sort_keys=True)
             out.write("\n")
         else:
+            out.write("%-22s %-8s %-9s\n" % ("PROJECT", "STATE", "LIFECYCLE"))
             for r in rows:
                 age = "" if r["state"] == "active" or not r["since"] else \
                     " %dh" % ((now - r["since"]) // 3600)
-                out.write("%-22s %-8s%s  asks %d%s\n" % (
-                    r["id"], r["state"], age, len(r["open_asks"]),
+                out.write("%-22s %-8s %-9s%s  asks %d%s\n" % (
+                    r["id"], r["state"], r["lifecycle"], age, len(r["open_asks"]),
                     "  (not snoozable)" if not r["snoozable"] else
                     "  (infra)" if r["infra"] else ""))
         return 0
@@ -189,6 +303,12 @@ def run(argv, now=None, home=None, emit=None, out=sys.stdout, err=sys.stderr,
                    "stale_at_snooze": P.stale_now(pid, asks, reg, now)}
         ev = P.event(P.SNOOZED, pid, payload, now, "%s snoozed by %s" % (pid, by))
     else:
+        # one writer for lifecycle: a quiet lifecycle state is left only through gb
+        held = (states.get(pid) or {}).get("lifecycle")
+        if held in P.QUIET_BUILTIN:
+            return refuse(pid, a.origin, "lifecycle", action, now, emit, err,
+                          say="%s is in %s; change it with gb project state %s active"
+                          % (pid, held, pid))
         if cur != "snoozed":
             return refuse(pid, a.origin, "%s is not snoozed" % pid, action, now, emit, err)
         snoozed = states.get(pid) or {}
@@ -209,7 +329,7 @@ def run(argv, now=None, home=None, emit=None, out=sys.stdout, err=sys.stderr,
     if not emit(ev):
         err.write("%s: could not append to the bus\n" % PROG)
         return 3
-    states[pid] = P.fold_projects([json.dumps(ev)])[pid]
+    P.fold_projects([json.dumps(ev)], states)       # onto the old record: lifecycle is kept
     result = summary(pid, reg, states, asks, now, home)
     if a.verb == "wake":
         result["resurface"] = ev["project"]["resurface"]
@@ -296,9 +416,20 @@ def _selftest(tmp, check):
     ask("20270101-dddddd", "recyclarr", now - 9 * day)
     ask("20270101-dddddd", "recyclarr", now - 8 * day, state="ask-resolved")
 
+    fabdir = os.path.join(tmp, "fakebin")         # the only PATH a run sees: never a real fab
+    os.makedirs(fabdir)
+
     def go(*argv, at=now, caller="", live=frozenset(("recyclarr", "loose"))):
         o, e = io.StringIO(), io.StringIO()
-        rc = run(list(argv), now=at, home=tmp, out=o, err=e, caller=caller, live=set(live))
+        path = os.environ.get("PATH")
+        os.environ["PATH"] = fabdir
+        try:
+            rc = run(list(argv), now=at, home=tmp, out=o, err=e, caller=caller, live=set(live))
+        finally:
+            if path is None:
+                del os.environ["PATH"]
+            else:
+                os.environ["PATH"] = path
         return rc, o.getvalue(), e.getvalue()
 
     def lines(state=None):
@@ -348,6 +479,9 @@ def _selftest(tmp, check):
     rows = {r["id"]: r for r in json.loads(o)["projects"]}
     check(rc == 0 and rows["recyclarr"]["state"] == "active"
           and rows["recyclarr"]["open_asks"] == ["20270101-aaaaaa", "20270101-bbbbbb"], rows.get("recyclarr"))
+    _selftest_fab(tmp, fabdir, go, rows, check)
+    _selftest_export(tmp, check)
+    _selftest_gb_ids(tmp, check)
 
     # snooze: event first, payload ids only
     rc, o, e = go("snooze", "recyclarr", "--reason", "parked; see joe@example.org", "--json")
@@ -528,6 +662,251 @@ def _selftest(tmp, check):
     n = len(lines())
     rc, o, _ = go("snooze", "recyclarr", "--dry-run")
     check(rc == 0 and len(lines()) == n and json.loads(o)["would"]["state"] == P.SNOOZED, "dry-run")
+
+    # lifecycle (`gb project state`) drives snooze; every append below is into this temp bus or injected
+    def changed(pid, to, ts, **top):
+        ev = dict({"ts": int(ts), "session": pid, "state": P.LIFECYCLE,
+                   "proj": {"id": pid, "from": "active", "to": to, "by": "ada", "clearance_id": ""}}, **top)
+        with open(bus, "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(ev) + "\n")
+
+    def row(pid):
+        rc, o, _ = go("list", "--json", at=now + 6 * day)
+        return {r["id"]: r for r in json.loads(o)["projects"]}[pid]
+    check(row("recyclarr")["lifecycle"] == "active", "no lifecycle event: active")
+    changed("recyclarr", "dormant", now + 5 * day)
+    r = row("recyclarr")
+    check(r["state"] == "snoozed" and r["lifecycle"] == "dormant" and r["by"] == "ada"
+          and r["since"] == int(now + 5 * day), ("dormant folds as snoozed", r))
+    check(P.quieter(home=tmp) is not None, "the sweep's quieter sees a dormant project as asleep")
+    rc, o, _ = go("list", at=now + 6 * day)
+    table = [x.split() for x in o.splitlines()]
+    check(table[0] == ["PROJECT", "STATE", "LIFECYCLE"]
+          and any(x[:3] == ["recyclarr", "snoozed", "dormant"] for x in table), ("list columns", o))
+    sent, e = [], io.StringIO()
+    for extra in ([], ["--dry-run"]):
+        rc = run(["wake", "recyclarr"] + extra, now=now + 6 * day, home=tmp, emit=sent.append,
+                 out=io.StringIO(), err=e, caller="", live=set())
+        check(rc == 2, ("wake in dormant is refused", extra, rc))
+    check("recyclarr is in dormant; change it with gb project state recyclarr active" in e.getvalue(),
+          e.getvalue())
+    check([x["state"] for x in sent] == [P.REFUSED] * 2 and sent[0]["project"]["reason"] == "lifecycle"
+          and sent[0]["project"]["id"] == "recyclarr", ("the refusal is emitted as a code", sent))
+    changed("recyclarr", "active", now + 6 * day, origin="runner-1")
+    check(row("recyclarr")["lifecycle"] == "dormant", "a mirrored lifecycle line is ignored")
+    changed("recyclarr", "active", now + 6 * day)
+    r = row("recyclarr")
+    check(r["state"] == "active" and r["lifecycle"] == "active", ("active folds as active", r))
+    changed("recyclarr", "maintenance", now + 6 * day)
+    rc, o, _ = go("snooze", "recyclarr", "--json", at=now + 6 * day)
+    check(rc == 0 and json.loads(o)["lifecycle"] == "maintenance" and row("recyclarr")["state"] == "snoozed"
+          and row("recyclarr")["lifecycle"] == "maintenance",
+          ("a custom state is not quiet, and a later snooze keeps it", rc, o))
+    rc, o, _ = go("wake", "recyclarr", "--json", at=now + 6 * day)
+    check(rc == 0 and json.loads(o)["lifecycle"] == "maintenance" and json.loads(o)["state"] == "active",
+          ("a later wake keeps it too", rc, o))
+    changed("recyclarr", "archived", now + 6 * day)
+    rc, _, e = go("wake", "recyclarr", at=now + 6 * day)
+    check(rc == 2 and "is in archived" in e, ("wake in archived is refused", rc, e))
+    check(P.fold_projects([b'{"state": "project-state-changed", "ts": 8, "proj": {"id": "y", "to": "dormant"}}'])
+          ["y"]["state"] == "snoozed", "the bytes prefilter matches a lifecycle line")
+    check(P.fold_projects(['{"state": "project-state-changed", "proj": {"id": "y", "to": 3}}',
+                           '{"state": "project-state-changed", "proj": {"id": "../y", "to": "dormant"}}',
+                           '{"state": "project-state-changed", "proj": null}']) == {},
+          "a lifecycle line without a valid id and a string `to` is skipped")
+
+
+GB_HOLDS = """projects:
+  My_Proj.x:
+    owner: alice
+    members: [builder]
+  Twin_One:
+    owner: alice
+    members: [t1]
+  twin.one:
+    owner: alice
+    members: [t2]
+"""
+
+
+def _selftest_gb_ids(tmp, check):
+    """A lifecycle line names the gb id; brainstem looks projects up by its own (review S4). Own state home and bus."""
+    home = os.path.join(tmp, "gbid-home")
+    os.makedirs(os.path.join(home, "briefs"))
+    with open(os.path.join(home, F.HOLDS_FILE), "w") as f:
+        f.write(GB_HOLDS)
+    now = 1_800_000_000
+    old = os.environ["CC_COCKPIT_STATE"]
+    os.environ["CC_COCKPIT_STATE"] = home
+    try:
+        bus = C.events_path()
+        check(bus.startswith(home), ("the gb id cases use their own bus", bus))
+
+        def append(ev):
+            with open(bus, "a", encoding="utf-8", newline="") as f:
+                f.write(json.dumps(ev) + "\n")
+            return True
+
+        def changed(pid, to, **top):
+            append(dict({"ts": now, "session": pid, "state": P.LIFECYCLE, "proj": {"id": pid, "to": to}}, **top))
+
+        def go(*argv):
+            o, e = io.StringIO(), io.StringIO()
+            rc = run(list(argv), now=now, home=home, emit=append, out=o, err=e, caller="", live=set())
+            return rc, o.getvalue(), e.getvalue()
+
+        def seen(pid):
+            st = P.read_projects().get(pid) or {}
+            return st.get("state"), st.get("lifecycle")
+
+        check(P.gb_id("My_Proj.x") == "my-proj-x" and P.gb_id("my-proj-x") == "my-proj-x", "gb_id")
+        changed("my-proj-x", "dormant", origin="runner-1")
+        check(seen("My_Proj.x") == (None, None), ("a mirrored line is still ignored", seen("My_Proj.x")))
+        changed("my-proj-x", "dormant")
+        check(seen("My_Proj.x") == ("snoozed", "dormant"), ("the gb id reaches the brainstem id", seen("My_Proj.x")))
+        rc, o, _ = go("list", "--json")
+        r = {r["id"]: r for r in json.loads(o)["projects"]}["My_Proj.x"]
+        check(rc == 0 and (r["state"], r["lifecycle"]) == ("snoozed", "dormant"), ("list", r))
+        q = P.quieter(home=home)
+        check(q is not None and q({"project": "builder"}, "ask") == "My_Proj.x", "the sweep quiets its member")
+        rc, _, e = go("wake", "My_Proj.x")
+        check(rc == 2 and "is in dormant" in e, ("wake is refused by lifecycle", rc, e))
+        changed("my-proj-x", "active")
+        rc, _, e = go("snooze", "My_Proj.x")
+        check(rc == 0 and seen("My_Proj.x") == ("snoozed", "active"), ("a later snooze wins", rc, e))
+        rc, _, e = go("wake", "My_Proj.x")
+        check(rc == 0 and seen("My_Proj.x") == ("active", "active"), ("and wakes", rc, e))
+        go("snooze", "My_Proj.x")
+        changed("my-proj-x", "active")
+        check(seen("My_Proj.x") == ("active", "active"), ("a newer lifecycle line wins over a snooze", seen("My_Proj.x")))
+        changed("twin-one", "archived")
+        check(seen("Twin_One") == seen("twin.one") == ("snoozed", "archived"), "two ids with one gb id both see it")
+        # the session index folds new lines onto a stored fold, without passing ids
+        stored = P.fold_projects([json.dumps({"state": P.LIFECYCLE, "ts": now, "proj": {"id": "my-proj-x",
+                                                                                      "to": "dormant"}})])
+        check(stored.get("My_Proj.x", {}).get("state") == "snoozed", ("an incremental fold maps too", stored))
+    finally:
+        os.environ["CC_COCKPIT_STATE"] = old
+
+
+EXPORT_LONG = "m" * 54                         # lane name too long with the project prefix
+EXPORT_FITS = "l" * 53                         # exactly 64 characters with "demo-proj--"
+EXPORT_HOLDS = """projects:
+  demo_proj:
+    owner: alice
+    members: [demo-build-1, demo.bad, demo-review-1, demo--x, %s, %s]
+  lonely.one:
+    owner: alice
+    members: [x.y]
+""" % (EXPORT_LONG, EXPORT_FITS)
+EXPORT_FIXTURE = """version: 1
+project: demo-proj
+remote: git@REPLACE:ME.git
+roles:
+  worker:
+    instructions: AGENTS.md
+sessions:
+  - name: demo-build-1
+    kind: lane
+    role: worker
+  - name: demo-review-1
+    kind: lane
+    role: worker
+  - name: %s
+    kind: lane
+    role: worker
+# skipped: demo.bad, demo--x, %s
+""" % (EXPORT_FITS, EXPORT_LONG)
+EXPORT_LONELY = """version: 1
+project: lonely-one
+remote: git@REPLACE:ME.git
+roles:
+  worker:
+    instructions: AGENTS.md
+sessions: []
+# skipped: x.y
+"""
+
+
+def _selftest_export(tmp, check):
+    """`export` against its own registry: exact text, exit codes, and no event."""
+    home = os.path.join(tmp, "export-home")
+    os.makedirs(os.path.join(home, "briefs"))
+    with open(os.path.join(home, F.HOLDS_FILE), "w") as f:
+        f.write(EXPORT_HOLDS)
+    emitted = []
+
+    def export(*argv):
+        o, e = io.StringIO(), io.StringIO()
+        rc = run(["export"] + list(argv), home=home, emit=emitted.append, out=o, err=e)
+        return rc, o.getvalue(), e.getvalue()
+
+    rc, o, e = export("demo_proj")
+    check(rc == 0 and e == "" and o == EXPORT_FIXTURE, ("export text", rc, o, e))
+    rc, o, e = export("lonely.one")
+    check(rc == 0 and o == EXPORT_LONELY and e == "", ("export with no lanes", rc, o, e))
+    rc, o, e = export("no-such-project")
+    check(rc == 2 and o == "" and "unknown project" in e, ("export unknown", rc, e))
+    rc, o, e = export("bad name")
+    check(rc == 2 and o == "" and "not a project name" in e, ("export bad name", rc, e))
+    rc, o, e = export()
+    check(rc == 2 and o == "", ("export without a project", rc, e))
+    check(emitted == [], "export emits no event")
+
+
+def _selftest_fab(tmp, fabdir, go, bare, check):
+    """`bare` is `list --json` by id with no fab on PATH."""
+    before = {"id", "state", "lifecycle", "since", "by", "reason", "owner", "members",
+              "aliases", "snoozable", "infra", "open_asks"}
+    check(all(set(r) == before | set(GB_KEYS) and all(r[k] is None for k in GB_KEYS)
+              for r in bare.values()), ("no fab: the old rows plus three nulls", bare))
+    reg, states, asks = P.registry(tmp), P.read_projects(), bus_asks()
+    check(all({k: r[k] for k in before} == summary(i, reg, states, asks, 1_800_000_000.0, tmp)
+              for i, r in bare.items()) and set(bare) == set(reg) | set(states),
+          "no fab: nothing else changes")
+    _, _, e = go("list", "--json")
+    check(e.count("\n") == 1 and "fab is not on PATH" in e, ("one line says fab is missing", e))
+    if os.name == "nt":
+        print("stem-project selftest: SKIPPED the fake fab cases (needs a shebang script)")
+        return
+    fab = os.path.join(fabdir, "fab")
+
+    def fake(text, rc=0):
+        with open(fab, "w") as f:
+            f.write("#!%s\nimport sys\nif sys.argv[1:] != ['projects', '--json']:\n    sys.exit(9)\n"
+                    "sys.stdout.write(%r)\nsys.exit(%d)\n" % (sys.executable, text, rc))
+        os.chmod(fab, 0o700)
+
+    def row(pid, registered, lanes, remote):
+        return {"id": pid, "status": "inert", "fresh_ts": 0,
+                "cells": {"PROJECT": pid, "REGISTERED": registered, "LANES": lanes, "REMOTE": remote}}
+    good = json.dumps({"resource": "projects", "rows": [
+        row("recyclarr", "yes", "2", "git@example.invalid:r.git"), row("gbonly", "yes", "0", "-"),
+        row("labelled", "no", "0", "-")]})
+    fake(good)
+    rc, o, e = go("list", "--json")
+    listed = json.loads(o)["projects"]
+    rows = {r["id"]: r for r in listed}
+    check(rc == 0 and not e, (rc, e))
+    got = {i: [r[k] for k in GB_KEYS] for i, r in rows.items()}
+    check(got["recyclarr"] == [True, 2, "git@example.invalid:r.git"]
+          and got["homelab"] == [False, 0, None], ("merged", got))
+    check(listed[-1]["id"] == "gbonly" and "labelled" not in rows and len(listed) == len(bare) + 1,
+          ("only a registered gb project is appended", [r["id"] for r in listed]))
+    g = rows["gbonly"]
+    check(set(g) == before | set(GB_KEYS) and g["owner"] == "" and g["members"] == []
+          and g["snoozable"] is True and g["state"] == "active" and got["gbonly"] == [True, 0, None], g)
+    rc, o, _ = go("list")
+    table = [x.split() for x in o.splitlines()]
+    check(table[0] == ["PROJECT", "STATE", "LIFECYCLE"] and table[-1][0] == "gbonly", ("text", o))
+    for text, code, why in ((good, 3, "fab exited 3"), ("not json", 0, "did not parse"),
+                            ('{"rows": [{"id": "x", "cells": {}}]}', 0, "did not parse"),
+                            ("[]", 0, "did not parse")):
+        fake(text, code)
+        rc, o, e = go("list", "--json")
+        rows = {r["id"]: r for r in json.loads(o)["projects"]}
+        check(rc == 0 and rows == bare and e.count("\n") == 1 and why in e, (why, rc, e))
+    os.unlink(fab)
 
 
 if __name__ == "__main__":

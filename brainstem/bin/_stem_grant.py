@@ -2,14 +2,15 @@
 
 SPEC-RFC-S3 section 1C, brainstem's column of section 2; Bosun's
 DESIGN-S3-grant-registry ("Not done here"). Bosun's `fleet-grant` is the
-registry tool and keeps the matching rules (globs, `{actor}`, `requires`,
-`expires_at` against a TARGET); this module is the fold it reads through
-`stem-grant fold --json`, the one place a grant can be `verified:"signed"`,
-and the shape of the bus line `stem-grant record|revoke` appends.
+registry tool; this module is the fold it reads through `stem-grant fold
+--json`, the one place a grant can be `verified:"signed"`, the shape of the
+bus line `stem-grant record|revoke` appends, and the product's own `check`
+(`stem-grant check`) and the short-lived clearance line it may append.
 
 A RECORD IS NOT A GRANT. Nothing here mints a key or opens a path. A grant
 with no `enforced_at` is advisory, and on fabric every grant is advisory
-(shared uid) until RFC section 9 item 7 lands.
+(shared uid) until RFC section 9 item 7 lands. Matching is `check`; a record
+is still not a grant, and an ADVISORY verdict has no enforcement point.
 
 THE EVENT SCHEMA IS BOSUN'S, EXACTLY (fleet-grant schema 2): `grant-recorded`,
 `grant-revoked` and `ruling-recorded`, in a `kind` field, with
@@ -335,33 +336,53 @@ def card_asks(ask_lines):
     return out
 
 
+#: The verified_note of a grant whose card the operator DISMISSED (card dismiss,
+#: 2026-12-23). Such a grant folds "attested" and its state is "dismissed".
+DISMISSED_NOTE = "%s: dismissed by the operator, not a grant"
+DISMISSED_UNVERIFIED_NOTE = "%s: a dismissal, unverified, not a grant"
+STATE_DISMISSED = "dismissed"
+
+
 def signed_check(g, ask_lines, cards=None, keys=None, now=None, op=None):
-    """('signed'|'attested', note). The only path to 'signed'. `keys` is the
+    """('signed'|'attested', note, dismissed). The only path to 'signed'.
+    `dismissed` is a structured flag, True only when the card's answer is the
+    operator's dismissal ("Dismiss / not needed"): fold() keys the grant's
+    `dismissed` state on it, never on the note's wording. `keys` is the
     pin and `op` the operator (None: the operator's answer-keys.json and
     operator.json); `now` the clock for the key's status. The note is a
     fixed phrase plus ids, never the words."""
     m = CARD_RE.match(g.get("source_ref") or "")
     if not m:
-        return "attested", "not a card ref"
+        return "attested", "not a card ref", False
     cards = card_asks(ask_lines) if cards is None else cards
     ids = sorted(cards.get(m.group(1), ()))
     if not ids:
-        return "attested", "card %s: no ask with that id on the bus" % m.group(1)
+        return "attested", "card %s: no ask with that id on the bus" % m.group(1), False
     if len(ids) > 1:
-        return "attested", "card %s: ambiguous, %d asks share the suffix" % (m.group(1), len(ids))
+        return "attested", "card %s: ambiguous, %d asks share the suffix" % (m.group(1), len(ids)), False
     rid = ids[0]
     import _stem_request as R
     # only the lines naming this ask: everything the ask fold for `rid` reads
     mine = [line for line in ask_lines if rid in line]
     ok, _line, _notes, ans = R.verified_answer(rid, mine, now=now, keys=keys, lapse=False, op=op)
+    if not ok and R.claimed_dismissal(rid, mine):
+        # A dismissal that does not verify (unsigned, or a bad signature) is
+        # ADVISORY: not granted (attested, never signed), and NOT the final
+        # `dismissed` state either, so a later signed answer decides the grant.
+        return "attested", DISMISSED_UNVERIFIED_NOTE % rid, False
     if not ok or not isinstance(ans, dict):
-        return "attested", "%s: no answer that verifies" % rid
+        return "attested", "%s: no answer that verifies" % rid, False
+    if R.is_dismissal(ans):
+        # The operator's signed "Dismiss / not needed" on this card: a no. Never
+        # signed, never yes; fold() also takes the grant out of `check` (state
+        # "dismissed"), so it cannot cut a clearance even where attested would.
+        return "attested", DISMISSED_NOTE % rid, True
     text = ans.get("answer_text")
     if not isinstance(text, str):
-        return "attested", "%s: signed, but a click, not typed words" % rid
+        return "attested", "%s: signed, but a click, not typed words" % rid, False
     if text.strip() != g["words"].strip():
-        return "attested", "%s: signed, but the typed text is not these words" % rid
-    return "signed", "%s: signed answer, typed text is these words" % rid
+        return "attested", "%s: signed, but the typed text is not these words" % rid, False
+    return "signed", "%s: signed answer, typed text is these words" % rid, False
 
 
 # ------------------------------------------------------------------ folding
@@ -390,12 +411,15 @@ def fold(events, ask_lines=(), keys=None, now=None, operator=None, op=None):
             if why:
                 refused.append({"reason": why, "id": gid})
                 continue
-            g = {x: v for x, v in ev.items() if x not in BUS_BASE and x != "state"}
+            # `dismissed` is COMPUTED below, never taken from the line
+            g = {x: v for x, v in ev.items() if x not in BUS_BASE and x not in ("state", "dismissed")}
             claimed = g.get("verified")
             if CARD_RE.match(g["source_ref"]):
                 if cards is None:
                     cards = card_asks(ask_lines)
-                g["verified"], note = signed_check(g, ask_lines, cards, keys, now, op)
+                g["verified"], note, dismissed = signed_check(g, ask_lines, cards, keys, now, op)
+                if dismissed is True:
+                    g["dismissed"] = True      # state_of: never live, so check() never matches it
                 card = g["source_ref"][5:]
                 if g["verified"] == "signed":
                     if card in signer:         # F1: one card signs at most ONE grant
@@ -429,7 +453,11 @@ def fold(events, ask_lines=(), keys=None, now=None, operator=None, op=None):
 
 
 def state_of(g, f, at):
-    """live | blocked | revoked | expired, in fleet-grant's precedence."""
+    """live | blocked | revoked | expired, in fleet-grant's precedence; and
+    `dismissed` first, for a grant whose card the operator signed "Dismiss /
+    not needed" on (computed by fold, never read from the line)."""
+    if g.get("dismissed") is True:
+        return STATE_DISMISSED
     if g["id"] in f["revoked"]:
         return "revoked"
     exp = g.get("expires_at")
@@ -525,13 +553,94 @@ def view(f, at):
 
 
 def grant_matches(g, actor, capability, target):
-    """fleet-grant's matcher, for this module's own tests only: fleet-grant
-    owns matching, and `stem-grant` has no check verb on purpose."""
+    """The matcher `check` uses, fleet-grant's rules: case-blind globs on
+    principal, capability and each target, `{actor}` expanded first; a None
+    target matches any. State (revoked, expired, BLOCKED) is not judged here."""
     def m(pattern, value):
         return fnmatch.fnmatchcase(value.lower(), pattern.replace("{actor}", actor).lower())
     if not m(g["principal"], actor) or not m(g["capability"], capability):
         return False
     return target is None or any(m(t, target) for t in g["targets"])
+
+
+# ------------------------------------------------------------- check (KA-01)
+
+VERDICTS = ("signed", "attested", "none")
+# The capabilities a clearance may be cut for on an ATTESTED grant (anyone can
+# record an attested grant: review C1). Every other capability needs SIGNED.
+ATTESTED_OK = ("project-wake",)
+CLEARANCE_STATE = "grant-clearance"
+CLEARANCE_TARGET_RE = re.compile(r"[A-Za-z0-9._/@-]{1,128}\Z")
+TTL_DEFAULT, TTL_MIN, TTL_MAX = 900, 60, 3600
+
+
+def check(v, actor, capability, target):
+    """Does a live grant cover ACTOR doing CAPABILITY on TARGET? `v` is
+    view(f, at), so `at` is the time state was judged against. A grant counts
+    only when its state is "live" (not revoked, not expired, not BLOCKED by a
+    `requires`) and grant_matches() holds. Returns
+    {"verdict": "signed"|"attested"|"none", "grant_id": str, "advisory": bool};
+    "signed"/"attested" is the fold's computed `verified` (never the line's),
+    and `advisory` is true when the grant has no `enforced_at`. With none:
+    {"verdict": "none", "grant_id": "", "advisory": False}.
+
+    TIE-BREAK, when several live grants match, in this order: (1) signed over
+    attested; (2) non-advisory (has `enforced_at`) over advisory; (3) newest,
+    meaning the latest in fold order, i.e. bus or registry order."""
+    best, rank = None, None
+    for i, g in enumerate(v.get("grants") or ()):
+        if g.get("state") != "live" or not grant_matches(g, actor, capability, target):
+            continue
+        r = (g.get("verified") == "signed", not g.get("advisory", True), i)
+        if rank is None or r > rank:
+            best, rank = g, r
+    if best is None:
+        return {"verdict": "none", "grant_id": "", "advisory": False}
+    return {"verdict": "signed" if best.get("verified") == "signed" else "attested",
+            "grant_id": best["id"], "advisory": bool(best.get("advisory", True))}
+
+
+def verdict_line(r):
+    """The one line `stem-grant check` prints for a check() result."""
+    if r["verdict"] == "none":
+        return "NONE"
+    return "%s %s%s" % (r["verdict"].upper(), r["grant_id"], " ADVISORY" if r["advisory"] else "")
+
+
+def clearance_refusal(verdict, capability):
+    """None when a clearance may be cut for this verdict, else the refusal
+    line. Only signed or attested pass at all; attested only for ATTESTED_OK."""
+    if verdict == "signed" or (verdict == "attested" and capability in ATTESTED_OK):
+        return None
+    if verdict == "attested":
+        return "clearance refused: %s needs a signed grant" % capability
+    return "clearance refused: no live grant"
+
+
+def build_clearance(actor, capability, target, grant_id_, ttl_s, now, verified):
+    """One grant-clearance bus line: the base keys `_stem_project.event`
+    writes, plus `clearance`. ts and expires_at come from the same int(now),
+    so expires_at - ts == ttl_s exactly. Ids, slugs and numbers only: every
+    field is shape-checked (ValueError), so no free text reaches the bus."""
+    if not isinstance(actor, str) or not NAME_RE.match(actor):
+        raise ValueError("actor must match %s" % NAME_RE.pattern)
+    if not isinstance(capability, str) or not CAP_RE.match(capability):
+        raise ValueError("capability must match %s" % CAP_RE.pattern)
+    if not isinstance(target, str) or not CLEARANCE_TARGET_RE.match(target):
+        raise ValueError("target must match ^[A-Za-z0-9._/@-]{1,128}$")
+    if not isinstance(grant_id_, str) or not NAME_RE.match(grant_id_):
+        raise ValueError("grant_id is not a grant id")
+    if isinstance(ttl_s, bool) or not isinstance(ttl_s, int) or not TTL_MIN <= ttl_s <= TTL_MAX:
+        raise ValueError("ttl must be %d..%d seconds" % (TTL_MIN, TTL_MAX))
+    if verified not in ("signed", "attested"):
+        raise ValueError("verified must be signed or attested")
+    ts = int(now)
+    cid = "c-" + os.urandom(6).hex()
+    return {"ts": ts, "session": actor, "window": "", "state": CLEARANCE_STATE,
+            "msg": "clearance %s for %s on %s" % (cid, capability, target),
+            "cwd": "", "ntype": "", "source": "stem-grant", "last_msg": "",
+            "clearance": {"id": cid, "capability": capability, "target": target, "actor": actor,
+                          "grant_id": grant_id_, "expires_at": ts + ttl_s, "verified": verified}}
 
 
 # ------------------------------------------------------------------ writing

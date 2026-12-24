@@ -274,6 +274,21 @@ def set_main(argv):
     return 0
 
 
+def remote_send_report(out=None):
+    """`stem-status --remote-send`: on or off, why, which hosts and sessions qualify, and whether this machine sends."""
+    import _stem_remote_send as RSEND
+    out = out or sys.stdout
+    gb = os.environ.get("GB_STATE") or os.environ.get("FABRIC_STATE") or os.path.expanduser("~/.fabric")
+    st = RSEND.status(C.state_home(), gb)
+    out.write("remote send: %s (%s)\n" % ("on" if st["on"] else "off", st["why"]))
+    for host, sessions in st["allowed"].items():
+        out.write("  accepts from %s: %s\n" % (host, ", ".join(sessions) or "no session"))
+    if st["sends"]:
+        out.write("  sends: signs requests with galaxy-brain's identity (this machine is a conductor)\n")
+    out.write("  never typed into: the conductor, any pane with a role, personal-sessions, remote-send-never\n")
+    return 0
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["set"]:
@@ -298,10 +313,14 @@ def main(argv=None):
                          "(open tasks, drafts, last reconcile claim, commit gate)")
     ap.add_argument("--all", dest="show_all", action="store_true",
                     help="include sessions of snoozed projects, marked")
+    ap.add_argument("--remote-send", action="store_true",
+                    help="whether this machine takes remote sends (stem-send --host), why, and from whom; then exit")
     ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     if a.selftest:
         return _selftest()
+    if a.remote_send:
+        return remote_send_report()
 
     # `via` comes from which path ANSWERED, never inferred from the rows —
     # an empty fleet and an absent daemon look identical in the data.

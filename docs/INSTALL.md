@@ -83,10 +83,7 @@ by its fingerprint (a human act on the admitting machine), and start each daemon
 are in [galaxy-brain/README.md, Quickstart step 4](../galaxy-brain/README.md#quickstart), and the full cross-machine
 transcript is [galaxy-brain/docs/QUICKSTART.md](../galaxy-brain/docs/QUICKSTART.md).
 
-> **Known issue, under repair ([SECURITY.md](../SECURITY.md)):** a machine sends its credential before checking who
-> answered at a peer's address, and a runner runs the jobs that whatever server it pulls from hands it. Until the fix
-> ships, carry federation over SSH tunnels (or WireGuard, or Tailscale), and do not treat the LAN as a security
-> boundary.
+> **Links between machines.** Use `gb link` with an ssh tunnel today: `gb link add PEER --mode ssh-tunnel` declares it (with `--ssh` and `--forward`), then `keygen`, `trust-host`, `up` and `status`; point each peer's address at the loopback end. Install the printed `authorized_keys` line in a dedicated tunnel account on the far machine, or set `AllowStreamLocalForwarding no` for that account in its sshd (a `Match User` block): no key option stops unix-socket forwarding. A WireGuard or Tailscale link you set up yourself also works. Pinned TLS is designed (`galaxy-brain/docs/notes/DESIGN-link-auth-2026-12-22.md`) and not built. Plain HTTP over the LAN is not recommended. **Known issue, under repair ([SECURITY.md](../SECURITY.md)):** a machine sends its credential before it has authenticated who answered at a peer's address, so do not treat the LAN as a security boundary.
 
 ## Keep it running after a reboot (Linux)
 
@@ -125,9 +122,9 @@ powershell -ExecutionPolicy Bypass -File brainstem\install.ps1
 powershell -ExecutionPolicy Bypass -File minds-eye\install.ps1
 ```
 
-To keep the runner running at logon on Windows, `galaxy-brain\install\install-windows-stack.ps1` adds a scheduled
-task and a LAN firewall rule (galaxy-brain/README.md, "Install"). This page doesn't run it, because it starts
-things.
+To keep the runner running at logon on Windows, `galaxy-brain\install\install-windows-stack.ps1 -Elevated` adds a
+scheduled task (and, with `-Bind lan`, a firewall rule): [INSTALL-WINDOWS.md, "Supervision"](INSTALL-WINDOWS.md#supervision).
+This page doesn't run it, because it starts things.
 
 ## Uninstall
 

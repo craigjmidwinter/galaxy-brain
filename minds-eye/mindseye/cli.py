@@ -418,12 +418,17 @@ def _remote_prefix(node, socket=""):
     if key not in _REMOTE_PREFIX:
         host = _host_for(node)
         found = ""
-        if host:
-            inner = ["tmux"] + (["-L", socket] if socket else []) + ["show-options", "-g", "prefix"]
+        inner = ["tmux"] + (["-L", socket] if socket else []) + ["show-options", "-g", "prefix"]
+        # The socket label comes off the bus with the session. One that is not a plain name
+        # (`ws.REMOTE_SOCKET_RE`) is never put into a command for the far host: nothing is
+        # asked, and the prefix is unknown.
+        plain = not socket or (isinstance(socket, str) and ws.REMOTE_SOCKET_RE.fullmatch(socket))
+        argv = ws._no_double_quote(_ssh_batch_argv(
+            host, " ".join(ws._remote_quote(part) for part in inner))) if host and plain else None
+        if argv:
             try:
                 out = subprocess.run(
-                    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host,
-                     " ".join(shlex.quote(part) for part in inner)],
+                    argv,
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)
                 parts = out.stdout.decode("utf-8", "replace").split() if out.returncode == 0 else []
                 found = parts[1] if len(parts) > 1 and parts[0] == "prefix" else ""
@@ -485,6 +490,22 @@ def _attach_then_reset(session, env=None):
     return rc
 
 
+def _console_kernel32():
+    """This module's own kernel32 with the console calls' prototypes declared. Never ctypes' shared,
+    process-wide loader instance: undeclared, GetStdHandle's HANDLE comes back as a C int (truncated on
+    64-bit), and its prototypes are process-wide state another module could change."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetStdHandle.restype = wintypes.HANDLE
+    k32.GetStdHandle.argtypes = [wintypes.DWORD]
+    k32.GetConsoleMode.restype = wintypes.BOOL
+    k32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.SetConsoleMode.restype = wintypes.BOOL
+    k32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    return k32
+
+
 def _save_input_mode():
     """This terminal's input mode (Windows console mode, or termios), or None."""
     try:
@@ -492,9 +513,10 @@ def _save_input_mode():
             return None
         if os.name == "nt":
             import ctypes
-            kernel32 = ctypes.windll.kernel32
-            handle = kernel32.GetStdHandle(-10)
-            mode = ctypes.c_uint32()
+            from ctypes import wintypes
+            kernel32 = _console_kernel32()
+            handle = kernel32.GetStdHandle(wintypes.DWORD(-10).value)   # STD_INPUT_HANDLE
+            mode = wintypes.DWORD()
             if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
                 return ("nt", handle, mode.value)
             return None
@@ -509,8 +531,7 @@ def _restore_input_mode(saved):
         return
     try:
         if saved[0] == "nt":
-            import ctypes
-            ctypes.windll.kernel32.SetConsoleMode(saved[1], saved[2])
+            _console_kernel32().SetConsoleMode(saved[1], saved[2])
         else:
             import termios
             termios.tcsetattr(saved[1], termios.TCSADRAIN, saved[2])
@@ -531,9 +552,10 @@ def _reset_terminal():
         # turn on. Without it they would be PRINTED, not obeyed. The mode is restored after.
         try:
             import ctypes
-            kernel32 = ctypes.windll.kernel32
-            handle = kernel32.GetStdHandle(-11)
-            mode = ctypes.c_uint32()
+            from ctypes import wintypes
+            kernel32 = _console_kernel32()
+            handle = kernel32.GetStdHandle(wintypes.DWORD(-11).value)   # STD_OUTPUT_HANDLE
+            mode = wintypes.DWORD()
             if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
                 kernel32.SetConsoleMode(handle, mode.value | 0x0004)
                 restore = (kernel32, handle, mode.value)
@@ -588,7 +610,7 @@ def cmd_slots(_args):
     layout = ws.read_layout()
     # The navigator is said out loud only when it is ABSENT. A missing pane that nothing mentions
     # reads as a build that failed; a pane that is simply there needs no announcement.
-    print("workspace %s (prefix %s)%s" % (layout["session"], layout["prefix"],
+    print("workspace %s (prefix %s)%s" % (ws.shown(layout["session"]), ws.shown(layout["prefix"]),
                                           "" if ws.has_navigator(layout) else "  no navigator"))
     for index, slot in enumerate(layout["slots"]):
         if slot["kind"] == ws.SLOT_COMMAND:
@@ -602,7 +624,7 @@ def cmd_slots(_args):
             # Said out loud, because a panel that is half the height of the one beside it looks
             # like a resize accident until you know it was asked for.
             line += "   stacked: %d%% above %s" % (slot["stack"]["size"], slot["stack"]["over"])
-        print(line)
+        print(ws.shown(line))
     return 0
 
 
@@ -747,7 +769,7 @@ def cmd_hop(args):
             break
     ws.write_layout(layout)
     _repoint(layout, sid)
-    print("%s -> %s" % (sid, target))
+    print("%s -> %s" % (ws.shown(sid), ws.shown(target)))
     return 0
 
 
@@ -1052,6 +1074,7 @@ def title_panes(layout, session):
         label = slot.get("target") or slot.get("id") or "slot"
         if slot.get("kind") == ws.SLOT_COMMAND and slot.get("command"):
             label = "%s: %s" % (slot.get("id"), os.path.basename(slot["command"][0]))
+        label = ws.shown(label, 64)      # drawn in the pane border; a target is a name off the bus
         labelled = _run(["tmux", "set-option", "-p", "-t", pane, ws.LABEL_OPT, label]) == 0
         _run(["tmux", "set-option", "-p", "-t", pane, ws.LEGACY_LABEL_OPT, label])
         if not labelled:
@@ -1188,7 +1211,8 @@ def cmd_fill(args):
 
     for i, sess in enumerate(sessions, 1):
         project = (" · %s" % sess.project) if sess.project else ""
-        print("  %2d) %-28s %s%s" % (i, sess.label or sess.name, sess.agent or "-", project))
+        print("  %2d) %-28s %s%s" % (i, ws.shown(sess.label or sess.name, 60),
+                                     ws.shown(sess.agent or "-", 12), ws.shown(project, 40)))
     print("")
     print("  Type a number and press Enter to put that session here.")
     print("  Or: eye slot %s --cmd <command...>   to run something instead." % sid)
@@ -1412,8 +1436,8 @@ def _indexed_rows(fleet):
     argv = _stem_sessions_argv()
     out = _capture(argv + ["--json"], timeout=2) if argv else None
     if out is None and fleet:
-        out = _capture(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", fleet,
-                        'PATH="$HOME/.local/bin:$PATH"; stem-sessions --json'], timeout=5)
+        out = _capture(_ssh_batch_argv(
+            fleet, 'PATH="$HOME/.local/bin:$PATH"; stem-sessions --json'), timeout=5)
     payload = _json(out) if out is not None else None
     if not isinstance(payload, dict) or not isinstance(payload.get("sessions"), list):
         return None
@@ -1467,14 +1491,15 @@ def _fleet_argv(host):
     wants one fails fast instead of hanging the picker. The remote PATH gets `~/.local/bin`, where
     the installer puts `fab`, because a non-interactive ssh command does not read a login profile.
 
-    The fleet host's RUNNER INVENTORY rides along last (`name<TAB>host<TAB>user` lines), because
+    The fleet host's RUNNER INVENTORY rides along last (`name<TAB>ssh<TAB>user` lines: the line's
+    `ssh=` label, never its `host=`, which is an API address and not an ssh target), because
     a runner's own inventory can be missing a machine the conductor's has. The Windows machine's knows
     only itself and fabric, so the laptop's rows had no address and were dropped as history
     (measured 2026-10-02). See `_FLEET_HOSTS`.
     """
     inventory = ("import galaxybrain.labels as L; "
                  "[print(chr(9).join([r.get(\"name\") or \"\", "
-                 "(r.get(\"labels\") or {}).get(\"host\") or \"\", "
+                 "(r.get(\"labels\") or {}).get(\"ssh\") or \"\", "
                  "(r.get(\"labels\") or {}).get(\"ssh_user\") or "
                  "(r.get(\"labels\") or {}).get(\"user\") or \"\"])) "
                  "for r in (L.read_inventory() or {}).values()]")
@@ -1483,7 +1508,16 @@ def _fleet_argv(host):
               "tmux list-sessions -F '#{session_name}' 2>/dev/null; printf '\\n%s\\n'; "
               "PYTHONPATH=\"$HOME/.local/lib/galaxybrain\" python3 -c '%s' 2>/dev/null; true"
               % (_FLEET_SEP, _FLEET_SEP, _FLEET_SEP, inventory))
-    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host, script]
+    return _ssh_batch_argv(host, script)
+
+
+def _ssh_batch_argv(host, script):
+    """`ssh` to `host` with no prompt and a short connect, running `script`; None when `host` is
+    not a target ssh may be given (`ws.ssh_target_problem`: loopback, or not a plain name).
+    `--` comes before the host, so ssh can never read it as an option."""
+    if ws.ssh_target_problem(host):
+        return None
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "--", host, script]
 
 
 #: node -> ssh address, from the fleet host's inventory (`_fleet_rows` fills it). Consulted only
@@ -1510,7 +1544,10 @@ def _fleet_rows(host, with_snoozed=False):
         tmux_rows = [{"name": name.strip(), "node": node, "live": "confirmed"}
                      for name in parts[2].splitlines() if name.strip()]
     if len(parts) > 3:
-        hosts = _fleet_hosts(parts[3], host)
+        problems = []
+        hosts = _fleet_hosts(parts[3], host, problems)
+        for problem in problems:
+            _warn_ssh(problem)
         _FLEET_HOSTS.update(hosts)
         _save_fleet_hosts(hosts)
     rows = tmux_rows + ws.fabric_rows(payload)
@@ -1523,7 +1560,11 @@ def _fleet_rows(host, with_snoozed=False):
 #: hands the repoint to `run-shell -b eye repoint hop`, a NEW process that never made that round
 #: trip. Without this the repoint found no address and left the panel unchanged ("no address
 #: for node 'laptop'"). It holds addresses only, never a credential.
-FLEET_HOSTS_FILENAME = "mindseye-fleet-hosts.json"
+#:
+#: The name changed with the rule for what an address is (the `ssh=` label or the node name,
+#: never `host=`): a file an older eye wrote, `mindseye-fleet-hosts.json`, holds `host=` values
+#: and is never read again.
+FLEET_HOSTS_FILENAME = "mindseye-ssh-targets.json"
 
 
 def _fleet_hosts_path():
@@ -1549,7 +1590,12 @@ def _load_fleet_hosts():
             data = json.load(f)
     except (OSError, ValueError):
         return {}
-    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    # Checked again on the way in: the file is only a cache, and a target ssh may not be given
+    # is no more usable from disk than from the inventory.
+    return {str(k): str(v) for k, v in data.items()
+            if isinstance(v, str) and not ws.ssh_target_problem(v)}
 
 
 #: Routes to hosts eye has no address for (fleet-worker VMs), under `state_home()`:
@@ -1579,16 +1625,20 @@ def _relay_for(node):
         return None, ""
     bad = ws.relay_problem(relay)
     if bad:
-        return None, "%s entry for %s: %s" % (RELAYS_FILENAME, node, bad)
+        return None, "%s entry for %s: %s" % (RELAYS_FILENAME, _shown_node(node), bad)
     via_host = _host_for(relay["via"])
     if not via_host:
         return None, "%s entry for %s: no address for via node %r" % (
-            RELAYS_FILENAME, node, relay["via"])
+            RELAYS_FILENAME, _shown_node(node), relay["via"])
     return via_host, relay
 
 
-def _fleet_hosts(text, fleet):
-    """`{node: "user@host"}` from the fleet host's inventory lines. Pure.
+def _fleet_hosts(text, fleet, problems=None):
+    """`{node: "user@target"}` from the fleet host's inventory lines. Pure.
+
+    Each line is `name<TAB>ssh label<TAB>user`. The target is the `ssh=` label, else the node
+    name (`ws.ssh_target`); the fleet's inventory `host=` is never sent and never used. A node
+    whose target is refused is left out, and why is appended to `problems` when given.
 
     A record with no user borrows the FLEET's (`you` in `you@192.0.2.10`): an ssh from
     Windows otherwise logs in as the Windows account name, `Jane Doe`, which exists on no
@@ -1599,15 +1649,24 @@ def _fleet_hosts(text, fleet):
     hosts = {}
     for line in (text or "").splitlines():
         cells = line.split("\t")
-        if len(cells) < 2 or not cells[0].strip() or not cells[1].strip():
+        name = cells[0].strip()
+        if not name:
             continue
-        user = (cells[2].strip() if len(cells) > 2 else "") or default_user
-        hosts[cells[0].strip()] = ("%s@%s" % (user, cells[1].strip())) if user else cells[1].strip()
+        labels = {"ssh": cells[1].strip() if len(cells) > 1 else "",
+                  "ssh_user": (cells[2].strip() if len(cells) > 2 else "") or default_user}
+        target, problem = ws.ssh_target(name, labels)
+        if target:
+            hosts[name] = target
+        elif problem and problems is not None:
+            problems.append(problem)
     return hosts
 
 
 def _capture(argv, timeout):
-    """`argv`'s stdout as text, or None when it could not run or exited non-zero."""
+    """`argv`'s stdout as text, or None when it could not run or exited non-zero. A None `argv`
+    (a command that was refused before it was built) is None too."""
+    if not argv:
+        return None
     try:
         out = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, timeout=timeout)
@@ -1774,6 +1833,11 @@ def cmd_pick(args):
         if ws.relay_attach_argv(via_host, relay, chosen.get("name") or "",
                                 chosen.get("socket") or "") is None:
             return _refuse_unrelayable(chosen)
+    elif chosen.get("remote") and ws.remote_name_problem(chosen.get("name") or "",
+                                                         chosen.get("socket") or ""):
+        # Refused HERE, before the layout is saved: a slot pointed at a session eye will never
+        # open would say one thing while its panel showed another.
+        return _refuse_remote_name(chosen)
 
     slot = ws.slot_by_id(layout, sid)
     slot["kind"] = ws.SLOT_SESSION
@@ -1801,11 +1865,27 @@ def _refuse_read_only(row):
     be, and hold a terminal open on it until Enter, so a popup does not close over the message.
     Never a silent no-op, and never an improvised ssh: eye opens a remote session only through
     an address the runner inventory gives it."""
+    node = _shown_node(row.get("node"))
     sys.stderr.write("eye: %s runs on %s, which eye has no address or ssh path for: "
                      "it is listed read-only. Open it on %s, or name a read-only route to it "
                      "in %s.\n"
-                     % (row.get("name") or "?", row.get("node") or "?", row.get("node") or "?",
-                        RELAYS_FILENAME))
+                     % (_shown_session(row.get("name")), node, node, RELAYS_FILENAME))
+    if sys.stdin.isatty() and sys.stderr.isatty():
+        sys.stderr.write("eye: Enter closes\n")
+        try:
+            sys.stdin.readline()
+        except (OSError, ValueError, KeyboardInterrupt):
+            pass
+    return 1
+
+
+def _refuse_remote_name(row):
+    """A remote row whose session name or socket is not a plain name (`ws.remote_name_problem`):
+    eye puts no such name into a command for another host. Said without repeating the name,
+    nothing run, nothing saved, the same Enter-to-close as `_refuse_read_only`."""
+    sys.stderr.write("eye: that session on %s was not opened: %s; nothing was run.\n"
+                     % (_shown_node(row.get("node")),
+                        ws.remote_name_problem(row.get("name") or "", row.get("socket") or "")))
     if sys.stdin.isatty() and sys.stderr.isatty():
         sys.stderr.write("eye: Enter closes\n")
         try:
@@ -1816,11 +1896,14 @@ def _refuse_read_only(row):
 
 
 def _refuse_unrelayable(row):
-    """A relayed row whose name (or socket) has a character eye will not pass through a relay
-    (`ws.RELAY_NAME_RE`): said, nothing run, the same Enter-to-close as `_refuse_read_only`."""
-    sys.stderr.write("eye: %r on %s has a character eye will not pass through a relay "
-                     "(allowed: letters, digits and _@%%+,./=-); nothing was opened.\n"
-                     % (row.get("name") or "?", row.get("node") or "?"))
+    """A relayed row whose name (or socket) is not a plain name (`ws.remote_name_problem`):
+    said without repeating the name, nothing run, the same Enter-to-close as
+    `_refuse_read_only`."""
+    sys.stderr.write("eye: that session on %s was not opened: %s; eye passes nothing else "
+                     "through a relay.\n"
+                     % (_shown_node(row.get("node")),
+                        ws.remote_name_problem(row.get("name") or "", row.get("socket") or "")
+                        or "its name is not one eye passes through a relay"))
     if sys.stdin.isatty() and sys.stderr.isatty():
         sys.stderr.write("eye: Enter closes\n")
         try:
@@ -1908,7 +1991,13 @@ def _pick_switch(layout, list_only, origin="", show_all=False):
                                 "socket": chosen.get("socket") or ""},
                                observe_mod.local_node_name(), host=_host_for(node))
     if not argv:
-        sys.stderr.write("eye: no address for node %r\n" % node)
+        bad = ws.remote_name_problem(name, chosen.get("socket") or "")
+        if bad:
+            # Refused, not unreachable: said without repeating the name, and nothing is run.
+            sys.stderr.write("eye: that session on %s was not opened: %s; nothing was run\n"
+                             % (_shown_node(node), bad))
+        else:
+            sys.stderr.write("eye: no address for node %r\n" % node)
         return 1
     local = ws.jump_session_name(name, node, typing=typing)
     if _shell_kind() == "powershell":
@@ -1922,7 +2011,8 @@ def _pick_switch(layout, list_only, origin="", show_all=False):
         script = ('%s; rc=$?; %s; [ "$rc" -eq 0 ] || { printf "\\neye: exited %%s — Enter closes\\n" '
                   '"$rc"; read _; }' % (" ".join(shlex.quote(a) for a in argv), ws._reset_posix()))
         if _run(["tmux", "new-session", "-d", "-s", local, "sh", "-c", script]) != 0:
-            sys.stderr.write("eye: could not open a session for %s on %s\n" % (name, node))
+            sys.stderr.write("eye: could not open a session for %s on %s\n"
+                             % (_shown_session(name), _shown_node(node)))
             return 1
         # When the ssh ends the session goes with it; `previous` returns the client to where it
         # jumped from instead of detaching it from tmux altogether (the server default). The
@@ -1961,9 +2051,10 @@ def _jump_remote_psmux(local, argv, origin, name, node):
                   "Write-Output ('eye: ssh to {0} exited {1} - Enter goes back' -f %s, $rc); "
                   "[void](Read-Host) }%s"
                   % (ws.shell_command(argv, "powershell"), ws._reset_powershell(),
-                     ws._psq(node), back))
+                     ws._psq(_shown_node(node)), back))
         if _run(["tmux", "new-session", "-d", "-s", local]) != 0:
-            sys.stderr.write("eye: could not open a session for %s on %s\n" % (name, node))
+            sys.stderr.write("eye: could not open a session for %s on %s\n"
+                             % (_shown_session(name), _shown_node(node)))
             return 1
         # `=<local>:`, NEVER the pane id. psmux numbers panes per SERVER, one server per session,
         # so a new session's pane is `%1` like nearly every other session's, and a bare `%1`
@@ -1973,7 +2064,8 @@ def _jump_remote_psmux(local, argv, origin, name, node):
         if _run(["tmux", "respawn-pane", "-k", "-t", "=%s:" % local]
                 + ws.pane_arguments(script, "powershell")) != 0:
             _run(["tmux", "kill-session", "-t", "=%s" % local])
-            sys.stderr.write("eye: could not start the ssh for %s on %s\n" % (name, node))
+            sys.stderr.write("eye: could not start the ssh for %s on %s\n"
+                             % (_shown_session(name), _shown_node(node)))
             return 1
     return _run(["tmux", "switch-client", "-t", "=%s" % local])
 
@@ -2254,8 +2346,8 @@ def _repoint(layout, sid):
         if via_host:
             argv = ws.relay_attach_argv(via_host, relay, slot["target"], slot.get("socket") or "")
             if argv is None:
-                sys.stderr.write("eye: %r is not a name eye passes through a relay — the %s "
-                                 "panel is unchanged\n" % (slot["target"], sid))
+                sys.stderr.write("eye: that session's name is not a name eye passes through a "
+                                 "relay — the %s panel is unchanged\n" % sid)
                 return
         elif relay:
             sys.stderr.write("eye: %s\n" % relay)
@@ -2263,9 +2355,17 @@ def _repoint(layout, sid):
                   and slot.get("node") and slot.get("node") != local_node)
     if argv is None and ((slot.get("kind") == ws.SLOT_SESSION and slot.get("target"))
                          or remote_cmd):
-        # A remote session whose node has no `host=` label in the runner inventory. There is no
+        # A remote session whose node has no ssh target (unknown here and on the fleet host, or
+        # its `ssh=` label or name was refused, which `_host_for` has said). There is no
         # address to ssh to, so there is nothing to put in the pane — and blanking a live panel to
         # say so is the one outcome worse than saying nothing.
+        refused = ws.slot_refusal(slot, local_node)
+        if refused:
+            # Not unreachable but REFUSED: a session name, socket or command eye will not put
+            # into a command for another host. Said without repeating it; nothing is run.
+            sys.stderr.write("eye: the slot on %s gets nothing: %s — the %s panel is unchanged\n"
+                             % (_shown_node(slot.get("node")), refused, sid))
+            return
         sys.stderr.write("eye: no address for node %r — the %s panel is unchanged\n"
                          % (slot.get("node") or "?", sid))
         return
@@ -2301,14 +2401,53 @@ def _repoint(layout, sid):
     title_panes(layout, session)
 
 
+def _shown_node(node):
+    """A node name for a refusal message: itself when it is a plain name, else `?`."""
+    return node if isinstance(node, str) and ws.SSH_TARGET_RE.fullmatch(node) else "?"
+
+
+def _shown_session(name):
+    """A session name for a message about a session eye did NOT open: itself when it is a
+    plain name (`ws.REMOTE_SESSION_RE`), else the words `that session`. A name off the bus is
+    never printed raw on a refusal or error path."""
+    plain = isinstance(name, str) and ws.REMOTE_SESSION_RE.fullmatch(name)
+    return name if plain else "that session"
+
+
+_SSH_WARNED = set()
+
+
+def _warn_ssh(problem):
+    """Say once per run why a node has no ssh target (a refused `ssh=` label or node name)."""
+    if problem and problem not in _SSH_WARNED:
+        _SSH_WARNED.add(problem)
+        sys.stderr.write("eye: %s\n" % problem)
+
+
 def _host_for(node):
-    """The address for a remote node, from the runner inventory's `host=` label — this machine's
-    inventory first, then the fleet host's (`_FLEET_HOSTS`, or the copy saved on disk by the
-    last fleet round trip of another process)."""
+    """The ssh target for a remote node: its `ssh=` label in the runner inventory, else its
+    name, and NEVER its `host=` label (an API address; loopback behind a tunnel). This
+    machine's inventory first, then the fleet host's (`_FLEET_HOSTS`, or the copy saved on disk
+    by the last fleet round trip of another process).
+
+    "" when there is none, and also when the target is REFUSED (loopback, or not a plain
+    `[user@]host`): the reason goes to stderr once, and the fleet's answer is not used in its
+    place."""
     if not node:
         return ""
-    return (skein.host_for(node) or _FLEET_HOSTS.get(node, "")
-            or _load_fleet_hosts().get(node, ""))
+    target = skein.host_for(node)
+    if target:
+        if ws.ssh_target_problem(target):
+            _warn_ssh("node %s: its ssh target was refused" % (
+                node if ws.SSH_TARGET_RE.fullmatch(node) else "?"))
+            return ""
+        return target
+    problem = skein.ssh_problem(node)
+    if problem:
+        _warn_ssh(problem)
+        return ""
+    target = _FLEET_HOSTS.get(node, "") or _load_fleet_hosts().get(node, "")
+    return target if target and not ws.ssh_target_problem(target) else ""
 
 
 def _save(layout, message):

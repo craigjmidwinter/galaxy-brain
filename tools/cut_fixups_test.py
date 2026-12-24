@@ -7,6 +7,7 @@
   * release.py build on a scratch repo with a manager import and an export-ignored .stem: the tarball holds no dangling import (and the repository
     itself still does: the maintainers' checkout needs the line);
   * rc_check.check_tree refuses a snapshot with a dangling import (the rule), and accepts it once stripped.
+    Skipped, with a SKIP line, where tools/rc_check.py is absent (it is export-ignored, so on the public tree).
 usage: cut_fixups_test.py            exit 0 / 1
 """
 import io
@@ -111,28 +112,31 @@ top = os.path.join(x, "galaxy-brain-0.1.0")
 check("the tarball holds no dangling import and no .stem", F.dangling_imports(top) == [] and not os.path.exists(os.path.join(top, ".stem")), F.dangling_imports(top))
 check("the repository itself still has the import (the maintainers' checkout needs it)", "@.stem/MANAGER.md" in open(os.path.join(r, "AGENTS.md")).read())
 
-# rc_check refuses a snapshot with a dangling import
-import importlib.util  # noqa: E402
-spec = importlib.util.spec_from_file_location("rc_check", os.path.join(HERE, "rc_check.py"))
-rc = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(rc)
-snap = tempfile.mkdtemp(prefix="cut-fixups-snap-")
-subprocess.run(["git", "-C", snap, "init", "-q"], check=True)
-with open(os.path.join(snap, "AGENTS.md"), "w") as f:
-    f.write(ROOT_TEXT)
-subprocess.run(["git", "-C", snap, "add", "-A"], check=True)
+# rc_check refuses a snapshot with a dangling import. tools/rc_check.py is export-ignored, so on the PUBLIC tree it is
+# absent: that case alone is skipped there (said, never silent), and everything above still runs.
+RC_CHECK = os.path.join(HERE, "rc_check.py")
+if not os.path.exists(RC_CHECK):
+    print("SKIP  rc_check.check_tree cases: tools/rc_check.py is not in this tree (export-ignored; the public snapshot)")
+else:
+    import importlib.util  # noqa: E402
+    spec = importlib.util.spec_from_file_location("rc_check", RC_CHECK)
+    rc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rc)
+    snap = tempfile.mkdtemp(prefix="cut-fixups-snap-")
+    subprocess.run(["git", "-C", snap, "init", "-q"], check=True)
+    with open(os.path.join(snap, "AGENTS.md"), "w") as f:
+        f.write(ROOT_TEXT)
+    subprocess.run(["git", "-C", snap, "add", "-A"], check=True)
 
+    def findings():
+        c = rc.Ctx(set(), set(), {}, rc.f3.DIGESTS)                      # the real context, with no digests: only the dangling-import rule can fire here
+        rc.check_tree(c, snap)
+        return [f for f in c.findings if "dangling" in f[2]]
 
-def findings():
-    c = rc.Ctx(set(), set(), {}, rc.f3.DIGESTS)                      # the real context, with no digests: only the dangling-import rule can fire here
-    rc.check_tree(c, snap)
-    return [f for f in c.findings if "dangling" in f[2]]
-
-
-f1 = findings()
-check("rc_check.check_tree flags the dangling import in a snapshot", len(f1) == 1 and f1[0][0] == "shape" and "@.stem/MANAGER.md" in f1[0][2], f1)
-F.strip_manager_import(snap)
-check("and is quiet once the cut has stripped it", findings() == [], findings())
+    f1 = findings()
+    check("rc_check.check_tree flags the dangling import in a snapshot", len(f1) == 1 and f1[0][0] == "shape" and "@.stem/MANAGER.md" in f1[0][2], f1)
+    F.strip_manager_import(snap)
+    check("and is quiet once the cut has stripped it", findings() == [], findings())
 
 print("cut_fixups_test: %s" % ("FAIL: " + ", ".join(fails) if fails else "ok"))
 sys.exit(1 if fails else 0)

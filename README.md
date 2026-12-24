@@ -50,7 +50,7 @@ Everything else is built on knowing that state:
   the whole log starts nothing twice.
 - **One record of everything.** The event log is a text file, appended to and never rewritten. `grep` works.
 
-About 205,000 lines of standard-library Python, with no third-party packages required. 3,256 tests; CI runs on
+About 205,000 lines of standard-library Python, with no third-party packages required. 4,085 tests in galaxy-brain, 485 in minds-eye and 88 suites in brainstem; CI runs on
 Linux under Python 3.8, 3.12 and 3.14.
 
 ## A day on the author's fleet
@@ -72,8 +72,8 @@ work lanes on cloud machines when yours are full. Here is what of that exists.
 | | where it stands |
 |---|---|
 | **Supervision:** every session on every machine and its state, the conductor, once-only jobs on the machine that fits, one log | In this release. |
-| **Agents on different machines messaging each other and working together** | The code to type into a session on another machine is in this release ([REMOTE-SEND.md](brainstem/docs/REMOTE-SEND.md)), off by default, and not to be turned on until the security fix in [Status](#status-v01-one-operator) ships. A signed, reviewed version is built and ships switched off; turning it on takes an explicit opt-in at both ends of one pair. It comes to the public repo after that fix. Agents on different machines working together, beyond one sending text into another's session, is designed, not built. |
-| **Extra work lanes on cloud machines** | Not yet. Code to start, cap and delete cloud machines on your own account exists, tested only against fakes; adding one to the fleet in one step doesn't work yet. A Docker runner image, one image for local lanes and for cloud machines, is being assessed; a container lane would limit what each lane can reach, and it is not a sandbox. |
+| **Agents on different machines messaging each other and working together** | The conductor can send a message to a session on a paired machine: signed, reviewed, and off by default ([REMOTE-SEND.md](brainstem/docs/REMOTE-SEND.md)). It is supported only over an SSH tunnel, until the security fix in [Status](#status-v02-one-operator) ships. Agents on different machines working together, beyond that, is designed, not built. |
+| **Extra work lanes on cloud machines** | Partly. `gb lane` starts, holds and takes down lanes on machines you already have, once you write a policy file. Code to start, cap and delete cloud machines on your own account exists, tested only against fakes; adding one to the fleet in one step doesn't work yet. A Docker lane provider is in, off by default and not proven on a real host; a container limits what a lane can reach, and it is not a sandbox. |
 
 ## Try it
 
@@ -102,14 +102,15 @@ back as they were before your first install, so later edits to them are lost; a 
 [Full install, and exactly what it changes](docs/INSTALL.md) · [Windows](docs/INSTALL-WINDOWS.md) ·
 [More machines](docs/INSTALL.md#more-machines)
 
-## Status: v0.1, one operator
+## Status: v0.2, one operator
 
 | | |
 |---|---|
 | **Solid** | One machine: sessions and their state, the conductor, the Inbox, jobs. macOS and Linux. |
-| **Works, with care** | Jobs across your own machines. Connect them over SSH tunnels for now: a flaw in machine-to-machine authentication is being fixed ([SECURITY.md](SECURITY.md)). Don't treat the LAN as a security boundary. |
+| **Works, with care** | Jobs across your own machines. Runners check that your conductor signed each job. Connect machines over SSH tunnels for now: a machine still sends its credential before it has checked who it is talking to ([SECURITY.md](SECURITY.md)). Don't treat the LAN as a security boundary. |
 | **Experimental** | Windows, feature by feature in [docs/WINDOWS.md](docs/WINDOWS.md). Short-lived cloud machines on your own AWS or DigitalOcean account, under a cost cap: off by default, tested against fakes, not yet on a real account. |
-| **Not in this release** | Typing into a session on another machine, ready to turn on: the code is here ([REMOTE-SEND.md](brainstem/docs/REMOTE-SEND.md)), off by default, and not to be turned on until the security fix ships (a signed, reviewed version is built and ships switched off). Adding a cloud machine to the fleet in one step. Autoscaling. Answering a question with one click: the cockpit shows questions; you answer them with `stem-answer-sign` or [a small signed client](brainstem/examples/client/README.md). |
+| **Off by default** | Sending to a session on another machine, lanes, projects, the key and secret tools, links between machines, and signed answers from a viewer. Each needs a setup step you take yourself ([CHANGELOG.md](CHANGELOG.md)). |
+| **Not in this release** | Adding a cloud machine to the fleet in one step. Autoscaling. Answering a question with one click: the cockpit shows questions; you answer them with `stem-answer-sign` or [a small signed client](brainstem/examples/client/README.md). |
 | **Not what it's for** | Shared machines, other people's code, or untrusted input. Jobs and the conductor run as you, with no sandbox. |
 
 It has had one operator, who uses it every day. [Roadmap](docs/ROADMAP.md)
@@ -144,7 +145,7 @@ the sessions open as a drawer ([what every control does](brainstem/docs/COCKPIT.
 
 Windows is **experimental** for every layer: it runs, but it has had
 less testing than macOS and Linux. It is tested by the Windows job scripts on a real Windows host, whose results are
-read with a ratchet over known failures (there is no Windows cell in GitHub Actions). 31 of 35 features
+read with a ratchet over known failures (there is no Windows cell in GitHub Actions). 32 of 35 features
 work on Windows today; [docs/WINDOWS.md](docs/WINDOWS.md) has the table, row by row. Each layer's
 README states what it has measured on each OS, and that is the authority where this table is shorter.
 

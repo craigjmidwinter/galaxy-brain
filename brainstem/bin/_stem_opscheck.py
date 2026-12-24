@@ -44,8 +44,8 @@ import unicodedata
 
 VENDOR_LABEL = "panel-ops-b2482ee"
 #: sha256 of vendor/panel-ops-b2482ee/SHA256SUMS. That file pins every
-#: vendored file by its upstream hash, so this one value pins them all.
-VENDOR_SUMS_SHA256 = "992f8aea2e2c8b443b234012e475d68180a8ca6fe4f0d7ae7a18bf7090e5f704"
+#: vendored file by its hash, so this one value pins them all (VENDORED.txt says which files differ from upstream).
+VENDOR_SUMS_SHA256 = "cab82efc4b524d8ccea3368db25111bebb115517030e1c2c2d18e417072bb434"
 
 OPS_SCHEMAS = {
     "ops-request": "ops-request.schema.json",

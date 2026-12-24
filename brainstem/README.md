@@ -140,10 +140,10 @@ PATH" is.
 
 ```
 $ ./run-tests.sh
-all green — 83 suites · transport unix
+all green — 88 suites · transport unix
 ```
 
-It is 83 suites. It needs no network, no tty and no live fleet. Green means the code you cloned
+It is 88 suites. It needs no network, no tty and no live fleet. Green means the code you cloned
 behaves the way its author measured it — a different claim from "it works on
 your machine", and worth keeping separate.
 
@@ -256,6 +256,7 @@ comes.
 | [INSTALL](docs/INSTALL.md) | preflight, render, drift, upgrade |
 | [CLI](docs/CLI.md) | every command, generated from its own `--help` |
 | [API](docs/API.md) | stemd's HTTP routes: method, auth, request and response, the SSE stream, and which routes are unstable |
+| [OPERATOR-SURFACE](docs/OPERATOR-SURFACE.md) | the operator loop a client closes (an agent asks, the operator answers): the model of asks, sessions and the board, and the routes and tokens a client reads |
 | [Skills and memory](docs/SKILLS-AND-MEMORY.md) | `stem-skill` and `stem-memory`: four scopes, why skills override and memories never shadow, the admission lifecycle, and what nothing enforces |
 | [Codex parity](docs/PARITY.md) | the recorded Codex run plus a feature-by-feature static table: what is proven, qualified and unmeasured |
 | [PROBES](docs/PROBES.md) | how to write a probe and an alarm here — the rules, and the measurements that found them |

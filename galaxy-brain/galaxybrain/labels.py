@@ -32,6 +32,7 @@ daemon that dies on a stray tab takes the fleet's visibility with it.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 
 from . import proc
@@ -114,6 +115,34 @@ def format_labels(labels):
     return ",".join("%s=%s" % (k, labels[k]) for k in sorted(labels))
 
 
+#: What a label key or value must look like to be written into a bus `msg`. `msg` crosses
+#: machines (federation.foreign_line keeps a fabric template), so a requester's selector that is
+#: not a plain token is shown as "?" there; the payload keeps it for this machine.
+_MSG_TOKEN_RE = re.compile(r"\A[A-Za-z0-9_.:@/+-]{1,64}\Z")
+
+
+def msg_token(value):
+    """`value` as text when it is a plain short token, else "?" (for a bus `msg`)."""
+    text = value if isinstance(value, str) else str(value)
+    return text if _MSG_TOKEN_RE.match(text) else "?"
+
+
+#: At most this many selectors are written into a `msg`; the rest are counted (`,+N more`).
+MSG_LABELS_MAX = 8
+
+
+def format_labels_for_msg(labels):
+    """`format_labels`, with every key and value passed through `msg_token`, and at most
+    MSG_LABELS_MAX of them (the rest counted)."""
+    if not isinstance(labels, dict):
+        return ""
+    keys = sorted(labels, key=str)
+    out = ",".join("%s=%s" % (msg_token(k), msg_token(labels[k])) for k in keys[:MSG_LABELS_MAX])
+    if len(keys) > MSG_LABELS_MAX:
+        out += ",+%d more" % (len(keys) - MSG_LABELS_MAX)
+    return out
+
+
 def read_inventory(path=None):
     """`{fingerprint: {"name": str, "labels": dict}}` from the `runners` file.
 
@@ -165,7 +194,153 @@ def read_inventory(path=None):
 #: Failing closed here rather than refusing in `spec.validate` is deliberate: it needs no change
 #: to the spec schema while a builder is concurrently editing the dispatch path, and D-20 already
 #: guarantees an unplaceable job is recorded rather than dropped.
-CONNECTION_KEYS = ("host", "addr", "address", "url", "port")
+CONNECTION_KEYS = ("host", "addr", "address", "url", "port", "ssh")
+
+
+# ===== the ssh target of a runner (pure) ======================================
+#
+# `fab` attaches to a session on another node with `ssh -t`. The same rule and the same code
+# as minds-eye's `workspace.ssh_target` (eye installs without this package, so it carries its
+# own copy; `minds-eye/tests/test_ssh_target.py` holds the two to one table).
+
+#: What an ssh target must look like: an optional `user@`, then a plain host name or address.
+#: Letters, digits, `.`, `_` and `-` only, and never a leading `-`: the target is one argv
+#: element to ssh, and one that starts with `-` would be read as an option (`-oProxyCommand=…`
+#: runs a local command). No spaces, no shell characters, no `:` or `/`.
+SSH_TARGET_RE = re.compile(
+    r"(?:[A-Za-z0-9_][A-Za-z0-9._-]{0,31}@)?[A-Za-z0-9][A-Za-z0-9._-]{0,252}")
+
+_LOOPBACK_NAMES = ("localhost", "ip6-localhost", "ip6-loopback")
+
+#: One dotted part of a host that is a NUMBER to a resolver: `0x` then hex digits (or none), or
+#: digits. A host made only of such parts is an address, never a name.
+_NUMERIC_PART_RE = re.compile(r"0x[0-9a-f]*|[0-9]+")
+
+
+def is_loopback_host(host):
+    """Whether `host` (no `user@`) names THIS machine by loopback: `localhost` in any case,
+    127.0.0.0/8, 0.0.0.0/8, `::1`, `::`, and the short and hex spellings the resolver also takes
+    (`127.1`, `0x7f.0.0.1`, `2130706433`). ALSO True for an all-numeric host that is not a
+    valid address at all (`0x`, `127.0x`, `256.0.0.1`): refused with the loopbacks, not
+    guessed at. Pure: nothing is resolved, so a DNS name that happens to resolve to loopback
+    is not caught here."""
+    name = str(host or "").strip().lower().strip("[]").rstrip(".")
+    if not name:
+        return False
+    if name in _LOOPBACK_NAMES or name.endswith(".localhost") or name.startswith("localhost."):
+        return True
+    if ":" in name:
+        try:
+            import ipaddress
+            address = ipaddress.ip_address(name.split("%", 1)[0])
+        except ValueError:
+            return False
+        mapped = getattr(address, "ipv4_mapped", None)
+        if mapped is not None:
+            return mapped.is_loopback or mapped.is_unspecified
+        return address.is_loopback or address.is_unspecified
+    parts = name.split(".")
+    if not all(_NUMERIC_PART_RE.fullmatch(part) for part in parts):
+        return False                                    # a name, not a number
+    # Every part is a number (`0x` hex, leading-`0` octal, decimal), so this is an address or
+    # it is nothing. One that does not parse (`0x`, `127.0x`, `09.0.0.1`, five parts, a part
+    # too large) is REFUSED with the loopbacks rather than guessed at: resolvers have differed
+    # on such spellings (an old inet_aton reads a bare `0x` as 0).
+    if len(parts) > 4:
+        return True
+    numbers = []
+    for part in parts:
+        try:
+            if part.startswith("0x"):
+                numbers.append(int(part[2:], 16))
+            elif len(part) > 1 and part.startswith("0"):
+                numbers.append(int(part, 8))
+            else:
+                numbers.append(int(part, 10))
+        except ValueError:
+            return True
+    # inet_aton's rule: the last number fills every byte the earlier ones left.
+    if any(n > 255 for n in numbers[:-1]) or numbers[-1] >= 256 ** (5 - len(numbers)):
+        return True
+    value = numbers[-1]
+    for index, number in enumerate(numbers[:-1]):
+        value += number << (8 * (3 - index))
+    return (value >> 24) in (0, 127)
+
+
+def ssh_target_problem(target):
+    """Why `target` may not be handed to ssh as its destination, or "" when it may. Pure.
+
+    Loopback is refused because an ssh to it lands on THIS machine: after a tunnel cutover a
+    runner's API address is `127.0.0.1`, and an attach sent there opened the local machine's
+    session under the remote one's name."""
+    if not isinstance(target, str) or not target:
+        return "is empty"
+    if target.count("@") > 1:
+        return "is not a plain [user@]host name"
+    host = target.rpartition("@")[2]
+    if is_loopback_host(host):
+        return "is a loopback address, which is this machine (or a number that is no address)"
+    if not SSH_TARGET_RE.fullmatch(target):
+        return "is not a plain [user@]host name"
+    return ""
+
+
+def ssh_target(node, labels):
+    """`(target, problem)`: where to ssh for the runner `node` with inventory `labels`. Pure.
+
+    The `ssh=` label when the line has one, else the NODE NAME (the operator's ssh alias for
+    the machine). NEVER the `host=` label: that is where the node's API answers, and behind a
+    tunnel it is loopback. An `ssh_user=` (or `user=`) label is put in front when the target
+    names no user itself. A target that fails `ssh_target_problem` is refused: `target` is ""
+    and `problem` says which node, what was wrong and what to write, and nothing is used in
+    its place."""
+    labels = labels if isinstance(labels, dict) else {}
+    node = node if isinstance(node, str) else ""
+    label = labels.get("ssh")
+    label = label if isinstance(label, str) else ""
+    base = label or node
+    user = labels.get("ssh_user") or labels.get("user") or ""
+    target = "%s@%s" % (user, base) if (user and isinstance(user, str) and base
+                                         and "@" not in base) else base
+    bad = ssh_target_problem(target)
+    if not bad:
+        return target, ""
+    shown = node if SSH_TARGET_RE.fullmatch(node or "") else "?"
+    if label:
+        return "", ("node %s: its ssh= label %s; set ssh=<alias or user@host> on its runners "
+                    "line to an address that reaches it" % (shown, bad))
+    return "", ("node %s: its name %s, so it cannot be the ssh target; add "
+                "ssh=<alias or user@host> to its runners line" % (shown, bad))
+
+
+# ===== names that go into a remote command (pure) =============================
+#
+# The same rule and the same code as minds-eye's `workspace.remote_name_problem`; the table
+# test in `minds-eye/tests/test_ssh_target.py` holds the two copies together.
+
+#: What a SESSION NAME must look like to go into a command for ANOTHER host, where a shell on
+#: the far side parses it (and, from a Windows client, PowerShell and ssh.exe's argument parser
+#: before that). Letters, digits and `_ @ + -`, never a leading `-`, `@` or `+`, at most 128.
+#: No space, quote, `;`, `$`, backtick, `|`, `&`, `<>`, `*`, `%`, `=`, `,`, `:` or `/`: nothing
+#: a POSIX shell, cmd.exe or PowerShell acts on. And no `.`: tmux reads `a.b` in a target as
+#: window `a`, pane `b`, and never gives a session a name with `.` or `:` in it.
+REMOTE_SESSION_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_@+-]{0,127}")
+
+#: The same for a tmux SOCKET LABEL (`-L <label>`), which keeps `.`: the label is a file name
+#: in tmux's socket directory, one argv word that tmux never parses as a target, and `.`
+#: means nothing to any of the shells. Never a leading `.` or `-`, and never `/`.
+REMOTE_SOCKET_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@+-]{0,127}")
+
+
+def remote_name_problem(session, socket=""):
+    """Why a session name (and its socket label, when there is one) may not go into a command
+    for another host, or "" when both may. Pure. The reason never repeats the refused value."""
+    if not isinstance(session, str) or not REMOTE_SESSION_RE.fullmatch(session):
+        return "its session name is not a plain name (letters, digits and _ @ + -)"
+    if socket and (not isinstance(socket, str) or not REMOTE_SOCKET_RE.fullmatch(socket)):
+        return "its tmux socket is not a plain name (letters, digits and _ . @ + -)"
+    return ""
 
 
 #: The ONE selector key a runner satisfies without any label: `node=<name>` matches the runner by the name the operator admitted

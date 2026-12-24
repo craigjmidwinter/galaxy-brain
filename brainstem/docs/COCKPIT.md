@@ -55,7 +55,12 @@ remembered in this browser.
 
 **Other machines** follow, one group each: a runner (its sessions from its gbd and bus, `N live · M listed · bus
 state`), or a host read by stem-sweep's pane adapter (`… · observed, read-only`). Each gives its address where it
-has one. The rail's foot shows the bus: how many lines are unconsumed and how far behind.
+has one. The rail's foot shows the cloud machines, then the bus (how many lines are unconsumed and how far behind).
+
+**Cloud** (read from `GET /api/cloud`): each cloud machine by its host label, what it has cost so far (a dash when the
+cost is unknown, never `$0.00`) and the time left before its deadline. **Stop** asks for that machine to be stopped,
+and only after you type `stop <name>`. It is a request: stemd writes one file that your own reaper acts on, and calls
+no cloud API itself ([API.md](API.md#post-apicloudstop)).
 
 ## Panes
 
@@ -97,10 +102,12 @@ no composer, because a runner accepts no input over the network.
 - for a job the session asked for, one line per state change:
   `HH:MM:SS job-claimed …<last 8 of the id> on <runner> <seconds since its last line> <message>` (`on <runner>` only
   where the line names one);
-- an **ask card**, read-only, after the turn that names the ask: its id, its state, its question, its options, and
-  "answer it on Overview".
+- an **ask card**, read-only, after the turn that names the ask: its id, its state, its question and its options.
+  The options are not buttons: **this page cannot answer an ask.** An open ask's card shows the terminal command
+  that answers it, `stem-answer-sign <id> <choice>`, and **copy command**, which copies it up to the choice for you
+  to type. [The example client](../examples/client/README.md) answers too. A closed ask's card says so.
 
-Click any `ask:<id>` to open the same card in place.
+Click any `ask:<id>` to open the Inbox at that ask's card.
 
 ![A session's thread with job lines and an ask card](img/cockpit-doc-thread.png)
 
@@ -129,6 +136,12 @@ Four sections:
 - **out of work**: idle sessions with nothing on deck, each with **open it**;
 - **queue**: on_deck across every plan, in order, with what each session's autonomy will do with it.
 
+**Find an ask**, above the asks: a search over the id, the question, the session and the options, and four chips
+(`open` and `snoozed` on by default, `answered today`, `this session`). What you searched for is kept in the URL, so
+a reload or a shared link shows the same list. Each ask card has **copy link**, a link to this page with
+`#ask=<id>`; opening it, or changing the address to it, opens the Inbox at that card. Where the browser will not
+copy, the link is shown selected, to copy by hand.
+
 ## Keys
 
 | key | does |
@@ -140,7 +153,7 @@ Four sections:
 | Shift+Enter | a new line in a composer |
 | `Ctrl+Enter` / `⌘+Enter` | send, on every device |
 | ←, →, Home, End | move between a session's tabs |
-| Escape | close an open ask card, else the phone drawer, else go back from a session |
+| Escape | close the phone drawer, else go back from a session |
 
 ## On a phone
 
@@ -164,7 +177,7 @@ and the focus ring at least 3:1, checked by `tools/console_a11y_check.py`.
 
 ## What it writes, and what it cannot do
 
-The page makes exactly five kinds of request that change anything, and `tools/console_check.py` fails the build on any
+The page makes exactly six kinds of request that change anything, and `tools/console_check.py` fails the build on any
 other:
 
 | write | from |
@@ -173,7 +186,8 @@ other:
 | `POST /api/board/answer` | an option on a board decision |
 | `POST /api/plan/<session>` | the autonomy select |
 | `POST /api/upload` | a file dropped or pasted into a composer |
+| `POST /api/cloud/stop` | a cloud machine's **Stop**, after you type `stop <name>` |
 | `POST /api/logout` | lock |
 
-It cannot answer an ask (asks are answered through Overview's signed respond), stop a turn, or type raw keys into a
+It cannot answer an ask (an answer is a signed respond: `stem-answer-sign` or the example client), stop a turn, or type raw keys into a
 pane. Everything else it shows comes from the documented GET routes in [API.md](API.md).

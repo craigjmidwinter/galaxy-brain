@@ -1,0 +1,25 @@
+{
+  "route": "GET /api/asks",
+  "case": "ok",
+  "note": "The open asks, oldest first, folded from the bus (cached up to 15 s). Unreadable is 503 {available: false, at, kind, error}, never an empty list.",
+  "request": {"method": "GET", "path": "/api/asks"},
+  "status": 200,
+  "exact": ["$.available"],
+  "body": {
+    "available": true,
+    "at": 1700000000,
+    "count": 1,
+    "asks": [
+      {
+        "id": "20261201-a1b2c3",
+        "project": "alpha",
+        "text": "ship the parser?",
+        "state": "ask-opened",
+        "opened": 1700000000,
+        "changed": 1700000000,
+        "src_offset": 0,
+        "by": "alpha"
+      }
+    ]
+  }
+}

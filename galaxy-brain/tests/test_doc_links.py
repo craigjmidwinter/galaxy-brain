@@ -263,7 +263,10 @@ class PublishedInterfaceIsDocumentedTest(unittest.TestCase):
         from galaxybrain import events
 
         families = (events.JOB_STATES + events.SESSION_STATES
-                    + events.FABRIC_STATES + events.ENVELOPE_STATES)
+                    + events.FABRIC_STATES + events.ENVELOPE_STATES
+                    + events.PROJECT_STATES + events.LANE_STATES
+                    + events.LINK_STATES + events.KEY_STATES
+                    + events.DEVICE_STATES)
         self.assertEqual(sorted(families), sorted(events.ALL_STATES),
                          "a state family is defined but not part of ALL_STATES (or vice "
                          "versa); everything downstream reads ALL_STATES")

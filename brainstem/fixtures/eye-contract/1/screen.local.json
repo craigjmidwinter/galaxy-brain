@@ -1,0 +1,22 @@
+{
+  "route": "GET /api/screen/<x>",
+  "case": "local",
+  "note": "A local pane, asked for more lines than the cap: lines_asked says what was asked and truncated says fewer came back. Read `text` (SGR kept, every other escape dropped), never `html`; read `cols` and `height`, never `rows` (here the number of lines returned).",
+  "request": {"method": "GET", "path": "/api/screen/alpha?lines=9000"},
+  "status": 200,
+  "exact": ["$.cols", "$.height", "$.cursor", "$.mode", "$.lines_asked", "$.truncated"],
+  "body": {
+    "session": "alpha",
+    "window": "%1",
+    "html": "",
+    "text": "hello",
+    "rows": 3,
+    "cols": 120,
+    "height": 40,
+    "captured_at": 1700000000.5,
+    "cursor": {"x": 2, "y": 38, "visible": true},
+    "mode": "read-only",
+    "lines_asked": 9000,
+    "truncated": true
+  }
+}

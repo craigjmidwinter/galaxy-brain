@@ -747,10 +747,14 @@ main[data-mode="session"] #composer { padding: 6px 16px 14px; }
 .askcard .ac-head { flex-wrap: wrap; }
 .askcard .ac-links { display: flex; align-items: center; gap: 8px; }
 .askcard .ac-self { font: 400 11px var(--mono); color: var(--muted); background: var(--panel); }
-.askcard .ac-ov { color: var(--amber); background: var(--panel); font-weight: 600; }
+.askcard .ac-cmdrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
+.askcard .ac-cmd { font: 400 12px var(--mono); color: var(--text); background: var(--raised); padding: 2px 6px;
+                   border-radius: 4px; overflow-wrap: anywhere; }
 .askcard .ac-copybox { width: 100%; margin-top: 6px; font: 400 11px var(--mono); color: var(--text); background: var(--raised);
                        border: 1px solid var(--star-22); border-radius: 4px; padding: 4px 6px; }
 .askcard .ac-kept { font: 400 11px var(--mono); color: var(--muted); background: var(--panel); margin: 4px 0 0; }
+/* NEW: an ask opened in the last 24 h leads the Inbox; the card says so in words, not by colour alone */
+.askcard .ac-new { font: 600 11px var(--mono); color: var(--amber); background: var(--panel); margin: 4px 0 0; }
 /* THE ASK YOU OPENED: a thick outline (a shape, not only a colour) and the words "the ask you opened", for 2 s */
 .askcard.inline.is-flash { outline: 3px solid var(--amber); outline-offset: 2px; }
 .askcard .ac-mark { font: 600 11px var(--mono); color: var(--amber); background: var(--panel); margin: 0 0 6px; }

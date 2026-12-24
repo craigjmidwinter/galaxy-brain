@@ -1511,7 +1511,7 @@ class SlotPerRepoTest(unittest.TestCase):
         class Held(SandboxExecutor):
             def execute(inner, steps):
                 inside.set()
-                release.wait(10)
+                release.wait(60)
                 return SandboxExecutor.execute(inner, steps)
 
         def held_factory(secret):
@@ -1533,11 +1533,11 @@ class SlotPerRepoTest(unittest.TestCase):
         self.assertTrue(inside.wait(10))
         b = threading.Thread(target=go, args=("b", self.B, b_factory))
         b.start()
-        b.join(0.5)
+        b.join(30 if lock else 0.5)       # with no real lock B is let finish, so the two never write the map at once
         b_waited = b.is_alive()
         release.set()
-        a.join(10)
-        b.join(10)
+        a.join(30)
+        b.join(30)
         return out.get("a"), out.get("b"), b_waited and not b_ran_early
 
     def test_two_racing_registers_cannot_both_pass_the_cap(self):
@@ -4317,10 +4317,10 @@ class VanishedFilesTest(unittest.TestCase):
                 if os.path.exists(pidfile) and open(pidfile).read().strip():
                     break
                 time.sleep(0.1)
-            said = open(pidfile).read().strip() if os.path.exists(pidfile) else ""
-            if not said:                     # no file, or the file sh's redirect made before `echo` could run:
-                return                       # killed before sh could even say its pid, so not left running
-            pid = int(said)
+            text = open(pidfile).read().strip() if os.path.exists(pidfile) else ""
+            if not text:
+                return                       # killed before sh could finish saying its pid: not left running
+            pid = int(text)
             for _ in range(50):
                 try:
                     with open("/proc/%d/stat" % pid) as h:

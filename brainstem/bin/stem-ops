@@ -185,7 +185,7 @@ BODY_MARKER = "BODYMARKER-q7Zx"
 TOKEN_MARKER = "TOKENMARKER"
 
 
-def _line(state="ops-result", session="pac-dashboard", ts=1792000000, **payload):
+def _line(state="ops-result", session="demo-frontend", ts=1792000000, **payload):
     key = O.SPOOL_KINDS[state][0]
     if not payload:
         payload = {"panel": "pac", "capability": "shopping.add", "request_id": "rq-0001-ingest",
@@ -235,7 +235,7 @@ def _selftest():
     try:
         # 1) SUBMIT with no broker: exit 3, nothing sent — the OFF state.
         out, err = io.StringIO(), io.StringIO()
-        code = O.client_submit("pac-dashboard", "submit shopping.add", io.BytesIO(b"{}"), out, err,
+        code = O.client_submit("demo-frontend", "submit shopping.add", io.BytesIO(b"{}"), out, err,
                                os.path.join(sockdir, "absent.sock"))
         assert code == 3 and out.getvalue() == "" and "nothing sent" in err.getvalue(), (code, err.getvalue())
 
@@ -248,7 +248,7 @@ def _selftest():
                     "submit file.upload; ls", "rm -rf /", "submit File.upload", "submit file.upload\n",
                     " submit file.upload", "lookup"):
             out, err = io.StringIO(), io.StringIO()
-            code = O.client_submit("pac-dashboard", bad, NoRead(), out, err, os.path.join(sockdir, "absent.sock"))
+            code = O.client_submit("demo-frontend", bad, NoRead(), out, err, os.path.join(sockdir, "absent.sock"))
             assert code == 2 and "submit <capability>" in err.getvalue(), (bad, code, err.getvalue())
         for good in ("submit file.upload", "submit lookup", "submit agent.message", "submit a-b.c_d.e.f"):
             assert O.parse_door_command(good) == good[7:], good
@@ -268,12 +268,12 @@ def _selftest():
                 opened.append(args[0])
         sys.addaudithook(hook)
         out, err = io.StringIO(), io.StringIO()
-        code = O.client_submit("pac-dashboard", "submit file.upload", io.BytesIO(body), out, err, sock)
+        code = O.client_submit("demo-frontend", "submit file.upload", io.BytesIO(body), out, err, sock)
         active[0] = False
         assert code == 0 and json.loads(out.getvalue())["status"] == "ok", (code, err.getvalue())
         assert opened == [], "submit opened %r" % opened
         hdr, rest = got[-1].split(b"\n", 1)
-        assert json.loads(hdr) == {"v": 1, "caller": "pac-dashboard", "capability": "file.upload"} and rest == body
+        assert json.loads(hdr) == {"v": 1, "caller": "demo-frontend", "capability": "file.upload"} and rest == body
         # a refusal: the reason on stderr, nothing on stdout, the broker's exit code
         for c, r in ((2, "too_large"), (4, "door_rate_limited"), (5, "not_allowed")):
             reply[0] = O.encode_reply(c, r)
@@ -349,9 +349,9 @@ def _selftest():
         assert ci()[0] == 1
         os.chmod(ok.registry, 0o644)
         # S5: door key lines, both ways
-        cmd = O.door_command(ok, "pac-dashboard")
-        assert cmd == "/usr/bin/python3 -I %s/stem-ops submit pac-dashboard" % ok.code_dir
-        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBkeyBYTESxx ops:pac-dashboard"
+        cmd = O.door_command(ok, "demo-frontend")
+        assert cmd == "/usr/bin/python3 -I %s/stem-ops submit demo-frontend" % ok.code_dir
+        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBkeyBYTESxx ops:demo-frontend"
         good_line = 'restrict,from="198.51.100.0/24",command="%s" %s' % (cmd, key)
         put(ok.door_keys, "# door keys\n" + good_line + "\n" +
             'restrict,no-pty,from="127.0.0.1",command="%s" %s\n' % (O.door_command(ok, "conductor"), key))
@@ -359,7 +359,7 @@ def _selftest():
         bad_lines = {
             "no restrict": 'from="1.2.3.4",command="%s" %s' % (cmd, key),
             "no from=": 'restrict,command="%s" %s' % (cmd, key),
-            "command=": 'restrict,from="1.2.3.4",command="/usr/local/bin/stem-ops submit pac-dashboard" %s' % key,
+            "command=": 'restrict,from="1.2.3.4",command="/usr/local/bin/stem-ops submit demo-frontend" %s' % key,
             "env python": 'restrict,from="1.2.3.4",command="/usr/bin/env python3 %s/stem-ops submit x" %s'
                           % (ok.code_dir, key),
             "no -I": 'restrict,from="1.2.3.4",command="/usr/bin/python3 %s/stem-ops submit x" %s' % (ok.code_dir, key),
@@ -386,16 +386,16 @@ def _selftest():
         def runner(cmd, stdin):
             calls.append((cmd, stdin))
             return 0
-        digest = O.rotate(ok, "pac", "pac-dashboard", "expense", runner)
+        digest = O.rotate(ok, "pac", "demo-frontend", "expense", runner)
         (enc, tok), (restart, none) = calls
-        assert enc[:2] == ["systemd-creds", "encrypt"] and "--name=pac.pac-dashboard.expense" in enc
-        assert enc[-1] == os.path.join(ok.credstore_dir, "pac.pac-dashboard.expense")
+        assert enc[:2] == ["systemd-creds", "encrypt"] and "--name=pac.demo-frontend.expense" in enc
+        assert enc[-1] == os.path.join(ok.credstore_dir, "pac.demo-frontend.expense")
         assert restart == ["systemctl", "restart", "stem-opsd.service"] and none is None
         assert len(tok) >= 43 and tok.decode() not in " ".join(enc), "the token is on argv"
         assert digest == hashlib.sha256(tok).hexdigest()
         calls.clear()
         try:
-            O.rotate(ok, "pac", "pac-dashboard", "expense", lambda c, s: (calls.append(c), 1)[1])
+            O.rotate(ok, "pac", "demo-frontend", "expense", lambda c, s: (calls.append(c), 1)[1])
             raise AssertionError("a failed encrypt was reported as a rotation")
         except RuntimeError as e:
             assert len(calls) == 1 and "nothing rotated" in str(e)
@@ -428,7 +428,7 @@ def _selftest():
         st = O.ingest(spool, cur, append=app)
         assert st["copied"] == 1 and st["skipped"] == 0 and len(bus) == 1, st
         ev = bus[0]
-        assert ev["source"] == "stem-ops" and ev["state"] == "ops-result" and ev["session"] == "pac-dashboard"
+        assert ev["source"] == "stem-ops" and ev["state"] == "ops-result" and ev["session"] == "demo-frontend"
         assert set(ev) == {"ts", "session", "window", "state", "msg", "cwd", "ntype", "source",
                            "last_msg", "op"}, sorted(ev)
         assert O.ingest(spool, cur, append=app)["copied"] == 0 and len(bus) == 1, "a rerun copied again"
@@ -439,7 +439,7 @@ def _selftest():
         poison = [
             "{not json\n",
             json.dumps({"ts": "1792000000", "session": "s", "state": "ops-result", "op": good}) + "\n",
-            json.dumps({"ts": 1792000000, "session": "pac-dashboard", "state": "ops-result", "op": good,
+            json.dumps({"ts": 1792000000, "session": "demo-frontend", "state": "ops-result", "op": good,
                         "extra": 1}) + "\n",
             _line(**dict(good, params={"note": BODY_MARKER})),
             _line(**dict(good, reason=BODY_MARKER)),
@@ -447,7 +447,7 @@ def _selftest():
             _line(**dict(good, status="maybe")),
             _line(**dict(good, dry_run="false")),
             _line(state="ops-requested", **dict(good)),           # status is not an ops-requested key
-            json.dumps({"ts": 1792000000, "session": "pac-dashboard", "state": "ops-deleted", "op": good}) + "\n",
+            json.dumps({"ts": 1792000000, "session": "demo-frontend", "state": "ops-deleted", "op": good}) + "\n",
             _line(session="Not A Label " + BODY_MARKER),
             _line(state="panel-agent-reply", panel="pac", request_id="rq-0003-ingest", at=O.utc_iso(),
                   text=BODY_MARKER),
@@ -540,7 +540,7 @@ def _selftest():
         def mk(seq, minute=30, rid="auto", **kw):
             r = {"at": "2026-10-21T12:%02d:00Z" % minute,
                  "request_id": ("rq-%04d-page" % (seq or 0)) if rid == "auto" else rid,
-                 "capability": "shopping.add", "actor": "pac-dashboard", "status": "ok", "bytes": 1,
+                 "capability": "shopping.add", "actor": "demo-frontend", "status": "ok", "bytes": 1,
                  "body_sha256": None}
             if seq is not None:
                 r["seq"] = seq

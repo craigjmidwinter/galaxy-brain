@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param()
+param([switch] $NoHooks)
 
 $ErrorActionPreference = 'Stop'
 $bin = Join-Path $HOME '.local\bin'
@@ -24,3 +24,44 @@ foreach ($command in $commands) {
 
 Write-Host ("installed {0} Brainstem commands in {1}" -f $commands.Count, $bin)
 Write-Host "Mind's Eye owns the eye command; install it from the minds-eye repository."
+
+# Claude Code lifecycle hooks (stem-hook). -NoHooks leaves settings.json alone.
+if ($NoHooks) { exit 0 }
+
+# psmux is found the way the other installers find it.
+$psmux = Get-Command tmux.exe -ErrorAction SilentlyContinue
+if (-not $psmux) { $psmux = Get-Command psmux.exe -ErrorAction SilentlyContinue }
+if (-not $psmux) {
+    $packageRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+    $package = Get-ChildItem -Path $packageRoot -Filter 'marlocarlo.psmux_*' -Directory `
+        -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+    if ($package) {
+        $candidate = Join-Path $package.FullName 'tmux.exe'
+        if (-not (Test-Path -LiteralPath $candidate)) { $candidate = Join-Path $package.FullName 'psmux.exe' }
+        if (Test-Path -LiteralPath $candidate) { $psmux = Get-Item -LiteralPath $candidate }
+    }
+}
+if (-not $psmux) {
+    Write-Host 'hooks: skipped (psmux not found)'
+    exit 0
+}
+$psmuxPath = if ($psmux.PSObject.Properties['Source']) { $psmux.Source } else { $psmux.FullName }
+
+# Windows PowerShell 5.1 turns a native command's redirected stderr into a terminating error
+# under 'Stop', so stem-hook's refusal is captured under 'Continue'.
+$ErrorActionPreference = 'Continue'
+$output = @(& $python -X utf8 (Join-Path $sourceBin 'stem-hook') --install --python $python `
+    --tmux $psmuxPath --settings (Join-Path $HOME '.claude\settings.json') 2>&1 |
+    ForEach-Object { "$_" } | Where-Object { $_.Trim() })
+$code = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+
+# stem-hook --install exits 2 for every refusal (bus probe, cc-flag.sh entry, unreadable
+# settings) and writes nothing. Only the failed bus probe leaves the installer successful.
+if ($code -eq 2 -and (($output -join ' ') -match 'could not write events')) {
+    Write-Host 'hooks: not installed, bus probe failed (start the stack, then run stem-hook --probe-bus and install.ps1 again)'
+    exit 0
+}
+if ($output.Count) { Write-Host $output[-1] }
+if ($code -ne 0) { exit 1 }
+exit 0

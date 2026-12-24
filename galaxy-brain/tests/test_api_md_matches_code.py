@@ -91,8 +91,8 @@ class ApiMdMatchesCode(unittest.TestCase):
         self.assertEqual(9, len(legacy))
         self.assertIn("on the nine routes on the legacy list", text)
         self.assertNotIn("job-bodies", " ".join(legacy))
-        self.assertEqual(10, len(api.ROUTES))
-        self.assertIn("the runner's ten\nGETs", text)
+        self.assertEqual(11, len(api.ROUTES))
+        self.assertIn("the runner's eleven\nGETs", text)
 
     def test_the_limits_the_page_states_are_the_code_constants(self):
         text = doc()

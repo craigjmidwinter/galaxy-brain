@@ -22,6 +22,258 @@
       "sha256": "6c58a06a8fcdefab0aa1a184b7655e5028e76cf220c6211d2b8b5cf2340e7e07",
       "type": "events"
     },
+    "eye-contract/1/asks.ok.json": {
+      "bytes": 654,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "3fc674040dcc2eb222dad597eddbdf6247491efa3aca993e48804652dbdf1f9c",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/board.ok.json": {
+      "bytes": 967,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "c98b04221fb0dc529b053c373efc89df47ad94422c9cc33984d97b21f65911b8",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/bus.ok.json": {
+      "bytes": 408,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "a67ed4defb75f3a4ee818ba84cdf518889bdbfaaa1ef05f4c8456b762b194c86",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/decided.ok.json": {
+      "bytes": 599,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "b445f4410d5ae144f0e62e0e74a77cea3cb17909d9c3c2f5135dd3fbf6a203bc",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/dialog.no-such-session.json": {
+      "bytes": 256,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "a3c8dd2bf47ed33ddcc86291e72ed6ec59c3bc6d06e74e80b034bda30e484977",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/dialog.ok.json": {
+      "bytes": 399,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "1e6c8a3dbc2e8bfed59e91f116eb297c74677ea3e5605214b05ce0c1886ac198",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/events.frame.json": {
+      "bytes": 689,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "6f7c31db206838485b7738766b50f386b957b31b6e722643048b9d69d6b2d135",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/events.resync.json": {
+      "bytes": 597,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "16d1b27497b9f14487d70830a8f75b0c69871d9fb5109f7da352445007e937ac",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/federation.ok.json": {
+      "bytes": 1360,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "e9df9ef057d1b9cc4d3eb9a84d9f48d90293c9cb208a9c08d10435c466b50244",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/fleet.ok.json": {
+      "bytes": 1376,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "c734664a878583a39f682fb6f65bbc548919af6e19e99dc31f18d5df88928e4b",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/focus.none.json": {
+      "bytes": 326,
+      "captured_at": "2026-12-23T12:00:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-05), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request, in the `given` world it names, against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-05 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "e8aeb00b116c4d8ea8a267d7ba7c327d1ea5bb275bfb9dafc89c6cf18d6d6602",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/focus.ok.json": {
+      "bytes": 387,
+      "captured_at": "2026-12-23T12:00:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-05), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-05 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "0f446c6dc337c27d13d514f69d5062cbbc0779f4c3f11a35d42ef37cd047a293",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/focus.unavailable.json": {
+      "bytes": 402,
+      "captured_at": "2026-12-23T12:00:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-05), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request, in the `given` world it names, against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-05 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "f42c0bae7f0b9b880d62e4ebb6d1ca7598e7d0de10805149da69656ceabe48ca",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/health.ok.json": {
+      "bytes": 816,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "bb84c779e45d0e6133b1efe55c6e8de00741af59a58e39844a2eddd966fcbcf8",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/queue.ok.json": {
+      "bytes": 328,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "f45c424e5e26cc4da8ab14115d446d02da8a9ce05b2b43023f92b318628a9194",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/requests.ok.json": {
+      "bytes": 908,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "0947aea97a4c0a9d1be8b2705cbeef10bf77b9d484e00e327da48d725fa27234",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/screen.local-unreported.json": {
+      "bytes": 539,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "d56c7780fc306f5a9e3c6f3bc19b3453714cff9113ff496fcba52d347d49e009",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/screen.local.json": {
+      "bytes": 809,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "38e21b38770e33e36095ad8978a67f0c86ffed26780cd048aca979cefd64bd0b",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/screen.no-such-session.json": {
+      "bytes": 256,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "410de3b8212fd22fd54bce1c247a3c751c24820ae92b977a50c2f0893a262569",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/screen.remote-no-such-session.json": {
+      "bytes": 444,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "531f93c8a0dbe0667ebcdf09ee204256a39ef30effa5477c855529a159f3c692",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/screen.remote-too-large.json": {
+      "bytes": 334,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "0fdb08487eb141e36061ad66ee848e1fa1062dde65abebcab15ee9b09b3a040e",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/screen.remote-unreachable.json": {
+      "bytes": 341,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "a558031bc7c8e0743a5c06b3660385fb84138d5abbf24d36e7a8139b768d86c3",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/screen.remote-upstream-error.json": {
+      "bytes": 344,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "69268941ae19526f5a8c7daa8e9e2805b1fe4d9bf6e06cdabf6825a3581bbbc7",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/screen.remote-upstream-refused.json": {
+      "bytes": 357,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "d16c871767606b7753a3a4a1e5238e8a7db90dfda74524a807c0c351c8dea7f8",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/screen.remote-withheld.json": {
+      "bytes": 501,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "7c94d25862f2608ba8dda115a9ba448fc8fd9dd077d76c3285a734ca6d524d1d",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/screen.remote.json": {
+      "bytes": 655,
+      "captured_at": "2026-12-23T03:55:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-01), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-01 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "70f9cf7d2d3de1ab063ebb4ebb03b4cb65317742b94f8b24db5704d91e448a2b",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/sessions-index.ok.json": {
+      "bytes": 1953,
+      "captured_at": "2026-12-23T12:00:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-05), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-05 (eye plan rev 2.3); placeholder sessions, runners, hosts and text, no live store read",
+      "sha256": "b07c6f934978f1a7df771282d5c08b5c4aadbb19f25a08ae8f058eb356850c9c",
+      "type": "eye-contract"
+    },
+    "eye-contract/1/sessions-index.unavailable.json": {
+      "bytes": 491,
+      "captured_at": "2026-12-23T12:00:00Z",
+      "kind": "composed",
+      "note": "COMPOSED, not captured: an eye-contract/1 route shape (SC-05), written by hand to docs/EYE-CONTRACT.md. stemd --selftest-part eye-contract replays its request, in the `given` world it names, against a fake tmux and a scratch bus and compares the answer by key and type; a contract change is a change to this file in the same commit.",
+      "provenance": "composed by hand for SC-05 (eye plan rev 2.3); placeholder sessions, runners and text, no live store read",
+      "sha256": "91f53b450ef8141820156607dc4cf3446edf966fd35a74e134512e73700397e6",
+      "type": "eye-contract"
+    },
     "observability/cases.json": {
       "bytes": 7911,
       "captured_at": "2026-09-27T03:40:00+0000",

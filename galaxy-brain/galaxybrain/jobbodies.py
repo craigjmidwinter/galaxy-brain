@@ -357,7 +357,7 @@ def scan_jobs(job_ids, start, path=None):
             slot = wanted[jid]
             if state == "job-queued" and slot["queued"] is None and not ev.get("origin"):
                 slot["queued"] = job
-            elif state in _TERMINAL:
+            elif state in _TERMINAL and events.is_terminal_job_event(ev):   # not a forgery notice (N5)
                 ts = ev.get("ts")
                 ts = ts if isinstance(ts, int) and not isinstance(ts, bool) else 0
                 if slot["terminal_ts"] is None or ts < slot["terminal_ts"]:

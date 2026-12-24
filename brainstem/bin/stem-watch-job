@@ -219,6 +219,15 @@ def parse_pane(line):
             "session_created": _intfield(f[5]) or None, "activity_ts": act or None}
 
 
+def pidless_row(line):
+    """True for a list-panes row that is whole except for an EMPTY #{pane_pid}: psmux 3.3.8 can
+    leave one after a logon (a pane adopted through its warm-server handoff). Anything else
+    parse_pane refuses stays an unreadable row."""
+    f = line.split("|")
+    return (len(f) == 7 and f[3].strip() == ""
+            and parse_pane("|".join(f[:3] + ["0"] + f[4:])) is not None)
+
+
 # ----- processes: one snapshot per pass ----------------------------------------
 
 class Procs(object):
@@ -283,15 +292,13 @@ def find_agent(procs, root):
     return None, None
 
 
-def server_created(procs, pid):
-    """The creation time of the psmux server at or above `pid`: a psmux session lives exactly
-    as long as its own server process, so it stands in for an empty #{session_created}."""
+def server_pid(procs, pid):
+    """The psmux server process at or above `pid`, or None."""
     for _ in range(MAX_DEPTH + 1):
         if pid not in procs.table:
             return None
         if procs.name(pid) in TMUX_SERVERS:
-            c = procs.details(pid)[1]
-            return int(c) if c else None
+            return pid
         ppid = procs.table[pid][0]
         if ppid == pid:
             return None
@@ -299,14 +306,112 @@ def server_created(procs, pid):
     return None
 
 
+def server_created(procs, pid):
+    """The creation time of the psmux server at or above `pid`: a psmux session lives exactly
+    as long as its own server process, so it stands in for an empty #{session_created}."""
+    srv = server_pid(procs, pid)
+    if srv is None:
+        return None
+    c = procs.details(srv)[1]
+    return int(c) if c else None
+
+
+def _under_a_pane(procs, pid, pane_pids):
+    """True if `pid`'s parent chain reaches one of `pane_pids` (readable pane processes that
+    are not a psmux server) through links that hold: every parent is in the snapshot, both
+    creation times are known, and the parent was not created after its child. A link to a
+    missing, dead or reused parent, or one whose creation time is unknown, ends the walk False,
+    and so does reaching ANY psmux server before a readable pane (a nested psmux inside a
+    pane, `__warm__`, or a server whose session was not read)."""
+    seen = set()
+    while pid not in seen:
+        seen.add(pid)
+        if pid in pane_pids:
+            return True
+        if procs.name(pid) in TMUX_SERVERS:
+            return False                         # through a server (nested, `__warm__`, unlisted): blocks
+        row = procs.table.get(pid)
+        if row is None or row[0] == pid or row[0] not in procs.table:
+            return False                         # unparented, or the parent is gone
+        ppid = row[0]
+        pc, kc = procs.details(ppid)[1], procs.details(pid)[1]
+        if pc is None or kc is None or kc < pc:
+            return False                         # reused, or unknown so possibly reused: not this parent's child
+        pid = ppid
+    return False
+
+
 # ----- one pass ------------------------------------------------------------------
 
-def one_pass(tmux, procs, classify, held, now, tmux_version, sha):
+def _unaccounted_agent(procs, pane_pids):
+    """True if any agent in the snapshot is NOT under a readable pane of this pass: under
+    `__warm__` or any other psmux server directly, orphaned (parent dead or reused), or outside
+    psmux altogether. Each such agent could be the one in a pane whose pid psmux did not report."""
+    for pid in procs.table:
+        if _agent_at(procs, pid) and not _under_a_pane(procs, pid, pane_pids):
+            return True
+    return False
+
+
+def _pidless_excused(procs, session, parsed, held, pane_pids):
+    """A pane row with an empty #{pane_pid} is excused from the pass's completeness only when it
+    provably holds no agent:
+      1. the session has never held one in this job (a held session's panes are reported, so a
+         missing one would be a gap);
+      2. its readable panes lead to a psmux server (else the session cannot be placed: fail closed);
+      3. every agent process in the whole snapshot is accounted for by a readable pane of this
+         pass (_unaccounted_agent), so none can be sitting in the unread pane, wherever psmux
+         parented it (its own server, `__warm__`, or a dead or reused pid).
+    Otherwise the row stays a gap in the pass."""
+    if any(h[0] == session for h in held):
+        return False
+    servers = set(server_pid(procs, p["pane_pid"]) for p in parsed)
+    if not servers or None in servers:
+        return False
+    return not _unaccounted_agent(procs, pane_pids)
+
+
+def activity_ts(changes, key, digest, window_activity, created, now):
+    """A pane's `activity_ts` on the wire: when it was last SEEN to change, or None.
+
+    #{window_activity} alone cannot be that time: on a psmux session it can stay at
+    #{session_created} for the session's whole life, and read as "no output since the session
+    began" it flagged a working session as stuck. So:
+      - `changes` is the job's memory across passes, kept for the job's life as `held` is:
+        {(session, created, pane_id): (digest, changed_at)}, the sha256 of the pane's last
+        capture (a digest, never the text) and the pass time at which a capture last differed
+        from the one before it, None until one has. A pass that takes no capture (`digest`
+        None: attached, no agent, a failed capture) changes nothing.
+      - the answer is changed_at once one is known; else window_activity, but only when it is
+        strictly after session_created (it has moved, so it is a time); else None.
+    A ONE-SHOT run (`changes` None, --once) has no earlier pass to compare a capture with: it
+    reports window_activity when that is strictly after session_created, and None otherwise."""
+    changed_at = None
+    if changes is not None:
+        last = changes.get(key)
+        if digest is None:
+            changed_at = last[1] if last else None
+        elif last is None or last[0] != digest:
+            changed_at = None if last is None else int(now)      # first sight is not a change
+            changes[key] = (digest, changed_at)
+        else:
+            changed_at = last[1]
+    if changed_at is not None:
+        return changed_at
+    if window_activity is not None and created is not None and window_activity > created:
+        return window_activity
+    return None
+
+
+def one_pass(tmux, procs, classify, held, now, tmux_version, sha, changes=None):
     """The WATCH v1 object for one pass. `held` is the job's memory of the sessions
     (name, created) that have held an agent: their panes keep being reported, so an
-    exit shows as agent:false; a shell that never held one is never reported."""
+    exit shows as agent:false; a shell that never held one is never reported. `changes` is
+    the job's memory of each pane's capture digest (activity_ts()); None in a one-shot run."""
     complete = True
     panes = []
+    pidless_sessions = []
+    pane_pids = set()                            # readable pane processes, every session
     for s in tmux.sessions():
         if s in SKIP_SESSIONS or not NAME_RE.match(s):
             continue
@@ -318,10 +423,14 @@ def one_pass(tmux, procs, classify, held, now, tmux_version, sha):
             sys.stderr.write("%s\n" % type(e).__name__)
             continue
         parsed = []
+        pidless = 0
         for line in rows:
             p = parse_pane(line)
             if p is None:
-                complete = False                 # a row we could not read: not a full pass
+                if pidless_row(line):
+                    pidless += 1                 # decided below, once the session's server is known
+                else:
+                    complete = False             # a row we could not read: not a full pass
                 continue
             if p["session_created"] is None:
                 p["session_created"] = server_created(procs, p["pane_pid"])
@@ -329,6 +438,8 @@ def one_pass(tmux, procs, classify, held, now, tmux_version, sha):
                     complete = False
                     continue
             parsed.append(p)
+            if procs.name(p["pane_pid"]) not in TMUX_SERVERS:
+                pane_pids.add(p["pane_pid"])     # a shared server pid accounts for nothing
         pids = [p["pane_pid"] for p in parsed]
         shared = len(set(pids)) < len(pids)      # pane_pid is the server: the walk is per session
         if shared:
@@ -346,11 +457,14 @@ def one_pass(tmux, procs, classify, held, now, tmux_version, sha):
         for p in parsed:
             if p["harness"]:
                 held.add((s, p["session_created"]))
+        if pidless:
+            pidless_sessions.append((s, parsed))     # decided after every session is read
         for p in parsed:
             if (s, p["session_created"]) not in held:
                 continue
             agent = p["harness"] is not None
             why = None
+            digest = None
             if p["dead"] is True:
                 cls = "dead"
             elif attached:
@@ -364,6 +478,7 @@ def one_pass(tmux, procs, classify, held, now, tmux_version, sha):
                         # misroute the capture to its pane (the recommendation)
                         raise Attached()
                     lines = tmux.capture(s, p["window"], p["pane"])
+                    digest = _text_sha("\n".join(lines))     # what outlives the pass: never the text
                     cls = classify(lines, p["harness"]).state
                     del lines                    # pane text is dropped here and never logged
                 except Attached:
@@ -377,7 +492,12 @@ def one_pass(tmux, procs, classify, held, now, tmux_version, sha):
                           "pane_id": p["pane_id"], "pane_pid": p["pane_pid"], "dead": p["dead"],
                           "agent": agent, "agent_depth": p["depth"], "agent_scope": p["scope"],
                           "harness": p["harness"] or "unknown", "cls": cls, "why": why,
-                          "activity_ts": p["activity_ts"]})
+                          # parse_pane's activity_ts is the raw #{window_activity}
+                          "activity_ts": activity_ts(changes, (s, p["session_created"], p["pane_id"]),
+                                                     digest, p["activity_ts"], p["session_created"], now)})
+    for s, parsed in pidless_sessions:
+        if not _pidless_excused(procs, s, parsed, held, pane_pids):
+            complete = False                     # a pane we cannot rule out as an agent: not a full pass
     return {"v": 1, "at": int(now), "classifier_sha": sha, "tmux": tmux_version,
             "complete": complete, "panes": panes}
 
@@ -721,13 +841,16 @@ def main(argv=None, os_name=None, clock=time.time, sleep=time.sleep, env=None, o
     if a.expect_tmux is not None and version != a.expect_tmux:
         return refuse("tmux-version", _text_sha(version), _text_sha(a.expect_tmux))
     held = set()
+    # --loop remembers each pane's capture digest across passes; a one-shot run has no earlier
+    # pass, so it keeps none (activity_ts(): window_activity if after session_created, else None)
+    changes = {} if a.loop is not None else None
     end = clock() + (a.loop or 0)
     last = None
     _artifact(artifact, "watch")
     try:
         while True:
             try:
-                obj = one_pass(tmux, snapshot(), K.classify, held, clock(), version, have)
+                obj = one_pass(tmux, snapshot(), K.classify, held, clock(), version, have, changes)
                 last = watch_line(obj)
                 out.write(last + "\n")
                 out.flush()
@@ -1022,6 +1145,230 @@ def selftest(fixtures=None):
         check(obj3["complete"] is False and any(p["session"] == "loop-a" for p in obj3["panes"])
               and err.getvalue() == "TmuxFailed\n", err.getvalue())
 
+        # activity_ts: when the pane's CAPTURE last changed, never a #{window_activity} that has not
+        # moved from #{session_created} (psmux: read as "no output since the session began", it
+        # flagged a working session as stuck). The job keeps a digest per pane, never the text.
+        A0 = 1795700300
+        KEY = ("loop-s", A0, "%1")
+
+        def act_pass(changes, t, text, wa=A0, client=""):
+            with open(fake, "w", encoding="utf-8") as f:
+                json.dump({"tmux": {"list-sessions -F #{session_name}": "loop-s\n", LC % "loop-s": client,
+                                    LP % "loop-s": "0|0|%%1|11|0|%s|%s\n" % (A0, wa),
+                                    CP % "loop-s:0.0": text}, "procs": procs}, f)
+            run_, snap_ = fake_backend(fake)
+            o_ = one_pass(Tmux(run_), snap_(), K.classify, set(), t, "psmux 3.3.8", sha, changes)
+            return o_["panes"][0]["activity_ts"], o_
+        ch = {}
+        a_first = act_pass(ch, A0 + 43000, CANARY + "\n" + WORK)[0]
+        a_same = act_pass(ch, A0 + 43060, CANARY + "\n" + WORK)[0]
+        check(a_first is None and a_same is None and ch[KEY][1] is None,
+              "a window_activity still at session_created is not a time: None until a capture changes")
+        a_moved, o_moved = act_pass(ch, A0 + 43120, CANARY + "\n" + WORK + "\nmore")
+        a_kept = act_pass(ch, A0 + 43180, CANARY + "\n" + WORK + "\nmore")[0]
+        check(a_moved == A0 + 43120 and a_kept == A0 + 43120,
+              "the pass at which the capture changed, kept while it stays the same")
+        a_att, o_att = act_pass(ch, A0 + 43240, CANARY + "\n" + WORK, client="loop-s\n")
+        check(o_att["panes"][0]["why"] == "attached" and a_att == A0 + 43120 and ch[KEY][1] == A0 + 43120,
+              "a pass that takes no capture changes nothing")
+        check(act_pass(ch, A0 + 43300, CANARY + "\n" + WORK)[0] == A0 + 43300, "a later change moves it")
+        # digest only: one sha256 and one time per pane, no pane text, and the digest never on the wire
+        check(list(ch) == [KEY] and len(ch[KEY]) == 2 and type(ch[KEY][1]) is int
+              and ch[KEY][0] == hashlib.sha256((CANARY + "\n" + WORK).encode("utf-8")).hexdigest(), ch)
+        check(CANARY not in repr(ch) and re.findall("[0-9a-f]{64}", watch_line(o_moved)) == [sha]
+              and wire_pane_ok(json.loads(watch_line(o_moved)[6:])["panes"][0]),
+              "the job's memory is a digest, and it stays in the job")
+        # a window_activity that HAS moved is a time: reported until a capture change is known
+        ch2 = {}
+        check(act_pass(ch2, A0 + 43000, WORK, wa=A0 + 900)[0] == A0 + 900
+              and act_pass(ch2, A0 + 43060, WORK + "\nmore", wa=A0 + 900)[0] == A0 + 43060,
+              "a trustworthy window_activity, then the capture change")
+        check(act_pass({}, A0 + 43000, WORK, wa=A0 - 5)[0] is None
+              and act_pass({}, A0 + 43000, WORK, wa="")[0] is None, "before session_created, or empty: None")
+        # a one-shot pass (no memory): window_activity only if strictly after session_created
+        check(act_pass(None, A0 + 43000, WORK)[0] is None and act_pass(None, A0 + 43000, WORK, wa="")[0] is None
+              and act_pass(None, A0 + 43000, WORK, wa=A0 + 900)[0] == A0 + 900, "one-shot")
+
+        # AN EMPTY #{pane_pid} (the 12-10 logon on a runner): a viewer session whose pane %1 came
+        # up pid-less, its other pane a plain shell under the session's own psmux server. No
+        # agent anywhere under that server, never held: the pass is complete and reports nothing.
+        def pidless_pass(rows_by_session, procs_rows, held_in=None):
+            ans = {"list-sessions -F #{session_name}": "".join(x + "\n" for x in rows_by_session)}
+            for name, rows in rows_by_session.items():
+                ans[LC % name] = ""
+                ans[LP % name] = rows
+                ans[CP % (name + ":0.0")] = IDLE     # answered, though only an agent pane is captured
+            with open(fake, "w", encoding="utf-8") as f:
+                json.dump({"tmux": ans, "procs": procs_rows}, f)
+            run_, snap_ = fake_backend(fake)
+            seen_ = []
+            o_ = one_pass(Tmux(lambda argv: seen_.append(argv) or run_(argv)), snap_(), K.classify,
+                          set() if held_in is None else held_in, 1796866000, "psmux 3.3.8", sha)
+            return o_, seen_
+        EYE_ROWS = "0|0|%1||0|1796865761|1796865761\n0|1|%3|34600|0|1796865761|1796865761\n"
+        eye_procs = [{"pid": 18948, "ppid": 1, "name": "tmux.exe", "created": 1796865761},
+                     {"pid": 30340, "ppid": 18948, "name": "pwsh.exe", "created": 1796865763},
+                     {"pid": 30341, "ppid": 30340, "name": "ssh.exe", "created": 1796865764},
+                     {"pid": 34600, "ppid": 18948, "name": "pwsh.exe", "created": 1796865763},
+                     {"pid": 34601, "ppid": 34600, "name": "ssh.exe", "created": 1796865764}]
+        check(pidless_row("0|0|%1||0|1796865761|1796865761") and not pidless_row("0|0|%1|5|0|1|1")
+              and not pidless_row("0|0|1||0|1|1") and not pidless_row("0|0|%1||0|1"), "pidless_row")
+        oe, se = pidless_pass({"eye": EYE_ROWS}, eye_procs)
+        check(oe["complete"] is True and oe["panes"] == [] and not any(x[0] == "capture-pane" for x in se),
+              "an empty pane_pid in a never-agent viewer session must not fail the pass: %r" % (oe,))
+        # ...but any OTHER unreadable row in the same session still does
+        oe2, _ = pidless_pass({"eye": EYE_ROWS + "0|2|%4|34600|0|1796865761\n"}, eye_procs)
+        check(oe2["complete"] is False, "a short row is still a gap in the pass")
+        # A REAL AGENT PANE THAT CANNOT BE READ: the pid-less pane is the one running claude.exe
+        # (deep under its shell, past find_agent's depth): the pass stays incomplete
+        agent_procs = [dict(r) for r in eye_procs] + [
+            {"pid": 30342, "ppid": 30341, "name": "node.exe", "created": 1796865765},
+            {"pid": 30343, "ppid": 30342, "name": "cmd.exe", "created": 1796865766},
+            {"pid": 30344, "ppid": 30343, "name": "claude.exe", "created": 1796865767}]
+        oa, sa = pidless_pass({"loop-g": EYE_ROWS}, agent_procs)
+        check(oa["complete"] is False and not any(x[0] == "capture-pane" for x in sa),
+              "an agent pane with an empty pane_pid must keep the pass incomplete: %r" % (oa,))
+        # a session that held an agent earlier in this job: a pid-less row is a gap even with
+        # no agent under the server now (its panes are reported, so one missing is missing)
+        oh, _ = pidless_pass({"loop-g": EYE_ROWS}, eye_procs, held_in={("loop-g", 1796865761)})
+        check(oh["complete"] is False, "a held session's pid-less pane is still a gap")
+        # every row pid-less: the session's server cannot be found, so nothing is ruled out
+        oz, _ = pidless_pass({"eye": "0|0|%1||0|1796865761|1796865761\n"}, eye_procs)
+        check(oz["complete"] is False, "no readable pane, no server: incomplete")
+        # the Claude Desktop app under the server is not an agent (the same rule as find_agent)
+        desk = [dict(r) for r in eye_procs] + [
+            {"pid": 30345, "ppid": 30340, "name": "claude.exe", "created": 1796865765,
+             "path": _WIN_USERS + "scrub-user-1\\AppData\\Local\\AnthropicClaude\\claude.exe"}]
+        od, _ = pidless_pass({"eye": EYE_ROWS}, desk)
+        check(od["complete"] is True, "the Desktop app does not make a viewer pane an agent")
+        # N1 (review of 302d4e94): psmux's warm-server handoff could parent the pid-less pane's
+        # process to `__warm__`, or leave it under a dead or reused pid. The proof covers the whole
+        # snapshot, so an agent anywhere that no readable pane accounts for keeps the pass incomplete.
+        warm = [dict(r) for r in eye_procs] + [
+            {"pid": 22248, "ppid": 1, "name": "tmux.exe", "created": 1796865761},
+            {"pid": 22250, "ppid": 22248, "name": "pwsh.exe", "created": 1796865762},
+            {"pid": 22251, "ppid": 22250, "name": "claude.exe", "created": 1796865763}]
+        ow, sw = pidless_pass({"eye": EYE_ROWS, "__warm__": "0|0|%1|22250|0|1796865761|1\n"}, warm)
+        check(ow["complete"] is False and not any("=__warm__" in " ".join(x) for x in sw),
+              "an agent under __warm__ with a pid-less row must not be excused: %r" % (ow,))
+        orphan = [dict(r) for r in eye_procs] + [
+            {"pid": 30350, "ppid": 30349, "name": "claude.exe", "created": 1796865770}]  # parent gone
+        oo, _ = pidless_pass({"eye": EYE_ROWS}, orphan)
+        check(oo["complete"] is False, "an orphaned agent (parent dead) must not be excused: %r" % (oo,))
+        reused = [dict(r) for r in eye_procs] + [
+            {"pid": 30351, "ppid": 34600, "name": "claude.exe", "created": 1796865700}]  # older than 34600
+        orr, _ = pidless_pass({"eye": EYE_ROWS}, reused)
+        check(orr["complete"] is False,
+              "an agent whose parent pid was reused (even a readable pane's) must not be excused: %r" % (orr,))
+        # an agent that a readable pane of ANOTHER session accounts for does not block the excuse:
+        # a runner with live agents must still get a complete pass past a pid-less viewer pane
+        other = [dict(r) for r in eye_procs] + [
+            {"pid": 40000, "ppid": 1, "name": "tmux.exe", "created": 1796865800},
+            {"pid": 40001, "ppid": 40000, "name": "pwsh.exe", "created": 1796865801},
+            {"pid": 40002, "ppid": 40001, "name": "node.exe", "created": 1796865802},
+            {"pid": 40003, "ppid": 40002, "name": "claude.exe", "created": 1796865803}]
+        oth, _ = pidless_pass({"eye": EYE_ROWS, "loop-h": "0|0|%1|40001|0|1796865800|1\n"}, other)
+        check(oth["complete"] is True and [p["session"] for p in oth["panes"]] == ["loop-h"],
+              "an agent in another session's readable pane is accounted for: %r" % (oth,))
+        # Review nit A: a link whose creation time is unknown on either side is broken, never accepted.
+        # The agent is FOUR levels under a readable pane (34600), past find_agent's reach, so the session
+        # is never held and only the accounting walk decides. With every time known the chain holds and
+        # the row is excused (the control); with one time unknown it must not be.
+        def deep(t_link, t_agent):
+            return [dict(r) for r in eye_procs] + [
+                {"pid": 34610, "ppid": 34600, "name": "node.exe", "created": t_link},
+                {"pid": 34613, "ppid": 34610, "name": "cmd.exe", "created": 1796865771},
+                {"pid": 34614, "ppid": 34613, "name": "node.exe", "created": 1796865772},
+                {"pid": 34611, "ppid": 34614, "name": "claude.exe", "created": t_agent}]
+        oc, _ = pidless_pass({"eye": EYE_ROWS}, deep(1796865770, 1796865773))
+        check(oc["complete"] is True and oc["panes"] == [], "nit A control: a known chain is accounted: %r" % (oc,))
+        ou, su = pidless_pass({"eye": EYE_ROWS}, deep(None, 1796865773))
+        check(ou["complete"] is False and ou["panes"] == [] and not any(x[0] == "capture-pane" for x in su),
+              "nit A: a parent with no creation time breaks the chain: %r" % (ou,))
+        ou2, su2 = pidless_pass({"eye": EYE_ROWS}, deep(1796865770, None))
+        check(ou2["complete"] is False and ou2["panes"] == [] and not any(x[0] == "capture-pane" for x in su2),
+              "nit A: the agent's own creation time unknown breaks the chain: %r" % (ou2,))
+        # Review nit B: a nested psmux inside a readable pane. Pane pwsh 34600 -> tmux client -> server
+        # S2 -> pwsh (a pid-less pane of S2's session) -> claude. Climbing through S2 to the outer
+        # readable pane must not account for the agent.
+        nested = [dict(r) for r in eye_procs] + [
+            {"pid": 34620, "ppid": 34600, "name": "tmux.exe", "created": 1796865770},   # client
+            {"pid": 34621, "ppid": 34620, "name": "tmux.exe", "created": 1796865771},   # server S2
+            {"pid": 34622, "ppid": 34621, "name": "pwsh.exe", "created": 1796865772},   # S2's readable pane
+            {"pid": 34623, "ppid": 34621, "name": "pwsh.exe", "created": 1796865772},   # S2's pid-less pane
+            {"pid": 34624, "ppid": 34623, "name": "claude.exe", "created": 1796865773}]
+        onx, snx = pidless_pass({"eye": EYE_ROWS, "inner-n": "0|0|%1||0|1796865771|1\n0|1|%2|34622|0|1796865771|1\n"},
+                              nested)
+        check(onx["complete"] is False and onx["panes"] == [] and not any(x[0] == "capture-pane" for x in snx),
+              "nit B: an agent behind a nested server must block: %r" % (onx,))
+        # Review nit D: an agent under a second server whose session psmux does not list at all
+        second = [dict(r) for r in eye_procs] + [
+            {"pid": 50000, "ppid": 1, "name": "psmux.exe", "created": 1796865700},
+            {"pid": 50001, "ppid": 50000, "name": "pwsh.exe", "created": 1796865701},
+            {"pid": 50002, "ppid": 50001, "name": "claude.exe", "created": 1796865702}]
+        osv, ssv = pidless_pass({"eye": EYE_ROWS}, second)
+        check(osv["complete"] is False and osv["panes"] == [] and not any(x[0] == "capture-pane" for x in ssv),
+              "nit D: an agent under an unlisted second server must block: %r" % (osv,))
+
+        # A RECORDED RUNNER SNAPSHOT (psmux 3.3.8, 2026-12-10T02:49:53Z, read-only; recorded by the
+        # infra steward, sha256-verified against its manifest). Sanitised per f3: the one session is
+        # renamed scrub-session-1, the user-profile path of claude.exe is rebuilt at run time from
+        # _WIN_USERS with a placeholder user, and nothing else is changed. The tmux answers are the raw
+        # bytes; psmux ignored -F on list-clients and printed its default client line, kept as is.
+        # Every pane has a pid here. Three agents run on the machine, all OUTSIDE psmux: claude.exe
+        # under a terminal app, two codex.exe under a desktop app. `__warm__` (22248) is still alive
+        # though `ls` does not list it.
+        REC_S = "scrub-session-1"
+        rec_tmux = {
+            "-V": "tmux 3.3.8\npsmux 3.3.8 (66cf613 2026-08-18)\n",
+            "list-sessions -F #{session_name}": REC_S + "\n",
+            LC % REC_S: "/dev/pts/113: " + REC_S + ": powershell [210x61] (utf8) [activity=2890s ago]\n\n",
+            LP % REC_S: "0|0|%1|9432|0|1796867660|1796867660\n0|1|%3|15544|0|1796867660|1796867660\n",
+        }
+        _codex = "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\\app\\resources\\codex.exe"
+        rec_procs = [{"pid": a, "ppid": b, "name": c, "created": d, "path": e} for a, b, c, d, e in (
+            (1604, 1656, "wininit.exe", 1796859739, ""), (1656, 1604, "services.exe", 1796859739, ""),
+            (2208, 1656, "svchost.exe", 1796859740, ""), (3728, 1656, "svchost.exe", 1796859740, ""),
+            (4448, 35832, "conhost.exe", 1796868102, ""), (9164, 35832, "conhost.exe", 1796867661, ""),
+            (9432, 35832, "powershell.exe", 1796867661, ""), (10592, 35832, "conhost.exe", 1796867661, ""),
+            (12552, 34876, "tmux.exe", 1796867662, ""), (12584, 3728, "sihost.exe", 1796865721, ""),
+            (15544, 35832, "powershell.exe", 1796867661, ""), (18940, 10760, "explorer.exe", 1796865723, ""),
+            (20888, 35832, "powershell.exe", 1796868102, ""),
+            (21468, 40464, "claude.exe", 1796865864, _WIN_USERS.lower() + "scrub-user-1\\.local\\bin\\claude.exe"),
+            (21568, 22248, "powershell.exe", 1796865761, ""), (21872, 36452, "ssh.exe", 1796867663, ""),
+            (22248, 18948, "tmux.exe", 1796865761, ""), (24696, 35060, "codex.exe", 1796865810, _codex),
+            (27664, 12584, "ChatGPT.exe", 1796865805, ""), (30384, 22248, "powershell.exe", 1796865761, ""),
+            (30704, 22248, "conhost.exe", 1796865761, ""), (33476, 22248, "conhost.exe", 1796865761, ""),
+            (33648, 22248, "conhost.exe", 1796865761, ""), (34196, 18940, "cmd.exe", 1796865751, ""),
+            (34368, 2208, "WindowsTerminal.exe", 1796865751, ""), (34876, 34196, "python.exe", 1796867658, ""),
+            (35060, 27664, "ChatGPT.exe", 1796865809, ""), (35832, 36676, "tmux.exe", 1796867660, ""),
+            (36452, 15544, "powershell.exe", 1796867662, ""), (36512, 9432, "powershell.exe", 1796867661, ""),
+            (38464, 27664, "codex.exe", 1796865815, _codex), (40464, 34368, "powershell.exe", 1796865851, ""),
+            (40984, 36512, "ssh.exe", 1796867662, ""))]
+
+        def rec_pass(tm_answers):
+            with open(fake, "w", encoding="utf-8") as f:
+                json.dump({"tmux": tm_answers, "procs": rec_procs}, f)
+            run_, snap_ = fake_backend(fake)
+            seen_ = []
+            t_ = Tmux(lambda argv: seen_.append(argv) or run_(argv))
+            return one_pass(t_, snap_(), K.classify, set(), 1796867700, t_.version(), sha), seen_, t_
+        # (a) as recorded: a complete pass, nothing reported (no agent in any pane), nothing captured;
+        # the default list-clients line reads as attached (one client), which is the truth
+        ra, rs, rt_ = rec_pass(rec_tmux)
+        check(ra["complete"] is True and ra["panes"] == [] and ra["tmux"] == "psmux 3.3.8"
+              and not any(x[0] == "capture-pane" for x in rs), "recorded snapshot: %r" % (ra,))
+        check(rt_.attached(REC_S) is True, "psmux's default list-clients line (it ignores -F) is a client")
+        # (b) DERIVED FROM THE RECORDED SNAPSHOT BY BLANKING ONE FIELD, not recorded: %1's pane_pid
+        # emptied, everything else byte for byte. The three agents outside psmux are accounted for by
+        # no readable pane, so the pid-less row is NOT excused: the pass is incomplete (N1, fail closed).
+        derived = dict(rec_tmux)
+        derived[LP % REC_S] = rec_tmux[LP % REC_S].replace("|%1|9432|", "|%1||", 1)
+        check(derived[LP % REC_S] != rec_tmux[LP % REC_S], "the derived case blanks the field")
+        rb, rbs, _ = rec_pass(derived)
+        check(rb["complete"] is False and rb["panes"] == [] and not any(x[0] == "capture-pane" for x in rbs),
+              "derived (one field blanked): agents outside psmux must block the excuse: %r" % (rb,))
+
         # the wire: exactly the allowlist, every value an int, bool, enum or name
         line = watch_line(dict(obj, extra="x"))
         check(line.startswith("WATCH {\"v\":1,") and "\n" not in line, line[:40])
@@ -1217,6 +1564,43 @@ def selftest(fixtures=None):
               and open(art, encoding="utf-8").read() == "watch done\n" + outl[-1] + "\n", (ats, slept))
         check(mid == ["watch\n" + x + "\n" for x in outl] and not any(CANARY in x for x in mid + outl),
               "out.txt after every pass is the note plus that pass's stdout line, verbatim")
+
+        # activity_ts through main(): --loop remembers a pane across passes (None, then each pass
+        # that saw the capture change); --once has no earlier pass, so a window_activity still at
+        # session_created is None
+        actf = os.path.join(tmp, "act.json")
+        with open(actf, "w", encoding="utf-8") as f:
+            json.dump({"tmux": {"-V": "psmux 3.3.8", "list-sessions -F #{session_name}": "loop-s\n",
+                                LC % "loop-s": "", LP % "loop-s": "0|0|%%1|11|0|%d|%d\n" % (A0, A0),
+                                CP % "loop-s:0.0": CANARY + "\n" + WORK}, "procs": procs}, f)
+        laps = [0]
+
+        def moving_backend(path):
+            run_, snap_ = real_fb(path)
+
+            def run2(argv):
+                rc_, out_ = run_(argv)
+                if argv[0] == "capture-pane":
+                    laps[0] += 1
+                    out_ += ("\nlap %d" % laps[0]).encode("utf-8")
+                return rc_, out_
+            return run2, snap_
+        clock[0] = 1795900000.0
+        o, o1 = io.StringIO(), io.StringIO()
+        globals()["fake_backend"] = moving_backend
+        try:
+            rc = main(["--loop", "150", "--interval", "60", "--expect-classifier", sha,
+                       "--backend", "fake=" + actf, "--artifact", art],
+                      clock=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s), out=o)
+            rc1 = main(["--once", "--expect-classifier", sha, "--backend", "fake=" + actf,
+                        "--artifact", art], out=o1)
+        finally:
+            globals()["fake_backend"] = real_fb
+        got = [json.loads(x[6:])["panes"][0]["activity_ts"] for x in o.getvalue().splitlines()]
+        check(rc == 0 and got == [None, 1795900060, 1795900120], got)
+        check(rc1 == 0 and json.loads(o1.getvalue()[6:])["panes"][0]["activity_ts"] is None
+              and CANARY not in o.getvalue() + o1.getvalue(),
+              "one-shot: a window_activity still at session_created is None")
 
         # C3: the scrubber, on synthetic captures (stemd's fixtures with a user, a host and
         # session names planted): no original token survives, placeholders are stable, and

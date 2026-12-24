@@ -1,0 +1,8 @@
+{
+  "route": "GET /api/queue",
+  "case": "empty",
+  "note": "Messages waiting to be typed and recent refusals. eye-contract/1 fixes the two lists, not their element shape (docs/EYE-CONTRACT.md lists today's keys).",
+  "request": {"method": "GET", "path": "/api/queue"},
+  "status": 200,
+  "body": {"queue": [], "refused": []}
+}

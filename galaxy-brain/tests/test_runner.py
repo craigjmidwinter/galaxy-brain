@@ -40,6 +40,7 @@ tree test is adversarial by construction — replacing the group signal with a b
 """
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import shutil
@@ -49,9 +50,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
+from unittest import mock
 
-from galaxybrain import api, bus, claim, creds, events, ids, proc, runner as runner_mod, transport
+import galaxybrain
+from galaxybrain import api, bus, claim, creds, events, ids, proc, remotesig, runner as runner_mod, transport
 from galaxybrain import jobbodies
 from galaxybrain import spec as spec_mod
 from galaxybrain import worktree as worktree_mod
@@ -232,12 +236,14 @@ class RunnerTestCase(unittest.TestCase):
         ev = events.job_event("job-queued", spec["job_id"], dict(spec),
                               "queued for %s" % RUNNER, "conductor")
         self.assertEqual([], events.validate(ev))
+        self.assertEqual("", remotesig.sign_exec(ev))          # signed by this state's gb identity, as dispatch signs
         self.assertTrue(bus.append(ev))
         return ev
 
     def cancel(self, job_id):
         ev = events.job_event("job-cancel-requested", job_id, {"job_id": job_id},
                               "cancel requested", "conductor")
+        self.assertEqual("", remotesig.sign_exec(ev))
         self.assertTrue(bus.append(ev))
         return ev
 
@@ -263,13 +269,21 @@ class RunnerTestCase(unittest.TestCase):
         kwargs.setdefault("identity", {"fingerprint": FP})
         kwargs.setdefault("name", RUNNER)
         kwargs.setdefault("bind", "127.0.0.1")
-        kwargs.setdefault("conductor", {"name": "conductor"})
+        # the conductor this runner obeys is pinned by fingerprint: this test state's own gb identity, which signs queue()
+        if "conductor" not in kwargs:                    # lazily: making the identity writes the state dir
+            kwargs["conductor"] = {"name": "conductor", "fingerprint": transport.ensure_identity()["fingerprint"]}
         if fetch is None:
             fetch = lambda offset: bus.read_from(offset)                    # noqa: E731
         kwargs["fetch"] = fetch
         if argv is not None:
             kwargs["argv_for"] = lambda spec, worktree: list(argv)
+        own_identity = "identity" in kwargs and kwargs["identity"].get("fingerprint") != FP
         daemon = runner_mod.Runner(**kwargs)
+        if kwargs.get("conductor") == {} and not own_identity:
+            # A conductor-less runner obeys its OWN fingerprint, but these tests give it the fake FP for the assignee
+            # match. Their subject is not the pin (test_conductor_with_no_record_tails_its_own_local_bus covers the real
+            # one), so the pin is this state's gb identity, which signs queue().
+            daemon.exec_pin = lambda: transport.ensure_identity()["fingerprint"]
         self.addCleanup(daemon.stop.set)
         return daemon
 
@@ -434,6 +448,30 @@ class JobLifecycle(RunnerTestCase):
         served = api.job_payload(job_id)
         self.assertEqual(sha, served["spec"]["ref"])
         self.drain(daemon, job_id)
+
+    def test_terminal_msgs_are_templates_over_ids_and_codes(self):
+        """A job's msg crosses machines (federation.foreign_line keeps a fabric template), so it
+        never carries an exception's text, git's stderr, a probe command or a malformed name:
+        those stay in the payload, which the mirror does not carry."""
+        daemon = self.make_runner()
+        daemon.fail("job-tmpl-1", None, "worktree failed", "git: fatal: SECRET-STDERR at /srv/x")
+        daemon.fail("job-tmpl-2", None, "nonzero exit", "exit 3", exit_code=3)
+        daemon.refuse("job-tmpl-3", "probe failed", {"probe": "env | grep SECRET_TOKEN"})
+        daemon.refuse("job-tmpl-4", "missing credential", {"credential": "GH_TOKEN"})
+        daemon.refuse("job-tmpl-5", "missing credential", {"credential": "not a name\nSECRET"})
+        daemon.refuse_session("tmpl-sess", "probe failed", {"probe": "cat ~/.ssh/id_SECRET"})
+        msgs = dict(((ev.get("job") or {}).get("job_id") or ev["session"], ev["msg"])
+                    for ev in self.bus_events())
+        self.assertEqual("failed on %s: worktree failed" % RUNNER, msgs["job-tmpl-1"])
+        self.assertEqual("failed on %s: nonzero exit (exit 3)" % RUNNER, msgs["job-tmpl-2"])
+        self.assertEqual("refused by %s: probe failed" % RUNNER, msgs["job-tmpl-3"])
+        self.assertEqual("refused by %s: missing credential: GH_TOKEN" % RUNNER, msgs["job-tmpl-4"])
+        self.assertEqual("refused by %s: missing credential" % RUNNER, msgs["job-tmpl-5"])
+        self.assertEqual("session tmpl-sess refused by %s: probe failed" % RUNNER,
+                         msgs["fsession/%s/tmpl-sess" % RUNNER])
+        self.assertNotIn("SECRET", "\n".join(msgs.values()))
+        failed = self.event_for("job-tmpl-1", "job-failed")["job"]
+        self.assertIn("SECRET-STDERR", failed["detail"], "the local payload keeps the detail")
 
     def test_a_nonzero_exit_is_job_failed_naming_the_code(self):
         repo, sha = self.make_repo()
@@ -833,7 +871,10 @@ class RefusalsCostNothing(RunnerTestCase):
         refused = self.event_for(job_id, "job-refused")
         self.assertEqual("probe failed", refused["job"]["reason"])
         self.assertEqual(missing, refused["job"]["probe"])
-        self.assertIn("definitely-not-installed-xyz", refused["msg"])
+        # the probe is a shell command from the spec: payload only, never the msg template,
+        # which crosses machines (federation.foreign_line)
+        self.assertNotIn("definitely-not-installed-xyz", refused["msg"])
+        self.assertEqual("refused by %s: probe failed" % RUNNER, refused["msg"])
 
     def test_probe_output_is_never_reported_only_which_probe_failed(self):
         """`env | grep TOKEN` is a legal probe. The only thing reportable is the command."""
@@ -1043,11 +1084,12 @@ class UnreachableIsNotAFailure(RunnerTestCase):
         on the laptop runner (PROPOSALS-PILOT-MIGRATION prereq 1.5); it is the exact event
         stream a remote runner tails over `/api/bus`, read locally rather than over a socket."""
         repo, sha = self.make_repo()
-        spec = self.spec_dict(repo=repo, ref=sha)
+        me = transport.ensure_identity()["fingerprint"]       # the conductor runs its own jobs: it signed them itself
+        spec = self.spec_dict(repo=repo, ref=sha, assignee={"name": RUNNER, "fingerprint": me})
         job_id = spec["job_id"]
         self.queue(spec)
         daemon = self.make_runner(argv=self.writer_argv("laptop-ok"),
-                                  fetch=False, conductor={})
+                                  fetch=False, conductor={}, identity={"fingerprint": me})
         daemon._fetch = None  # exercise the real fetch(): no conductor -> read the local bus
 
         report = daemon.run_once()
@@ -1907,6 +1949,89 @@ class PromptFileCannotEscapeTheWorktreeTest(unittest.TestCase):
         argv = runner_mod.default_argv(self._spec("prompts/task.md"), self.worktree)
         self.assertTrue(argv, "a legitimate prompt_file produced no argv")
         self.assertIn("do the thing", " ".join(argv))
+
+
+class ExtensionHooks(RunnerTestCase):
+    """The hooks into modules that may or may not be installed. Stubs go in `sys.modules`; a `None` entry
+    there is how a module is made missing, so these hold once the real modules exist."""
+
+    NAMES = ("projectops", "sessionend", "lanefacts", "housekeeping")
+
+    def setUp(self):
+        super(ExtensionHooks, self).setUp()
+        self.calls = []
+        patcher = mock.patch.dict(sys.modules, dict(("galaxybrain." + n, None) for n in self.NAMES))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def stub(self, name, **functions):
+        module = types.ModuleType("galaxybrain." + name)
+        module.__dict__.update(functions)
+        sys.modules["galaxybrain." + name] = module
+        return module
+
+    def recorder(self, name, result=None):
+        def record(*args):
+            self.calls.append((name,) + args)
+            return result
+        return record
+
+    def test_a_missing_module_is_None(self):
+        for name in self.NAMES:
+            self.assertIsNone(runner_mod._ext_module(name))
+
+    def test_an_import_error_inside_a_module_propagates(self):
+        package = os.path.join(self.tmp, "ext")
+        os.makedirs(package)
+        with open(os.path.join(package, "extbroken.py"), "w", encoding="utf-8") as f:
+            f.write("import no_such_dependency_c01b\n")
+        with mock.patch.object(galaxybrain, "__path__", list(galaxybrain.__path__) + [package]):
+            importlib.invalidate_caches()
+            with self.assertRaises(ImportError) as caught:
+                runner_mod._ext_module("extbroken")
+        self.assertEqual("no_such_dependency_c01b", caught.exception.name)
+
+    def test_requests_are_not_ours_without_the_module(self):
+        daemon = self.make_runner()
+        for state in ("project-open-requested", "project-evict-requested", "session-end-requested"):
+            self.assertIs(False, daemon.handle_event({"state": state}))
+
+    def test_requests_go_to_their_module(self):
+        self.stub("projectops", handle=self.recorder("projectops", True))
+        self.stub("sessionend", handle=self.recorder("sessionend", True))
+        daemon = self.make_runner()
+        expected = []
+        for state, name in (("project-open-requested", "projectops"),
+                            ("project-evict-requested", "projectops"),
+                            ("session-end-requested", "sessionend")):
+            # addressed to this runner and signed by its pinned conductor: only such a line reaches a module (C3)
+            ev = events.base("x/%s" % state, state, msg="m", source="conductor")
+            ev[remotesig.BODY_KEYS[state]] = {"name": "n1", "assignee": {"name": RUNNER, "fingerprint": FP}}
+            self.assertEqual("", remotesig.sign_exec(ev))
+            self.assertIs(True, daemon.handle_event(ev))
+            expected.append((name, daemon, ev))
+        self.assertEqual(expected, self.calls)
+
+    def test_tick_calls_both_in_order(self):
+        self.stub("lanefacts", tick=self.recorder("lanefacts"))
+        self.stub("housekeeping", tick=self.recorder("housekeeping"))
+        daemon = self.make_runner()
+        daemon.tick()
+        self.assertEqual([("lanefacts", daemon), ("housekeeping", daemon)], self.calls)
+
+    def test_a_raising_tick_is_logged_and_does_not_stop_the_runner(self):
+        def boom(_daemon):
+            raise RuntimeError("free text that must not be logged")
+        self.stub("lanefacts", tick=boom)
+        self.stub("housekeeping", tick=self.recorder("housekeeping"))
+        daemon = self.make_runner()
+        lines = []
+        daemon.log = lines.append
+        report = daemon.tick()
+        self.assertIn("handled", report)
+        self.assertEqual([("housekeeping", daemon)], self.calls)
+        self.assertEqual(["lanefacts tick failed: RuntimeError"],
+                         [line for line in lines if "tick failed" in line])
 
 
 if __name__ == "__main__":

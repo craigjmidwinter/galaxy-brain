@@ -43,6 +43,18 @@ no path filters, so a change passes only if the layers it could break were teste
   result. CI's `surface` job fails on a stale file and prints the diff, so the reviewer sees the change.
   [STABILITY.md](STABILITY.md) says what a surface change needs.
 
+## What belongs in gb
+
+**gb builds for itself, not for one consumer outside it.** A feature whose only consumer lives outside this
+repository is built on that consumer's side, against the documented read routes ([STABILITY.md](STABILITY.md)). If
+those routes are not enough, ask for a generic route. Do not add:
+- a push from gb to an outside surface;
+- a read of a file such a surface writes;
+- that surface's name in a stable key, payload value or help text.
+
+A review asks who consumes the change, not only whether it is safe. Ratified by the project's operator on 2026-12-23,
+after an outside dashboard had grown into gb one small step at a time.
+
 ## Pull requests
 
 - One change per pull request, with the tests that prove it.

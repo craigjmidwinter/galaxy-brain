@@ -557,9 +557,24 @@ def parse(line):
     return obj if isinstance(obj, dict) else None
 
 
+def split_lines(text, keepends=False):
+    """Bus text as lines, split on "\\n" and NOTHING ELSE (brainstem's `_stem.split_bus`, the same rule).
+
+    `str.splitlines()` also breaks on U+2028, U+2029, U+0085, \\x0b, \\x0c and \\x1c-\\x1e, and the bus is written with
+    ensure_ascii=False, so any of those can sit raw inside a JSON string: one event became two unparseable halves and was
+    dropped without a word. Same shape as splitlines() otherwise: no final empty element, and `keepends` keeps each "\\n"."""
+    parts = text.split("\n")
+    tail = parts.pop()
+    if keepends:
+        parts = [p + "\n" for p in parts]
+    if tail:
+        parts.append(tail)
+    return parts
+
+
 def iter_events(text):
     """Yield (raw_line, event_dict_or_None) for each non-blank line of a read_from() chunk."""
-    for raw in text.splitlines():
+    for raw in split_lines(text):
         if raw.strip():
             yield raw, parse(raw)
 

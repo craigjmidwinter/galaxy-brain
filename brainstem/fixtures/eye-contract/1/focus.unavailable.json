@@ -1,0 +1,10 @@
+{
+  "route": "GET /api/focus",
+  "case": "unavailable",
+  "note": "The session index is missing, unreadable or not one: 503, never an empty focus.",
+  "given": "index-unreadable",
+  "request": {"method": "GET", "path": "/api/focus"},
+  "status": 503,
+  "exact": ["$.available", "$.kind"],
+  "body": {"available": false, "at": 1700000000, "kind": "focus", "error": "the session index cannot be read"}
+}

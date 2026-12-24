@@ -25,7 +25,8 @@ JOB_STATES = ("job-queued", "job-unassigned", "job-refused", "job-claimed",
               "job-cancel-requested", "job-cancelled")
 SESSION_STATES = ("session-requested", "session-unassigned", "session-refused",
                   "session-started", "session-ended",
-                  "session-attached", "session-detached")
+                  "session-attached", "session-detached",
+                  "session-end-requested", "session-end-refused")
 
 # `session-requested` is the conductor's INTENT, appended to its own bus and acted on by the
 # runner that is tailing it — exactly the shape `job-queued` has. It exists because the vocabulary
@@ -75,10 +76,62 @@ FABRIC_STATES = ("runner-online", "runner-offline", "runner-health",
 # (Codex HIGH 7).
 ENVELOPE_STATES = ("envelope-admitted", "envelope-refused")
 
-ALL_STATES = JOB_STATES + SESSION_STATES + FABRIC_STATES + ENVELOPE_STATES
+PROJECT_STATES = ("project-registered", "project-state-changed", "project-open-requested",
+                  "project-opened", "project-open-refused", "project-evict-requested",
+                  "project-evicted", "project-evict-refused")
+LANE_STATES = ("lane-requested", "lane-up", "lane-up-failed", "lane-hold", "lane-unhold",
+               "lane-down-requested", "lane-held", "lane-reaped", "lane-down-failed",
+               "lane-observed", "lane-drift")
+LINK_STATES = ("link-up", "link-down", "link-stale", "join-invited", "join-accepted",
+               "join-refused")
+KEY_STATES = ("key-requested", "key-added", "key-in-use", "key-revoke-pending", "key-revoked",
+              "key-revoke-failed", "key-orphan")
+# The eye's device credentials (eye plan SC-03; galaxybrain.eyedevices), written by `gb peer-token
+# accept-device` and `revoke`. Identifiers only: the device name, its scopes, `expires_at`, a `digest_id`
+# (a hash of the digest, never the digest) and, on a grant, the clearance id. Every one WAKES the
+# coordinating agent (the security review's ruling of 2026-12-23, Q3): none is in any brainstem quiet set.
+DEVICE_STATES = ("device-accepted", "device-rotated", "device-scope-granted", "device-revoked")
+
+ALL_STATES = (JOB_STATES + SESSION_STATES + FABRIC_STATES + ENVELOPE_STATES
+              + PROJECT_STATES + LANE_STATES + LINK_STATES + KEY_STATES + DEVICE_STATES)
 
 TERMINAL_JOB_STATES = ("job-done", "job-failed", "job-unassigned", "job-refused",
                        "job-cancelled")
+
+
+def is_terminal_job_event(ev):
+    """True when `ev` is a job's terminal answer: a TERMINAL_JOB_STATES state, and not a runner's notice that it refused
+    a line which failed its signature check (`job.recorded` is False: runner.refuse_unverified).
+
+    That notice carries whatever job_id the forged line named, so a reader that took it as terminal could be told a
+    genuine pending job had ended (the security review's N5): a shard wait ending early, a job body pruned early. A
+    genuine refusal always writes its done record and never carries `recorded: false`.
+    """
+    if not isinstance(ev, dict) or ev.get("state") not in TERMINAL_JOB_STATES:
+        return False
+    job = ev.get("job")
+    return not (isinstance(job, dict) and job.get("recorded") is False)
+
+
+#: `session-refused` signatures that are NOT a final answer: the runner refused for a reason that frees up by itself and
+#: did not mark the request decided, so the same genuine request may still be created later (a replay inside the
+#: freshness window, or a re-request). `seen-set-full`: the runner's replay guard held its ceiling of live entries
+#: (remotesig.SEEN_SET_FULL, A'' N2); it drains as the 15-minute window passes.
+RETRYABLE_SESSION_REFUSALS = ("seen-set-full",)
+
+
+def is_final_session_refusal(ev):
+    """True when `ev` is a `session-refused` a reader may treat as the request's end. False for a retryable refusal
+    (`sess.retryable` or a RETRYABLE_SESSION_REFUSALS signature: the request is still pending) and for a forgery notice
+    (`sess.recorded` is False: a runner refused a line that failed its signature check, whose name the forger chose)."""
+    if not isinstance(ev, dict) or ev.get("state") != "session-refused":
+        return False
+    sess = ev.get("sess")
+    if not isinstance(sess, dict):
+        return True
+    if sess.get("recorded") is False:
+        return False
+    return not (sess.get("retryable") is True or sess.get("signature") in RETRYABLE_SESSION_REFUSALS)
 
 # Cancellation flows BY PULL, exactly like dispatch. `job-cancel-requested` is the
 # conductor's intent on its own bus; the runner sees it while tailing and kills the child,
@@ -91,7 +144,7 @@ CANCEL_STATES = ("job-cancel-requested", "job-cancelled")
 BASE_KEYS = ("ts", "session", "window", "state", "msg", "cwd",
              "ntype", "source", "mid", "last_msg")
 
-PAYLOAD_KEYS = ("job", "sess", "fab", "env")
+PAYLOAD_KEYS = ("job", "sess", "fab", "env", "proj", "lane", "link", "key", "dev")
 
 #: The event schema marker (STABILITY.md, "Event schema"). Every line a stack component writes
 #: carries top-level `"schema"`, OUTSIDE the ten base keys, so the cockpit's base shape is
@@ -102,6 +155,37 @@ PAYLOAD_KEYS = ("job", "sess", "fab", "env")
 #: line written before the key shipped stays as it was.
 SCHEMA_KEY = "schema"
 SCHEMA = 1
+
+
+#: THE REASONS A RUNNER'S `msg` MAY NAME, and nothing else: a job's or a session's refusal, failure or
+#: cancel says one of these, never an exception's text, a probe or a path. `msg` crosses machines
+#: (federation.foreign_line matches it against its state's template over these codes), so a reason
+#: added in the runner without a code here is shown as "refused"/"failed" by `msg_reason`.
+VERIFY_REASONS = ("unsigned", "bad-signature", "not-the-conductor", "no-pinned-conductor", "no-ssh-keygen")
+MSG_REASONS = (
+    # job-failed
+    "worktree failed", "checkout mismatch", "prompt unavailable", "spawn failed", "timeout",
+    "artifact missing", "nonzero exit", "cancelled", "process gone at reconciliation",
+    "child record unprotected", "child record failed",
+    # job-refused / session-refused
+    "invalid spec", "invalid session spec", "missing credential", "credentials unavailable",
+    "probe failed", "sessions are not installed on this runner", "session refused", "session failed",
+    "body-over-cap", "body-bytes-mismatch", "body-sha-mismatch", "body-head-mismatch", "body-not-argv",
+    "body-missing", "body-fetch-failed", "stale-signature", "seen-set-full", "disk-floor",
+    # job-cancelled
+    "cancelled before it started", "cancel requested by the conductor",
+) + VERIFY_REASONS
+
+
+def msg_reason(reason, payload=None, default="refused"):
+    """`reason` when it is one of MSG_REASONS, else the payload's `signature` code when that is one,
+    else `default`: the reason as a bus `msg` may carry it."""
+    if isinstance(reason, str) and reason in MSG_REASONS:
+        return reason
+    sig = (payload or {}).get("signature") if isinstance(payload, dict) else None
+    if isinstance(sig, str) and sig in MSG_REASONS:
+        return sig
+    return default
 
 
 def stamp(ev):
@@ -226,6 +310,74 @@ def envelope_event(state, requester, payload, msg, source):
     return ev
 
 
+def project_subject(project):
+    return "project/%s" % project
+
+
+def lane_subject(project, name):
+    return "lane/%s/%s" % (project, name)
+
+
+def link_subject(peer):
+    return "link/%s" % peer
+
+
+def key_subject(key_id):
+    return "key/%s" % key_id
+
+
+def device_subject(device):
+    return "device/%s" % device
+
+
+def project_event(state, project, payload, msg, source):
+    """A project lifecycle event; `payload` lands under `proj`."""
+    if state not in PROJECT_STATES:
+        raise ValueError("not a project state: %r" % (state,))
+    ev = base(project_subject(project), state, msg=msg, source=source)
+    ev["proj"] = dict(payload or {})
+    ev["proj"].setdefault("id", project)
+    return ev
+
+
+def lane_event(state, project, name, payload, msg, source):
+    """A lane lifecycle event; `payload` lands under `lane`."""
+    if state not in LANE_STATES:
+        raise ValueError("not a lane state: %r" % (state,))
+    ev = base(lane_subject(project, name), state, msg=msg, source=source)
+    ev["lane"] = dict(payload or {})
+    ev["lane"].setdefault("lane", "%s/%s" % (project, name))
+    return ev
+
+
+def link_event(state, peer, payload, msg, source):
+    """A link or join event; `payload` lands under `link`."""
+    if state not in LINK_STATES:
+        raise ValueError("not a link state: %r" % (state,))
+    ev = base(link_subject(peer), state, msg=msg, source=source)
+    ev["link"] = dict(payload or {})
+    return ev
+
+
+def key_event(state, key_id, payload, msg, source):
+    """A key lifecycle event; `payload` lands under `key`."""
+    if state not in KEY_STATES:
+        raise ValueError("not a key state: %r" % (state,))
+    ev = base(key_subject(key_id), state, msg=msg, source=source)
+    ev["key"] = dict(payload or {})
+    return ev
+
+
+def device_event(state, device, payload, msg, source):
+    """An eye device credential event; `payload` lands under `dev`, with `device` set."""
+    if state not in DEVICE_STATES:
+        raise ValueError("not a device state: %r" % (state,))
+    ev = base(device_subject(device), state, msg=msg, source=source)
+    ev["dev"] = dict(payload or {})
+    ev["dev"].setdefault("device", device)
+    return ev
+
+
 def validate(ev):
     """[] when the event is well-formed, else human-readable problems.
 
@@ -246,10 +398,10 @@ def validate(ev):
     session = ev.get("session") or ""
     if not session:
         problems.append("session must not be empty")
-    elif not (session.startswith("job/") or session.startswith("fsession/")
-              or session.startswith("runner/") or session.startswith("envelope/")):
-        problems.append("session must be prefixed job/ fsession/ runner/ or envelope/: %r"
-                        % (session,))
+    elif not session.startswith(("job/", "fsession/", "runner/", "envelope/",
+                                 "project/", "lane/", "link/", "key/", "device/")):
+        problems.append("session must be prefixed job/ fsession/ runner/ envelope/ project/ "
+                        "lane/ link/ key/ or device/: %r" % (session,))
     present = [k for k in PAYLOAD_KEYS if k in ev]
     if len(present) > 1:
         problems.append("at most one payload key, got %s" % (present,))
@@ -264,6 +416,8 @@ def validate(ev):
         problems.append("fabric state without a fab payload")
     if state in ENVELOPE_STATES and "env" not in ev:
         problems.append("envelope state without an env payload")
+    if state in DEVICE_STATES and "dev" not in ev:
+        problems.append("device state without a dev payload")
     return problems
 
 

@@ -10,8 +10,9 @@ somewhere, so an undocumented shape is one that breaks silently.
 | `plans/<session>.yml` | Director | read-write | `plan.schema.json` |
 | `briefs/<session>.md` | Director | rewrite | markdown; where a session left off |
 | `ledger.md` | Director | append | prose. **Legacy** — superseded by the inbox |
-| `lan-token` | stemd | `0600` | opaque; its presence widens the bind |
+| `lan-token` | stemd | `0600` | opaque; its presence widens the bind (unless stemd runs `--loopback-only`) |
 | `sweep.json` | daemon + sweep | read-write | transition record, shared |
+| `dialog-asks.json` | daemon | `0600` | `{ask_id: {digest, window, ts}}`: which dialog each open dialog-held ask is for, so a restart does not ask again. Never on the bus |
 | `bus-integrity.json` | daemon | read-write | bus fingerprint baseline |
 | `panes/<wid>.log` | tmux `pipe-pane` | rolling | raw bytes; **not an archive** |
 | `uploads/<session>/` | stemd | append | files pasted from the GUI |

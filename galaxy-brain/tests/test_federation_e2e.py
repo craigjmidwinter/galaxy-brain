@@ -73,7 +73,9 @@ _ORIGIN_MAIN = (
     "import faulthandler, sys\n"
     "faulthandler.dump_traceback_later(15, exit=False)\n"  # START_TIMEOUT_S_CHILD
     "from galaxybrain import api\n"
-    "httpd, thread = api.serve(api.Context(name='origin', bind='127.0.0.1'),\n"
+    "import os\n"
+    "httpd, thread = api.serve(api.Context(name='origin', bind='127.0.0.1',\n"
+    "                                      fingerprint=os.environ['E2E_ORIGIN_FP']),\n"
     "                          bind='127.0.0.1', port=0)\n"
     "sys.stdout.write('PORT %d\\n' % httpd.server_address[1])\n"
     "sys.stdout.flush()\n"
@@ -83,11 +85,17 @@ _ORIGIN_MAIN = (
 
 START_TIMEOUT_S = 20.0
 
+#: The origin daemon's identity: it states it and the peer record pins it (the fingerprint check fails closed).
+ORIGIN_FP = "SHA256:" + "E" * 43
+
 
 def origin_line(msg, ts=1786979563):
     """One event as a runner really writes it, as the bytes it really occupies."""
     ev = events.fabric_event("runner-health", "host-a", {"jobs_running": 1}, msg,
                              "runner/host-a")
+    # `msg` here is free text, which the mirror does not carry (federation.foreign_line: only a msg
+    # matching its template crosses), so the same label rides `cwd` too and the tests read it there
+    ev["cwd"] = msg
     ev["ts"] = ts
     return (json.dumps(ev, ensure_ascii=False) + "\n").encode("utf-8")
 
@@ -211,6 +219,7 @@ class _E2ECase(unittest.TestCase):
         env["GB_BUS"] = self.origin_bus
         env["FABRIC_BUS"] = self.origin_bus
         env["PYTHONUNBUFFERED"] = "1"
+        env["E2E_ORIGIN_FP"] = ORIGIN_FP                      # it states who it is; the peer record pins the same
         proc = subprocess.Popen([sys.executable, "-c", _ORIGIN_MAIN],
                                 cwd=REPO_ROOT, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -250,7 +259,7 @@ class _E2ECase(unittest.TestCase):
 
     def peer_at(self, port, name=None):
         return {"name": name or self.peer_name, "host": "127.0.0.1", "port": port,
-                "token": self.token}
+                "token": self.token, "fingerprint": ORIGIN_FP}
 
     # --- this mirror's own bus ---
 
@@ -297,7 +306,7 @@ class TestMirrorAgainstTheRealApi(_E2ECase):
         self.assertEqual(0, result.served_offset)
         self.assertEqual(self.origin_size(), result.offset)
         self.assertEqual(offsets, [ev["origin_offset"] for ev in self.mirrored()])
-        self.assertEqual(["one", "two", "three"], [ev["msg"] for ev in self.mirrored()])
+        self.assertEqual(["one", "two", "three"], [ev["cwd"] for ev in self.mirrored()])
         self.assertEqual(["host-a"] * 3, [ev["origin"] for ev in self.mirrored()])
 
         # An idle poll: nothing new, nothing written, and emphatically not a refusal.
@@ -322,7 +331,7 @@ class TestMirrorAgainstTheRealApi(_E2ECase):
         self.assertEqual(2, result.mirrored)
         self.assertEqual(offsets, [ev["origin_offset"] for ev in self.mirrored()])
         self.assertEqual(self.origin_size(), result.offset)
-        self.assertEqual("ünïcode — em dash 🙂", self.mirrored()[0]["msg"])
+        self.assertEqual("ünïcode — em dash 🙂", self.mirrored()[0]["cwd"])
         # The second line's offset is bigger than its character index — the assertion that
         # something is really being counted in bytes.
         self.assertGreater(offsets[1], len(lines[0].decode("utf-8")))
@@ -371,7 +380,7 @@ class TestARealTruncationIsDetected(_E2ECase):
             self.assertEqual(0, result.mirrored)
         self.assertEqual(1, self.local_states().count("federation-reset"))
         self.assertEqual({("host-a", o): 1 for o in offsets}, self.identity_counts())
-        self.assertEqual(["pre-1", "pre-2", "pre-3"], [ev["msg"] for ev in self.mirrored()])
+        self.assertEqual(["pre-1", "pre-2", "pre-3"], [ev["cwd"] for ev in self.mirrored()])
 
         reset = [ev for ev in self.local_events()
                  if ev and ev.get("state") == "federation-reset"][0]
@@ -483,7 +492,7 @@ class TestARotatedOriginThatGrewIsDetected(_E2ECase):
                               if e.get("state") == "federation-reset"],
                          "nothing announced the rotation, which is the defect")
 
-        got = [ev.get("msg") for ev in self.mirrored()]
+        got = [ev.get("cwd") for ev in self.mirrored()]
         missing = [m for m in replacements if m not in got]
         self.assertTrue(missing,
                         "this control is only meaningful if events were actually LOST; if the "
@@ -673,6 +682,7 @@ class _ByteExactBusHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/x-ndjson")
         self.send_header("Content-Length", str(len(chunk)))
         self.send_header(transport.OFFSET_HEADER, str(start))
+        self.send_header(transport.FINGERPRINT_HEADER, ORIGIN_FP)
         self.end_headers()
         self.wfile.write(chunk)
 
@@ -794,7 +804,7 @@ class _WiringCase(_E2ECase):
         self.addCleanup(lambda: os.environ.__setitem__("FABRIC_CONDUCTOR", saved)
                         if saved is not None else os.environ.pop("FABRIC_CONDUCTOR", None))
         self.fingerprint = transport.ensure_identity()["fingerprint"]
-        self.runner_fingerprint = "SHA256:" + "z" * 43
+        self.runner_fingerprint = ORIGIN_FP          # the live origin states this; the inventory pins it
 
     def write_inventory(self, port, extra=()):
         """The real `runners` file: this machine, plus the live origin at a loopback port."""
@@ -806,8 +816,20 @@ class _WiringCase(_E2ECase):
             f.write("\n".join(lines) + "\n")
 
     def become_a_runner(self):
+        """Point this machine at a conductor on a loopback port nothing listens on.
+
+        Never the default port: `bin/gbd --once` as a runner tails its conductor, and on a fleet
+        machine 127.0.0.1:8787 is the operator's live gbd, which logged this test's scratch
+        bearer as an auth refusal (2026-12-08). A closed scratch port is a quiet absence.
+        """
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        finally:
+            probe.close()
         transport.write_conductor({"name": "conductorbox", "host": "127.0.0.1",
-                                   "port": 8787, "token": self.token})
+                                   "port": port, "token": self.token})
 
     def wait_for(self, predicate, timeout=20.0):
         deadline = time.time() + timeout
@@ -851,7 +873,7 @@ class TestTheConductorMirrorsALiveRunner(_WiringCase):
         self.assertTrue(mirror.shutdown(timeout=10.0))
 
         self.assertEqual({(self.peer_name, o): 1 for o in offsets}, self.identity_counts())
-        self.assertEqual(["one", "two", "three"], [ev["msg"] for ev in self.mirrored()])
+        self.assertEqual(["one", "two", "three"], [ev["cwd"] for ev in self.mirrored()])
         self.assertEqual([], mirror.summary["errors"])
 
     def test_a_machine_with_a_conductor_record_mirrors_the_same_live_runner_never(self):

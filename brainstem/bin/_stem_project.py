@@ -7,14 +7,17 @@ went stale brought to the front. Spec:
 
   registry(home)              the Conductor's projects (briefs/conductor-holds.yml)
   resolve(name, reg)          a session, alias or project name -> project id
-  fold_projects(lines)        bus lines -> {id: state}, pure and total
+  gb_id(pid)                  the gb project id a brainstem id maps to
+  fold_projects(lines)        bus lines -> {id: state}, total
   read_projects(path)         that fold over the bus, streamed
   ask_project(rec, reg)       which project an ask belongs to
   resurface(...)              what a wake brings back, ids only
 
 STATE IS EVENTS, as asks are. `project-snoozed` and `project-woken` are
 appended by `stem-project`; the newest per project wins; a project with
-neither is active. Nothing here writes a file, so the state cannot drift from
+neither is active. `project-state-changed` (lifecycle, written by
+`gb project state` on the conductor node) is folded too: a quiet lifecycle
+state reads as snoozed. Nothing here writes a file, so the state cannot drift from
 the bus and a crash between two writes cannot leave half a snooze.
 
 ONE WRITER. Lifecycle events are written only on the node that owns the
@@ -34,7 +37,9 @@ import _stem_boardfeed as F  # noqa: E402
 SNOOZED, WOKEN = "project-snoozed", "project-woken"
 REFUSED = "project-lifecycle-refused"
 STATES = (SNOOZED, WOKEN)
-MARK = re.compile(rb'"state": "(project-snoozed|project-woken)"')
+LIFECYCLE = "project-state-changed"       # payload under "proj": {id, from, to, by, clearance_id}
+QUIET_BUILTIN = ("dormant", "archived")    # the built-in lifecycle states that read as snoozed
+MARK = re.compile(rb'"state": "(project-snoozed|project-woken|project-state-changed)"')
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 # A project is infrastructure if any of its members is an INFRA member: the
 # fleet's own health depends on it, so a snooze needs --infra, which only a
@@ -78,6 +83,20 @@ def resolve(name, reg):
         if name in rec["aliases"]:
             return pid
     return None
+
+
+def gb_id(pid):
+    """The Galaxy Brain project id a brainstem project id maps to: lower case, `_` and `.` as `-`. The one
+    definition, used by `stem-project export` and by the lifecycle fold."""
+    return pid.lower().replace("_", "-").replace(".", "-")
+
+
+def _registry_ids():
+    """The registry's project ids, or none: a registry that cannot be read never breaks a fold."""
+    try:
+        return list(registry())
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def infra_members(home=None):
@@ -149,10 +168,22 @@ def is_infra(pid, reg, home=None, members=None):
     return bool(infra & set(rec.get("members") or [])) or pid in infra
 
 
-def fold_projects(lines, out=None):
+def fold_projects(lines, out=None, ids=None):
     """{id: {"state": "snoozed"|"active", "since", "by", ...the event's project
-    payload}} over bus lines (str or bytes). Newest wins. Pure and total: a
-    line that does not parse, or carries no project id, is skipped."""
+    payload}} over bus lines (str or bytes). Newest wins. Total: a line that
+    does not parse, or carries no project id, is skipped.
+
+    A lifecycle line (LIFECYCLE) gives {"state", "since", "by", "lifecycle",
+    "origin": "lifecycle"}; a mirrored one (top-level `origin`) is skipped. Only
+    the QUIET_BUILTIN states are quiet: a custom state is treated as NOT quiet
+    here, since brainstem does not read the pinned project file. A later
+    snooze or wake keeps the last known `lifecycle`.
+
+    A lifecycle line names a GB id, while snooze and wake lines and every
+    reader use brainstem ids. So it is folded under its own id AND under every
+    brainstem id whose gb_id() it is: those in `ids` (the registry's, read here
+    on the first lifecycle line if not given) and those already in `out`. Two
+    brainstem ids with one gb id (`My_Proj`, `my.proj`) both get it."""
     out = {} if out is None else out
     for ln in lines:
         if isinstance(ln, bytes):
@@ -165,24 +196,43 @@ def fold_projects(lines, out=None):
             ev = json.loads(ln)
         except ValueError:
             continue
-        if not isinstance(ev, dict) or ev.get("state") not in STATES:
+        if not isinstance(ev, dict) or ev.get("state") not in STATES + (LIFECYCLE,):
             continue
-        p = ev.get("project")
+        lifecycle = ev["state"] == LIFECYCLE
+        if lifecycle and "origin" in ev:      # a mirrored line never sets state
+            continue
+        p = ev.get("proj" if lifecycle else "project")
         pid = p.get("id") if isinstance(p, dict) else None
         if not isinstance(pid, str) or not ID_RE.match(pid):
             continue
-        rec = dict(p)
-        rec["state"] = "snoozed" if ev["state"] == SNOOZED else "active"
-        rec["since"] = ev.get("ts")
+        if lifecycle:
+            to = p.get("to")
+            if not isinstance(to, str):
+                continue
+            rec = {"state": "snoozed" if to in QUIET_BUILTIN else "active", "since": ev.get("ts"),
+                   "by": p.get("by", ""), "lifecycle": to, "origin": "lifecycle"}
+            if ids is None:
+                ids = _registry_ids()
+            for key in {pid}.union(k for k in (*ids, *out) if gb_id(k) == pid):
+                out[key] = dict(rec)
+            continue
+        else:
+            rec = dict(p)
+            rec["state"] = "snoozed" if ev["state"] == SNOOZED else "active"
+            rec["since"] = ev.get("ts")
+            if "lifecycle" in out.get(pid, {}):
+                rec["lifecycle"] = out[pid]["lifecycle"]
         out[pid] = rec
     return out
 
 
-def read_projects(path=None, limit=None):
+def read_projects(path=None, limit=None, ids=None):
     """fold_projects() over the whole bus, streamed: only lifecycle lines are
     parsed and none is held, so this is safe on a 357 MB bus. `limit` stops at
     that byte offset, so a caller that has fixed its own end (the session
-    index's offset) gets a fold true to exactly that end and no further."""
+    index's offset) gets a fold true to exactly that end and no further.
+    `ids` are the brainstem project ids (default: the registry's)."""
+    ids = _registry_ids() if ids is None else list(ids)
     out = {}
     pos = 0
     try:
@@ -192,7 +242,7 @@ def read_projects(path=None, limit=None):
                 if limit is not None and pos > limit:
                     break
                 if b'"project-' in ln:
-                    fold_projects((ln,), out)
+                    fold_projects((ln,), out, ids)
     except OSError:
         pass
     return out
@@ -395,7 +445,7 @@ def quieter(home=None, path=None, fleet_names=()):
     the sweep's groom pass. Reads the registry and folds the bus once, at
     construction; one sweep pass is one decision."""
     reg = registry(home)
-    asleep = {pid for pid, st in read_projects(path).items() if st.get("state") == "snoozed"}
+    asleep = {pid for pid, st in read_projects(path, ids=reg).items() if st.get("state") == "snoozed"}
     if not asleep:
         return None
 

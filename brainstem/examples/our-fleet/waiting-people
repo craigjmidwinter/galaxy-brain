@@ -1,0 +1,6 @@
+# The people and agents a lane may say it is waiting on (one word per line, # comments).
+# "Waiting on <name>" is then a lane waiting on a person, not on a machine. The operator's
+# own name comes from operator.json. Example names; write your own fleet's.
+reviewer
+steward
+supervisor

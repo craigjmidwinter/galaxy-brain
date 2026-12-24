@@ -1,0 +1,50 @@
+{
+  "route": "GET /api/fleet",
+  "case": "ok",
+  "note": "Two local rows: alpha's multiplexer reports every eye field and its context was measured; beta's reports none (an older tmux, or psmux), so its eye fields are null. ctx_limit is null on every row today.",
+  "request": {"method": "GET", "path": "/api/fleet"},
+  "status": 200,
+  "body": {
+    "agents": [
+      {
+        "id": "alpha",
+        "session": "alpha",
+        "window": "%1",
+        "cc_state": "idle",
+        "activity": 1700000000,
+        "pane": "prompt-idle",
+        "note": "",
+        "why": "",
+        "harness": "claude",
+        "viewer": false,
+        "seen_at": 1700000000.5,
+        "pane_id": "%1",
+        "pane_pid": "4242",
+        "created": "1700000000",
+        "cc_role": "",
+        "quiet_for": null,
+        "snoozed": null,
+        "last_turn": null,
+        "clients": 1,
+        "window_size": "latest",
+        "mux": {"name": "tmux", "version": "3.4"},
+        "ctx_tokens": 123456,
+        "ctx_limit": null
+      },
+      {
+        "id": "beta",
+        "session": "beta",
+        "window": "%2",
+        "pane": "prompt-idle",
+        "harness": "claude",
+        "clients": null,
+        "window_size": null,
+        "mux": {"name": "tmux", "version": null},
+        "ctx_tokens": null,
+        "ctx_limit": null
+      }
+    ],
+    "stale": 0.5,
+    "surveys": 1
+  }
+}

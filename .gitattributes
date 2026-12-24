@@ -33,3 +33,15 @@ minds-eye/.claude/skills/katra export-ignore
 # Windows checks text out as CRLF by default, and 39 of 382 brainstem fixtures then failed their manifest
 # sha256 (bytes-match-manifest-sha256). Every Windows clone hit this.
 brainstem/fixtures/** -text
+
+# Internal working notes (epic leads' notes, reviews, rollback and merge steps): written for this development repository,
+# with its names and hosts, and read by nobody outside it. Directories and patterns, so the next epic's notes stay out
+# too. `tools/release.py shipped` fails when a path under any of these is in the exported tree (INTERNAL_NOTES there).
+# galaxy-brain/docs/notes/DESIGN-link-auth-2026-12-22.md ships on purpose: SECURITY.md links to it.
+/.lead-notes export-ignore
+/epic-notes export-ignore
+/ROLLBACK-epic-*.md export-ignore
+/galaxy-brain/docs/notes/REVIEW-* export-ignore
+/galaxy-brain/docs/notes/LEAD-NOTES* export-ignore
+/galaxy-brain/docs/notes/ROLLBACK-* export-ignore
+/galaxy-brain/docs/notes/IN-90-* export-ignore

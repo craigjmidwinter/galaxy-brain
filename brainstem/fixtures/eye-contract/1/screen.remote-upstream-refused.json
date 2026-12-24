@@ -1,0 +1,9 @@
+{
+  "route": "GET /api/screen/<x>",
+  "case": "remote-upstream-refused",
+  "request": {"method": "GET", "path": "/api/screen/gamma%40rrefuse"},
+  "status": 502,
+  "exact": ["$.code"],
+  "body": {"session": "gamma@rrefuse", "runner": "rrefuse", "remote": true, "status": 502,
+           "code": "upstream-refused", "error": "the runner's words, filtered"}
+}

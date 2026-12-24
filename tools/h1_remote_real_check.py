@@ -9,10 +9,11 @@ the real runner tail, per-node credentials and bearer=lan-http, the README's pai
   B: its stemd reads the line, checks its allow file, enqueues, types it into a fake composer pane, writes the verdict as an outcome
   B's outcome line -> A's conductor mirror -> A's bus  ->  A's `--wait` exits 0 only on it
 
-Setup it does itself, on B only: `remote-send-intake` (the runner's switch, OFF by default) and `send-hosts` naming the conductor.
+Setup it does itself, on B only: `remote-send-intake` (the runner's switch, OFF by default) and `send-hosts` naming the conductor
+and the one target session (`anode h1target`: since remote-send sha #1 a bare host allows nothing).
 For N distinct 4096-byte multi-byte prompts it requires exit 0, a byte-identical submission at the composer and no second Enter. Then
-the negatives on the real path: a sender not in send-hosts is refused with the target's reason (exit 2), and with the intake switch
-off the request never reaches B (exit 3, nothing typed). The end-to-end seconds per send are printed: this is the real mirror's delay.
+the negatives on the real path: a sender not in send-hosts is refused with the target's reason code `host-not-allowed` (exit 2),
+and with the intake switch off the target refuses it `switched-off` (exit 2, nothing typed). The end-to-end seconds per send are printed: this is the real mirror's delay.
 
 RUNDIR must be short, must not exist, and is deleted. Nothing here touches a real session: every process runs in scratch states on a
 private tmux server (the rig's own shims), and nothing is killed but the rig's own processes.
@@ -23,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -33,6 +35,15 @@ COMPOSER = os.path.join(ROOT, "brainstem", "tools", "h1_fake_composer.py")
 
 
 SESSION_WAIT = 300      # seconds for the target session to appear on B
+REFUSED_MARK = "remote send refused: "
+
+
+def refusal_code(r):
+    """The target's reason code from a refused `stem-send --host` (its stderr ends `...: remote send refused: <code>`), or "" when
+    the send was not refused that way. A negative compares it for EQUALITY with the one code it expects, so any other refusal
+    (session-not-allowed, unsigned, a timeout's exit 3) fails the check."""
+    tail = (r.stderr or "").strip().splitlines()[-1:] or [""]
+    return tail[0].rsplit(REFUSED_MARK, 1)[1].strip() if REFUSED_MARK in tail[0] else ""
 
 
 def diagnose(run, name):
@@ -77,6 +88,39 @@ def make_prompt(i):
     return (body + "\n" + "z" * pad + " " + tail).encode("utf-8")
 
 
+#: The two format characters the target's cleaning KEEPS: brainstem/docs/REMOTE-SEND.md:125-126 ("Floors no configuration can
+#: lower", the text's cleaning line): "the two joiners ZWNJ U+200C and ZWJ U+200D are text and are kept", as
+#: _stem_remote_send.JOINERS and _no_format_chars do. Every other Cf character is removed.
+JOINERS = "\u200c\u200d"
+
+
+def expected_submission(prompt):
+    """What the target's composer must receive for `prompt`, byte for byte. brainstem/docs/REMOTE-SEND.md's refusal table: "after
+    cleaning (no ESC, CR/LF/TAB/U+2028/U+2029 become a space, no other control byte, no Unicode format character)", the joiners
+    excepted (JOINERS). The prompt's lines are joined with LF, so each LF becomes one space.
+
+    HARD GUARD, step for step against _stem_remote_send.clean: ESC sequences removed (_ESC_SEQ); a run of CR/LF/TAB/VT/FF/U+2028/
+    U+2029 becomes ONE space (_SPACE); any other C0, DEL or C1 removed (_CONTROL); every Cf but the joiners removed
+    (_no_format_chars); runs of ASCII spaces folded; then str.strip(), which trims Unicode white space too (U+00A0, U+3000, ...).
+    So the prompt may hold none of: ESC, CR, TAB, VT, FF, U+2028, U+2029, any other Cc, any Cf but ZWNJ/ZWJ; and after its LFs
+    become spaces, no run of ASCII spaces and no leading or trailing white space by str.strip(). A later change to make_prompt
+    that the cleaning would alter raises here instead of silently masking a real mismatch."""
+    text = prompt.decode("utf-8")
+    for ch in text:
+        if ch == "\n":
+            continue
+        cat = unicodedata.category(ch)
+        if ch in "\r\t\v\f\u2028\u2029\x1b" or cat == "Cc" or (cat == "Cf" and ch not in JOINERS):
+            raise AssertionError("make_prompt holds U+%04X, which the target's cleaning changes" % ord(ch))
+    joined = text.replace("\n", " ")
+    if "  " in joined:
+        raise AssertionError("make_prompt's text would have a run of spaces folded by the target's cleaning")
+    if joined != joined.strip():
+        raise AssertionError("make_prompt's text has leading or trailing white space (str.strip, Unicode included) that the "
+                             "target's cleaning trims")
+    return joined.encode("utf-8")
+
+
 def main(argv):
     if not 1 <= len(argv) <= 2:
         sys.stderr.write(__doc__)
@@ -105,8 +149,10 @@ def main(argv):
         # the target's side, by the operator's own files: the intake switch and the allow file (the conductor's name, as B knows it)
         open(os.path.join(st_b, "remote-send-intake"), "w").close()
         hosts = os.path.join(st_b, "send-hosts")
+        # the documented format, brainstem/docs/REMOTE-SEND.md "Narrower or different peers": "Each line is a sending machine's name
+        # and the exact sessions it may type into"; a bare host allows nothing (_stem_remote_send's module docstring)
         with open(hosts, "w") as f:
-            f.write("anode\n")
+            f.write("anode h1target\n")
         os.chmod(hosts, 0o600)
         # the target session: a process named claude running the fake composer, placed on B through the real session request
         wrapper = os.path.join(run, "bin", "h1t", "claude")
@@ -128,6 +174,7 @@ def main(argv):
         secs = []
         for i in range(1, n + 1):
             prompt = make_prompt(i)
+            expected = expected_submission(prompt)
             t0 = time.time()
             r = k.on(run, "A", "stem-send", "--host", "bnode", "--wait", "--wait-secs", "150", "h1target", prompt.decode("utf-8"))
             dt = time.time() - t0
@@ -135,8 +182,9 @@ def main(argv):
             sub = os.path.join(subs, "sub-%d.bin" % i)
             got = open(sub, "rb").read() if os.path.exists(sub) else None
             extra = os.path.exists(os.path.join(subs, "sub-%d.bin" % (i + 1)))
-            good = r.returncode == 0 and got == prompt and not extra
-            check("run %d: exit %d, submitted %s, byte-exact %s, %.1f s" % (i, r.returncode, got is not None, got == prompt, dt),
+            good = r.returncode == 0 and got == expected and not extra
+            check("run %d: exit %d, submitted %s, byte-exact %s (expected %d B, got %s B), %.1f s"
+                  % (i, r.returncode, got is not None, got == expected, len(expected), len(got) if got is not None else "-", dt),
                   good, (r.stdout + r.stderr)[-300:])
             if good:
                 secs.append(dt)
@@ -145,20 +193,24 @@ def main(argv):
             print("end-to-end seconds per send over the real mirror: min %.1f, median %.1f, max %.1f"
                   % (secs[0], secs[len(secs) // 2], secs[-1]))
         before = len([f for f in os.listdir(subs) if f.startswith("sub-")])
+        # exactly one submission per positive: a late duplicate of the LAST run (a second Enter landing after that run's 0.5 s
+        # `extra` look) shows here as one file too many (the review's P1 on 71d1aa3c)
+        check("exactly %d submission(s) before the negatives, one per positive run" % n, before == n, (before, n))
         # NEGATIVE: the sender is not in send-hosts: refused with the target's reason, nothing typed
         with open(hosts, "w") as f:
             f.write("somebody-else\n")
         time.sleep(6.5)
         r = k.on(run, "A", "stem-send", "--host", "bnode", "--wait", "--wait-secs", "90", "h1target", "from nobody")
         check("a sender not in send-hosts is refused with the target's reason (exit 2)",
-              r.returncode == 2 and "not in this machine" in r.stderr, (r.returncode, r.stderr[-300:]))
+              r.returncode == 2 and refusal_code(r) == "host-not-allowed", (r.returncode, r.stderr[-300:]))
         with open(hosts, "w") as f:
-            f.write("anode\n")
+            f.write("anode h1target\n")
         time.sleep(6.5)
-        # NEGATIVE: the intake switch off: the request never reaches B (exit 3), nothing typed
+        # NEGATIVE: the intake switch off: the target refuses it with its reason code (exit 2), nothing typed
         os.unlink(os.path.join(st_b, "remote-send-intake"))
         r = k.on(run, "A", "stem-send", "--host", "bnode", "--wait", "--wait-secs", "25", "h1target", "intake is off")
-        check("with the intake switch off the request never arrives (exit 3)", r.returncode == 3, (r.returncode, r.stderr[-300:]))
+        check("with the intake switch off the target refuses it switched-off (exit 2)",
+              r.returncode == 2 and refusal_code(r) == "switched-off", (r.returncode, r.stderr[-300:]))
         time.sleep(2)
         after = len([f for f in os.listdir(subs) if f.startswith("sub-")])
         check("and nothing was typed in either negative", before == after, (before, after))

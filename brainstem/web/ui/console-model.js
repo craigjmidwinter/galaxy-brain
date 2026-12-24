@@ -325,7 +325,7 @@
             snoozedUntil: typeof a.snoozed_until === "number" ? a.snoozed_until : 0 });
     });
     /* A resolved ask is terminal, so the decided record wins over a stale open one. `resolver` is only on an ask closed
-       by an answer (Overview's signed /respond writes it); a bare `stem-ask --resolve` records no answer. */
+       by an answer (the signed /respond writes it); a bare `stem-ask --resolve` records no answer. */
     ((decidedBody && decidedBody.decided) || []).forEach(function (d) {
       if (!d || d.type !== "ask-resolved" || !/^\d{8}-[0-9a-f]{6}$/.test(String(d.id || ""))) { return; }
       put({ id: d.id, text: d.text || "", project: d.project || "", by: "",
@@ -470,8 +470,15 @@
 
   /* The Inbox's list: the index filtered by the find state. ctx = {now (epoch s), dayStart (epoch s), options, keep}.
      `keep` is the ask the operator opened: it is ALWAYS listed, flagged `kept` when the filter alone would hide it, so a
-     click never lands on nothing. Open asks oldest first (the oldest is the one ignored longest), then closed ones
-     newest first. -> {rows: [{rec, cls, kept}], hidden: how many the filter left out}. */
+     click never lands on nothing. The order, in three bands:
+       1. NEW: open asks opened in the 24 h before `ctx.now`, newest first, each row flagged `fresh`. With a long backlog
+          an oldest-first list put every new ask at the very bottom, where it was never seen;
+       2. the other open asks, oldest first (the oldest is the one ignored longest);
+       3. closed asks, newest first.
+     Ties break by id. A snoozed ask is never `fresh`: the operator has seen it and put it off, so it stays in band 2.
+     `opened` and `ctx.now` are epoch seconds. Without `ctx.now` there is no clock to measure against and so no band 1.
+     -> {rows: [{rec, cls, kept, fresh}], hidden: how many the filter left out}. */
+  var FRESH_S = 24 * 3600;
   function filterAsks(index, st, ctx) {
     st = findState(st); ctx = ctx || {};
     var nowS = ctx.now || 0, start = ctx.dayStart || 0, rows = [], hidden = 0;
@@ -481,15 +488,20 @@
       var statusOk = !st.f.length || (cls === "closed" ? st.f.indexOf("today") >= 0 && (rec.at || 0) >= start
                                                        : st.f.indexOf(cls) >= 0);
       var ok = statusOk && (!st.session || rec.project === st.session) && askMatches(rec, st.q, ctx.options);
-      if (ok) { rows.push({ rec: rec, cls: cls, kept: false }); }
-      else if (ctx.keep && rec.id === ctx.keep) { rows.push({ rec: rec, cls: cls, kept: true }); }
+      var fresh = cls === "open" && nowS > 0 && typeof rec.opened === "number" && rec.opened > 0
+                  && nowS - rec.opened < FRESH_S;
+      if (ok) { rows.push({ rec: rec, cls: cls, kept: false, fresh: fresh }); }
+      else if (ctx.keep && rec.id === ctx.keep) { rows.push({ rec: rec, cls: cls, kept: true, fresh: fresh }); }
       else { hidden += 1; }
     });
+    var band = function (r) { return r.cls === "closed" ? 2 : r.fresh ? 0 : 1; };
     rows.sort(function (a, b) {
-      var ca = a.cls === "closed" ? 1 : 0, cb = b.cls === "closed" ? 1 : 0;
-      if (ca !== cb) { return ca - cb; }
-      if (ca) { return ((b.rec.at || 0) - (a.rec.at || 0)) || (a.rec.id < b.rec.id ? -1 : 1); }
-      return ((a.rec.opened || 0) - (b.rec.opened || 0)) || (a.rec.id < b.rec.id ? -1 : 1);
+      var ba = band(a), bb = band(b);
+      if (ba !== bb) { return ba - bb; }
+      var byId = a.rec.id < b.rec.id ? -1 : 1;
+      if (ba === 2) { return ((b.rec.at || 0) - (a.rec.at || 0)) || byId; }
+      if (ba === 0) { return (b.rec.opened - a.rec.opened) || byId; }
+      return ((a.rec.opened || 0) - (b.rec.opened || 0)) || byId;
     });
     return { rows: rows, hidden: hidden };
   }
@@ -502,15 +514,6 @@
     if (!index || !index.byId) { return "wait"; }
     if (index.byId[id]) { return "found"; }
     return refetched ? "unknown" : "refetch";
-  }
-
-  /* The one Overview link for an ask: <origin>/requests/<id>, Overview's page for one request. Only from an origin that
-     is exactly https://host[:port] (what stemd's /api/asks serves as overview_origin), else null and the card names the
-     id to search for instead. Never Overview's front page. */
-  var ORIGIN = /^https:\/\/[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(?::[0-9]{1,5})?$/;
-  function overviewAskUrl(origin, id) {
-    if (typeof origin !== "string" || !ORIGIN.test(origin) || !ASK_ID.test(String(id || ""))) { return null; }
-    return origin + "/requests/" + encodeURIComponent(id);
   }
 
   function sampleRequests(nowMs) {
@@ -662,7 +665,7 @@
            askIndex: askIndex, linkAsks: linkAsks, openAsksBySession: openAsksBySession,
            parseAskHash: parseAskHash, buildAskHash: buildAskHash, findState: findState, askClass: askClass,
            dayStart: dayStart, optionsById: optionsById, askMatches: askMatches, filterAsks: filterAsks,
-           resolveAsk: resolveAsk, overviewAskUrl: overviewAskUrl, FIND_DEFAULT: FIND_DEFAULT,
+           resolveAsk: resolveAsk, FIND_DEFAULT: FIND_DEFAULT,
            TRANSCRIPT_LIMIT: 40,
            cloudView: cloudView, cloudBar: cloudBar, countdown: countdown, money: money, CLOUD_STALE_S: CLOUD_STALE_S,
            stopPhrase: stopPhrase, stopMatches: stopMatches, stopNote: stopNote };

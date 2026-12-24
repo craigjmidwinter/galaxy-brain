@@ -1,0 +1,8 @@
+{
+  "route": "GET /api/focus",
+  "case": "ok",
+  "note": "The newest focus line on this machine's bus (stem-focus or cockpit-focus), as the session index folded it. The session may have ended since: what to do with that is the eye's call.",
+  "request": {"method": "GET", "path": "/api/focus"},
+  "status": 200,
+  "body": {"session": "alpha", "ts": 1700000005, "source": "stem-focus"}
+}

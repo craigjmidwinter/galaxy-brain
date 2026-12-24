@@ -447,33 +447,69 @@ def post_all(the_plan, repo, nodes, selectors, timeout_s, post, python="python3"
             problems.append("shard %d: %s (%s)" % (shard["index"], result.get("outcome"),
                                                     result.get("reason") or "no reason"))
             continue
+        assignee = result.get("assignee") or {}
         jobs.append({"index": shard["index"], "job_id": result["job_id"],
-                     "node": (result.get("assignee") or {}).get("name") or ""})
+                     "node": assignee.get("name") or "", "fingerprint": assignee.get("fingerprint") or ""})
     return jobs, problems
 
 
-def wait(job_ids, read_from, offset, deadline_s, poll_s=1.0, clock=time.time, sleep=time.sleep):
+def wait(job_ids, read_from, offset, deadline_s, poll_s=1.0, clock=time.time, sleep=time.sleep, origins=None):
     """`{job_id: terminal event}` from the bus, reading forward from `offset`. Stops at the
-    deadline with whatever finished; a job missing from the answer is reported, never assumed."""
+    deadline with whatever finished; a job missing from the answer is reported, never assumed.
+
+    WHOSE ANSWER COUNTS (the security review's N5). `origins` maps a job_id to the set of `origin` names its answer may
+    carry: the conductor's mirror stamps every line it copies from a runner with that runner's peer name, so a line
+    stamped with ANOTHER origin was written on another machine and cannot be the assignee's answer (a runner refusing a
+    forged line names whatever job_id the forger chose). A line with no `origin` was written on this machine's own bus
+    (the conductor's own runner, or one sharing its state home) and is accepted as before. A job missing from `origins`
+    (or `origins=None`) accepts any origin, as before. A refusal marked `recorded: false` is a forgery notice, never a
+    job's terminal answer (events.is_terminal_job_event), whoever sent it."""
+    from . import bus, events                         # lazily, like every other galaxybrain import here
     wanted, found = set(job_ids), {}
+    origins = origins or {}
     deadline = clock() + deadline_s
     while True:
         text, offset = read_from(offset)
-        for raw in text.splitlines():
+        for raw in bus.split_lines(text):          # "\n" only: a raw U+2028/U+0085 inside a line is not a line end
             try:
                 event = json.loads(raw)
             except ValueError:
                 continue
             job = event.get("job") if isinstance(event, dict) else None
             job_id = job.get("job_id") if isinstance(job, dict) else None
-            if job_id in wanted and event.get("state") in TERMINAL:
-                found.setdefault(job_id, event)
+            if job_id not in wanted or not events.is_terminal_job_event(event):
+                continue
+            origin = event.get("origin")
+            allowed = origins.get(job_id)
+            if origin is not None and allowed is not None and origin not in allowed:
+                continue                              # another machine's line about this job: not its answer
+            found.setdefault(job_id, event)
         if wanted <= set(found) or clock() >= deadline:
             return found
         sleep(poll_s)
 
 
-TERMINAL = ("job-done", "job-failed", "job-unassigned", "job-refused", "job-cancelled")
+def expected_origins(jobs, peers=None):
+    """`{job_id: {origin names}}` for `wait`: the names the conductor's mirror stamps on the assignee's lines. That is
+    the peer record whose fingerprint is the assignee's (`federation.inventory_peers`), plus the assignee's name (the
+    inventory and the peer record name a machine the same way). An assignee no peer record knows keeps its name only."""
+    if peers is None and any(job.get("fingerprint") for job in jobs):
+        try:
+            from . import federation
+            peers, _problems = federation.inventory_peers()
+        except Exception:                             # noqa: BLE001 -- no peer list is a narrower set, never a wider one
+            peers = []
+    by_fp = {}
+    for p in peers or []:
+        if isinstance(p, dict) and p.get("fingerprint") and p.get("name"):
+            by_fp.setdefault(str(p["fingerprint"]), set()).add(str(p["name"]))
+    out = {}
+    for job in jobs:
+        names = set(by_fp.get(str(job.get("fingerprint") or ""), ()))
+        if job.get("node"):
+            names.add(str(job["node"]))
+        out[job["job_id"]] = names
+    return out
 
 
 def _matching(text, sha):
@@ -570,7 +606,7 @@ def shard_timeout(shard_ttl_s):
 
 def execute(the_plan, repo, nodes, selectors, shard_ttl_s, post, read_from, start_offset,
             local_log, remote_log, cancel=None, poll_s=1.0, clock=time.time, sleep=time.sleep,
-            python="python3"):
+            python="python3", peers=None):
     """Post every shard, wait for every one, read every result, merge. `(ok, line, problems, jobs)`."""
     timeout_s = shard_timeout(shard_ttl_s)
     jobs, problems = post_all(the_plan, repo, nodes, selectors, timeout_s, post, python)
@@ -582,7 +618,8 @@ def execute(the_plan, repo, nodes, selectors, shard_ttl_s, post, read_from, star
             the_plan["suite"], the_plan["ref"][:12]), problems, jobs
     try:
         finished = wait([j["job_id"] for j in jobs], read_from, start_offset,
-                        shard_ttl_s + 120, poll_s=poll_s, clock=clock, sleep=sleep)
+                        shard_ttl_s + 120, poll_s=poll_s, clock=clock, sleep=sleep,
+                        origins=expected_origins(jobs, peers))
     except BaseException as exc:                      # Ctrl-C, or the bus read failing: either way nothing stays queued (Daisy S1)
         withdraw(jobs, {}, cancel, "gb shard: interrupted" if isinstance(exc, KeyboardInterrupt)
                  else "gb shard: the wait failed (%s)" % type(exc).__name__)

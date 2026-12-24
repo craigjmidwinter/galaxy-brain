@@ -168,6 +168,19 @@ class UsageAndCheck(unittest.TestCase):
         # j1, j2, j3 were all queued within now-3600 (the window reaches below 0) -> last_hour 3.
         self.assertEqual(3, u.last_hour)
 
+    def test_a_forgery_notice_naming_a_live_job_leaves_concurrent_unchanged(self):
+        """A'' review C1: a runner's notice that it refused a forged line (job-refused, recorded: false) names
+        whatever job_id the forger chose. It must not end a genuine live job in the budget fold."""
+        R = "fsession/laptop/cc-pilot"
+        events = [self._ev("job-queued", "j1", 1000, R), self._ev("job-running", "j1", 1001)]
+        before = envelope.usage_for(events, [R], now=1500).concurrent
+        notice = self._ev("job-refused", "j1", 1002)
+        notice["job"].update({"recorded": False, "signature": "unsigned", "refused_unverified": 1, "folded": 0})
+        self.assertEqual(1, before)
+        self.assertEqual(before, envelope.usage_for(events + [notice], [R], now=1500).concurrent)
+        genuine = self._ev("job-refused", "j1", 1003)
+        self.assertEqual(0, envelope.usage_for(events + [notice, genuine], [R], now=1500).concurrent)
+
     def test_usage_dedups_by_job_id(self):
         R = "fsession/laptop/cc-pilot"
         events = [

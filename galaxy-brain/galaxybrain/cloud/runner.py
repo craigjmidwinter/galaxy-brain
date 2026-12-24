@@ -1,4 +1,4 @@
-"""The ONE module in the cloud package that starts a process: the real `aws` and `doctl` command runners.
+"""The ONE module in the cloud package that starts a process: the real `aws`, `doctl` and `docker` command runners.
 
 It exists only so `gb cloud` can hand a runner to `aws.AwsCliProvider`, and `gb cloud` reaches it ONLY after the operator's switch, machine description and budget have all
 been read and passed. Tests never import this module's `run` against a real binary (they inject a fake runner into the CLI instead); a test asserts that no other cloud module
@@ -38,6 +38,67 @@ def doctl_runner(argv, env):
     if any(a in ("--access-token", "-t") or a.startswith("--access-token=") for a in argv):
         raise ValueError("a doctl token travels in the environment, never in argv")
     return _start(argv, env, "doctl")
+
+
+#: The docker subcommands the lane provider may run. Nothing else (no exec, cp, build, pull, login, network, volume, system) reaches the daemon through this runner.
+DOCKER_VERBS = ("run", "ps", "inspect", "rm", "stop", "version")
+#: Flags refused in any `docker run`, whatever their value: a variable, a host path, a device, a capability, every port, or full privileges for the lane.
+_DOCKER_RUN_REFUSED = ("--privileged", "-e", "--env", "--env-file", "--cap-add", "-v", "--volume", "--volumes-from", "--device", "--device-cgroup-rule",
+                       "-P", "--publish-all", "--gpus", "--add-host", "--link", "--runtime", "--cgroup-parent", "--group-add")
+#: Flags whose value must never name the host's (or another container's) namespace.
+_DOCKER_NAMESPACES = ("--network", "--net", "--pid", "--ipc", "--uts", "--userns", "--cgroupns")
+
+
+def _docker_pairs(args):
+    """(flag, value) for every token: `--flag=value` split, otherwise the next token taken as the value (over-reading only ever refuses more)."""
+    out = []
+    for i, a in enumerate(args):
+        if a.startswith("--") and "=" in a:
+            flag, value = a.split("=", 1)
+            out.append((flag, value))
+        else:
+            out.append((a, args[i + 1] if i + 1 < len(args) else ""))
+    return out
+
+
+def check_docker_argv(argv):
+    """Raise ValueError unless `argv` is a docker command the lane provider may run, whoever built it. Refused: a verb outside DOCKER_VERBS, a docker socket or
+    `-H`/`--host` anywhere; and in a `run`: `--privileged`, any `-e`/`--env*`, `--cap-add`, `-v`/`--volume` and every bind or named mount (only an anonymous volume
+    or a tmpfs), a device, `-P`, a port published anywhere but 127.0.0.1, `--network host`, `--pid host` or any other host or container namespace, an `unconfined`
+    security option, and a root `--user`."""
+    if not argv or not isinstance(argv[0], str) or argv[0].replace("\\", "/").rsplit("/", 1)[-1] != "docker" or len(argv) < 2 or argv[1] not in DOCKER_VERBS:
+        raise ValueError("only `docker %s ...` commands are run here" % "|".join(DOCKER_VERBS))
+    for a in argv[1:]:
+        if not isinstance(a, str):
+            raise ValueError("a docker argument is text")
+        if "docker.sock" in a or a in ("-H", "--host") or a.startswith("--host="):
+            raise ValueError("refused docker argument %r: nothing here names a docker daemon or its socket" % (a[:60],))
+    if argv[1] != "run":
+        return
+    for flag, value in _docker_pairs(argv[2:]):
+        if not flag.startswith("-"):
+            continue
+        if flag in _DOCKER_RUN_REFUSED or (flag.startswith("-e") and not flag.startswith("--")):
+            raise ValueError("refused docker argument %r: a lane container never gets it" % (flag[:60],))
+        if flag in _DOCKER_NAMESPACES and (value == "host" or value.startswith("container:")):
+            raise ValueError("refused %s %s: a lane container never shares the host's namespace" % (flag, value[:40]))
+        if flag == "--mount":
+            parts = dict(p.partition("=")[::2] for p in value.split(","))
+            if parts.get("type") not in ("volume", "tmpfs") or {"source", "src"} & set(parts):
+                raise ValueError("refused --mount %r: a lane container gets only an anonymous volume, never a host path" % (value[:60],))
+        if flag in ("-p", "--publish") and not value.startswith("127.0.0.1:"):
+            raise ValueError("refused %s %r: a lane's port is published on 127.0.0.1 only" % (flag, value[:40]))
+        if flag == "--security-opt" and "unconfined" in value:
+            raise ValueError("refused --security-opt %r" % (value[:40],))
+        if flag in ("-u", "--user") and value.split(":")[0] in ("", "0", "root"):
+            raise ValueError("refused %s %r: a lane container never runs as root" % (flag, value[:40]))
+
+
+def docker_runner(argv, env):
+    """Run `argv` (a `docker <verb> ...` command built by the docker provider) with `env`; returns (rc, stdout, stderr). `check_docker_argv` refuses it first
+    (ValueError). No shell, no stdin, bounded in time."""
+    check_docker_argv(argv)
+    return _start(argv, env, "docker")
 
 
 class SshRunner(object):

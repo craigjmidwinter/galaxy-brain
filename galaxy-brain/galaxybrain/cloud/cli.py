@@ -9,7 +9,7 @@
     gb cloud reset                            lift the kill switch
 
 EVERY subcommand refuses, exit 2, before a provider is built or a credential read, unless `cloud.json` exists and is safe and has every field (galaxybrain/cloud/config.py:
-no built-in values). The real command runner (`aws` or `doctl`, by cloud.json's provider) is imported only after that. Credentials come from the environment and the provider CLI's own configuration; none is read from or
+no built-in values). The real command runner (`aws`, `doctl` or `docker`, by cloud.json's provider) is imported only after that. Credentials come from the environment and the provider CLI's own configuration; none is read from or
 written to a cloud file. There is no default machine type or lifetime: `--type` and `--ttl-hours` are required.
 
 Exit codes: 0 done, 1 a provider or budget refusal (`CapExceeded`, `NotOwned`, `ProviderError`), 2 not allowed to run (no or unsafe or incomplete cloud.json, a bad argument, or --yes missing).
@@ -27,6 +27,7 @@ from . import cloudinit, config, images, join as join_mod
 from .aws import AwsCliProvider
 from .budget import Governor, reservation
 from .digitalocean import DoctlProvider
+from .docker import DockerProvider
 from .provider import CapExceeded, CloudError, Spec
 
 LABELS = {"role": "testbox"}
@@ -34,12 +35,14 @@ VERBS = ("price", "create", "list", "images", "build-image", "destroy", "reap", 
 
 
 #: cloud.json's `provider` -> the adapter class. config.PROVIDERS says what each needs in the file; this says what builds it. A provider in one and not the other is a test failure.
-PROVIDER_CLASSES = {"aws": AwsCliProvider, "digitalocean": DoctlProvider}
+PROVIDER_CLASSES = {"aws": AwsCliProvider, "digitalocean": DoctlProvider, "docker": DockerProvider}
+#: cloud.json's `provider` -> the name of its real command runner in runner.py (looked up only after every check has passed).
+RUNNERS = {"aws": "aws_runner", "digitalocean": "doctl_runner", "docker": "docker_runner"}
 
 
 def _default_provider(cfg, env):
     from . import runner                       # the only import of a module that starts a process, reached only after every check passed
-    real = {"aws": runner.aws_runner, "digitalocean": runner.doctl_runner}[cfg["provider"]]
+    real = getattr(runner, RUNNERS[cfg["provider"]])
     return PROVIDER_CLASSES[cfg["provider"]](real, [cfg["region"]], config.owner_of(cfg), env=env)
 
 
@@ -54,6 +57,8 @@ def _state():
 
 
 def _spec(cfg, size, ttl, now):
+    if cfg["provider"] == "docker":                # a lane container is handed nothing at start: no cloud-init, no user-data
+        return Spec(size, cfg["region"], cfg["image"], ttl, labels=LABELS, user_data="")
     user_data = cloudinit.render(cfg["repo_url"], cfg["ref"], int(now) + ttl, user=cfg.get("user", "ubuntu"))
     return Spec(size, cfg["region"], cfg["image"], ttl, labels=LABELS, user_data=user_data)
 
@@ -196,6 +201,9 @@ def main(argv, state=None, env=None, provider_factory=None, clock=None, out=None
                 err("gb cloud create spends money: this would reserve $%.4f of the $%.2f cap. Re-run with --yes. Nothing was called." % (need, budget.cap_usd))
                 return 2
             jcfg = None
+            if args.join and cfg["provider"] == "docker":
+                err("gb cloud: --join refused: a lane container is not a node (it is never admitted); its host drives it. Nothing was called.")
+                return 2
             if args.join:
                 try:
                     jcfg = config.join_of(cfg)
@@ -228,6 +236,8 @@ def main(argv, state=None, env=None, provider_factory=None, clock=None, out=None
                 how = "from testbox image %s (built from commit %s; its install.sh matches today's)" % (img.id, built[:12])
                 if built != cfg["ref"]:
                     how += " -- NOT today's pinned ref %s: `gb cloud build-image` to rebuild" % cfg["ref"][:12]
+            elif cfg["provider"] == "docker":
+                how = "as a lane container on %s (not a node, never admitted)" % cfg["region"]
             else:
                 if not gov.provider.supports_images:
                     how = "by cloud-init (provider %s has no testbox images)" % cfg["provider"]
@@ -240,7 +250,8 @@ def main(argv, state=None, env=None, provider_factory=None, clock=None, out=None
             try:                                                   # from here the machine exists and bills: EVERY failure destroys it, the ledger write included
                 config.save_ledger(state, ledger)
                 if not args.join:
-                    out("started %s %s (expires in %ds; reserved $%.4f). It is a runner only after you admit it: gb admit." % (iid, how, ttl, need))
+                    tail = "" if cfg["provider"] == "docker" else " It is a runner only after you admit it: gb admit."
+                    out("started %s %s (expires in %ds; reserved $%.4f).%s" % (iid, how, ttl, need, tail))
                     return 0
                 joiner.provider = gov.provider
                 rec = joiner.join(iid, args.name)

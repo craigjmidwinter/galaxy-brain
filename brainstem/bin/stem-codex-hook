@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -118,13 +119,13 @@ def _readable(raw):
 #
 # The hook decides it, because only the hook sees the WHOLE message: last_msg
 # keeps the first 2000 chars, and the waiting line usually closes the message
-# (Daisy, Q1). It reads the last WAITING_TAIL chars and records ONE token from
+# (the reviewer, Q1). It reads the last WAITING_TAIL chars and records ONE token from
 # a fixed set, never text: no lane prose reaches the bus by this path.
 #
 # Waiting on a PERSON is not waiting on a machine. "waiting for the operator's yes"
 # or "awaiting review" ends many correct idle turns with no background work by
 # design, so ANY phrase followed within three words by a person or a human act
-# is not a match (Daisy's list, and her L-W2 for the other tokens).
+# is not a match (the reviewer's list, and their L-W2 for the other tokens).
 WAITING_TAIL = 600
 _APOS = "['\u2019]"
 WAITING_RULES = (
@@ -141,41 +142,84 @@ WAITING_RULES = (
     ("waiting-on", r"\b(?:waiting (?:on|for)|awaiting)\b"),
 )
 WAITING_TOKENS = tuple(t for t, _ in WAITING_RULES)
-# The operator's own name is added at match time from operator.json (_people);
-# the steward names below are one fleet's and have no config home yet.
+# WHO counts as a person is the fleet's, not the code's: the operator's own name
+# comes from operator.json, and every other person or agent a lane waits on
+# (reviewers, stewards, other operators) from WAITING_PEOPLE_FILE, one name per
+# line, `#` comments (_people). Names in code would be one fleet's names in
+# every fleet's hook; the list below is only the human acts and roles.
 WAITING_PEOPLE = frozenset((
-    "you", "your", "bosun", "bosun's", "operator-b", "operator-b's", "daisy",
-    "daisy's", "brainstem", "conductor", "conductor's", "review", "reply", "answer",
-    "approval", "ruling", "yes", "card", "go"))
+    "you", "your", "operator", "operator's", "brainstem", "conductor", "conductor's",
+    "review", "reply", "answer", "approval", "ruling", "yes", "card", "go"))
+WAITING_PEOPLE_FILE = "waiting-people"
+WAITING_PEOPLE_MAX = 64                 # names read; the rest are ignored
+# one word as the matcher sees one ([A-Za-z']+): a hyphenated or numbered name
+# could never match, so it is refused rather than silently kept
+_PERSON_RE = re.compile(r"[a-z][a-z']{0,39}\Z")
 _WAITING_RES = tuple((t, re.compile(r, re.I)) for t, r in WAITING_RULES)
 _PEOPLE = []
 
 
 def _people():
-    """WAITING_PEOPLE plus operator.json's name and its possessive, read once
-    per process and silently (a hook says nothing); the neutral "operator"
-    when the file is absent or unsafe. Any failure is the base set."""
+    """WAITING_PEOPLE plus operator.json's name and the names in
+    WAITING_PEOPLE_FILE, each with its possessive, read once per process and
+    silently (a hook says nothing); the neutral "operator" when operator.json is
+    absent or unsafe. Any failure is the base set, a narrower one: a name
+    missing here can only let a "waiting on <name>" read as waiting on a
+    machine, never hide one."""
     if not _PEOPLE:
-        extra = ()
+        extra = set()
+        home = os.environ.get("CC_COCKPIT_STATE") or os.path.expanduser("~/.cockpit")
         try:
             here = os.path.dirname(os.path.realpath(__file__))
             if here not in sys.path:
                 sys.path.insert(0, here)
             import _stem_operator as O
-            home = os.environ.get("CC_COCKPIT_STATE") or os.path.expanduser("~/.cockpit")
             name = O.operator(home, note="none")["name"]
-            extra = (name, name + "'s")
+            extra.update((name, name + "'s"))
+        except Exception:                   # noqa: BLE001 — never fail a hook
+            pass
+        try:
+            for name in _people_file(os.path.join(home, WAITING_PEOPLE_FILE)):
+                extra.update((name, name + "'s"))
         except Exception:                   # noqa: BLE001 — never fail a hook
             pass
         _PEOPLE.append(WAITING_PEOPLE | frozenset(extra))
     return _PEOPLE[0]
 
 
+def _people_file(path):
+    """The names in a waiting-people file: lowercased, one per line, `#` starts
+    a comment, a line that is not one short name is skipped. Read as the other
+    operator lists are (lease-relays, infra-members): a regular file opened
+    O_NOFOLLOW, owner-only (_stem_winacl.trust_problem), at most 64 KiB; else
+    no names."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return []
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            return []
+        import _stem_winacl as WACL
+        if WACL.trust_problem(st, path):
+            return []
+        raw = f.read(65536 + 1)
+    if len(raw) > 65536:
+        return []
+    names = []
+    for line in raw.decode("utf-8", "replace").splitlines():
+        name = line.split("#", 1)[0].strip().lower()
+        if name and _PERSON_RE.match(name) and name not in names:
+            names.append(name)
+    return names[:WAITING_PEOPLE_MAX]
+
+
 def waiting_token(raw):
     """One WAITING_TOKENS token if the message's tail says it is waiting on a
     machine, else "". Code blocks are not prose and are skipped.
 
-    BOSUN'S FOUR CONDITIONS (2026-11-25): the match runs here, in the hook
+    THE SECURITY REVIEWER'S FOUR CONDITIONS (2026-11-25): the match runs here, in the hook
     process, and the tail is never written anywhere, an error included; the
     answer is from the CLOSED set WAITING_TOKENS or ""; any failure is "", so
     the turn event is the same as without this; and a selftest shows a secret-
@@ -190,14 +234,14 @@ def waiting_token(raw):
 def _waiting_match(raw):
     if not isinstance(raw, str) or not raw:
         return ""
-    tail = _readable_full(raw)[-WAITING_TAIL:]      # _readable's form, before its cut (Daisy)
+    tail = _readable_full(raw)[-WAITING_TAIL:]      # _readable's form, before its cut (the reviewer)
     for tok, rx in _WAITING_RES:
         for m in rx.finditer(tail):
-            # EVERY token, not just waiting-on (Daisy's L-W2): "watching for
-            # the operator's reply" and "I'll check back once Bosun rules" wait on a
+            # EVERY token, not just waiting-on (the reviewer's L-W2): "watching for
+            # the operator's reply" and "I'll check back once the reviewer rules" wait on a
             # person too, and a card answer wakes the lane by itself.
             # The window stops at the clause: "Polling farm-b; you can ignore it"
-            # is not waiting on "you" (Daisy's L-W4).
+            # is not waiting on "you" (the reviewer's L-W4).
             clause = re.split(r"[.;:!?,\u2014\u2013]", tail[m.end():], maxsplit=1)[0]
             nxt = re.findall(r"[A-Za-z']+", clause.replace("\u2019", "'"))[:3]
             if any(w.lower() in _people() for w in nxt):
@@ -245,7 +289,7 @@ def _pane_facts(env=None):
     return {"session": home or session, "window": window, "pane": pane_id}
 
 
-# NESTED CODEX IS NOT THE PANE'S HARNESS (fabric Bosun, 2026-11-09). A Claude
+# NESTED CODEX IS NOT THE PANE'S HARNESS (the infra owner, 2026-11-09). A Claude
 # session that runs `codex exec` from its own pane fires these hooks with the
 # inherited TMUX_PANE, and stamping that pane `codex` (and posting Codex turn
 # state for it) blocked 7 sends to operator-c-games-steward for 19 minutes, then
@@ -476,9 +520,47 @@ def _bus_roots(here=None, home=None, env=None):
     return found
 
 
+#: THE NO-PROSE SWITCH for a host whose bus another machine mirrors (the default-on ruling of
+#: 2026-12-08, section 4: no pane text crosses machines, and last_msg does not cross on the bus).
+#: Present beside the bus file this hook appends to, ANYTHING at that name (refusing is the safe
+#: reading, as with remote-send-off): every event keeps its ids and fixed values, and its prose
+#: is gone. A file and not an env var because it is a fact about the MACHINE, read on every
+#: event: a hook inherits each session's own environment, so a variable would have to be set
+#: in every session (one missed session leaks) and could not be turned on without restarting
+#: them all. The turn-end states (done, idle, needs_me) and `waiting`, a fixed token, stay.
+NO_PROSE_FILE = "hook-no-prose"
+#: Base keys every reader expects (galaxybrain events.BASE_KEYS): kept, emptied.
+PROSE_BLANKED = ("msg", "last_msg")
+#: Optional prose keys: removed. `what` is a subagent's description (delegate).
+PROSE_DROPPED = ("what",)
+
+
+def no_prose(bus_file):
+    """True when the no-prose switch sits beside `bus_file`."""
+    return bool(bus_file) and os.path.lexists(
+        os.path.join(os.path.dirname(os.path.abspath(bus_file)), NO_PROSE_FILE))
+
+
+def without_prose(event):
+    """A copy of `event` with ids and fixed values only: the PROSE_BLANKED keys are "" and the
+    PROSE_DROPPED keys are gone. Everything else (state, waiting, session, window, ts, mid,
+    ntype, source, tool, agent, harness) is untouched."""
+    out = dict(event)
+    for key in PROSE_BLANKED:
+        if key in out:
+            out[key] = ""
+    for key in PROSE_DROPPED:
+        out.pop(key, None)
+    return out
+
+
 def append_event(event):
     bus = _load_shared_bus()
-    return bool(bus and bus.append(event))
+    if bus is None:
+        return False
+    if no_prose(bus.bus_path()):
+        event = without_prose(event)
+    return bool(bus.append(event))
 
 
 def _hook_group(command):
@@ -610,7 +692,7 @@ def _payload_from_stdin():
 
 
 def _selftest():
-    # NESTED UNDER CLAUDE (Bosun, 2026-11-09): the walk stops at the pane's own
+    # NESTED UNDER CLAUDE (the infra owner, 2026-11-09): the walk stops at the pane's own
     # process; a `claude` before it means nested. ppid and comm only.
     # 50 is a `claude` OUTSIDE the pane (above its process): it must not count.
     _par = {500: 400, 400: 300, 300: 200, 200: 100, 600: 450, 450: 100, 100: 50}
@@ -661,7 +743,7 @@ def _selftest():
         _g["_stamp"], _g["append_event"], _g["_pane_facts"], _g["nested_under_claude"] = _saved
         if _forced is not None:
             os.environ["STEM_CODEX_HOOK_SESSION"] = _forced
-    env = {"STEM_CODEX_HOOK_SESSION": "daisy",
+    env = {"STEM_CODEX_HOOK_SESSION": "lane",
            "STEM_CODEX_HOOK_WINDOW": "@8",
            "STEM_CODEX_HOOK_PANE": "%21", "PWD": "/work"}
     for name, want in (("SessionStart", "clear"),
@@ -677,6 +759,10 @@ def _selftest():
                               "cwd", "ntype", "source", "last_msg", "harness"}
     # WAITING (lane-waiting-unwatched): a fixed token from the TAIL of the
     # whole message, on a turn end only; waiting on a person is not a match.
+    # Hermetic: the base set only, whatever this machine's config says.
+    _saved_people = list(_PEOPLE)
+    _PEOPLE[:] = [WAITING_PEOPLE]
+    _bad_vectors = []
     for text, want in (
             ("Started the run on farm-c. Watching it.", "watching"),
             ("x " * 1500 + "Monitoring the gate run.", "monitoring"),     # past last_msg's 2000
@@ -690,12 +776,12 @@ def _selftest():
             ("I'll continue after the copy.", "resume-when"),
             ("Polling farm-b every minute.", "polling"),
             ("Waiting on your yes.", ""),
-            ("Awaiting review from Daisy.", ""),
+            ("Awaiting review from Ada.", ""),
             ("Waiting for your answer.", ""),
-            ("Waiting on Bosun, then waiting for the run.", "waiting-on"),
+            ("Waiting on the operator, then waiting for the run.", "waiting-on"),
             ("I'll be notified when you answer the card.", ""),          # L-W2
             ("Watching for your reply.", ""),
-            ("I'll check back once Bosun rules.", ""),
+            ("I'll check back once the operator rules.", ""),
             ("Polling farm-b; you can ignore it.", "polling"),                  # L-W4: the clause ends
             ("Watching the run. You, nothing needed.", "watching"),
             ("Watching, then your review.", "watching"),
@@ -706,22 +792,61 @@ def _selftest():
             ("x " * 1500 + "```\nwatching\n```", ""),                     # past 2000, in a block
             ("x " * 1500 + "```\nlog\n``` Watching farm-c.", "watching"),     # past 2000, after one
             ("All green, merged.", ""), ("", ""), (None, "")):
-        assert waiting_token(text) == want, (text and text[-60:], waiting_token(text), want)
-        assert waiting_token(text) in WAITING_TOKENS + ("",)
+        got = waiting_token(text)          # never raises: collected, asserted after the pin is restored
+        if got != want or got not in WAITING_TOKENS + ("",):
+            _bad_vectors.append((text and text[-60:], got, want))
+    _PEOPLE[:] = _saved_people
+    assert not _bad_vectors, _bad_vectors
     # the operator's name is operator.json's (here the vectors' operator, passed explicitly)
-    _saved = list(_PEOPLE)
     _PEOPLE[:] = [WAITING_PEOPLE | {"zed", "zed's"}]
     try:
         for text, want in (("Waiting on Zed.", ""), ("Awaiting Zed's ruling.", ""),
                            ("Waiting on Ada.", "waiting-on")):
             assert waiting_token(text) == want, (text, want)
     finally:
-        _PEOPLE[:] = _saved
+        _PEOPLE[:] = _saved_people
     assert "zed" not in WAITING_PEOPLE, "the operator's name comes from operator.json, not code"
+    # every OTHER person a lane waits on (reviewers, stewards, a second operator) is
+    # the fleet's WAITING_PEOPLE_FILE, never code: names, comments, junk skipped,
+    # owner-only like the other operator lists, and read by _people()
+    _home = tempfile.mkdtemp(prefix="stem-codex-hook-people-")
+    _was_home = os.environ.get("CC_COCKPIT_STATE")
+    try:
+        _pf = os.path.join(_home, WAITING_PEOPLE_FILE)
+        with open(_pf, "w", encoding="utf-8") as f:
+            f.write("# who lanes wait on\nMaple\nnot one name\nwillow  # a steward\n\nmaple\nfarm-b\nr2d2\n")
+        os.chmod(_pf, 0o600)
+        assert _people_file(_pf) == ["maple", "willow"], _people_file(_pf)
+        os.environ["CC_COCKPIT_STATE"] = _home
+        _PEOPLE[:] = []
+        _got = _people()
+        assert {"maple", "maple's", "willow", "willow's"} <= _got and WAITING_PEOPLE <= _got, _got
+        for text, want in (("Waiting on Maple, then waiting for the run.", "waiting-on"),
+                           ("I'll check back once Willow rules.", ""),
+                           ("Awaiting Maple's review.", ""),
+                           ("Waiting on Ada.", "waiting-on")):
+            assert waiting_token(text) == want, (text, want)
+        assert _people_file(os.path.join(_home, "absent")) == []
+        if os.name != "nt":
+            os.chmod(_pf, 0o620)
+            assert _people_file(_pf) == [], "group-writable: not the operator's list"
+            os.chmod(_pf, 0o600)
+            os.symlink(_pf, os.path.join(_home, "linked"))
+            assert _people_file(os.path.join(_home, "linked")) == [], "a symlink is not read"
+        _PEOPLE[:] = []
+        os.environ["CC_COCKPIT_STATE"] = os.path.join(_home, "absent-home")
+        assert _people() == WAITING_PEOPLE | {"operator", "operator's"}, _people()
+    finally:
+        _PEOPLE[:] = _saved_people
+        if _was_home is None:
+            os.environ.pop("CC_COCKPIT_STATE", None)
+        else:
+            os.environ["CC_COCKPIT_STATE"] = _was_home
+        shutil.rmtree(_home, ignore_errors=True)
     ev = build_event({"hook_event_name": "Stop", "last_assistant_message": "Watching run 5."},
                      env=env, now=1)
     assert ev["waiting"] == "watching", ev
-    # Bosun's condition 4: a secret-shaped string in the TAIL (past last_msg's
+    # the security reviewer's condition 4: a secret-shaped string in the TAIL (past last_msg's
     # 2000) beside "waiting on" leaves the hook only as the token.
     fake_secret = "sk-ant-FAKE0123456789abcdefTOKEN"
     ev = build_event({"hook_event_name": "Stop", "last_assistant_message":

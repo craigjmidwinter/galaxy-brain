@@ -122,6 +122,7 @@ from . import ids
 from . import jobbodies
 from . import labels as labels_mod
 from . import placement
+from . import remotesig
 from . import spec as spec_mod
 from . import transport
 
@@ -173,6 +174,21 @@ UNPLACED = "unplaced"
 
 class DispatchError(Exception):
     """Base for this module, so a caller can catch the family deliberately."""
+
+
+def runner_machine_problem():
+    """"" on the conductor; on a runner, why nothing may be dispatched from here (A'' F7).
+
+    A machine with a `conductor.json` is a runner (the same presence test as `federation.is_conductor` and
+    `preflight.check_conductor`). Runners obey only lines signed by the conductor they pinned, and the conductor's mirror
+    never imports a job-queued, session-requested or job-cancel-requested from a runner's bus, so a line signed and
+    appended here would be reported `queued` and obeyed by nobody. It is refused at the door instead."""
+    path = transport.conductor_path()
+    if not os.path.exists(path):
+        return ""
+    return ("this machine is a runner (%s points it at a conductor): a runner obeys only lines its conductor signed, "
+            "and the conductor never imports a dispatch from a runner's bus, so a line queued here would run nowhere. "
+            "Run this on the conductor." % path)
 
 
 class DispatchRefused(DispatchError):
@@ -563,7 +579,7 @@ def _considered(inventory):
     return sorted(names)
 
 
-def _unassigned(req, assignee, reason, eligible_count, inventory, extra=None):
+def _unassigned(req, assignee, reason, eligible_count, inventory, extra=None, msg_reason=None):
     """Record `job-unassigned` and return the dispatch result. D-20's whole point.
 
     The event is built by `placement.unassigned_event` so it is shape-identical to every
@@ -573,7 +589,7 @@ def _unassigned(req, assignee, reason, eligible_count, inventory, extra=None):
     them.
     """
     sp = req.as_spec(assignee)
-    ev = placement.unassigned_event(sp, reason)
+    ev = placement.unassigned_event(sp, reason, msg_reason=msg_reason)
     ev["job"]["eligible"] = int(eligible_count)
     ev["job"]["considered"] = _considered(inventory)
     appended = bus.append(ev)
@@ -633,6 +649,9 @@ def place(req, inventory=None, auth_check=None, needs_check=None, health=None,
     problems = request_problems(req)
     if problems:
         raise DispatchRefused(problems)
+    runner = runner_machine_problem()                 # F7: before a body, a placement or a line
+    if runner:
+        raise DispatchRefused([runner])
 
     inv = labels_mod.read_inventory() if inventory is None else inventory
     eligible = placement.choose(req.selectors, inv)
@@ -650,14 +669,15 @@ def place(req, inventory=None, auth_check=None, needs_check=None, health=None,
                 % (", ".join(sorted(allowed)) or "(empty)"), len(eligible), inv)
         eligible = pinned
     if not eligible:
-        rendered = labels_mod.format_labels(req.selectors or {}) or "(no selectors)"
+        rendered = labels_mod.format_labels_for_msg(req.selectors or {}) or "(no selectors)"
         if not inv:
             reason = ("the authoritative inventory is empty (%s): no machine has been "
                       "verified and recorded, so nothing can be placed (D-20)"
                       % labels_mod.inventory_path())
         else:
             missing = placement.unknown_node(req.selectors, inv)
-            reason = ("no runner named %s" % missing) if missing else "no runner satisfies %s" % rendered
+            reason = (("no runner named %s" % labels_mod.msg_token(missing)) if missing
+                      else "no runner satisfies %s" % rendered)
         return _unassigned(req, None, reason, 0, inv)
 
     fingerprint, entry = eligible[0]
@@ -730,7 +750,11 @@ def place(req, inventory=None, auth_check=None, needs_check=None, health=None,
                 "agent auth refuses placement on %s: %s"
                 % (assignee["name"], _one_line(auth_reason)),
                 len(eligible), inv,
-                extra={"auth": _one_line(auth_reason), "auth_source": auth_source})
+                extra={"auth": _one_line(auth_reason), "auth_source": auth_source},
+                # the gate's words can quote the target's /api/health strings (an auth path, its
+                # state): the result and the local payload keep them, the msg names the gate only,
+                # because msg crosses machines (federation.foreign_line)
+                msg_reason="agent auth refuses placement on %s (%s)" % (assignee["name"], auth_source))
 
     command_ref = None
     if bound.is_command() and spec_mod.should_elide(bound.command) \
@@ -758,13 +782,17 @@ def place(req, inventory=None, auth_check=None, needs_check=None, health=None,
             }
 
     ev = queued_event(bound, command_ref)
-    appended = bus.append(ev)
+    # SIGNED, or not dispatched (FIX-SCOPE-gb-federation-auth item 2): a runner runs only what its pinned conductor signed
+    unsigned = remotesig.sign_exec(ev)
+    appended = False if unsigned else bus.append(ev)
     return {
         "outcome": "queued" if appended else "not-recorded",
         "job_id": bound.job_id,
         "assignee": dict(assignee),
-        "reason": "" if appended else ("bus append failed (%s): the runner tails the bus, so "
-                                       "an unrecorded job was not dispatched" % bus.bus_path()),
+        "reason": "" if appended else (("the job could not be signed (%s): a runner refuses an unsigned job, so it was "
+                                        "not dispatched" % unsigned) if unsigned else
+                                       ("bus append failed (%s): the runner tails the bus, so "
+                                        "an unrecorded job was not dispatched" % bus.bus_path())),
         "spec": bound.to_dict(),
         "spec_sha256": bound.sha256(),
         "event": ev,
@@ -882,13 +910,19 @@ def cancel(job_id, reason=""):
         raise DispatchRefused(
             ["not a job id: %r — expected <yyyymmdd>-<hhmmss>-<6 hex> as printed by "
              "`gb post`" % (job_id,)])
+    runner = runner_machine_problem()                 # F7: a cancel signed here would stop nothing
+    if runner:
+        raise DispatchRefused([runner])
     text = _one_line(reason) or "cancel requested on the conductor"
     payload = {"reason": text, "requested_by": SOURCE}
     ev = events.job_event(
         "job-cancel-requested", job_id, payload,
         "cancel requested for %s: %s (the runner acts on its next tail)" % (job_id, text),
         SOURCE, cwd="")
-    appended = bus.append(ev)
+    unsigned = remotesig.sign_exec(ev)            # a cancel is a command too: signed, or a runner ignores it
+    appended = False if unsigned else bus.append(ev)
+    if unsigned:
+        text = "the cancel could not be signed (%s)" % unsigned
     return {
         "outcome": "requested" if appended else "not-recorded",
         "job_id": job_id,
@@ -1181,7 +1215,7 @@ def _session_unassigned(req, considered_assignee, reason, eligible_count, invent
     spec = req.spec_dict()
     reason_line = _one_line(reason)
     considered = _considered(inventory)
-    rendered = labels_mod.format_labels(req.selectors or {}) or "(no selectors)"
+    rendered = labels_mod.format_labels_for_msg(req.selectors or {}) or "(no selectors)"
     payload = {
         "outcome": "unassigned",
         "reason": reason_line,
@@ -1246,18 +1280,22 @@ def place_session(req, inventory=None, needs_check=None):
     problems = session_request_problems(req)
     if problems:
         raise DispatchRefused(problems)
+    runner = runner_machine_problem()                 # F7
+    if runner:
+        raise DispatchRefused([runner])
 
     inv = labels_mod.read_inventory() if inventory is None else inventory
     eligible = placement.choose(req.selectors, inv)
     if not eligible:
-        rendered = labels_mod.format_labels(req.selectors or {}) or "(no selectors)"
+        rendered = labels_mod.format_labels_for_msg(req.selectors or {}) or "(no selectors)"
         if not inv:
             reason = ("the authoritative inventory is empty (%s): no machine has been "
                       "verified and recorded, so nothing can be placed (D-20)"
                       % labels_mod.inventory_path())
         else:
             missing = placement.unknown_node(req.selectors, inv)
-            reason = ("no runner named %s" % missing) if missing else "no runner satisfies %s" % rendered
+            reason = (("no runner named %s" % labels_mod.msg_token(missing)) if missing
+                      else "no runner satisfies %s" % rendered)
         return _session_unassigned(req, None, reason, 0, inv)
 
     fingerprint, entry = eligible[0]
@@ -1282,7 +1320,8 @@ def place_session(req, inventory=None, needs_check=None):
             len(eligible), inv, extra={"missing_credential": missing})
 
     ev = session_requested_event(req, assignee)
-    appended = bus.append(ev)
+    unsigned = remotesig.sign_exec(ev)            # signed, or not requested (FIX-SCOPE item 2)
+    appended = False if unsigned else bus.append(ev)
     spec = req.spec_dict()
     return {
         "outcome": "requested" if appended else "not-recorded",
@@ -1290,9 +1329,11 @@ def place_session(req, inventory=None, needs_check=None):
         "runner": assignee["name"],
         "assignee": dict(assignee),
         "considered_assignee": None,
-        "reason": "" if appended else ("bus append failed (%s): the runner tails the bus, so "
-                                       "an unrecorded session was not requested"
-                                       % bus.bus_path()),
+        "reason": "" if appended else (("the session request could not be signed (%s): a runner refuses an unsigned "
+                                        "request" % unsigned) if unsigned else
+                                       ("bus append failed (%s): the runner tails the bus, so "
+                                        "an unrecorded session was not requested"
+                                        % bus.bus_path())),
         "spec": spec,
         "spec_sha256": ids.spec_sha256(spec),
         "event": ev,

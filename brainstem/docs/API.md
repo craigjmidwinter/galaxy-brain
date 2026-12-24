@@ -13,6 +13,9 @@ pane or transcript contents, or trade a credential. Their trust rules are in
 [SECURITY.md](../SECURITY.md#unstable-http-routes). Do not call them from a
 third-party client.
 
+A numbered contract, `eye-contract/1`, documents the shapes of the routes the first-party eye reads, UNSTABLE
+ones included: first-party eye only; see [EYE-CONTRACT.md](EYE-CONTRACT.md). It changes no route's class here.
+
 The route list below is checked by `stemd --selftest`: the set of paths that
 `Handler.do_GET` / `do_POST` serve must equal the set in the index, so a new
 route without an entry here fails the selftest.
@@ -47,7 +50,9 @@ stated.
 | `GET /events` | LAN | stable (SSE) |
 | `POST /api/requests/<x>/respond` | `requests-respond-token`, **on loopback too** | stable; **closed until the operator configures it** (`operator.json`, `answer-keys.json`, below), see [INTERACTION-REQUESTS.md](INTERACTION-REQUESTS.md) |
 | `POST /api/requests/<x>/snooze` | `requests-respond-token`, **on loopback too** | stable, see [INTERACTION-REQUESTS.md](INTERACTION-REQUESTS.md) |
-| `GET /api/screen/<x>` | LAN | **UNSTABLE**: reads a pane (a remote one too, below) |
+| `GET /api/screen/<x>` | LAN | **UNSTABLE**: reads a pane (a remote one too, below); first-party eye only: see [EYE-CONTRACT.md](EYE-CONTRACT.md) |
+| `GET /api/sessions-index` | LAN | **UNSTABLE**: every session the index knows, with records and focus; first-party eye only: see [EYE-CONTRACT.md](EYE-CONTRACT.md) |
+| `GET /api/focus` | LAN | **UNSTABLE**: what the mirror pane was last pointed at; first-party eye only: see [EYE-CONTRACT.md](EYE-CONTRACT.md) |
 | `GET /api/pane/<x>` | LAN | **UNSTABLE**: reads a pane |
 | `GET /api/transcript/<x>` | LAN | **UNSTABLE**: reads a transcript |
 | `GET /api/secret-inventory` | LAN or `secret-inventory-read-token` | **UNSTABLE**: secrets inventory |
@@ -85,7 +90,7 @@ a scratch stemd, 2026-12-01: a POST with no token and no `X-Stem-Client` is 403,
 3. **Auth.** A loopback caller (decided on the socket peer, never on
    `X-Forwarded-For`) passes, except on the two `/api/requests/<x>/…` routes,
    which need `requests-respond-token` from every caller.
-   With no `lan-token` file stemd binds `127.0.0.1` only. Off loopback a caller
+   With no `lan-token` file, or when started with `--loopback-only`, stemd binds `127.0.0.1` only. Off loopback a caller
    needs one of:
    - the LAN token as `Authorization: Bearer <token>`, which opens every
      route **except** the two `/api/requests/<x>/…` routes; or a **session cookie** from `POST /api/unlock`, which opens the
@@ -119,10 +124,15 @@ Response **200**:
 {ok, pid, uptime, surveys, agents, streams, writes, phase, serves:"fleet", scope,
  queued, delivered, refused, watching, silent_found, http_refused:{...},
  sessions, sessions_file_refused, unlock_throttled, xfp_ignored, trusted_proxies_refused, infra_members_refused,
- bind, lan, tls_key_acl, code_stale, code_stale_secs, build, commit, version, operator, answer_keys,
+ bind, lan, lan_suppressed, eye_door, tls_key_acl, code_stale, code_stale_secs, build, commit, version, operator, answer_keys,
  federation:{pinned:[name], downgraded:[name], tailnet:[name], withheld:[{name, reason}], legacy:[name],
-             conductor?}}
+             conductor?},
+ eye_contract, now, conductor}
 ```
+
+`eye_contract` is the number of the first-party eye's contract (`1`; see [EYE-CONTRACT.md](EYE-CONTRACT.md)),
+`now` is stemd's clock in epoch seconds with a fraction, and `conductor` is `true` on the conductor machine and
+`false` on a runner (whose stemd holds only part of the fleet).
 
 The browser-session counters, counts and reasons only (never a hash or a token): `sessions` is how many
 browser sessions are live; `sessions_file_refused` is `null`, or why the saved sessions file was refused at
@@ -159,7 +169,7 @@ the file is right again; nothing is rewritten.
 `pinned` peers get it over pinned https, `downgraded` peers over cleartext
 `lan-http`, `tailnet` peers over `tailnet-http` (plain HTTP inside the
 tailnet's WireGuard: not TLS, and not a downgrade), and `withheld` peers get
-nothing, with the reason word (`not-granted`, `bad-label`, `not-private`,
+nothing, with the reason word (`not-granted`, `paused`, `bad-label`, `not-private`,
 `not-tailnet`, `runners-unsafe`, or the last fetch-time `tls-failed` /
 `pin-mismatch` / `redirect` / `not-tailnet` / `no-credential`). On a runner, `conductor` is
 `pinned`, `downgraded`, `tailnet` or `withheld:<reason>` for its pull of
@@ -174,15 +184,27 @@ commit it was loaded from (`+dirty` when edited; empty without git), an
 annotation only. `version` is `<release>+<build>` when the repo has a
 `VERSION` file, and `build` alone when it does not (today's case).
 
-`lan` is true when the daemon is bound beyond loopback. The token itself is
-never in the response.
+`lan` is true when the daemon is bound beyond loopback. `lan_suppressed` is true
+when a LAN credential exists and `--loopback-only` kept the bind on `127.0.0.1`.
+`eye_door` is the read-only eye door's port on `127.0.0.1`, or 0 when it is off
+([below](#the-read-only-eye-door)).
+The token itself is never in the response.
 
 ### `GET /api/fleet`
 
 Response **200** `{agents:[...], stale, surveys}`. Each agent:
 `{id, session, window, cc_state, activity, pane, note, why, harness, viewer,
-seen_at, pane_id, pane_pid, created, quiet_for, cc_role, ...}`, sorted by `pane` class. `cc_role` is
+seen_at, pane_id, pane_pid, created, quiet_for, cc_role, clients, window_size, mux, ctx_tokens,
+ctx_limit, ...}`, sorted by `pane` class. `cc_role` is
 the pane's `@cc_role` tmux option (`conductor`, or `""`).
+
+Five fields are always present and `null` when this machine cannot say, never a guess (added for the first-party
+eye, [EYE-CONTRACT.md](EYE-CONTRACT.md)): `clients`, how many multiplexer clients are attached to the session;
+`window_size`, its `window-size` option (`latest`, `largest`, `smallest` or `manual`); `mux`, `{name, version}` of
+the multiplexer (`version` may be `null`); `ctx_tokens`, the context size stemd last measured for its rotation rules
+(only the Conductor and lanes named in `LANE_ROTATE_ALLOW` are ever measured); and `ctx_limit`, the harness's
+context window, which stemd does not know today and serves as `null`. The first three come from the survey's one
+`list-panes` call; nothing is measured for a request.
 `pane` is the live footer class (`working`, `prompt-idle`, `dialog`, `dead`,
 `stalled`, `never-started`, `unknown`; see [CONCEPTS.md](CONCEPTS.md)).
 `stale` is the survey's age in seconds.
@@ -282,23 +304,29 @@ frozen.
 to 15 s. An ask is `{id, project, text, state, opened (epoch), changed,
 src_offset, by, snoozed_until?}`. When the store cannot be read the answer is
 **503** `{available:false, at, kind, error}`, never an empty list.
-`/api/asks` also carries `overview_origin` (`https://host[:port]`) when
-`answer-keys.json` sets `keys_url`: the origin of that URL and nothing more,
-so the cockpit can link an ask to `<overview_origin>/requests/<id>`. It is
-absent when `keys_url` is not set.
 
 ### `GET /api/requests`
 
 **200** `{generated, requests:[{id, kind, store, project, text, opened (ISO
 8601), version, options?, image?, option_images?, spec?, by?, snoozed_until?,
-priority?}]}`. This is the public shape of the same asks `/api/asks` serves
-(note `opened` is ISO here, epoch there). The answer routes are in
+priority?, dismissal?, dismiss}]}`. This is the public shape of the same asks `/api/asks` serves
+(note `opened` is ISO here, epoch there). `dismiss` is on every item and always
+its last key: the label of the reserved final option, `Dismiss / not needed`
+(see [INTERACTION-REQUESTS.md](INTERACTION-REQUESTS.md)).
+`dismissal: "unverified"` marks an open card somebody wrote an UNSIGNED dismissal for.
+That claim is advisory only: the card is still open and answerable, and the operator's
+signed answer or signed dismissal is the one acted on.
+Both are outside `version` and outside the signed `ask_sha256`. The answer routes are in
 [INTERACTION-REQUESTS.md](INTERACTION-REQUESTS.md).
 
 ### `GET /api/decided?limit=N`
 
 **200** `{available, at, count, total, decided:[...]}`: answered asks, newest
-first. `limit` defaults to 200, at most 1000. **503** when unreadable.
+first. A resolved ask the operator dismissed carries `why: "dismissed"`,
+`verdict: "no"` and `dismissal`: `verified` when its close verifies as the operator's signed
+dismissal, else `unverified`. When a later signed answer verifies instead, it is the ruling:
+the item keeps `dismissal: "unverified"` but drops `why` and `verdict`. An unsigned dismissal
+closes nothing, so it is never listed here. `limit` defaults to 200, at most 1000. **503** when unreadable.
 
 ### `GET /api/federation`
 
@@ -330,7 +358,7 @@ silent_found}`: how far the Conductor's cursor is behind the bus.
 ### `GET /api/dialog/<x>`
 
 **200** `{session, state, ask, options, keys}`, parsed from the pane's footer
-when it shows a dialog. **404** `{"error":"no such session"}`. It reads only
+when it shows a dialog. **404** `{"error":"no such session", "code":"no-such-session"}`. It reads only
 the footer, not the pane, but the `ask` text is whatever the session printed.
 
 ### `GET /events` (Server-Sent Events)
@@ -465,8 +493,9 @@ CI runs it on every push to `main`, on every pull request, and when `release.yml
    stands, and an ask that changed since you read it answers **409** `version_changed`.
 5. **POST it.** `POST /api/requests/<id>/respond` with `Authorization: Bearer <respond token>`,
    `Idempotency-Key: <id>`, `Content-Type: application/json` and the body
-   `{resolver, version, kind, choice | decision | text, attest: {alg, kid, sig}, answered_at, seq, ask_sha256, class}`.
-   `200` resolves it; `stem-ask --verify <id>` then exits 0.
+   `{resolver, version, kind, choice | decision | text | dismiss: true, attest: {alg, kid, sig}, answered_at, seq, ask_sha256, class}`.
+   `dismiss: true` is the reserved "Dismiss / not needed", signed with `outcome: "dismissed"` and no answer field.
+   `200` resolves it; `stem-ask --verify <id>` then exits 0 (3 for a dismissal).
 
 What the check proves, on a throwaway stemd: a signature from a key the operator did not list is refused
 (**422** `bad_attest`, "kid not pinned") and the ask stays open; a wrong respond token is refused; the listed key
@@ -527,8 +556,10 @@ runner. Still UNSTABLE, and still read-only: there is no remote input path.
 - **Limits:** the name must be a Galaxy Brain session name before anything is
   sent; the read stops at 256 KiB plus a 16 KiB envelope; the wait is 5 s;
   a redirect is refused, never followed.
-- **200** `{session, runner, remote: true, name, cols, rows, captured_at,
-  text, truncated, bytes, mode: "read-only", status}`. Unlike a local screen
+- **200** `{session, runner, remote: true, name, cols, rows, height, captured_at,
+  text, truncated, bytes, mode: "read-only", status}`. `height` is the runner's `rows` (the pane's height); on a
+  local screen `rows` is the number of lines returned instead, so the eye contract reads `cols` and `height` on
+  both. A name that is not a Galaxy Brain session name is **404** with `code: "no-such-session"`. Unlike a local screen
   there is no `html`: `text` is SGR-coloured text, and the bundled UI turns
   it into spans as DOM text nodes, never as HTML. A local screen carries the
   same `text` (SGR kept, every other escape dropped) beside its `html`, and the
@@ -552,6 +583,84 @@ runner. Still UNSTABLE, and still read-only: there is no remote input path.
   stripped) before the cockpit gets it, whatever the runner sent.
 - A `<name>@<runner>` whose runner is not listed is looked up as a local
   session, as before.
+
+### `GET /api/sessions-index`, `GET /api/focus`
+
+Read-only views of the session index stemd's session loop keeps: `/api/sessions-index` is what
+`stem-sessions --json --all` prints plus `stem-sessions --records --json`'s `records`, and `/api/focus` is the
+index's focus fold (`{session, ts, source}`, or `{session: "", ts: null, source: ""}`). An index that cannot be
+read is **503** `{available: false, at, kind, error}`, never an empty answer. They are UNSTABLE, with no promise
+about their shape; first-party eye only, see [EYE-CONTRACT.md](EYE-CONTRACT.md). The name is not
+`/api/sessions` because Galaxy Brain's daemon serves that path with another shape.
+
+Each row's `pane` is stemd's own last survey, so it can say `stalled` (or another live class) where
+`stem-sessions` run at the same moment does not: the CLI has no live footer reading of its own. Read `pane` as
+the daemon's view. The focus fold reads local lines only: a focus line mirrored from another machine never sets
+this machine's focus. Until the session loop's first pass after a start, both routes answer **503**.
+
+## The read-only eye door
+
+Off by default. `stemd --eye-door` adds a second listener, bound to the constant
+`127.0.0.1` (port 7441, `--eye-door-port PORT`: 0 is off, else 1..65535), for a read-only viewer
+that reaches this machine through an ssh tunnel limited to that port. It serves no
+route of its own: it answers **`GET` only**, on this allowlist, with 7431's
+handlers, trimmed as the list after the table says:
+
+| route on the door | as on 7431 |
+|---|---|
+| `GET /api/health` | [above](#get-apihealth-get-health) |
+| `GET /api/fleet` | [above](#get-apifleet) |
+| `GET /api/federation` | [above](#get-apifederation) |
+| `GET /api/asks`, `GET /api/board` | [above](#get-apiboard-get-apiasks) |
+| `GET /api/requests` | [above](#get-apirequests) |
+| `GET /api/decided` | [above](#get-apidecidedlimitn) |
+| `GET /api/queue` | [above](#get-apiqueue) |
+| `GET /api/bus` | [above](#get-apibus) |
+| `GET /api/dialog/<x>` | [above](#get-apidialog) |
+| `GET /api/screen/<x>` | UNSTABLE, as on 7431 |
+
+How the door's answers differ from 7431's:
+
+- **Query:** only a screen's `lines` (clamped to 1..100) and decided's `limit`
+  are passed on; every other key is dropped.
+- **Bodies:** every `last_msg` and `brief` key is removed at any depth; a
+  federation session row also loses `msg` and `recent` (its `cwd` is kept, the
+  viewer shows it); a queued message's `text` is `""` with its length in
+  `text_redacted`, and its `why` is removed.
+- **Health:** `writes` is `true` and `door` is `"eye"` while the signed write
+  routes are served (below), else `writes` is `false` and `door` is
+  `"eye-read-only"`; every
+  top-level key naming a stream or an event feed is left out (today `streams`).
+  There is **no stream of any kind** on the door, so a viewer polls.
+- **Limits:** a screen or dialog capture that waits 5 s for one of 4 slots is a
+  **503**; past 120 remote (`name@runner`) screens a minute is a **429** with
+  `Retry-After`; past 16 connections at once a connection gets a bare **503**
+  and is closed; a connection silent for 15 s is dropped, and so is one whose
+  request line and headers have not all arrived within 20 s.
+
+`<x>` is exactly one path segment that decodes to `[A-Za-z0-9._~@:+-]` (no
+encoded `/` or `\`, NUL, `%25`, non-ASCII or dot segment). Everything else is
+refused with **404** `{"error":"not found"}`: every other method (`POST`,
+`PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, any token), every other path (the
+write routes, `/events`, `/api/screen/<x>/stream`, `/api/pane/<x>`,
+`/api/transcript/<x>`, `/api/secret-inventory`, `/health`, `/` and the static
+UI), a `GET` that carries a body, any request with an `Origin` header or a
+`Sec-Fetch-Site` of `cross-site` or `same-site`, a `Host` that is not this
+machine's, and anything http.server rejects on its own (malformed, over-long).
+The door reads no token or cookie and sets none. Each refusal is counted onto an
+`eye-door-refused` bus line that wakes the coordinating agent
+([schema/events.md](../schema/events.md#the-read-only-eye-door)); see
+[SECURITY.md](../SECURITY.md#the-read-only-eye-door).
+
+**The signed writes.** While `$STEM_EYE_PROTECTED_SESSIONS` names a session
+(read when stemd starts), the door also answers `POST` on exactly three routes,
+`POST /api/requests/<id>/respond`, `POST /api/eye/unlock` and `POST /api/send`,
+each authenticated by a device's WebAuthn assertion and nothing else
+([EYE-WRITES.md](EYE-WRITES.md)). The rules above still come first: a `POST`
+from a peer that is not loopback, with a foreign `Host`, from a browser, with a
+query string or to any other path is the same **404** and line (`route` for a
+path or a query). While the list is unset every `POST` is refused as before
+(`method`). No `POST` on the door reaches 7431's handler.
 
 ## Not on HTTP
 

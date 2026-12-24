@@ -123,8 +123,10 @@ jobs:
       - name: prerequisite hints name the distro's package manager
         if: ${{ !cancelled() }}
         run: sh tools/pkg_hint_check.sh
-      # OSS C1/C3: stemd's served routes against the route table in brainstem/docs/API.md, both ways.
-      - name: route drift, stemd vs API.md
+      # OSS C1/C3: stemd's served routes against the route table in brainstem/docs/API.md, both ways; and every
+      # route brainstem/docs/OPERATOR-SURFACE.md names is served, and the page never names the hosted surface
+      # (operator-surface D-01).
+      - name: route drift, stemd vs API.md and OPERATOR-SURFACE.md
         if: ${{ !cancelled() }}
         run: python3 tools/route_drift.py --selftest && python3 tools/route_drift.py
       # Row 19 at the tool level: stem-send, stem-stop and the stemd channels reach the named session. On tmux the
@@ -149,11 +151,17 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Linux' && matrix.python == '3.12' }}
         run: python3 tools/release.py reproducible
       # The cut leaves no dangling @import in a shipped file (the manager charter's is export-ignored): tarball, snapshot and rc_check agree.
-      # tools/rc_check.py is a release tool kept out of the public snapshot (.gitattributes), so this and the RC
-      # fault test below run only where it exists (the private tree), never as a false red on the public one.
       - name: the cut fix-ups (no dangling import in the tarball or the snapshot)
-        if: ${{ !cancelled() && runner.os == 'Linux' && hashFiles('tools/rc_check.py') != '' }}
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: python3 tools/cut_fixups_test.py
+      # Vision S2 (nodes talk back): the scenario check never prints PASS without measured numbers.
+      - name: vision demo S2 scenario check
+        if: ${{ !cancelled() }}
+        run: python3 tools/vision_demo/s2_test.py
+      # Vision S5 (lanes that scale): FAIL until lanes, cloud machines and spend are measured on a real host; it never runs docker.
+      - name: vision demo S5 scenario check
+        if: ${{ !cancelled() }}
+        run: python3 tools/vision_demo/s5_test.py
       # Windows tier 1 for eye: the probe on a private tmux server (the psmux run is a Windows host's job).
       - name: eye probe on a private tmux server
         if: ${{ !cancelled() && runner.os == 'Linux' }}
@@ -178,6 +186,11 @@ jobs:
       - name: boundary gate — proven to fire
         if: ${{ !cancelled() }}
         run: python3 tools/boundaries.py --selftest
+      # brainstem/bin/_stem_vendor_eyedevices.py is galaxybrain/eyedevices.py vendored for standalone
+      # brainstem; a copy that drifts from upstream fails here (regenerate with --write, never edit it).
+      - name: the vendored eye device store reader matches upstream, and its state_home agrees
+        if: ${{ !cancelled() }}
+        run: python3 tools/vendor_eyedevices.py --selftest && python3 tools/vendor_eyedevices.py --check
       - name: the windows ratchet — its own selftest
         if: ${{ !cancelled() && matrix.python == '3.12' }}
         run: python3 tools/windows_ratchet.py --selftest
@@ -333,6 +346,8 @@ jobs:
         run: python3 -I tools/f3_gate.py
       # The release-candidate check (tools/rc_check.py) runs on the snapshot only at release time,
       # with private digest files read from outside the repo; CI runs its fault test.
+      # tools/rc_check.py is export-ignored: on the public tree it is absent, so this step runs only where it exists.
+      # (tools/cut_fixups_test.py needs no guard: it skips its rc_check case itself and runs the rest.)
       - name: RC check — fault test (address, key, metadata and shape findings fire)
         if: ${{ hashFiles('tools/rc_check.py') != '' }}
         run: python3 -I tools/rc_check.py --selftest

@@ -12,6 +12,7 @@ machine and the hot path is a file read.
   refresh(path=None)              incremental fold by byte cursor, persisted
   reconcile(index, answers, now)  correct drift from a runner's own live list
   rows(index, ...)                the stable view consumers read
+  fold_focus(lines, current)      the newest `focus` line -> index["focus"] (in refresh's pass)
 
 THE INDEX NEVER ASSERTS DEATH. A session that died without emitting
 `session-ended` looks identical to a live one on the bus, and no event will ever
@@ -119,7 +120,11 @@ def empty():
             "projects": None, "projects_at": -1,
             # LAST TURN per THIS machine's session name (fold_turns), for /api/fleet's
             # `last_turn`. None until its one full scan has run, as `projects`.
-            "turns": None, "turns_at": -1}
+            "turns": None, "turns_at": -1,
+            # THE FOCUS (fold_focus): the newest `focus` line on THIS machine's bus as
+            # {session, ts, source}, or None when none has been folded. An added key, so the
+            # schema string does not change; /api/focus serves it (eye-contract/1, SC-05).
+            "focus": None}
 
 
 def _split(session):
@@ -196,6 +201,98 @@ def fold_turns(lines, out=None):
         if int(ts) > out.get(ses, 0):
             out[ses] = int(ts)
     return out
+
+
+def _focus_value(v):
+    """`v` as a focus ({session: non-empty str, ts: int, source: str}), or None when it is not one."""
+    if not isinstance(v, dict):
+        return None
+    ses, ts, src = v.get("session"), v.get("ts"), v.get("source")
+    if not isinstance(ses, str) or not ses or isinstance(ts, bool) or not isinstance(ts, int) \
+            or not isinstance(src, str):
+        return None
+    return {"session": ses, "ts": ts, "source": src}
+
+
+def focus_of(index):
+    """The index's focus as a fresh {session, ts, source}, or None (stemd's /api/focus)."""
+    return _focus_value(index.get("focus"))
+
+
+def fold_focus(lines, current=None):
+    """The newest `focus` line in `lines` (str or bytes) as {session, ts, source}, or `current`
+    when no line is newer. Pure and total: a line that does not parse, or whose session is not a
+    non-empty string, whose ts is not a number or whose source is not a string, folds nothing.
+
+    THIS machine's only, as fold_turns: a line carrying `origin` was mirrored from a peer, and a
+    peer's mirror pane is not this machine's focus. A line older than `current` never undoes it
+    (a replayed tail). A focus naming a session that has since ended is still the focus: what
+    to do with it is the reader's call. Written by stem-focus and cockpit-focus; read here only,
+    never from the `focus` file they also write."""
+    current = _focus_value(current)
+    for ln in lines:
+        if isinstance(ln, bytes):
+            if b'"focus"' not in ln:
+                continue
+            ln = ln.decode("utf-8", "replace")
+        elif '"focus"' not in ln:
+            continue
+        ev = C.parse_event(ln)
+        if ev is None or ev.get("state") != "focus" or ev.get("origin"):
+            continue
+        ses, ts, src = ev.get("session"), ev.get("ts"), ev.get("source", "")
+        if not isinstance(ses, str) or not ses or isinstance(ts, bool) \
+                or not isinstance(ts, (int, float)) or not isinstance(src, str):
+            continue
+        if current is not None and int(ts) < current["ts"]:
+            continue
+        current = {"session": ses, "ts": int(ts), "source": src}
+    return current
+
+
+def selftest_focus():
+    """fold_focus and its place in refresh() (SC-05): no line gives None; two give the newer; a
+    focus naming a session that later ended is still returned; a malformed line is skipped; a
+    mirrored line is not this machine's; an older line never undoes a newer one; and refresh()
+    carries the focus across passes and into document(). Raises AssertionError."""
+    import shutil
+
+    def fl(ts, ses, src="stem-focus", **kw):
+        return json.dumps(dict({"ts": ts, "session": ses, "state": "focus", "source": src}, **kw))
+    assert fold_focus([]) is None
+    assert fold_focus(['{"ts": 1, "session": "a", "state": "working"}']) is None
+    got = fold_focus([fl(100, "alpha"), fl(200, "beta", "cockpit-focus")])
+    assert got == {"session": "beta", "ts": 200, "source": "cockpit-focus"}, got
+    assert fold_focus([fl(200, "beta"), fl(100, "alpha")])["session"] == "beta", "an older line never wins"
+    ended = json.dumps({"ts": 300, "session": "fsession/host-b/beta", "state": "session-ended"})
+    assert fold_focus([fl(200, "beta"), ended])["session"] == "beta", "an ended session stays the focus"
+    for bad in ("not json", '{"state": "focus"', fl(400, ""), fl(400, 7), fl("400", "x"),
+                fl(True, "x"), fl(400, "x", src=9), json.dumps(["focus"]), fl(400, None)):
+        assert fold_focus([fl(200, "beta"), bad])["session"] == "beta", bad
+    assert fold_focus([fl(200, "beta"), fl(500, "peer", origin="host-b")])["session"] == "beta", \
+        "a mirrored focus is a peer's, not this machine's"
+    assert fold_focus([fl(250.7, "gamma").encode()]) == {"session": "gamma", "ts": 250, "source": "stem-focus"}
+    assert fold_focus([json.dumps({"ts": 9, "session": "s", "state": "focus"})])["source"] == ""
+    assert fold_focus([], {"session": "x", "ts": "1", "source": ""}) is None, "a malformed stored focus is none"
+    tmp = tempfile.mkdtemp(prefix="stem-sessions-focus-")
+    try:
+        ev, idx = os.path.join(tmp, "events.jsonl"), os.path.join(tmp, "idx.json")
+        with open(ev, "w", encoding="utf-8", newline="") as f:
+            f.write('{"ts": 1, "session": "a", "state": "working"}\n')
+        i = refresh(idx, events=ev)
+        assert i["focus"] is None and document(i)["focus"] is None, "no focus line gives null"
+        with open(ev, "a", encoding="utf-8", newline="") as f:
+            f.write(fl(100, "alpha") + "\n" + fl(200, "beta") + "\n")
+        i = refresh(idx, events=ev)
+        assert i["focus"] == {"session": "beta", "ts": 200, "source": "stem-focus"}, i["focus"]
+        with open(ev, "a", encoding="utf-8", newline="") as f:
+            f.write('{"ts": 5, "session": "a", "state": "working"}\n')
+        i = refresh(idx, events=ev)
+        assert load(idx)["focus"]["session"] == "beta", "the focus survives a pass with no focus line"
+        assert document(i)["focus"] == {"session": "beta", "ts": 200, "source": "stem-focus"}
+        assert document(i)["schema"] == SCHEMA == "sessions-index/1", "an added key, not a new schema"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def read_turns(path=None, limit=None):
@@ -400,6 +497,11 @@ def _down_since(d):
     return d if isinstance(d, int) and not isinstance(d, bool) and d > 0 else 0
 
 
+# The bus descriptor refresh() keeps between calls (C.KeptFd: re-opened only when the path names
+# another file). Every file it hands out reads from its own position, so callers may share it.
+_BUS_FD = C.KeptFd()
+
+
 def _head_sig(f):
     import hashlib
     f.seek(0)
@@ -417,7 +519,7 @@ def refresh(path=None, tail=TAIL, events=None):
     events = events or C.events_path()
     try:
         size = os.path.getsize(events)
-        with open(events, "rb") as f:
+        with _BUS_FD.open(events) as f:
             sig = _head_sig(f)
             start, cold = index["offset"], False
             # A STALE CURSOR IS CAPPED LIKE A COLD ONE (a reviewer's review of
@@ -461,12 +563,38 @@ def refresh(path=None, tail=TAIL, events=None):
     # Turns fold here and not in fold_lines: sync_remote folds the CONDUCTOR's bus through
     # fold_lines, and its origin-less lines are its own sessions, never this machine's.
     fold_turns(lines, index["turns"])
+    # THE FOCUS, from the same lines in the same pass (no second scan, and never the `focus`
+    # file), and here rather than in fold_lines for the reason turns are: the conductor's
+    # origin-less lines that sync_remote folds are its own focus, not this machine's. A cold
+    # fold reads only `tail` bytes, so a focus set longer ago than that is not recovered there;
+    # the stored one is kept, and an index built cold from nothing says null until the next one.
+    index["focus"] = fold_focus(lines, index.get("focus"))
     # `skip` counted, as sync_remote does: without it a cold start mid-file left
     # the cursor short by the dropped fragment, and the next pass re-read it.
     index["offset"], index["head"], index["at"] = start + skip + end, sig, int(time.time())
     index["projects_at"] = index["turns_at"] = index["offset"]
     save(index, path)
     return index
+
+
+def load_strict(path=None):
+    """The index as load() reads it, but RAISING where load() quietly returns empty(): OSError
+    when the file is missing or unreadable, ValueError when it is not JSON or not a
+    sessions-index/1 index. For a reader that must say "cannot look" rather than "nothing
+    there" (stemd's /api/sessions-index and /api/focus: a 503, never an empty list). Reads only."""
+    with open(path or index_path(), encoding="utf-8") as f:
+        idx = json.load(f)
+    if not isinstance(idx, dict) or idx.get("schema") != SCHEMA or not isinstance(idx.get("sessions"), dict):
+        raise ValueError("not a %s index" % SCHEMA)
+    return dict(empty(), **idx)
+
+
+def survey_panes(rows):
+    """{session name: pane class} out of survey rows (C.survey's, or stemd's fleet rows, which
+    carry the same `pane`): what document()'s `panes` takes. A row with no class, or `-`, is left
+    out. One rule for `stem-sessions --json` and stemd's /api/sessions-index."""
+    return {r["session"]: r["pane"] for r in rows
+            if r.get("session") and r.get("pane") and r["pane"] != "-"}
 
 
 def load(path=None):
@@ -622,7 +750,9 @@ def document(index, home=None, panes=None, **kw):
     or when no `panes` map was given). A reader that does not know the field ignores it."""
     doc = {"schema": SCHEMA, "at": index.get("at", 0),
            "reconciled_at": index.get("reconciled_at", 0), "self": index.get("self", ""),
-           "sessions": rows(index, **kw), "snoozed": snoozed_names(index, home=home)}
+           "sessions": rows(index, **kw), "snoozed": snoozed_names(index, home=home),
+           # ADDITIVE (SC-05): this machine's focus, {session, ts, source} or null (fold_focus)
+           "focus": _focus_value(index.get("focus"))}
     panes = panes or {}
     mine = index.get("self", "")
     for r in doc["sessions"]:
@@ -795,7 +925,8 @@ def _same_host(a, b):
 def conductor_route(rec, state=None):
     """The bearer route for path B: the conductor's line in THIS runner's `runners`
     (next to conductor.json), matched by `host=`. No matching line is `not-listed`;
-    a line without a `bearer=` label is `not-granted`. Nothing is connected here."""
+    a line without a `bearer=` label is `not-granted`, and a `paused=` line is `paused`
+    (with or without one). Nothing is connected here."""
     state = state or gb_state()
     status, _detail, peers = FB.read_runners(os.path.join(state, "runners"))
     for p in peers:
@@ -803,7 +934,7 @@ def conductor_route(rec, state=None):
         if _same_host(lab.get("host") or lab.get("addr") or lab.get("address") or "",
                       rec["host"]):
             return FB.bearer_route(p["name"], rec["host"], rec["port"], lab.get(FB.LABEL),
-                                   status == "ok")
+                                   status == "ok", paused=FB.is_paused(lab))
     r = FB.bearer_route("conductor", rec["host"], rec["port"], None)
     r["reason"] = "not-listed"
     return r

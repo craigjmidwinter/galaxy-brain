@@ -42,6 +42,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import types
 
 # /proc/<pid>/stat field numbers are 1-based in proc(5): 1=pid, 2=comm, 3=state, ...,
@@ -117,9 +118,10 @@ WIN32_START_TIMEOUT_S = 20
 
 #: `taskkill /T /F /PID n`: /T the tree, /F no-questions. §17.1 prefers a Job Object because
 #: membership is inherited and cannot be escaped, while /T walks a *snapshot* and can miss a
-#: process spawned during the walk — but a Job Object needs `ctypes` against kernel32, and
-#: `ctypes` code that has never run is worse than a documented race in code that has at least
-#: been parsed everywhere. The race is real and stated: see `taskkill_tree`.
+#: process spawned during the walk. Since fix/runner-orphan-after-spawn every native win32 child
+#: is put in a Job Object at spawn (`assign_job_object`) and the forceful cancel stage is
+#: `TerminateJobObject`; `taskkill` is the FALLBACK, by pid only and never by image name, for a
+#: child whose assignment failed or that this daemon did not spawn (an adopted one).
 TASKKILL = "taskkill.exe"
 TASKKILL_TIMEOUT_S = 20
 WIN32_ACL_TIMEOUT_S = 20
@@ -145,6 +147,138 @@ _WIN32_DMTF_RE = re.compile(
 #: The canonical form this module emits. Recognised on the way IN too, so re-canonicalising a
 #: value already read out of a claim record is a no-op rather than a corruption.
 _WIN32_CANON_RE = re.compile(r"^\d{8}T\d{6}\.\d{6}Z$")
+
+# --- win32 Job Objects (§17.1) -------------------------------------------------
+#
+# Written against the documented kernel32 ABI and driven on POSIX through the `kernel32=`
+# seam (a fake that records calls), the same way the rest of this module's win32 branch is
+# tested.
+#
+# THE JOB IS A GROUPING FOR CANCEL ONLY, WITH NO LIMITS AT ALL. In particular it is NEVER given
+# JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: this daemon holds the only handle, so that flag would make
+# every gbd exit, crash or restart kill every job it spawned, and adoption across a daemon
+# restart (a long-running watcher job re-adopted by pid and start time) is relied on. A process
+# outlives its job handle; the job object lives on while it has members. After a restart the
+# handle is gone and cancel falls back to `taskkill /T /F /PID` with the identity verified first.
+
+#: The limit flags a job is created with. Zero: no SetInformationJobObject call is made at all.
+JOB_OBJECT_LIMIT_FLAGS = 0
+#: Named so a test can assert it is NOT in JOB_OBJECT_LIMIT_FLAGS.
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+#: The exit code TerminateJobObject gives every process in the job: 1, the same as `taskkill /F`.
+JOB_OBJECT_TERMINATE_EXIT_CODE = 1
+
+# pid -> job handle (an int) for children spawned into a Job Object; pid -> why not, for a win32
+# child whose assignment failed. Both are this process's only: a restarted daemon has neither.
+_JOBS = {}
+_JOB_PROBLEMS = {}
+
+
+def _real_kernel32():
+    """kernel32 with HANDLE-sized return and argument types. A default `c_int` restype would
+    truncate a 64-bit HANDLE, which is the classic way untested ctypes code fails on the box."""
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle, bool_ = ctypes.c_void_p, ctypes.c_int
+    k32.CreateJobObjectW.restype = handle
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    k32.AssignProcessToJobObject.restype = bool_
+    k32.AssignProcessToJobObject.argtypes = [handle, handle]
+    k32.OpenProcess.restype = handle
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.GetExitCodeProcess.restype = bool_
+    k32.GetExitCodeProcess.argtypes = [handle, ctypes.c_void_p]
+    k32.GetProcessTimes.restype = bool_
+    k32.GetProcessTimes.argtypes = [handle, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                    ctypes.c_void_p]
+    k32.TerminateJobObject.restype = bool_
+    k32.TerminateJobObject.argtypes = [handle, ctypes.c_uint32]
+    k32.CloseHandle.restype = bool_
+    k32.CloseHandle.argtypes = [handle]
+    return k32
+
+
+def _last_error():
+    try:
+        import ctypes
+        return ctypes.get_last_error()
+    except (ImportError, AttributeError):
+        return 0
+
+
+def assign_job_object(process, kernel32=None):
+    """Put a just-spawned win32 child in a new Job Object. Returns `(handle, problem)`.
+
+    `handle` is the job's handle on success, else None with `problem` saying which call failed.
+    Never raises: a child that could not be put in a job still has a working (if racier)
+    cancel, `taskkill /T /F /PID`, so a failure here is a warning for the caller to record,
+    never a reason to lose track of a process that is already running.
+
+    KNOWN WINDOW, stated: the child is assigned after CreateProcess returns, so a grandchild it
+    spawns in that first instant is outside the job. `subprocess.Popen` closes the primary
+    thread handle, so CREATE_SUSPENDED + ResumeThread is not available without reimplementing
+    CreateProcess; `taskkill /T` (the fallback) has the same class of race. `claude`/`node`
+    take far longer than one syscall to start anything.
+    """
+    handle_value = getattr(process, "_handle", None)
+    if handle_value is None:
+        return None, "the child has no process handle"
+    try:
+        k32 = kernel32 if kernel32 is not None else _real_kernel32()
+    except (ImportError, OSError, AttributeError) as exc:
+        return None, "kernel32 unavailable: %s" % (exc,)
+    job = k32.CreateJobObjectW(None, None)
+    if not job:
+        return None, "CreateJobObjectW failed (error %s)" % _last_error()
+    # No SetInformationJobObject: JOB_OBJECT_LIMIT_FLAGS is 0 (see the section comment).
+    if not k32.AssignProcessToJobObject(job, int(handle_value)):
+        problem = "AssignProcessToJobObject failed (error %s)" % _last_error()
+        k32.CloseHandle(job)
+        return None, problem
+    return job, ""
+
+
+def job_object_problem(pid):
+    """Why the win32 child `pid` is NOT in a Job Object, or "" (in one, or not a win32 spawn)."""
+    return _JOB_PROBLEMS.get(pid, "")
+
+
+def has_job_object(pid):
+    return pid in _JOBS
+
+
+def terminate_job_object(pid, kernel32=None):
+    """TerminateJobObject on `pid`'s job: the whole tree, membership inherited, no snapshot race.
+
+    True if the call succeeded; False when `pid` has no job here (adopted after a restart, or
+    the assignment failed) or the call failed, and the caller falls back to `taskkill_tree`.
+    """
+    job = _JOBS.get(pid)
+    if not job:
+        return False
+    try:
+        k32 = kernel32 if kernel32 is not None else _real_kernel32()
+        return bool(k32.TerminateJobObject(job, JOB_OBJECT_TERMINATE_EXIT_CODE))
+    except (ImportError, OSError, AttributeError):
+        return False
+
+
+def release_job_object(pid, kernel32=None):
+    """Close this daemon's handle on `pid`'s job, once the job is decided.
+
+    Closing kills nothing (the job has no KILL_ON_JOB_CLOSE); it only stops this daemon holding a
+    handle per finished job. Never raises.
+    """
+    _JOB_PROBLEMS.pop(pid, None)
+    job = _JOBS.pop(pid, None)
+    if not job:
+        return False
+    try:
+        k32 = kernel32 if kernel32 is not None else _real_kernel32()
+        return bool(k32.CloseHandle(job))
+    except (ImportError, OSError, AttributeError):
+        return False
+
 
 # Popen objects for children we spawned, keyed by pid. They are kept alive on purpose:
 # subprocess reaps garbage-collected-but-still-running children opportunistically inside
@@ -321,7 +455,10 @@ def win32_start_from_handle(process):
         exited = wintypes.FILETIME()
         kernel = wintypes.FILETIME()
         user = wintypes.FILETIME()
-        ok = ctypes.windll.kernel32.GetProcessTimes(
+        # This module's own kernel32 with declared prototypes (HANDLE-sized handle, BOOL result),
+        # never ctypes' process-wide shared loader instance: undeclared, the call passed the
+        # handle as a C int, and its prototypes are state any other module could change.
+        ok = _real_kernel32().GetProcessTimes(
             int(handle), ctypes.byref(created), ctypes.byref(exited),
             ctypes.byref(kernel), ctypes.byref(user))
         if not ok:
@@ -457,11 +594,10 @@ def taskkill_tree(pid, runner=None):
 
     KNOWN RACE, stated rather than hidden: /T walks a snapshot of the tree, so a process
     spawned by a descendant *during* the walk is not in the snapshot and survives. A Job Object
-    (`TerminateJobObject`) has no such hole because membership is inherited — §17.1 names it as
-    the more correct mechanism and it is the intended successor here. It is not what ships
-    today because it requires `ctypes` calls into kernel32 that cannot be exercised from this
-    laptop at all, and untested `ctypes` in the cancellation path is a worse trade than a
-    documented race in a command line.
+    (`TerminateJobObject`) has no such hole because membership is inherited, which is why it is
+    the first forceful mechanism now (`terminate_job_object`) and this is the fallback for a
+    child with no job. Always BY PID (`/PID n`), never by image name (`/IM`): a name would kill
+    every process of that name on the machine, other jobs' and the operator's included.
     """
     try:
         pid = int(pid)
@@ -616,36 +752,187 @@ def alive(pid, want_start, start_reader=None):
     return normalize_start(reader(pid)) == want
 
 
-def restrict_windows_acl(path, runner=None, environ=None):
-    """Replace inheritance with an explicit owner/SYSTEM/Administrators ACL.
+#: The three answers to "is this pid running?" (fix/runner-orphan-after-spawn). GONE only on a
+#: DEFINITIVE "no such process"; a timeout, an error, or a process whose start time cannot be read
+#: is UNKNOWN, and a caller deciding to fail a job or delete its worktree must treat UNKNOWN as
+#: running. (`pid_start` and `alive` keep their old two-valued answers for their old callers.)
+PID_ALIVE, PID_GONE, PID_UNKNOWN = "alive", "gone", "unknown"
 
-    `/grant:r` alone is insufficient because it replaces rules only for the named principal
-    and leaves pre-existing untrusted ACEs intact. So the script GRANTS the three trusted SIDs
-    FIRST, then removes inheritance, then removes every untrusted principal.
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+ERROR_INVALID_PARAMETER = 87          # OpenProcess on a pid that names no process
+STILL_ACTIVE = 259                    # GetExitCodeProcess of a running process
 
-    THE ORDER IS THE FIX (Windows tier 0, row 6; katra 2026-10-04 "windows ACL hardening
-    bricks..."). Removing inheritance first emptied the DACL of any path whose ACEs were all
-    inherited (a fresh ~/.fabric, the token `gb identity` writes), and the owner was locked out:
-    the token re-bricked on every `gb identity`. Granted first, the explicit ACEs survive
-    `/inheritance:r`.
 
-    AN ORPHANED SID (an ACE left by a decommissioned machine) cannot be removed by
-    `icacls /remove` (ERROR_NONE_MAPPED, 1332). Then the script resets the ACL (`/reset`) and
-    grants and strips inheritance again.
+def _k32_error(k32):
+    getter = getattr(k32, "get_last_error", None)       # the test fake's
+    return getter() if callable(getter) else _last_error()
 
-    EVERY PATH ENDS VERIFIED (the gate reviewer's C1): after the removals, or after the reset, the
-    ACL is read back and the script exits 5 if any untrusted ACE remains.
 
-    THE PARENT DIRECTORY IS PROTECTED FIRST (C2), by the same routine, with the trusted grants made
-    inheritable ((OI)(CI)) there. So a `/reset` on the file can only ever inherit trusted ACEs, and
-    the directory holding the file (~/.fabric, a jobs dir) is owner-only too.
+def win32_native_pid_state(pid, kernel32=None):
+    """`(state, start)` for a win32 pid by OpenProcess + GetExitCodeProcess + GetProcessTimes, or
+    None when kernel32 cannot be loaded (not win32). No PowerShell, so no 20 s timeout.
 
-    PowerShell receives the path and ACL metadata only, never log contents. Failure is
-    reported to the caller; a secret-bearing child must not start behind a weak log ACL.
+    * OpenProcess fails with ERROR_INVALID_PARAMETER: no such process, GONE.
+    * OpenProcess fails otherwise (ERROR_ACCESS_DENIED: it exists, another user's): UNKNOWN.
+    * the handle opens but the process has exited (a handle elsewhere keeps the object): GONE.
+    * otherwise the creation FILETIME, canonicalised exactly as `win32_start_from_handle` does
+      at spawn, so it compares equal to the start time recorded in the claim: ALIVE.
     """
+    try:
+        import ctypes
+
+        class FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+        k32 = kernel32 if kernel32 is not None else _real_kernel32()
+    except (ImportError, OSError, AttributeError):
+        return None
+    handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        if _k32_error(k32) == ERROR_INVALID_PARAMETER:
+            return PID_GONE, ""
+        return PID_UNKNOWN, ""
+    try:
+        code = ctypes.c_uint32(0)
+        if k32.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value != STILL_ACTIVE:
+            return PID_GONE, ""
+        created, exited, kernel, user = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+        if not k32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                   ctypes.byref(kernel), ctypes.byref(user)):
+            return PID_UNKNOWN, ""
+        start = starttime_from_filetime(created.dwLowDateTime, created.dwHighDateTime)
+        return (PID_ALIVE, start) if start else (PID_UNKNOWN, "")
+    finally:
+        k32.CloseHandle(handle)
+
+
+def pid_state(pid, platform=None, procfs_reader=None, ps_reader=None, win32_reader=None,
+              win32_native=None):
+    """`(PID_ALIVE, start)`, `(PID_GONE, "")` or `(PID_UNKNOWN, "")` for `pid`. Never raises.
+
+    linux reads /proc: ENOENT is GONE, any other read error UNKNOWN. win32 asks kernel32 first
+    (`win32_native_pid_state`); only when that says UNKNOWN or is unavailable does it ask
+    PowerShell, which can confirm ALIVE but never GONE, so its timeout or error is UNKNOWN.
+    Elsewhere `ps`, then `os.kill(pid, 0)` for ESRCH.
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return PID_GONE, ""
+    if pid <= 0:
+        return PID_GONE, ""
+    plat = current_platform() if platform is None else platform
+    try:
+        if str(plat).startswith("linux"):
+            if procfs_reader is not None:
+                start = starttime_from_proc_stat(procfs_reader(pid))
+                return (PID_ALIVE, start) if start else (PID_GONE, "")
+            try:
+                with open("/proc/%d/stat" % pid, "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except (FileNotFoundError, ProcessLookupError):
+                return PID_GONE, ""
+            except OSError:
+                return PID_UNKNOWN, ""
+            start = starttime_from_proc_stat(text)
+            return (PID_ALIVE, start) if start else (PID_UNKNOWN, "")
+        if is_windows(plat):
+            native = (win32_native or win32_native_pid_state)(pid)
+            if native is not None and native[0] != PID_UNKNOWN:
+                return native
+            start = starttime_from_win32((win32_reader or run_powershell_start)(pid))
+            return (PID_ALIVE, start) if start else (PID_UNKNOWN, "")
+        start = normalize_start((ps_reader or run_ps_lstart)(pid))
+        if start:
+            return PID_ALIVE, start
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return PID_GONE, ""
+        except OSError:
+            return PID_UNKNOWN, ""
+        return PID_UNKNOWN, ""
+    except Exception:                                     # noqa: BLE001 - an answer, never a crash
+        return PID_UNKNOWN, ""
+
+
+def alive_state(pid, want_start, state_reader=None):
+    """PID_ALIVE (running, with the recorded start time), PID_GONE (no such process, or a
+    DIFFERENT start time: a reused pid), or PID_UNKNOWN (could not tell, or nothing recorded to
+    compare against)."""
+    state, start = (state_reader or pid_state)(pid)
+    if state == PID_GONE:
+        return PID_GONE
+    if state != PID_ALIVE:
+        return PID_UNKNOWN
+    want = normalize_start(want_start)
+    if not want:
+        return PID_UNKNOWN
+    return PID_ALIVE if normalize_start(start) == want else PID_GONE
+
+
+def restrict_windows_acl(path, runner=None, environ=None):
+    """Make `path` owner-only (current user, SYSTEM, Administrators). True on success.
+
+    The boolean is the verdict callers act on; `acl_error_detail()` gives this thread's reason
+    for the last failure (timeout, rc and its meaning, access denied, first stderr line), and
+    the capped stderr is also written to this process's stderr (gbd.error.log). The routine is
+    `protect_windows_path`; see it for the security argument.
+    """
+    ok, _reason = protect_windows_path(path, runner=runner, environ=environ)
+    return ok
+
+
+#: The exit codes of the ACL script, named for error text. 1 is PowerShell's own for an
+#: uncaught error under `$ErrorActionPreference='Stop'` (e.g. an owner that cannot be translated).
+ACL_EXIT_MEANINGS = {
+    1: "script error",
+    2: "owner is not trusted",
+    4: "icacls /inheritance:r failed",
+    5: "an untrusted ACE remains",
+    6: "icacls /grant failed",
+    7: "the cached parent directory is no longer protected",
+}
+#: At most this much of the helper's stderr goes into a log line.
+ACL_STDERR_CAP = 400
+
+#: Directories this process has verified owner-only, as (normalised path, owner SID of this
+#: process). A protected write into one of them only READS the directory's ACL (exit 7 if it is
+#: no longer right) and never re-applies it. See `protect_windows_path`.
+_VERIFIED_DIRS = set()
+_VERIFIED_LOCK = threading.Lock()
+_ME_SID = {"sid": ""}
+
+
+def _dir_key(path):
+    import ntpath
+    return ntpath.normcase(ntpath.normpath(str(path)))
+
+
+def forget_verified_dirs():
+    """Drop the verified-directory cache (tests; and the place to call if a caller ever needs
+    the next write to re-check and repair rather than only check)."""
+    with _VERIFIED_LOCK:
+        _VERIFIED_DIRS.clear()
+        _ME_SID["sid"] = ""
+
+
+def windows_acl_script(path, parent_check_only=False):
+    """The PowerShell script `protect_windows_path` runs. Separate so the tests can read it."""
     quoted = str(path).replace("'", "''")
-    script = (
-        "$ErrorActionPreference='Stop'; $p='%s'; "
+    if parent_check_only:
+        # VERIFIED EARLIER IN THIS PROCESS: read and compare only. A directory whose ACL is no
+        # longer right is NOT repaired here (that would re-propagate through its whole tree on
+        # a hot path); the write fails closed with exit 7 and the cache entry is dropped, so the
+        # next write re-checks and, if needed, repairs once.
+        parent_part = "if($parent){ if(-not (Test-Protected $parent)){exit 7} }; "
+    else:
+        # FIRST USE IN THIS PROCESS: check, and apply (with inheritable grants) only if wrong.
+        # An already-correct directory is not touched, so nothing propagates through its tree.
+        parent_part = ("if($parent){ if(-not (Test-Protected $parent)){ Protect-Path $parent; "
+                       "if(-not (Test-Protected $parent)){exit 5} } }; ")
+    return (
+        "$ErrorActionPreference='Stop'; $p='" + quoted + "'; "
         "$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
         "$trusted=@($me,'S-1-5-18','S-1-5-32-544'); "
         "function Get-Untrusted($t) { $a=Get-Acl -LiteralPath $t; @($a.Access | ForEach-Object { "
@@ -667,17 +954,132 @@ def restrict_windows_acl(path, runner=None, environ=None):
         "& icacls.exe $t '/remove' ('*'+$sid) | Out-Null; if($LASTEXITCODE -ne 0){$stuck=$true} }; "
         "if($stuck){ & icacls.exe $t '/reset' | Out-Null; if($LASTEXITCODE -ne 0){exit 5}; Grant-Trusted $t }; "
         "if((Get-Untrusted $t).Count -ne 0){exit 5} }; "
+        # READ-ONLY: Protect-Path's postcondition, checked without writing anything. Inheritance
+        # disabled, a trusted owner, no untrusted ACE, and this user's Allow FullControl (on a
+        # directory, inheritable to both files and subdirectories, as Grant-Trusted grants it).
+        "function Test-Protected($t) { $a=Get-Acl -LiteralPath $t; "
+        "if(-not $a.AreAccessRulesProtected){return $false}; "
+        "$o=(New-Object Security.Principal.NTAccount($a.Owner)).Translate("
+        "[Security.Principal.SecurityIdentifier]).Value; if($trusted -notcontains $o){return $false}; "
+        "if((Get-Untrusted $t).Count -ne 0){return $false}; "
+        "$c=Test-Path -LiteralPath $t -PathType Container; "
+        "$full=[Security.AccessControl.FileSystemRights]::FullControl; "
+        "$mine=@($a.Access | Where-Object { $_.AccessControlType -eq 'Allow' -and "
+        "$_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq $me -and "
+        "(($_.FileSystemRights -band $full) -eq $full) -and ((-not $c) -or ((([int]$_.InheritanceFlags) -band 3) -eq 3)) }); "
+        "return ($mine.Count -gt 0) }; "
         # the parent FIRST (C2), so a /reset on the path can only ever inherit trusted ACEs
-        "$parent=Split-Path -Parent $p; if($parent){ Protect-Path $parent }; "
-        "Protect-Path $p" % quoted)
-    argv = [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script]
-    run = runner or subprocess.run
+        "$parent=Split-Path -Parent $p; " + parent_part +
+        # the path itself: a FILE always gets its own explicit ACL (a file has no children, so this
+        # propagates nowhere); a DIRECTORY is checked and repaired only if wrong, like the parent
+        "if(Test-Path -LiteralPath $p -PathType Container){ if(-not (Test-Protected $p)){ Protect-Path $p; "
+        "if(-not (Test-Protected $p)){exit 5} } } else { Protect-Path $p }; "
+        "[Console]::Out.Write($me)")
+
+
+def protect_windows_path(path, runner=None, environ=None):
+    """Make `path` owner-only. Returns `(ok, reason)`; reason is "" on success.
+
+    THE SECURITY RESULT IS THE ONE THE OLD HELPER GAVE, at a cost that no longer grows with the
+    jobs tree (fix/runner-orphan-after-spawn, the 2026-12-10 Windows-runner slowdown):
+
+    * every call ends with the same postcondition on BOTH the parent directory and the path:
+      inheritance disabled, a trusted owner, no untrusted ACE, trusted grants in place
+      (inheritable on a directory). The script exits non-zero, and this returns False, if it
+      does not hold. Nothing is ever written with a weaker ACL than before;
+    * what changed is HOW the parent gets there. The old script re-applied the parent's ACL on
+      every protected write: `icacls /grant:r ...(OI)(CI)` and `/inheritance:r` on `.fabric\\jobs`,
+      which Windows answers by re-propagating inheritable ACEs through every file under it
+      (every job's worktree), so each write slowed as the tree grew until the 20 s timeout. Now
+      the parent is READ and compared (`Test-Protected`) and re-applied only when it is wrong,
+      the first time this process uses it; after that it is only read, and a parent found wrong
+      fails the write closed (exit 7) instead of being silently re-propagated on the hot path;
+    * a FILE is still always given its own explicit ACL (grant first, strip inheritance, remove
+      the untrusted, verify), exactly as before; a file has no children, so nothing propagates.
+
+    The cache is per process and keyed by (directory, this process's user SID), the SID being
+    what the script itself reports, so it can never vouch for a directory under another identity.
+    """
+    parent = ""
     try:
-        result = run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, timeout=WIN32_ACL_TIMEOUT_S)
-    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0
+        import ntpath
+        parent = ntpath.dirname(str(path))
+    except (TypeError, ValueError):
+        parent = ""
+    key = _dir_key(parent) if parent else ""
+    with _VERIFIED_LOCK:
+        sid = _ME_SID["sid"]
+        cached = bool(key and sid and (key, sid) in _VERIFIED_DIRS)
+    argv = [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
+            windows_acl_script(path, parent_check_only=cached)]
+    run = runner or subprocess.run
+    _ACL_ERROR.text = ""
+    try:
+        result = run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                     stderr=subprocess.PIPE, timeout=WIN32_ACL_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return _acl_failed(path, "timeout after %ss" % WIN32_ACL_TIMEOUT_S, "")
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+        return _acl_failed(path, "could not run the helper: %s" % type(exc).__name__, "")
+    code = result.returncode
+    if code != 0:
+        if code == 7 and key:
+            with _VERIFIED_LOCK:
+                _VERIFIED_DIRS.discard((key, sid))
+        stderr = getattr(result, "stderr", b"") or b""
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", "replace")
+        reason = "rc=%s: %s" % (code, ACL_EXIT_MEANINGS.get(code, "failed"))
+        if "access is denied" in stderr.lower() or "access denied" in stderr.lower():
+            reason += "; access denied"
+        first = _first_line(stderr)
+        if first:
+            reason += "; stderr: %s" % first
+        return _acl_failed(path, reason, stderr)
+    out = getattr(result, "stdout", b"") or b""
+    if isinstance(out, bytes):
+        out = out.decode("utf-8", "replace")
+    me = out.strip()
+    if key and re.match(r"^S-1-[0-9-]+$", me):
+        with _VERIFIED_LOCK:
+            _ME_SID["sid"] = me
+            _VERIFIED_DIRS.add((key, me))
+    return True, ""
+
+
+def _acl_failed(path, reason, stderr):
+    _ACL_ERROR.text = reason
+    try:
+        tail = ""
+        if stderr and stderr.strip():
+            tail = "; stderr (capped): %s" % " | ".join(
+                line.strip() for line in stderr.strip().splitlines() if line.strip())[:ACL_STDERR_CAP]
+        sys.stderr.write("gb acl: could not protect %s: %s%s\n" % (path, reason, tail))
+        sys.stderr.flush()
+    except Exception:                                     # noqa: BLE001 - a log line never breaks a verdict
+        pass
+    return False, reason
+
+
+#: The last ACL failure's reason, per thread: timeout, rc and its meaning, access denied, the
+#: first stderr line. Diagnostic text only; the verdict is the boolean.
+_ACL_ERROR = threading.local()
+
+
+def _first_line(raw):
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    for line in str(raw or "").splitlines():
+        line = line.strip()
+        if line:
+            return line[:200]
+    return ""
+
+
+def acl_error_detail():
+    """`" (rc=5: ...; stderr: ...)"` for the last failed `restrict_windows_acl` on this thread, or ""."""
+    text = getattr(_ACL_ERROR, "text", "")
+    return " (%s)" % text if text else ""
 
 
 def _make_log_private(fd, path, platform=None, win32_acl=None):
@@ -710,7 +1112,7 @@ def _make_log_private(fd, path, platform=None, win32_acl=None):
 
 
 def spawn_to_file(argv, cwd, env, log_path, platform=None, popen_factory=None,
-                  win32_reader=None, win32_acl=None):
+                  win32_reader=None, win32_acl=None, job_object_fn=None):
     """Start `argv` detached, with stdout+stderr going to `log_path`. Returns (pid, pid_start).
 
     Every property here is load-bearing:
@@ -792,10 +1194,23 @@ def spawn_to_file(argv, cwd, env, log_path, platform=None, popen_factory=None,
         os.close(fd)
     _SPAWNED[proc.pid] = proc
     if is_windows(plat):
+        # Into a Job Object first, before anything slow, so the window in which a grandchild can
+        # escape the job is one syscall wide. A failure is recorded, not raised: the child exists.
+        assign = job_object_fn or assign_job_object
+        try:
+            job, problem = assign(proc)
+        except Exception as exc:                     # noqa: BLE001 - never lose a spawned child
+            job, problem = None, "Job Object assignment raised %s: %s" % (type(exc).__name__, exc)
+        if job:
+            _JOBS[proc.pid] = job
+            _JOB_PROBLEMS.pop(proc.pid, None)
+        else:
+            _JOB_PROBLEMS[proc.pid] = problem or "no Job Object"
         started = win32_start_from_handle(proc)
         if not started:
             started = pid_start(proc.pid, platform=plat, win32_reader=win32_reader)
     else:
+        _JOB_PROBLEMS.pop(proc.pid, None)            # a recycled pid inherits no stale win32 note
         started = pid_start(proc.pid, platform=plat, win32_reader=win32_reader)
     return proc.pid, started
 

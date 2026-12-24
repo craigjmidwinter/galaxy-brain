@@ -2,7 +2,7 @@
 
 k9s is resource-centric: pick a resource, get a table of rows, each row a stable id, a status
 colour, and a set of cells. This module is that registry for the fabric, and it is deliberately
-*generic*: it knows about `runners`, `sessions`, `jobs`, `peers` and `projects` — the fabric's
+*generic*: it knows about `runners`, `sessions`, `jobs`, `peers`, `projects` and `lanes` — the fabric's
 own vocabulary — and nothing about directors or managers, which are one cockpit's words for
 things that merely *run on* the fabric.
 
@@ -41,7 +41,9 @@ word, never by a `●` or a `⭑`.
 from __future__ import annotations
 
 import collections
+import time
 
+from .. import bus, laneinventory, lanes as lanes_mod, projects as projects_mod
 from .. import labels as labels_mod
 from ..fabup import PROJECT_LABEL
 
@@ -53,6 +55,16 @@ Row = collections.namedtuple("Row", "id status fresh_ts cells")
 #: One resource: its canonical name, its aliases (k9s-style short codes), its ordered columns,
 #: and the pure function that folds a `FoldState` into rows. Frozen alongside `Row`.
 Resource = collections.namedtuple("Resource", "name aliases columns build")
+
+
+class LaneRow(Row):
+    """A `Row` that also carries `record`, the whole `laneinventory.build` row, which
+    `--json` publishes beside the cells."""
+
+    def __new__(cls, id, status, fresh_ts, cells, record):
+        self = Row.__new__(cls, id, status, fresh_ts, cells)
+        self.record = record
+        return self
 
 
 # ----- status mapping -------------------------------------------------------
@@ -308,13 +320,56 @@ def _build_sessions(state):
     return rows
 
 
+#: How long one read of the project registry and its lifecycle fold is reused.
+_REGISTRY_TTL_S = 5.0
+
+#: (projects dir, bus path) -> (monotonic time read, snapshot).
+_REGISTRY_CACHE = {}
+
+
+def _registry():
+    """`{id: {"STATE", "LANES", "REMOTE"}}` cells for the registered projects.
+
+    {} when the registry or the bus cannot be read, so the table falls back to its label-only
+    rows rather than raising. The bus is not read when nothing is registered.
+    """
+    try:
+        key = (projects_mod.projects_dir(), bus.bus_path())
+        now = time.monotonic()
+        hit = _REGISTRY_CACHE.get(key)
+        if hit is not None and now - hit[0] < _REGISTRY_TTL_S:
+            return hit[1]
+    except Exception:
+        return {}
+    try:
+        records = projects_mod.list_all()
+        states = projects_mod.read_states(key[1]) if records else {}
+        snapshot = {}
+        for record in records:
+            pid = record["id"]
+            found = projects_mod.get(pid)
+            pf = found[1] if found else None
+            snapshot[pid] = {
+                "STATE": states.get(pid, {}).get("state", projects_mod.DEFAULT_STATE_NAME),
+                # A pinned copy with problems (edited on disk) declares nothing.
+                "LANES": str(len(pf.lanes()) if pf is not None and pf.ok else 0),
+                "REMOTE": str(record.get("remote") or "-"),
+            }
+    except Exception:
+        snapshot = {}
+    _REGISTRY_CACHE[key] = (now, snapshot)
+    return snapshot
+
+
 def _build_projects(state):
-    """One row per project the bus has seen, folded from the sessions `gb up` labelled.
+    """One row per project that is registered, or that the bus has seen a session labelled for.
 
     WHAT A PROJECT IS HERE, and what it deliberately is not. `gb up` tags every session it
     requests with `project=<name>` (`fabup.PROJECT_LABEL`), so a project's live footprint is
     exactly the set of sessions carrying that label — read straight off the same bus fold every
-    other table uses, with no filesystem and no network.
+    other table uses. Registration, lifecycle STATE, declared LANES and REMOTE come from the
+    registry (`projects.py`) on this machine, cached briefly; there is no network. A project
+    only known from a label reads STATE `-` and REGISTERED `no`.
 
     JOBS ARE ABSENT ON PURPOSE. A job cannot carry a project identity on the bus: the requester
     wall (CONTRACT §4.1, requester==conductor) means there is nothing to key on, by design. So
@@ -336,9 +391,11 @@ def _build_projects(state):
         if fs.runner and fs.runner not in acc["runners"]:
             acc["runners"].append(fs.runner)
 
+    registry = _registry()
     rows = []
-    for name in sorted(projects):
-        acc = projects[name]
+    for name in sorted(set(projects) | set(registry)):
+        acc = projects.get(name) or {"sessions": [], "runners": []}
+        reg = registry.get(name)
         sessions = acc["sessions"]
         live = [s for s in sessions if _session_is_live(s)]
         errored = [s for s in sessions if s.errored]
@@ -346,11 +403,16 @@ def _build_projects(state):
         cells = {
             "PIN": _pin_mark(state, "projects", name),
             "PROJECT": name,
+            "STATE": reg["STATE"] if reg else "-",
             "SESSIONS": str(len(sessions)),
             "RUNNING": str(len(live)),
+            "LANES": reg["LANES"] if reg else "0",
             "RUNNERS": ",".join(sorted(acc["runners"])) or "-",
             "AGE": _age(state.now, last_ts),
-            "DETAIL": _project_detail(len(sessions), len(live), len(errored), acc["runners"]),
+            "REGISTERED": "yes" if reg else "no",
+            "REMOTE": reg["REMOTE"] if reg else "-",
+            "DETAIL": (_project_detail(len(sessions), len(live), len(errored), acc["runners"])
+                       if sessions else "registered - no sessions"),
         }
         status = "error" if errored else ("ok" if live else "inert")
         rows.append(Row(name, status, last_ts, cells))
@@ -374,6 +436,77 @@ def _project_detail(total, live, errored, runners):
         return "all %d session%s ended - nothing running" % (total, "" if total == 1 else "s")
     where = runners[0] if len(runners) == 1 else "%d runners" % len(runners)
     return "%d of %d session%s running on %s" % (live, total, "" if total == 1 else "s", where)
+
+
+#: (projects dir, bus path) -> (monotonic time read, inventory rows).
+_LANES_CACHE = {}
+
+
+def _lane_inventory(now):
+    """`laneinventory.gather` over this machine's files and bus, [] when any read fails.
+
+    Cached like the project registry: the live screen rebuilds often and the bus is large.
+    """
+    try:
+        key = (projects_mod.projects_dir(), bus.bus_path())
+        read_at = time.monotonic()
+        hit = _LANES_CACHE.get(key)
+        if hit is not None and read_at - hit[0] < _REGISTRY_TTL_S:
+            return hit[1]
+    except Exception:
+        return []
+    try:
+        rows = laneinventory.gather(now, key[1])
+    except Exception:
+        rows = []
+    _LANES_CACHE[key] = (read_at, rows)
+    return rows
+
+
+def _plain(value):
+    """A bus-supplied value as a cell: printable ASCII, `-` when empty."""
+    text = "" if value is None else str(value)
+    return "".join(c if " " <= c <= "~" else "?" for c in text) or "-"
+
+
+def _lane_status(row):
+    if row["state"] == "failed":
+        return "error"
+    if row["drift"]:
+        return "warn"
+    return "ok" if row["state"] in lanes_mod.LIVE_STATES else "inert"
+
+
+def _lane_ttl(now, until):
+    """Time left until the lane's TTL, `expired` once passed, `-` when it has none."""
+    if type(until) is not int or until <= 0:
+        return "-"
+    return "expired" if now >= until else _humanize(int(until - now))
+
+
+def _build_lanes(state):
+    """One row per lane of `laneinventory.build`: every lane the bus knows, reaped and failed
+    ones included, plus a row for a copy or key no lane accounts for. A read failure is an
+    empty table."""
+    rows = []
+    for item in _lane_inventory(state.now):
+        row_id = "%s@%s" % (item["lane"], item["node"] or "?")
+        since = item["since"] or 0
+        cells = {
+            "PIN": _pin_mark(state, "lanes", row_id),
+            "LANE": _plain(item["lane"]),
+            "PROJECT": _plain(item["project"]),
+            "STATE": _plain(item["state"]),
+            "NODE": _plain(item["node"]),
+            "ROLE": _plain(item["role"]),
+            "PUSH": _plain(item["push"]),
+            "HOLDS": _plain(",".join(str(h.get("reason") or "?") for h in item["holds"])),
+            "TTL": _lane_ttl(state.now, item["ttl_until"]),
+            "DRIFT": ",".join(item["drift"]) or "-",
+            "AGE": _age(state.now, since),
+        }
+        rows.append(LaneRow(row_id, _lane_status(item), since, cells, item))
+    return rows
 
 
 def _build_jobs(state):
@@ -465,8 +598,13 @@ RESOURCES = (
     # the ordinary resource machinery, which means the CLI table, `--json`, the `:` palette and
     # the live screen all get it from one registration rather than a special-cased verb.
     Resource("projects", ("ps", "pr"),
-             ("PIN", "PROJECT", "SESSIONS", "RUNNING", "RUNNERS", "AGE", "DETAIL"),
+             ("PIN", "PROJECT", "STATE", "SESSIONS", "RUNNING", "LANES", "RUNNERS", "AGE",
+              "REGISTERED", "REMOTE", "DETAIL"),
              _build_projects),
+    Resource("lanes", ("la",),
+             ("PIN", "LANE", "PROJECT", "STATE", "NODE", "ROLE", "PUSH", "HOLDS", "TTL", "DRIFT",
+              "AGE"),
+             _build_lanes),
 )
 
 #: name/alias -> Resource, built once. Both the canonical name and every alias resolve, so

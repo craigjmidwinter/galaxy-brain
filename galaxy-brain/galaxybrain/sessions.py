@@ -133,7 +133,18 @@ TMUX_TIMEOUT_S = 10
 
 
 class SessionError(Exception):
-    """Any refusal from this module. Carries a sentence a human can act on."""
+    """Any refusal from this module. Carries a sentence a human can act on.
+
+    `code` is a closed slug for a caller that must not repeat the sentence (a bus line, LN-04's
+    `sessionend`): `"no-record"`, `"identity-mismatch"`, `"kill-failed"`, set only at those three
+    checks in `end`; everything else is `"error"`.
+    """
+
+    code = "error"
+
+    def __init__(self, *args, code="error"):
+        Exception.__init__(self, *args)
+        self.code = code
 
 
 class TmuxMissing(SessionError):
@@ -287,14 +298,43 @@ SESSION_SERVER_PREFIX = "gb-"
 _ENV_SERVER = object()
 
 
+#: `is_psmux()`'s answer, once per process. None means not asked yet.
+_is_psmux_answer = None
+
+
+def _reset_is_psmux():
+    """Forget `is_psmux()`'s cached answer. For tests."""
+    global _is_psmux_answer
+    _is_psmux_answer = None
+
+
+def _probe_is_psmux():
+    """What `<tmux_path()> -V` says. The platform default when it cannot say: no binary, it
+    cannot run, it fails, or it does not answer within 2 s."""
+    path = tmux_path()
+    if path:
+        try:
+            done = subprocess.run([path, "-V"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  stdin=subprocess.DEVNULL, timeout=2)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        else:
+            if done.returncode == 0:
+                return b"psmux" in (done.stdout + done.stderr).lower()
+    return os.name == "nt"
+
+
 def is_psmux():
     """True when the tmux-protocol backend here is psmux, the Windows tmux.
 
-    The same test the rest of the package uses (`_session_command`, `_pipe_command`,
-    `preflight.check_tmux`): psmux is what speaks tmux's protocol on Windows, and nothing else
-    does. A function so tests can say "psmux" without pretending the whole OS is Windows.
+    Asked of the binary itself (`-V`), not of its name: psmux can be installed as `tmux.exe`.
+    Asked once per process. A function so tests can say "psmux" without pretending the whole
+    OS is Windows.
     """
-    return os.name == "nt"
+    global _is_psmux_answer
+    if _is_psmux_answer is None:
+        _is_psmux_answer = _probe_is_psmux()
+    return _is_psmux_answer
 
 
 def session_server_label(name):
@@ -1266,6 +1306,29 @@ def _unrecorded_on_own_server(name):
         return False
 
 
+def _end_own_server(name, server):
+    """After the kill-session of a session on its OWN psmux server, end that server too.
+
+    psmux 3.3.8 keeps a server (and its shells) running after the kill-session of its only
+    session, with `list-sessions` empty, until `kill-server` on that label (measured on the
+    Windows gate box; tmux exits the server by itself). So the per-session server leaked one
+    server per ended session. The server is killed only when all of these hold:
+    the label is the one this session's name derives (`gb-<name>`: one session per server by
+    construction), and `list-sessions` on it answers with no session at all. A server that is
+    already gone (tmux, or psmux exiting by itself) answers non-zero and nothing is done.
+    Never raises: the session is already ended; a leftover server is reported by the probes.
+    """
+    try:
+        if not server or server is _ENV_SERVER or server != session_server_label(name):
+            return
+        code, out, _err = _tmux_at(server, ["list-sessions", "-F", "#{session_name}"])
+        if code != 0 or out.strip():
+            return
+        _tmux_at(server, ["kill-server"])
+    except (SessionError, TmuxMissing, OSError, subprocess.SubprocessError):
+        return
+
+
 def end(name, reason):
     """Shut a gb session down. Idempotent. Returns the closing record.
 
@@ -1296,9 +1359,9 @@ def end(name, reason):
             raise SessionError(
                 "refusing to kill tmux session %r: the fabric has no record of creating it. "
                 "It may be somebody's running work. Kill it by hand if that is what you "
-                "want." % (name,))
+                "want." % (name,), code="no-record")
         raise SessionError("no such gb session: %r (nothing in %s)"
-                           % (name, sessions_dir()))
+                           % (name, sessions_dir()), code="no-record")
     runner = rec.get("runner") or ""
     already = bool(rec.get("ended_at"))
     result = dict(rec)
@@ -1320,13 +1383,16 @@ def end(name, reason):
             raise SessionError(
                 "refusing to kill tmux session %r: it was created at %r but the fabric's "
                 "record says %r, so this is not the session the fabric started. Nothing was "
-                "killed." % (name, probe["created"], recorded or "(unrecorded)"))
+                "killed." % (name, probe["created"], recorded or "(unrecorded)"),
+                code="identity-mismatch")
         _pipe_pane_off(_pane_target(name, probe, own), server=server)
         code, _out, err = _tmux_at(server, ["kill-session"] + _target(name))
         if code != 0 and _has_session(name, server=server):
             raise SessionError("tmux would not kill session %r: %s"
-                               % (name, err.strip() or "exit %d" % code))
+                               % (name, err.strip() or "exit %d" % code), code="kill-failed")
         result["killed"] = True
+        if own:
+            _end_own_server(name, server)
     elif backend == "wezterm" and wezterm_mod.available():
         try:
             probe = wezterm_mod.probe(rec.get("wezterm_identity"))

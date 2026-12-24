@@ -118,8 +118,15 @@ def ask_sha256(item):
 
 # --- the signed object --------------------------------------------------------
 
+#: The two outcomes a signed answer object can carry. "dismissed" is the card's
+#: reserved final option, "Dismiss / not needed" (_stem.DISMISS_LABEL): it is
+#: signed with NO choice, verb or text, so a signature over a dismissal can never
+#: be read as an answer, and an "answered" signature never as a dismissal.
+OUTCOME_ANSWERED, OUTCOME_DISMISSED = "answered", "dismissed"
+
+
 def answer_object(kid, item, *, ask_hash, answered_at, seq, for_, resolver, choice=None,
-                  decision=None, text=None):
+                  decision=None, text=None, dismiss=False):
     """The F3 object for one answer to the public feed item `item`.
 
     `for_` is the operator's name and `resolver` "board:<board_login>", both
@@ -127,12 +134,17 @@ def answer_object(kid, item, *, ask_hash, answered_at, seq, for_, resolver, choi
 
     `choice` is the option INDEX stemd validates; the signed field is the
     option's own string (the option key). `decision` signs as `verb`. `text`
-    signs as given; Overview trims the outer whitespace before it signs."""
+    signs as given; Overview trims the outer whitespace before it signs.
+    `dismiss=True` is the reserved "Dismiss / not needed" option: `outcome` is
+    "dismissed" and the object carries no choice, verb or text."""
     cls = item.get("class")
     obj = {"v": 1, "typ": "ask-answer", "kid": kid, "id": item["id"], "ask_sha256": ask_hash,
            "for": for_, "class": cls if isinstance(cls, str) and CLASS_RE.match(cls)
-           else "unclassified", "outcome": "answered", "resolver": resolver,
-           "answered_at": answered_at, "seq": seq}
+           else "unclassified",
+           "outcome": OUTCOME_DISMISSED if dismiss is True else OUTCOME_ANSWERED,
+           "resolver": resolver, "answered_at": answered_at, "seq": seq}
+    if dismiss is True:
+        return obj
     if choice is not None:
         obj["choice"] = _option_key(item["options"][choice])
     if decision is not None:
@@ -298,8 +310,11 @@ def pub_ok(pub_raw):
 # --- the one call a consumer makes -------------------------------------------
 
 def verify_answer(item, attest, *, answered_at, seq, choice=None, decision=None, text=None,
-                  keys=None, for_=None, resolver=None, use=None, now=None):
+                  dismiss=False, keys=None, for_=None, resolver=None, use=None, now=None):
     """(True, kid) or (False, reason) for one signed board answer.
+
+    `dismiss=True` checks a signed DISMISSAL (outcome "dismissed", the card's
+    reserved option) instead of an answer; it counts as the one answer field.
 
     `keys` is the pin ({kid: entry}, from answer-keys.json); None trusts
     nothing. `for_` and `resolver` are the operator's name and resolver (from
@@ -316,7 +331,7 @@ def verify_answer(item, attest, *, answered_at, seq, choice=None, decision=None,
         if not (isinstance(for_, str) and for_ and isinstance(resolver, str) and resolver):
             return False, "the operator is not configured"
         return _verify_answer(item, attest, answered_at, seq, choice, decision, text,
-                              {} if keys is None else keys, for_, resolver, use, now)
+                              {} if keys is None else keys, for_, resolver, use, now, dismiss)
     except Exception:                  # a malformed input is a reject, never a crash
         return False, "the answer cannot be checked"
 
@@ -334,11 +349,14 @@ def _trusted(entry, now):
 
 
 def _verify_answer(item, attest, answered_at, seq, choice, decision, text, keys, for_, resolver,
-                   use, now):
+                   use, now, dismiss=False):
     if not isinstance(item, dict):
         return False, "the ask cannot be hashed"
-    if sum(x is not None for x in (choice, decision, text)) != 1:
-        return False, "exactly one of choice, decision, text"
+    if dismiss not in (True, False):
+        return False, "exactly one of choice, decision, text, dismiss"
+    if sum(x is not None for x in (choice, decision, text)) + (dismiss is True) != 1:
+        return False, ("exactly one of choice, decision, text, dismiss" if dismiss is True
+                       else "exactly one of choice, decision, text")
     if not isinstance(attest, dict) or attest.get("alg") != "ed25519":
         return False, "no ed25519 attest"
     kid = attest.get("kid")
@@ -366,13 +384,36 @@ def _verify_answer(item, attest, answered_at, seq, choice, decision, text, keys,
     try:
         obj = answer_object(kid, item, ask_hash=ask_sha256(item), answered_at=answered_at,
                             seq=seq, for_=for_, resolver=resolver, choice=choice,
-                            decision=decision, text=text)
+                            decision=decision, text=text, dismiss=dismiss is True)
         msg = message(obj)
     except (JCSError, KeyError, IndexError, TypeError, RecursionError):
         return False, "the ask cannot be hashed"
     if not ed25519_verify(pub, msg, sig, use=use):
         return False, "signature does not verify"
     return True, kid
+
+
+DEVICE_ALG = "webauthn-es256"
+
+
+def is_device_attest(attest):
+    """True for the eye door's attest form: a WebAuthn ES256 assertion envelope
+    {alg: "webauthn-es256", kid, authenticatorData, clientDataJSON, signature}
+    (_stem_eyewrite). It never verifies through verify_answer (no ed25519 attest)."""
+    return isinstance(attest, dict) and attest.get("alg") == DEVICE_ALG
+
+
+def verify_device_answer(item, payload, kw, keys, use=None):
+    """(True, kid) or (False, reason) for an answer line whose attest is a device's WebAuthn
+    assertion: the challenge is sha256(JCS(the eye answer object)) rebuilt from the PUBLIC feed
+    item `item`, checked against `keys` (answer-keys.json's es256 entries). No domain prefix: the
+    object carries its own `domain` field (_stem_eyewrite.ANSWER_DOMAIN). `kw` is exactly one of
+    choice / decision / text, as verify_answer takes them."""
+    try:
+        import _stem_eyewrite as EW
+        return EW.verify_recorded(item, payload, kw, keys, use=use)
+    except Exception:                  # noqa: BLE001 - a malformed line is a reject, never a crash
+        return False, "the answer cannot be checked"
 
 
 def pin_matches(wellknown, keys):
@@ -746,6 +787,31 @@ def selftest(vectors_path):
     for b in backends:
         check(not ed25519_verify(ident, b"anything at all", forged, use=b),
               "identity-A forgery refused on " + b + " (T1)")
+
+    # 5c. card dismiss: the reserved option is signed as outcome "dismissed" with no
+    # answer field. It verifies only as a dismissal; an answer's signature never
+    # verifies as one, and a dismissal's never as an answer.
+    dobj = answer_object(key["kid"], a["item"], ask_hash=ask_sha256(a["item"]),
+                         answered_at=o["answered_at"], seq=o["seq"], dismiss=True, **OP)
+    check(dobj["outcome"] == OUTCOME_DISMISSED and not {"choice", "verb", "text"} & set(dobj),
+          "a dismissal signs no choice, verb or text")
+    datt = {"alg": "ed25519", "kid": key["kid"], "sig": _b64url(TK.test_sign(seed, message(dobj)))}
+    dbase = dict(answered_at=o["answered_at"], seq=o["seq"], keys=tkeys, **OP)
+    check(verify_answer(a["item"], datt, dismiss=True, **dbase) == (True, key["kid"]),
+          "a signed dismissal verifies as one")
+    for kw in ({"choice": 0}, {"choice": 1}, {"decision": "approve"}, {"text": "yes"}):
+        check(verify_answer(a["item"], datt, **dict(dbase, **kw))[0] is False,
+              "a dismissal's signature is not an answer %r" % (kw,))
+        check(verify_answer(a["item"], datt, dismiss=True, **dict(dbase, **kw))
+              == (False, "exactly one of choice, decision, text, dismiss"),
+              "a dismissal with an answer field %r" % (kw,))
+    check(verify_answer(a["item"], att0, dismiss=True, **dict(dbase))[1] == "signature does not verify",
+          "an answer's signature is not a dismissal")
+    for bad in (1, "yes", None):
+        check(verify_answer(a["item"], datt, dismiss=bad, **dbase)[0] is False,
+              "dismiss %r is not True" % (bad,))
+    check(verify_answer(dict(a["item"], id="20991231-ffffff"), datt, dismiss=True, **dbase)[0] is False,
+          "a dismissal of another ask")
 
     # 6. the (stand-in) pin itself, and the daily comparison
     check(pub_ok(pk) and not pub_ok((1).to_bytes(32, "little")) and not pub_ok(pk[:31]),

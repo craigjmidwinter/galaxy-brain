@@ -3,5 +3,5 @@
   "request_id": "pac-dash:20261021-0001",
   "panel": "pac",
   "capability": "shopping.add",
-  "from": "pac-dashboard"
+  "from": "demo-frontend"
 }

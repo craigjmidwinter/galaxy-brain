@@ -1,0 +1,10 @@
+{
+  "route": "GET /api/screen/<x>",
+  "case": "remote-no-such-session",
+  "note": "A name that is not a Galaxy Brain session name is refused before anything is sent.",
+  "request": {"method": "GET", "path": "/api/screen/bad.name%40rok"},
+  "status": 404,
+  "exact": ["$.code", "$.remote"],
+  "body": {"session": "bad.name@rok", "runner": "rok", "remote": true, "status": 404,
+           "error": "no such session", "code": "no-such-session"}
+}

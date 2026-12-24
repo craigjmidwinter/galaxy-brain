@@ -126,7 +126,8 @@ split. Those are the review checkpoints.
   `answer_text`) and on `request-responded`. The text is stored byte for byte as signed (F4).
   `ask.text` stays the display summary, because the ask fold shows it as the record's text.
   `/api/decided` items carry `resolver` and `attest` from the first closing line (F7).
-- **`stem-ask --verify ID`** is what a lane runs before it acts on a board answer. It exits 0
+- **`stem-ask --verify ID`** is what a lane runs before it acts on a board answer. It exits 3 for a
+  verified dismissal ("Dismiss / not needed", below), 1 when nothing verifies, and 0
   only for the first `ask-resolved` whose signature verifies against the pin as it stands
   now, from `board:<board_login>` (operator.json; without a safe file nothing verifies), answered no earlier than 301 s before the ask opened, and less than 7 days ago
   (`VALID_S`, counted from `answered_at`). Earlier lines that do not verify, and every later
@@ -146,6 +147,106 @@ split. Those are the review checkpoints.
 - **Kill switch.** Answering from the board has none in stemd: it is off while
   `requests-respond-token` is absent, and the overview's `BOARD_ANSWERS_ENABLED` hides the
   controls (A7).
+
+## Dismiss / not needed: the reserved final option
+
+Every card ends with one more option, on every kind: `answer`, `choose` (ask-backed and
+board-store), `approve`, `live-control` and `enter-secret`. Its label is exactly
+`Dismiss / not needed`, defined once as `DISMISS_LABEL` in `bin/_stem.py`. It exists because a
+stale card had no way out: the operator once clicked a real option just to clear one, and a
+reader could take that click for a grant (the security ruling of 2026-12-23).
+
+**It is reserved.** No asker can make an option that spells it. Case, spacing and punctuation
+are ignored, so `dismiss/NOT needed` is refused too. `stem-ask --for … --option`,
+`stem-board decide`, `stem-request raise choose` and `card_spec` all refuse it, and nothing is
+written. A line written around them is never served as a card whose own option looks like the
+dismissal: an ask-backed choose that carries it reads as an open question with no options, and a
+board decision that carries it is not served at all. The dismissal is not an option index, so no
+asker option can collide with it.
+
+**How it is served.** Every item of `GET /api/requests` and `stem-request list --json` ends with
+the key `"dismiss": "Dismiss / not needed"`. It is always present and always the last key. A UI
+renders it after every other control (the options, approve/deny, the text box, the receipt) as a
+quiet secondary button. It is outside `version` and outside the signed `ask_sha256` subset, so
+adding it changed no card's hash and every older signed answer still verifies. The Conductor
+board feed (`snapshot/1`) carries no options at all and has a server-mirrored schema, so it lists
+asks unchanged: a client draws a card's controls from `/api/requests`.
+
+**Choosing it is an answer, signed like any click.** It travels only on the signed respond
+route. The body is `{kind, "dismiss": true, version, resolver | login, attest, answered_at, seq,
+ask_sha256, class}`. It carries no `choice`, `decision`, `text`, `delivered` or `option_key`, and
+one that does is a `422`. The signed object is the usual one with `"outcome": "dismissed"` and **no
+answer field**:
+
+```
+{v:1, typ:"ask-answer", kid, id, ask_sha256, for, class, outcome:"dismissed", resolver, answered_at, seq}
+```
+
+Whatever key signs a normal click signs this one, checked against the same pin in
+`answer-keys.json`. An unsigned or forged dismissal is `422 bad_attest`, exactly like an unsigned
+answer, and writes nothing. A dismissal signature never verifies as an answer, and an answer's
+signature never verifies as a dismissal, because `outcome` differs. `respond()` refuses
+`dismiss=True` without a verified signature, and the host-only `stem-request respond` has no flag
+for it. **There is no unsigned way to dismiss or hide an ask** beyond the existing
+`stem-ask --resolve`. That path records why the ask closed and never a verdict. The cockpit key
+holder signs one with `stem-answer-sign <id> --dismiss`.
+
+**An `enter-secret` card may be dismissed** this way, and never answered this way. The dismissal
+body carries no value: text and a receipt are refused beside it. The secret's only close is still
+the LAN-direct `respond --delivered`, or this dismissal.
+
+**What it records.** On an ask, one `ask-resolved` line whose `ask` carries `text: "dismissed (not
+needed)"`, `why: "dismissed"`, `verdict: "no"`, `outcome: "dismissed"`, `resolver` and the signed
+fields (`attest`, `answered_at`, `seq`, `ask_sha256`, `class`). It has no `verb`, `choice`,
+`option_key` or `answer_text`. On a board decision, the pin is taken down (`dismiss` op) with no
+choice, and no `board-answer` is written. Both write one `request-responded` with `outcome:
+"dismissed"` and `response: {dismissed: true, verdict: "no", summary: "dismissed (not needed)"}`.
+**The asking session reads `dismissed (not needed)`** wherever it would read the answer: the
+resolve line's text, the `stem-wait` wake (`[ask:<id> resolved] dismissed (not needed)`) and the
+response summary.
+
+**It is never a yes.** Every consumer reads it as no:
+
+| Consumer | How a dismissal reads |
+|---|---|
+| `stem-ask --verify ID` | **exit 3**, distinct from 0 (a verified answer) and 1 (not verified), so a lane gating on the exit code alone never reads it as a yes. The line says `dismissed by the operator (not needed), verdict no`, and `--json` adds `"dismissed": true` |
+| the grant fold (`stem-grant`) | a grant citing a card with a VERIFIED dismissal folds `attested` with note `<id>: dismissed by the operator, not a grant`, never `signed`, and its state is `dismissed`, so `check` never matches it and no clearance is cut, even for `project-wake` |
+| `approve` / `live-control` | the response has no `decision` and the line no `verb`: not approved, not granted |
+| `choose` | no `choice` and no label: nothing was chosen |
+| `/api/decided`, `stem-ask --show`, `--list --all` | `why: "dismissed"`, `verdict: "no"`, with no `label`, and a `dismissal` label: `verified` only where a signature check passed (`/api/decided` and `--show` check it), `unchecked` where the line carries a signature the fold did not check (`stem-ask --json`, `--list --all`), and `unverified` for one that fails the check. An unsigned dismissal never resolves an ask: the card stays open with `dismissal: "unverified"` (below) |
+| `stem-board --answers` | not listed: a board dismissal has no choice |
+
+`_stem_request.is_dismissal(answer)` is the test for a caller holding a verified answer.
+
+**Only a verified dismissal is final; an unverified one is advisory.** Any session can write an
+`ask-resolved` line that claims a dismissal (`outcome` or `why` is `dismissed`). If such a line
+closed the card, any session could veto the operator's grants by dismissing first. So:
+
+- **A verified dismissal is final.** It is the first line that verifies, so by the
+  first-verifying-line rule above nothing after it is taken, not even the operator's own signed
+  answer. A grant citing that card has state `dismissed`.
+- **An unsigned dismissal is advisory only.** It never closes the ask, never changes its text, and
+  is never a no or a yes. The card stays open and answerable, labelled with the claim:
+  `dismissal: "unverified"` on the `/api/requests` item (outside `version` and the signed hash,
+  so an answer in flight still lands), `--json` and `--show` on `stem-ask`, and
+  `(dismissal claimed: unverified, advisory)` in `stem-ask --list`. `stem-ask --verify` exits 1
+  (`… a dismissal among them is unverified, advisory only`). A grant citing the card folds
+  `attested` with note `<id>: a dismissal, unverified, not a grant`. That is not granted (a
+  `pane-gate` clearance is refused), and its state is not `dismissed`.
+- **A later signed line supersedes it.** That line is the one acted on: `--verify`, the folds,
+  the grant state and the exit code all follow it. A signed answer verifies (exit 0), and a grant
+  whose typed words it carries folds `signed`. A signed dismissal verifies as one (exit 3), and
+  the grant's state is `dismissed`.
+- **A forged signature counts as unsigned.** A dismissal line whose signature does not verify
+  (the pinned kid with a bad signature, say) is skipped by every check that verifies: `--verify`,
+  the grant fold, `--show` and `/api/decided` label it `unverified`, and a later signed answer is
+  taken. `/api/decided` then drops `why` and `verdict`, so the item no longer reads as a no.
+
+**The limit.** The ask fold runs without keys, so it cannot tell a forged signature from a real
+one. A dismissal line that CARRIES a signature still closes the card in that fold, labelled
+`unchecked`, and the respond route then answers `409 answered`. That is the same thing any close
+written around the route does today (`stem-ask --resolve`). Its fix is the separate work on
+unsigned closes of operator asks, not this rule.
 
 ## Snoozing from the board (2026-11-12, CONTRACT-ask-snooze.md, accepted in review)
 

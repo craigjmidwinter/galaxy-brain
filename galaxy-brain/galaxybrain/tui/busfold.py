@@ -45,6 +45,7 @@ import collections
 import copy
 
 from .. import bus
+from .. import events as events_mod
 
 
 #: How long a runner may go unheard before the fold calls it `stale` rather than `up`.
@@ -498,6 +499,8 @@ def _fold_job(jobs, session, ev):
     job_id = session[len(_JOB_PREFIX):]
     if not job_id:
         return
+    if ev.get("state") in events_mod.TERMINAL_JOB_STATES and not events_mod.is_terminal_job_event(ev):
+        return                     # a runner's forgery notice: not this job's state, and its assignee is the forger's
     ts = _int(ev.get("ts"))
     job = ev.get("job") if isinstance(ev.get("job"), dict) else {}
     acc = jobs.get(job_id)
@@ -568,6 +571,8 @@ def _fold_session(sessions, session, ev):
     rest = session[len(_SESSION_PREFIX):]
     if "/" not in rest:
         return
+    if ev.get("state") == "session-refused" and not events_mod.is_final_session_refusal(ev):
+        return                     # retryable (seen-set-full) or a forgery notice: the request is still pending
     runner, name = rest.split("/", 1)
     if not runner or not name:
         return

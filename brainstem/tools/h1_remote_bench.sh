@@ -4,8 +4,9 @@
 #   way A) delivers a 4 kB prompt byte-exact and submitted, N of N, and every negative types NOTHING.
 #
 # Two machines are stood in for by two scratch states, "box-a" (the sender) and "box-b" (the target), each with its own stemd.
-# The federation mirror is stood in for by tools/h1_remote_relay.py, which copies exactly what the mirror carries (the request
-# out, the target's answers back) and stamps `origin` as the mirror does. STEM_REMOTE_SEND_HOST gives each stemd its host name.
+# The federation mirror is stood in for by tools/h1_remote_relay.py, which carries what the mirror carries (the request out, the
+# target's answers back) and builds every copy with galaxy-brain's own federation.mirrored_line (the allow-list and the `origin`
+# stamp the real mirror applies), so the copies are the real mirror's output; only its transport is a file copy. Each scratch GB_STATE's `runner-name` gives its stemd its host name.
 # So this measures stemd's remote-send logic, the door, the guard and the typing end to end; it does NOT measure the real mirror
 # (its latency, 5-8 s one way on the lab LAN, is added to every number here).
 #
@@ -39,13 +40,21 @@ mkdir -p "$SA" "$SB" "$SUBS" "$WORK/home" "$WORK/tmuxdir" "$WORK/runs"
 chmod 700 "$WORK" "$WORK/tmuxdir" "$SA" "$SB"
 printf '#!/bin/sh\nexec tmux -L %s -f /dev/null "$@"\n' "$SOCK" > "$WORK/tmux"
 chmod 755 "$WORK/tmux"
-printf 'box-a\n' > "$SB/send-hosts"; chmod 600 "$SB/send-hosts"
+# The allow file names the sender AND the exact target sessions (condition 5): it replaces the v1 default here, so the bench
+# measures the explicit path. Each state's runner-name is its host name.
+printf 'box-a h1target,h1dialog,conductor\n' > "$SB/send-hosts"; chmod 600 "$SB/send-hosts"
+printf 'box-a\n' > "$SA/runner-name"; printf 'box-b\n' > "$SB/runner-name"
+# Condition 2: A signs with its galaxy-brain identity, and B's galaxy-brain pins A as its conductor by fingerprint.
+mkdir -p "$SA/peer"; ssh-keygen -q -t ed25519 -N '' -C '' -f "$SA/peer/key" || { echo "h1_remote_bench: needs ssh-keygen"; exit 2; }
+mv "$SA/peer/key.pub" "$SA/peer/pub"
+FP=$(ssh-keygen -lf "$SA/peer/pub" | awk '{print $2}')
+printf '{"name": "box-a", "fingerprint": "%s"}\n' "$FP" > "$SB/conductor.json"
 
 unset TMUX TMUX_PANE GB_BUS FABRIC_BUS GB_STATE FABRIC_STATE
 export COCKPIT_TMUX=$WORK/tmux HOME=$WORK/home TMUX_TMPDIR=$WORK/tmuxdir
 PORT_A=$((20000 + RANDOM % 15000)); PORT_B=$((PORT_A + 1 + RANDOM % 1000))
-ea() { env CC_COCKPIT_STATE="$SA" GB_STATE="$SA" STEM_CONTROL_PORT="$PORT_A" STEM_REMOTE_SEND_HOST=box-a "$@"; }
-eb() { env CC_COCKPIT_STATE="$SB" GB_STATE="$SB" STEM_CONTROL_PORT="$PORT_B" STEM_REMOTE_SEND_HOST=box-b "$@"; }
+ea() { env CC_COCKPIT_STATE="$SA" GB_STATE="$SA" STEM_CONTROL_PORT="$PORT_A" "$@"; }
+eb() { env CC_COCKPIT_STATE="$SB" GB_STATE="$SB" STEM_CONTROL_PORT="$PORT_B" "$@"; }
 
 PID_A=""; PID_B=""; PID_R=""
 cleanup() {
@@ -76,8 +85,8 @@ done
 start_stemd() { # which: a|b
     # `env ... python3 &` directly, not through ea/eb (a shell function would background a subshell, and $! would be its pid,
     # not stemd's: the kill below and the cleanup would leave stemd running)
-    if [ "$1" = a ]; then env CC_COCKPIT_STATE="$SA" GB_STATE="$SA" STEM_CONTROL_PORT="$PORT_A" STEM_REMOTE_SEND_HOST=box-a python3 "$BIN/stemd" --no-http --no-nudge --no-watch > "$WORK/stemd-a.log" 2>&1 & PID_A=$!
-    else env CC_COCKPIT_STATE="$SB" GB_STATE="$SB" STEM_CONTROL_PORT="$PORT_B" STEM_REMOTE_SEND_HOST=box-b python3 "$BIN/stemd" --no-http --no-nudge --no-watch > "$WORK/stemd-b.log" 2>&1 & PID_B=$!; fi
+    if [ "$1" = a ]; then env CC_COCKPIT_STATE="$SA" GB_STATE="$SA" STEM_CONTROL_PORT="$PORT_A" python3 "$BIN/stemd" --no-http --no-nudge --no-watch > "$WORK/stemd-a.log" 2>&1 & PID_A=$!
+    else env CC_COCKPIT_STATE="$SB" GB_STATE="$SB" STEM_CONTROL_PORT="$PORT_B" python3 "$BIN/stemd" --no-http --no-nudge --no-watch > "$WORK/stemd-b.log" 2>&1 & PID_B=$!; fi
     for _ in $(seq 1 100); do
         if [ "$1" = a ]; then ea python3 "$BIN/stemd" --status >/dev/null 2>&1 && return 0
         else eb python3 "$BIN/stemd" --status >/dev/null 2>&1 && return 0; fi
@@ -107,12 +116,12 @@ while True:
     if len(line) == 12:
         out.append(" ".join(line))
         line = []
-    body = "\n".join(out + ([" ".join(line)] if line else []) + [tail])
+    body = " ".join(out + ([" ".join(line)] if line else []) + [tail])
     if len(body.encode("utf-8")) >= 4096 - 40:
         break
-body = "\n".join(out + ([" ".join(line)] if line else []))
-pad = 4096 - len((body + "\n" + tail).encode("utf-8")) - 1
-body = body + "\n" + "z" * pad + " " + tail
+body = " ".join(out + ([" ".join(line)] if line else []))
+pad = 4096 - len((body + " " + tail).encode("utf-8")) - 1
+body = body + " " + "z" * pad + " " + tail    # ONE line: a remote send is typed as one line (condition 1 folds CR/LF)
 raw = body.encode("utf-8")
 assert len(raw) == 4096 and body == body.strip(), len(raw)
 open(path, "wb").write(raw)
@@ -174,14 +183,25 @@ neg() { # name want_rc_regex reason_regex  -- command...
 }
 SEND="ea python3 $BIN/stem-send --host box-b --wait --wait-secs 40"
 
-neg "a dialog on the target is refused with the target's reason" 2 "dialog" $SEND h1dialog "go ahead"
+neg "a dialog on the target is refused (a reason code, never the dialog's own text)" 2 "send-refused|refused" $SEND h1dialog "go ahead"
+neg "a leading ! is refused before it is recorded (condition 1)" 1 "may not start with" $SEND h1target "!echo pwned"
+neg "a leading / is refused before it is recorded" 1 "may not start with" $SEND h1target "/clear"
+neg "a session the allow file does not list is refused (condition 5)" 2 "session-not-allowed" $SEND h1other "not listed"
+neg "the conductor is refused even when listed (condition 5)" 2 "protected-session" $SEND conductor "listed but protected"
 neg "a text over the byte limit is refused before it is recorded" 1 "too long|limit" $SEND h1target "$(python3 -c 'print("x" * 16001)')"
 neg "a multi-byte text under the limit in characters, over it in bytes" 1 "too long|limit" $SEND h1target "$(python3 -c 'print(chr(233) * 8001)')"
 
 # not on the allow file: B re-reads send-hosts within 5 s
-printf 'box-z\n' > "$SB/send-hosts"; sleep 6.5
-neg "a sender not on the target's allow file is refused" 2 "not in this machine" $SEND h1target "from nobody"
-printf 'box-a\n' > "$SB/send-hosts"; sleep 6.5
+printf 'box-z h1target\n' > "$SB/send-hosts"; sleep 6.5
+neg "a sender not on the target's allow file is refused" 2 "host-not-allowed" $SEND h1target "from nobody"
+printf 'box-a h1target,h1dialog,conductor\n' > "$SB/send-hosts"; sleep 6.5
+# the opt-out (on the conductor, the fleet kill switch): nothing is recorded; then the target's own opt-out refuses
+: > "$SA/remote-send-off"
+neg "with the sender's remote-send-off nothing is recorded (the kill switch)" 1 "switched off" $SEND h1target "switch off"
+rm -f "$SA/remote-send-off"
+: > "$SB/remote-send-off"
+neg "with the target's remote-send-off it refuses (the opt-out)" 2 "switched-off" $SEND h1target "target off"
+rm -f "$SB/remote-send-off"
 
 # a mirror that redelivers: the same request line appended to B's bus again and again must type once
 kill "$PID_R" 2>/dev/null; wait "$PID_R" 2>/dev/null

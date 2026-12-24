@@ -11,9 +11,18 @@ THE WIRE FORMAT (v0) is worker-panes-poll's, one record per tmux pane:
    claude, activity_ts, lines, lines_esc, harness?}
 `lines` is `capture-pane -p -S -30`, stemd's classification capture. `claude`
 is whether an agent process sits under pane_pid in /proc (W-1): `cmd` never
-decides liveness. A VM it could not read is {vm, unreachable: true}. When the
+decides liveness. A VM it could not read is {vm, unreachable: true}, plus `backoff: true`
+when the poller did not try it at all this pass. When the
 poller marks completeness ({vm, complete: true|false}), only complete VMs'
 panes count, and the rest are unreachable for the pass (review P-2).
+
+A VM NOT READ is ONE quiet line, never one per pane (2026-12-23). Its records go unknown in the
+saved state at the first failed pass, clocks frozen, and the bus gets one `host-not-read` for
+the host; the first pass that reads it again restores each record's class in the state and
+writes one `host-read-again`, and a pane whose class really changed meanwhile gets its own
+`session-state` as usual. Neither wakes. `host-unreachable` wakes, once per episode, after
+UNREACHABLE_PAGE_AFTER failed passes of which UNREACHABLE_TRIES really tried the host. The
+thresholded hosts (S7, below) keep their per-pane lines.
 
 PRE-CLASSIFIED RECORDS (fleet RFC S7, the Windows runners). The watcher job on a
 runner runs _stem_classify itself and sends ids, enums and times only, so its
@@ -47,8 +56,13 @@ import re
 import _stem as C
 import _stem_liveness as L
 
-SOURCE = "adapter:worker-panes"
+SOURCE = C.WORKER_PANES_SOURCE           # "adapter:worker-panes"; C's quiet rule pins it
 UNREACHABLE_PAGE_AFTER = 3              # failed passes in a row (RFC 4.1, the review's thresholds)
+# ... of which at least this many must be passes in which the host was TRIED. A poller that
+# marks a pass `backoff: true` did not try the host at all (stem-door-call: an ssh exit 255
+# holds the host off for 900 s, three sweep passes), so one failed ssh is ONE try, not the
+# three failed passes that used to page it. A poller that never marks backoff: every pass is a try.
+UNREACHABLE_TRIES = 2
 NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
 PANE_ID_RE = re.compile(r"%[0-9]{1,6}\Z")
 VM_RE = re.compile(r"[a-z0-9-]{1,40}\Z")
@@ -234,12 +248,15 @@ def step(records, state, now, placements=None, thresholds=None, allowed_shas=(),
     refused = {}
     reachable, complete_marks, unreachable = set(), {}, set()
     partial, fail_since, fail_count, gated = {}, {}, {}, set()
+    held_off = set()                             # the poller did not try these hosts this pass
     read_at = dict(state.get("read_at") or {})   # thresholded hosts: the last pass that read each
     for rec in records or []:
         if not isinstance(rec, dict) or not isinstance(rec.get("vm"), str) or not VM_RE.match(rec["vm"]):
             continue
         if rec.get("unreachable") is True:
             unreachable.add(rec["vm"])
+            if rec.get("backoff") is True:
+                held_off.add(rec["vm"])
             if type(rec.get("since")) is int and 0 < rec["since"] <= now:
                 fail_since[rec["vm"]] = rec["since"]
             if "connects" in rec:
@@ -298,6 +315,8 @@ def step(records, state, now, placements=None, thresholds=None, allowed_shas=(),
         if not isinstance(d, dict):
             d = down[vm] = {"since": int(now), "fails": 0, "paged": False, "unknown": False}
         d["fails"] += 1
+        # an episode saved before `tries` existed counted every pass as a try
+        d["tries"] = d.get("tries", d["fails"] - 1) + (0 if vm in held_off else 1)
         if vm in fail_since:
             # never earlier than the last pass that READ this host: that pass's clocks are true
             fs = max(fail_since[vm], int(read_at.get(vm) or 0))
@@ -313,15 +332,30 @@ def step(records, state, now, placements=None, thresholds=None, allowed_shas=(),
             due = int(now) - first_fail >= th["page_after_s"]
         else:
             go_unknown = True
-            due = d["fails"] >= UNREACHABLE_PAGE_AFTER
+            due = d["fails"] >= UNREACHABLE_PAGE_AFTER and d["tries"] >= UNREACHABLE_TRIES
         if go_unknown and d.get("unknown", True) is not True:      # a pre-S7 state was unknown at once
             d["unknown"] = True
+            # S1's VMs: ONE quiet host-not-read for the host, never a line per pane (2026-12-23).
+            # `quiet` is saved so the end of THIS episode is one line too; an episode opened by
+            # older code wrote per-pane lines and is closed per pane, as it was opened.
+            quiet = not th
+            if quiet:
+                d["quiet"] = True
+            n = 0
             for st in recs.values():
                 if st["host"] == vm and st["cls"] != "unknown":
                     prev = st["cls"]
                     st["frozen_cls"], st["cls"] = prev, "unknown"
-                    events.append(_event(now, L.KIND_STATE, st["project"], "session %s: %s -> unknown "
-                                         "(host not read)" % (_where(st), prev), _liveness(st, now, prev)))
+                    n += 1
+                    if not quiet:
+                        events.append(_event(now, L.KIND_STATE, st["project"], "session %s: %s -> unknown "
+                                             "(host not read)" % (_where(st), prev), _liveness(st, now, prev)))
+            if quiet:
+                events.append(_event(now, L.KIND_NOT_READ, "",
+                                     "worker VM %s could not be read; its %d pane record(s) are unknown "
+                                     "until it is" % (vm, n),
+                                     {"host": vm, "source": source, "observed_at": int(now),
+                                      "fails": d["fails"], "tries": d["tries"], "records": n}))
         if due and not d["paged"]:
             d["paged"] = True
             if th:
@@ -336,7 +370,7 @@ def step(records, state, now, placements=None, thresholds=None, allowed_shas=(),
                                      "worker VM %s could not be read for %d passes; its sessions are unknown"
                                      % (vm, d["fails"]),
                                      {"host": vm, "source": source, "observed_at": int(now),
-                                      "fails": d["fails"]}))
+                                      "fails": d["fails"], "tries": d["tries"]}))
     # watcher-down (S7): partial passes for WATCHER_DOWN_AFTER, once per episode;
     # the first fresh read ends the episode
     for vm, why in sorted(partial.items()):
@@ -369,6 +403,11 @@ def step(records, state, now, placements=None, thresholds=None, allowed_shas=(),
             d = down.pop(vm)
             gap = int(now) - (min(d.get("fail_since", d["since"]), d["since"]) if isinstance(d, dict)
                               else int(d))
+            # an episode that went unknown with ONE host-not-read ends with ONE host-read-again: the
+            # bus never heard the panes go unknown, so each record's class comes back in the state
+            # only, and a pane whose class changed while dark is reported by the read below
+            quiet = isinstance(d, dict) and d.get("quiet") is True
+            restored = 0
             for st in recs.values():         # clocks were frozen while the host was dark
                 if st["host"] == vm:
                     st["since"] += gap
@@ -376,14 +415,25 @@ def step(records, state, now, placements=None, thresholds=None, allowed_shas=(),
                         st["act_since"] += gap
                     back = st.pop("frozen_cls", None)
                     if back is not None and st["cls"] == "unknown":
+                        st["cls"] = back
+                        restored += 1
+                        if quiet:
+                            continue
                         # R-1: the record leaves `unknown` on the bus too, not only here,
                         # or every fold keeps the session unknown until its next change
-                        st["cls"] = back
                         events.append(_event(now, L.KIND_STATE, st["project"], "session %s: unknown "
                                              "-> %s (host %s again)" % (_where(st), back,
                                                                        "read" if vm in reachable
                                                                        else "answering"),
                                              _liveness(st, now, "unknown")))
+            if quiet:
+                events.append(_event(now, L.KIND_READ_AGAIN, "",
+                                     "worker VM %s %s again after %d failed pass(es); %d pane record(s) "
+                                     "back to their last class" % (vm, "read" if vm in reachable
+                                                                   else "answering", d["fails"], restored),
+                                     {"host": vm, "source": source, "observed_at": int(now),
+                                      "fails": d["fails"], "tries": d.get("tries", d["fails"]),
+                                      "age_s": max(0, gap), "records": restored}))
     seen, live_names = set(), set()
     for rec in records or []:
         if not valid(rec, allowed_shas) or rec["vm"] not in reachable:
@@ -403,14 +453,20 @@ def step(records, state, now, placements=None, thresholds=None, allowed_shas=(),
         else:
             cls = raw
         if st is None:
+            # An activity time is evidence only when it is AFTER the session's creation. psmux
+            # can report a window_activity that stays at session_created for the session's life,
+            # and a record with no session_created cannot be checked: such an `act` neither
+            # backdates `since` nor seeds the working-stale clock (both start now).
+            created = _int(rec.get("session_created"))
+            trusted = act is not None and created is not None and act > created
             since = int(now)
-            if cls in ("idle", "dialog") and act is not None and act < now:
+            if cls in ("idle", "dialog") and trusted and act < now:
                 since = act                  # tmux's activity proves it has been quiet longer
             st = recs[rid] = {"id": rid, "host": host, "session": ses,
                               "project": place["project"] if place else "",
                               "harness": harness_of(rec), "cls": cls, "since": since,
                               "flags": 0, "reason": None, "act": act,
-                              "act_since": int(now) if act is None else min(act, int(now)),
+                              "act_since": min(act, int(now)) if trusted else int(now),
                               "unowned_told": False, "sess_raw": rec.get("session"),
                               "dead_seen": seen_dead}
             if source != SOURCE:
@@ -423,7 +479,9 @@ def step(records, state, now, placements=None, thresholds=None, allowed_shas=(),
                 st["project"] = place["project"]
             if st["cls"] != cls:
                 prev = st["cls"]
-                st.update(cls=cls, since=int(now), flags=0, reason=None)
+                # a class change starts the working-stale clock again too: the quiet before it
+                # (an idle hour, then a new turn) is not "working with no output"
+                st.update(cls=cls, since=int(now), flags=0, reason=None, act_since=int(now))
                 events.append(_event(now, L.KIND_STATE, st["project"], "session %s: %s -> %s"
                                      % (_where(st), prev, cls), _liveness(st, now, prev)))
             if act is not None and act != st.get("act"):
@@ -697,6 +755,47 @@ def selftest(fixtures_dir):
     evs, st = step([rec(WORK, pane_id="%5", activity=T + 3650)], st, T + 3700, LOOP)
     evs, st = step([rec(WORK, pane_id="%5", activity=T + 3650)], st, T + 3800, LOOP)
     check(not stuck(evs), "new output starts the clock again")
+    # AN ACTIVITY TIME THAT IS NOT AFTER session_created IS NO EVIDENCE (psmux's window_activity can
+    # stay at session_created for the session's life). At first sight it neither backdates `since`
+    # nor seeds the working-stale clock: no 712-minute page for a session first seen just now.
+    OLD = T - 712 * 60
+    Q = dict(pane_id="%40", created=OLD, activity=OLD)
+    QID = record_id(rec(IDLE, **Q))
+    evs, st = step([rec(IDLE, **Q)], {}, T, LOOP)
+    check(not stuck(evs) and st["recs"][QID]["since"] == T and st["recs"][QID]["act_since"] == T,
+          "an act at session_created does not backdate")
+    evs, st = step([rec(WORK, **Q)], st, T + 60, LOOP)
+    check(not stuck(evs) and st["recs"][QID]["act_since"] == T + 60,
+          "no working-stale on the first working pass")
+    # ... and none on later laps while the activity time keeps moving (the capture changes)
+    late = []
+    for t in range(T + 120, T + 2 * 3600 + 1, 60):
+        e, st = step([rec(WORK, pane_id="%40", created=OLD, activity=t - 60)], st, t, LOOP)
+        late += stuck(e)
+    check(late == [], "a working session whose capture keeps changing is never working-stale")
+    # the genuine case stays: still working, nothing new for the threshold: flagged, once
+    fired = []
+    for t in range(T + 2 * 3600 + 60, T + 3 * 3600 + 61, 60):
+        e, st = step([rec(WORK, pane_id="%40", created=OLD, activity=T + 2 * 3600 - 60)], st, t, LOOP)
+        fired += [t for x in stuck(e) if x["liveness"]["stuck"] == "working-stale"]
+    check(fired == [T + 3 * 3600], fired)
+    # a class change starts the working-stale clock again: an old activity, then a new turn
+    R = dict(pane_id="%41", activity=T)
+    RID = record_id(rec(WORK, **R))
+    evs, st = step([rec(WORK, **R)], {"baselined": True}, T, LOOP)
+    evs, st = step([rec(IDLE, **R)], st, T + 3000, LOOP)
+    evs, st = step([rec(WORK, **R)], st, T + 3500, LOOP)
+    check(st["recs"][RID]["act_since"] == T + 3500, "a class change resets act_since")
+    evs, st = step([rec(WORK, **R)], st, T + 3600, LOOP)
+    check(not stuck(evs), "an hour after the old activity, 100 s into this turn: not working-stale")
+    evs, st = step([rec(WORK, **R)], st, T + 3500 + 3600, LOOP)
+    check([x["liveness"]["stuck"] for x in stuck(evs)] == ["working-stale"], "an hour into it: flagged")
+    # a record with no session_created cannot be checked, so its act does not backdate either ...
+    evs, st = step([rec(IDLE, pane_id="%42", created=None, activity=T - 3600)], {}, T, LOOP)
+    check(evs == [], "no session_created: the act is not trusted")
+    # ... while an act AFTER session_created still proves an idle session has been quiet longer
+    evs, st = step([rec(IDLE, pane_id="%42", created=T - 7200, activity=T - 3600)], {}, T, LOOP)
+    check(kinds(evs) == [L.KIND_STUCK] and evs[0]["liveness"]["age_s"] == 3600, evs)
     # unplaced: session-unowned once, which wakes; never stuck without a placement
     evs, st = step([rec(DIALOG, session="scratch", pane_id="%9")], {"baselined": True}, T, {})
     check(kinds(evs) == [L.KIND_STATE, L.KIND_UNOWNED] and L.wakes(evs[1]), evs)
@@ -706,33 +805,90 @@ def selftest(fixtures_dir):
     evs, st = step([rec(IDLE)], {"baselined": True}, T, LOOP)
     evs, st = step([rec(IDLE, created=1795800000)], st, T + 300, LOOP)
     check(sorted(e["liveness"]["state"] for e in evs) == ["gone", "idle"], evs)
-    # an outage: sessions unknown and clocks frozen from the FIRST failed pass (quiet);
+    # an outage: records unknown (in the state) and clocks frozen from the FIRST failed pass,
+    # with ONE quiet host-not-read for the host, never a line per pane (2026-12-23);
     # host-unreachable pages only at the 3rd failed pass in a row (R-2), and once
     DOWN = {"vm": "farm-a", "unreachable": True}
     evs, st = step([rec(IDLE)], {"baselined": True}, T, LOOP)
     evs, st = step([rec(IDLE)], st, T + 600, LOOP)
     evs, st = step([DOWN], st, T + 700, LOOP)
-    check(kinds(evs) == [L.KIND_STATE] and evs[0]["liveness"]["state"] == "unknown"
-          and not L.wakes(evs[0]), "pass 1 down: unknown, quiet, no page")
+    check(kinds(evs) == [L.KIND_NOT_READ] and not L.wakes(evs[0])
+          and C.quiet_info(evs[0]) == L.KIND_NOT_READ and C.event_noise(evs[0]) is None
+          and evs[0]["liveness"] == {"host": "farm-a", "source": SOURCE, "observed_at": T + 700,
+                                     "fails": 1, "tries": 1, "records": 1}
+          and evs[0]["msg"] == "worker VM farm-a could not be read; its 1 pane record(s) are unknown until it is"
+          and list(st["recs"].values())[0]["cls"] == "unknown", "pass 1 down: one quiet line, records unknown")
     evs, st = step([DOWN], st, T + 1000, LOOP)
     check(evs == [], "pass 2 down: nothing")
     evs, st = step([DOWN], st, T + 1300, LOOP)
-    check(kinds(evs) == [L.KIND_UNREACHABLE] and L.wakes(evs[0]) and evs[0]["liveness"]["fails"] == 3, evs)
+    check(kinds(evs) == [L.KIND_UNREACHABLE] and L.wakes(evs[0]) and evs[0]["liveness"]["fails"] == 3
+          and evs[0]["liveness"]["tries"] == 3 and C.quiet_info(evs[0]) == "", evs)
     evs, st = step([DOWN], st, T + 4000, LOOP)
     check(evs == [], "paged once per episode, and no stuck while dark")
-    # R-1: back, the record leaves `unknown` on the bus, and the dark time did not count
+    # back: ONE quiet host-read-again; the record's class comes back in the state with no line,
+    # since the bus never heard it go unknown; and the dark time did not count
     evs, st = step([rec(IDLE)], st, T + 4000 + 100, LOOP)
-    back = [e for e in evs if e["state"] == L.KIND_STATE]
-    check(len(back) == 1 and back[0]["liveness"]["prev"] == "unknown"
-          and back[0]["liveness"]["state"] == "idle" and not stuck(evs), evs)
+    check(kinds(evs) == [L.KIND_READ_AGAIN] and not L.wakes(evs[0])
+          and C.quiet_info(evs[0]) == L.KIND_READ_AGAIN and evs[0]["liveness"]["records"] == 1
+          and evs[0]["liveness"]["fails"] == 4 and evs[0]["liveness"]["age_s"] == 3400
+          and list(st["recs"].values())[0]["cls"] == "idle" and st["down"] == {}, evs)
     evs, st = step([rec(IDLE)], st, T + 4000 + 300, LOOP)
     check(len(stuck(evs)) == 1, "700 s before + 200 s after = 15 min of real idle")
-    # one dropped pass never pages, and recovers the record
+    # one dropped pass never pages, and recovers the record: two quiet lines, nothing per pane
     evs, st = step([rec(IDLE, pane_id="%7")], {"baselined": True}, T, LOOP)
     evs, st = step([DOWN], st, T + 300, LOOP)
     evs2, st = step([rec(IDLE, pane_id="%7")], st, T + 600, LOOP)
-    check(L.KIND_UNREACHABLE not in kinds(evs + evs2)
-          and [e["liveness"]["state"] for e in evs2 if e["state"] == L.KIND_STATE] == ["idle"], evs + evs2)
+    check(kinds(evs) == [L.KIND_NOT_READ] and kinds(evs2) == [L.KIND_READ_AGAIN]
+          and list(st["recs"].values())[0]["cls"] == "idle", evs + evs2)
+    # MANY PANES, ONE LINE EACH WAY (the steward's report: 11-17 lines a beat). Back, a pane whose
+    # class really changed while dark gets its own session-state, and only that pane
+    many = [rec(IDLE, pane_id="%%%d" % (60 + i)) for i in range(17)]
+    evs, st = step(many, {"baselined": True}, T, LOOP)
+    evs, st = step([DOWN], st, T + 300, LOOP)
+    check(kinds(evs) == [L.KIND_NOT_READ] and evs[0]["liveness"]["records"] == 17
+          and all(v["cls"] == "unknown" for v in st["recs"].values()), evs)
+    evs, st = step([DOWN], st, T + 600, LOOP)
+    check(evs == [], "still down: nothing")
+    later = [rec(WORK if i == 3 else IDLE, pane_id="%%%d" % (60 + i)) for i in range(17)]
+    evs, st = step(later, st, T + 900, LOOP)
+    check(kinds(evs) == [L.KIND_READ_AGAIN, L.KIND_STATE] and evs[0]["liveness"]["records"] == 17
+          and evs[1]["liveness"]["prev"] == "idle" and evs[1]["liveness"]["state"] == "working"
+          and evs[1]["liveness"]["id"].split("/")[2].startswith("%63"), evs)
+    # A POLLER'S BACKOFF PASS IS NOT A TRY: one failed ssh holds the host off for three passes
+    # (stem-door-call), which used to page it. Two real tries must fail before the page.
+    HELD = {"vm": "farm-a", "unreachable": True, "backoff": True}
+    evs, st = step([rec(IDLE, pane_id="%70")], {"baselined": True}, T, LOOP)
+    fired = []
+    for t, r in ((T + 300, DOWN), (T + 600, HELD), (T + 900, HELD), (T + 1200, HELD)):
+        e, st = step([r], st, t, LOOP)
+        fired += [(t, x["state"]) for x in e]
+    check(fired == [(T + 300, L.KIND_NOT_READ)] and st["down"]["farm-a"]["tries"] == 1
+          and st["down"]["farm-a"]["fails"] == 4, (fired, st["down"]))
+    e, st = step([DOWN], st, T + 1500, LOOP)
+    check(kinds(e) == [L.KIND_UNREACHABLE] and e[0]["liveness"]["tries"] == 2 and L.wakes(e[0]), e)
+    # ... and one failed ssh, held off, then read: no page at all
+    evs, st = step([rec(IDLE, pane_id="%71")], {"baselined": True}, T, LOOP)
+    seen = []
+    for t, r in ((T + 300, DOWN), (T + 600, HELD), (T + 900, HELD), (T + 1200, rec(IDLE, pane_id="%71"))):
+        e, st = step([r], st, t, LOOP)
+        seen += kinds(e)
+    check(seen == [L.KIND_NOT_READ, L.KIND_READ_AGAIN], seen)
+    # AN EPISODE OPENED BY OLDER CODE (a line per pane, no `quiet` saved) closes per pane, as before
+    evs, st = step([rec(IDLE, pane_id="%72")], {"baselined": True}, T, LOOP)
+    old = dict(st, down={"farm-a": {"since": T + 300, "fails": 1, "paged": False, "unknown": True}})
+    old["recs"] = {k: dict(v, cls="unknown", frozen_cls="idle") for k, v in st["recs"].items()}
+    evs, st = step([rec(IDLE, pane_id="%72")], old, T + 600, LOOP)
+    check(kinds(evs) == [L.KIND_STATE] and evs[0]["liveness"]["prev"] == "unknown"
+          and evs[0]["liveness"]["state"] == "idle", evs)
+    # the quiet rule is exact: the adapter's own source, no origin, a host and a failed-pass count
+    nr = step([DOWN], step([rec(IDLE, pane_id="%73")], {"baselined": True}, T, LOOP)[1], T + 300, LOOP)[0][0]
+    for bad in (dict(nr, origin="peer-a"), dict(nr, origin=""), dict(nr, source="adapter:win-watch"),
+                dict(nr, source="stemd"), dict(nr, liveness=None), dict(nr, liveness={"host": "farm-a"}),
+                dict(nr, liveness=dict(nr["liveness"], fails=True)),
+                dict(nr, liveness=dict(nr["liveness"], fails=0)),
+                dict(nr, liveness=dict(nr["liveness"], host="")),
+                dict(nr, msg="decision needed: farm-a")):
+        check(C.quiet_info(bad) == "", ("not quiet", bad))
     # P-2: a VM marked incomplete counts as a failed pass; three in a row page
     st = {"baselined": True}
     for i in range(3):
@@ -1198,4 +1354,41 @@ def selftest_win():
                              T + 310, OK)
     evs, st = run(recs, st, T + 310)
     check(states(evs) == ["dialog"] and evs[0]["liveness"]["host"] == H, evs)
+    # THE FALSE 700-MINUTE PAGE (psmux). The watcher's activity_ts is None while window_activity
+    # sits at session_created and no capture change is known, then the time the capture last
+    # changed. File -> records -> step: nothing backdated, no working-stale on the first working
+    # pass, none while the capture keeps changing.
+    OLD = T - 712 * 60
+
+    def wdoc(at, **k):
+        return doc(watch={"v": 1, "at": at - 30, "classifier_sha": SHA, "tmux": "psmux 3.3.8",
+                          "complete": True, "panes": [wp(session_created=OLD, pane_id="%7", **k)]}, at=at)
+    recs, c = from_win_panes(wdoc(T, activity_ts=None), T + 10, OK)
+    WID = record_id(recs[0])
+    check(c == {} and recs[0]["activity_ts"] is None and valid(recs[0], OK), (recs, c))
+    evs, st = run(recs, {}, T + 10)
+    check(evs == [] and st["recs"][WID]["since"] == T + 10 and st["recs"][WID]["act"] is None
+          and st["recs"][WID]["act_since"] == T + 10, "activity_ts None: nothing is backdated")
+    recs, _ = from_win_panes(wdoc(T + 60, cls="working", activity_ts=None), T + 70, OK)
+    seen, st = run(recs, st, T + 70)
+    for t in range(T + 120, T + 2 * 3600 + 1, 60):
+        recs, _ = from_win_panes(wdoc(t, cls="working", activity_ts=t - 30), t + 10, OK)
+        e, st = run(recs, st, t + 10)
+        seen += e
+    check(states(seen) == ["working"] and L.KIND_STUCK not in kinds(seen), seen)
+    # the same session from a watcher that still sends window_activity (== session_created): the
+    # fold alone does not backdate it, and its first working pass is not stale ...
+    recs, _ = from_win_panes(wdoc(T, activity_ts=OLD), T + 10, OK)
+    evs, st = run(recs, {}, T + 10)
+    recs, _ = from_win_panes(wdoc(T + 60, cls="working", activity_ts=OLD), T + 70, OK)
+    e2, st = run(recs, st, T + 70)
+    check(L.KIND_STUCK not in kinds(evs + e2) and st["recs"][WID]["act_since"] == T + 70, (evs, e2))
+    # ... and working with nothing new for the threshold is still flagged, once
+    fired = []
+    for t in range(T + 120, T + 3721, 60):
+        recs, _ = from_win_panes(wdoc(t, cls="working", activity_ts=OLD), t + 10, OK)
+        e, st = run(recs, st, t + 10)
+        fired += [t + 10 for x in e if x["state"] == L.KIND_STUCK
+                  and x["liveness"]["stuck"] == "working-stale"]
+    check(fired == [T + 70 + 3600], fired)
     return n[0]

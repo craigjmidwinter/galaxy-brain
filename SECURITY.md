@@ -45,28 +45,34 @@ Details and what to do: [brainstem/SECURITY.md](brainstem/SECURITY.md#known-acce
 ## Known issue: machine-to-machine credentials on an untrusted network (2026-12-08)
 
 **Do not run federation over a network you do not fully trust.** A server that answers at a peer's address can
-capture credentials, and it can also hand a runner jobs that run on your machine. Use a tunnel, or keep to one
-machine, until the fix ships.
+capture credentials. Use a tunnel, or keep to one machine, until the fix ships.
 
 When one machine fetches from another (a runner polling its conductor, the conductor mirroring a runner, a runner
 fetching a job), galaxy-brain sends that machine's per-node bearer over plain HTTP, and it does so **before** it has
 checked which machine answered. The only check made first is that the address is inside your declared
 `trusted-networks`. So anyone on that network who can read the traffic, or who can answer at a peer's address, can
-capture the credential. A server at that address is not verified either, so a runner can accept jobs from it and
-run them as you. This applies to gb's own fetches whatever
-`bearer=` label a peer carries. In brainstem, `bearer=lan-http` behaves the same way, and only `bearer=pin:<sha256>`
-checks the server before sending anything.
+capture the credential. This applies to gb's own fetches whatever `bearer=` label a peer carries. In brainstem,
+`bearer=lan-http` behaves the same way, and only `bearer=pin:<sha256>` checks the server before sending anything.
+
+**What is checked today, and what it does not cover.**
+- A reply that names no fingerprint, or a different one, is refused. That check reads the reply, so the credential
+  has already been sent, and the fingerprint header is a claim, not a proof: a server that knows the fingerprint (it
+  is not a secret) can state it.
+- The conductor signs job dispatches, job cancels and session requests, and a runner verifies the signature against
+  the conductor key it pinned before it runs or cancels anything. A server that only answers at the conductor's
+  address cannot forge one. A runner on a build from before this signing does not check, so upgrade every runner.
+- Neither check keeps the traffic or the credential private.
 
 **What to do until the fix ships:**
-- Use plain LAN links only on a network where you trust every device.
-- Otherwise carry the links over an SSH tunnel, WireGuard or Tailscale, and declare those addresses instead (for
+- Carry the links over an SSH tunnel (`gb link` declares and runs one). Plain HTTP over the LAN is not recommended.
+- A WireGuard or Tailscale link you set up yourself also works; declare those addresses instead (for
   brainstem, `bearer=tailnet-http`). Inside a tailnet, any node holding a peer's tailnet address is still trusted,
   so keep the tailnet to your own machines.
 - If you think a credential was exposed, revoke that machine (`gb revoke`) and admit it again.
 
-**The fix in progress:** the client authenticates the server before it sends any credential, and it refuses a reply
-that doesn't prove which machine sent it. A GitHub security advisory will be published when the fix ships. Details
-are in [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md#what-is-not-claimed).
+**The fix:** pinned TLS, so that the client authenticates the server before it sends any credential. It is designed
+([DESIGN-link-auth](galaxy-brain/docs/notes/DESIGN-link-auth-2026-12-22.md)) and **not built**. A GitHub security
+advisory will be published when the fix ships. Details are in [docs/SECURITY-MODEL.md](docs/SECURITY-MODEL.md#what-is-not-claimed).
 
 ## What each layer's attack surface is
 

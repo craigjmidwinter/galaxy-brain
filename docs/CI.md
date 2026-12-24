@@ -5,6 +5,10 @@ One workflow, `.github/workflows/ci.yml`, runs the test cells. It runs on GitHub
 if the layers it could break were built. This page lists the cells, the steps in each, the steps that do not
 block, why, and what would make each one block. It describes the workflow as it is; it does not change it.
 
+**Every hosted job is gated.** Each job in `ci.yml` and `pages.yml` carries a job-level `if:` that lets it run only in a
+public repository or on a manual run (`workflow_dispatch`), so a private copy of this tree creates skipped jobs, never
+billed ones. `tools/workflow_gate_test.py` (the `docs` job) fails on a job without the gate.
+
 **What "blocking" means here.** A step is blocking when its failure turns its job red, which turns the workflow
 run red. A step with `continue-on-error: true` can fail without that. Whether a red run also stops a merge is a
 repository setting (branch protection) that is not in this tree, so this page cannot say; it says only what the
@@ -24,8 +28,8 @@ after an earlier step failed, so one red layer cannot hide whether the others ar
 | `f3` | `ubuntu-latest`, 3.12 | no private infrastructure ships: nothing beyond `tools/f3-baseline.json`; the release-candidate check's own fault test | **yes** |
 | `minds-eye-brand` | `ubuntu-latest`, 3.13 | the brand contrast ratios and the derived rasters | **yes** |
 
-**No macOS or Windows cell (2026-12-03, a cost ruling).** macOS runs from `mac.yml` (below, maintainers only). Windows is not
-in Actions: it is covered by the Windows job scripts, run as galaxy-brain jobs on a real Windows host, and its
+**No hosted macOS or Windows cell (2026-12-03, a cost ruling).** macOS runs from `mac.yml` (below, maintainers only). The one
+Windows job in Actions is none: Windows is covered by the Windows job scripts, run as galaxy-brain jobs on a real Windows host, and its
 record is [WINDOWS.md](WINDOWS.md).
 
 **`mac.yml`, the macOS suite on a maintainer's Mac (development repository only).** It and
@@ -65,8 +69,27 @@ Nothing in `ci.yml` is `continue-on-error` now. The non-blocking steps were all 
 `tools/windows_ratchet.py` and `tools/windows-baseline.json` stay: the ratchet's rule (fail only on new breakage,
 the baseline only shrinks) is how the Windows job scripts' results are read, and its own selftest still runs in
 the 3.12 cell. The baseline lists brainstem `boundaries`, `capture`, `check_manifest`, `fixtures`, `gen-cli`,
-`stem-steward` (6 suites); galaxy-brain at most 1 failure; minds-eye 0. The open work is the katra task
-`windows-portability-of-brainstem`.
+`stem-steward` (6 suites); galaxy-brain at most 0 failures; minds-eye at most 0; the boundary gate may fail
+(`boundary.may_fail` is true). The open work is the katra task `windows-portability-of-brainstem`.
+
+## The Windows gate
+
+One command runs every layer on a Windows host and applies the ratchet. Run it from a checkout root, by hand:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\windows_gate.ps1 [-Sha <sha>] [-Baseline <json>]
+```
+
+It runs the galaxy-brain suite (`tools/check_windows_gb_suite.ps1`), brainstem's `run-tests.sh` under Git Bash,
+the minds-eye tests and the boundary gate, with scratch state. Logs go to `%TEMP%\gb-windows-gate\<sha>\`.
+The last line is `WINDOWS-GATE PASS <sha>` (exit 0) or `WINDOWS-GATE FAIL <sha>` (exit 1). A galaxy-brain run
+that is deferred (exit 3) is a failure, not a pass. `-Sha` must name the checked-out commit.
+
+A fresh box is prepared once, as a standard user, with `tools/ec2_windows_bootstrap.ps1` (Python 3.12 from
+python.org's NuGet package, so no MSI, and psmux 3.3.8, both pinned by sha256; Git must already be there).
+
+The epic branches also ran it as a self-hosted Actions job (`windows-gate`); that job is not on `main`, because a
+public repository carries no self-hosted job. The direct run on the Windows box is the gate of record.
 
 ## When a cell is red
 

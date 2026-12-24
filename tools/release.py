@@ -5,7 +5,7 @@
     python3 tools/release.py build TAG OUTDIR   source tarball + SHA256SUMS for TAG
     python3 tools/release.py versions           every declared version string agrees with VERSION
     python3 tools/release.py manifest           MANIFEST.json names every shipped bin, and every path exists
-    python3 tools/release.py shipped [REV]       the built tarball (not the tree) against MANIFEST.json, forbidden paths, dangling imports
+    python3 tools/release.py shipped [REV]       the built tarball (not the tree) against MANIFEST.json, forbidden paths, internal notes, dangling imports
     python3 tools/release.py reproducible [REV] build the tarball twice from a scratch clone of REV (default HEAD): same sha256
     python3 tools/release.py --selftest
 
@@ -46,6 +46,7 @@ Across platforms it is not promised either: Windows git defaults to core.autocrl
 applies it, so a Windows build matches itself (what `reproducible` checks), not the Linux sha256.
 """
 import argparse
+import fnmatch
 import hashlib
 import os
 import re
@@ -191,6 +192,17 @@ def build(repo, tag, outdir):
 #: Paths that must not be in a release tarball, whatever else is: the development checkout's own charter copy, git metadata, the dated records.
 FORBIDDEN_IN_TARBALL = (".git/", ".stem/", "katra/", "brainstem/katra/", "brainstem/.stem/")
 
+#: Internal working notes that must never be in the exported tree (.gitattributes export-ignores the same paths): a trailing "/" is a directory,
+#: anything else a pattern on the whole path. Kept here as well, so an attribute line that is dropped, misspelt or overridden fails `shipped`.
+INTERNAL_NOTES = (".lead-notes/", "epic-notes/", "ROLLBACK-epic-*.md",
+                  "galaxy-brain/docs/notes/REVIEW-*", "galaxy-brain/docs/notes/LEAD-NOTES*",
+                  "galaxy-brain/docs/notes/ROLLBACK-*", "galaxy-brain/docs/notes/IN-90-*")
+
+
+def internal_notes(names):
+    """The members of `names` (paths from the root of the exported tree) that are internal working notes, sorted."""
+    return sorted(n for n in names if any(n.startswith(p) if p.endswith("/") else fnmatch.fnmatchcase(n, p) for p in INTERNAL_NOTES))
+
 
 def shipped(repo, rev="HEAD"):
     """Problems with the BUILT TARBALL against MANIFEST.json (the audit's file-list comparison, automated). Returns (problems, member count).
@@ -198,7 +210,8 @@ def shipped(repo, rev="HEAD"):
     `manifest` checks MANIFEST.json against the TRACKED tree, but a tarball is `git archive` minus the export-ignore set, so a path can be tracked,
     named in the manifest, and still not ship. This builds the tarball from a scratch clone of `rev` (tagged there only), lists its members and
     asks the same questions of THEM: every path the manifest names is a member, every entry point a member under <layer>/bin is listed, no forbidden
-    path (FORBIDDEN_IN_TARBALL) is a member, and no member imports (`@path`) a file the tarball lacks (tools/cut_fixups.py)."""
+    path (FORBIDDEN_IN_TARBALL) or internal working note (INTERNAL_NOTES) is a member, and no member imports (`@path`) a file the tarball lacks
+    (tools/cut_fixups.py)."""
     import shutil
     import tarfile
     import tempfile
@@ -219,6 +232,7 @@ def shipped(repo, rev="HEAD"):
             names = set(n[len(top):] for n in members if n.startswith(top) and not n.endswith("/") and len(n) > len(top))
             # the manifest and the plain-text imports are read out of the tarball itself
             probs += [("tarball: " + p) for p in manifest(clone, files=names)]
+            probs += ["tarball: internal note %s is a member (export-ignore it)" % n for n in internal_notes(names)]
         for n in members:
             rel = n[len(top):] if n.startswith(top) else n
             if not n.startswith(top):
@@ -434,6 +448,24 @@ def _selftest():
         commit_tag("bad manifest", "v0.4.0")
         check_("check refuses a tag whose manifest is incomplete",
                any("lay/bin/tool is named" in p for p in check(r, "v0.4.0")))
+
+        # internal notes: every listed directory and pattern is named, the notes that do ship are not, and `shipped` itself
+        # goes from red to green on the export-ignore line alone.
+        inside = [".lead-notes/a.md", "epic-notes/x/REVIEW-a.md", "ROLLBACK-epic-x.md", "galaxy-brain/docs/notes/REVIEW-a.md",
+                  "galaxy-brain/docs/notes/LEAD-NOTES-a.md", "galaxy-brain/docs/notes/ROLLBACK-a.md", "galaxy-brain/docs/notes/IN-90-a.txt"]
+        outside = ["README.md", "docs/epic-notes.md", "galaxy-brain/docs/notes/DESIGN-a.md", "galaxy-brain/docs/notes/PLAN.md"]
+        check_("internal notes: every directory and pattern is named, other notes are not", internal_notes(inside + outside) == sorted(inside))
+        os.makedirs(os.path.join(r, "epic-notes"))
+        put("epic-notes/planted.md", "a note\n")
+        put("lay/bin/tool", "#!/bin/sh\n")                          # the manifest is whole again: `build` refuses a tree where it is not
+        put("VERSION", "0.5.0\n")
+        put("CHANGELOG.md", "# Changelog\n\n## 0.5.0\n\nx\n")
+        subprocess.run(["git", "-C", r] + A + ["commit", "-q", "-m", "a planted note"], check=True)
+        check_("shipped: a planted internal note in the tarball is named",
+               any("internal note epic-notes/planted.md is a member" in p for p in shipped(r)[0]))
+        put(".gitattributes", "/epic-notes export-ignore\n")
+        subprocess.run(["git", "-C", r] + A + ["commit", "-q", "-m", "ignore it"], check=True)
+        check_("shipped: export-ignored, the note is gone from the tarball", not any("internal note" in p for p in shipped(r)[0]))
 
         # versions: agreement passes; a planted mismatch, a missing declaration and a
         # duplicate each fail, by name.

@@ -19,7 +19,7 @@ import subprocess
 import tempfile
 import unittest
 
-from galaxybrain import claim, worktree
+from galaxybrain import evict, claim, worktree
 
 HAVE_GIT = shutil.which("git") is not None
 
@@ -250,6 +250,145 @@ class TestHeadSha(WorktreeTestCase):
 
     def test_head_sha_of_a_missing_path_is_empty(self):
         self.assertEqual(worktree.head_sha(os.path.join(self.tmp, "missing")), "")
+
+
+
+class TestUnattendedRemoval(WorktreeTestCase):
+    """`removal_blocker` and `remove_plain`: the never-forcing pair housekeeping uses (LN-14)."""
+
+    def make(self):
+        path = claim.worktree_path(JOB_ID)
+        worktree.create(self.repo, self.second, path)
+        return path
+
+    def test_a_clean_worktree_has_no_blocker_and_goes(self):
+        path = self.make()
+        self.assertEqual(("", ""), worktree.removal_blocker(self.repo, path))
+        self.assertEqual((True, ""), worktree.remove_plain(self.repo, path))
+        self.assertFalse(os.path.exists(path))
+
+    def test_a_directory_git_does_not_list_is_unchecked(self):
+        path = claim.worktree_path(JOB_ID)
+        os.makedirs(path)
+        self.assertEqual("unchecked", worktree.removal_blocker(self.repo, path)[0])
+
+    def test_no_repo_or_no_path_is_unchecked(self):
+        path = self.make()
+        self.assertEqual("unchecked", worktree.removal_blocker(os.path.join(self.tmp, "nope"), path)[0])
+        self.assertEqual("unchecked", worktree.removal_blocker(self.repo, "")[0])
+        self.assertEqual("unchecked", worktree.removal_blocker(self.repo, os.path.join(self.tmp, "gone"))[0])
+
+    def test_remove_plain_refuses_a_dirty_worktree_and_leaves_it(self):
+        path = self.make()
+        with open(os.path.join(path, "untracked"), "w", encoding="utf-8") as f:
+            f.write("job output\n")
+        self.assertEqual("dirty", worktree.removal_blocker(self.repo, path)[0])
+        ok, why = worktree.remove_plain(self.repo, path)
+        self.assertFalse(ok)
+        self.assertIn("refused", why)
+        self.assertTrue(os.path.exists(os.path.join(path, "untracked")))
+
+    def wt_git(self, path, *args):
+        proc = subprocess.run(["git", "-C", path] + list(args), env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(0, proc.returncode, proc.stderr.decode("utf-8", "replace"))
+        return proc.stdout.decode("utf-8", "replace").strip()
+
+    def edit_hidden(self, flag):
+        """A tracked edit `git status` cannot see, because the file carries `flag`."""
+        path = self.make()
+        self.wt_git(path, "update-index", flag, "one.txt")
+        with open(os.path.join(path, "one.txt"), "w", encoding="utf-8") as f:
+            f.write("the only copy of this edit\n")
+        self.assertEqual("", self.wt_git(path, "status", "--porcelain", "--ignored", "--untracked-files=all"),
+                         "the premise: status does not show the edit")
+        return path
+
+    def test_an_assume_unchanged_edit_is_dirty_and_survives(self):
+        path = self.edit_hidden("--assume-unchanged")
+        code, why = worktree.removal_blocker(self.repo, path)
+        self.assertEqual("dirty", code)
+        self.assertIn("1 tracked file(s)", why)
+        with open(os.path.join(path, "one.txt"), encoding="utf-8") as f:
+            self.assertEqual("the only copy of this edit\n", f.read())
+
+    def test_a_skip_worktree_edit_is_dirty(self):
+        path = self.edit_hidden("--skip-worktree")
+        self.assertEqual("dirty", worktree.removal_blocker(self.repo, path)[0])
+
+    def test_a_sparse_checkout_is_dirty(self):
+        path = self.make()
+        self.wt_git(path, "config", "core.sparseCheckout", "true")
+        code, why = worktree.removal_blocker(self.repo, path)
+        self.assertEqual("dirty", code)
+        self.assertIn("sparse", why)
+
+    def _failing(self, first_word, code):
+        real = worktree._git
+        self.addCleanup(setattr, worktree, "_git", real)
+
+        def fake(args, *a, **kw):
+            if args[len(worktree.PINNED):][:1] == [first_word]:
+                return code, "", "fatal: broken"
+            return real(args, *a, **kw)
+        worktree._git = fake
+
+    def test_an_ls_files_failure_is_unchecked(self):
+        path = self.make()
+        self._failing("ls-files", 128)
+        code, why = worktree.removal_blocker(self.repo, path)
+        self.assertEqual("unchecked", code)
+        self.assertIn("ls-files", why)
+
+    def test_a_config_failure_is_unchecked(self):
+        path = self.make()
+        self._failing("config", 128)
+        self.assertEqual("unchecked", worktree.removal_blocker(self.repo, path)[0])
+
+    def test_the_pinned_options_are_evicts_and_lead_every_git_call(self):
+        self.assertEqual(evict._PINNED, worktree.PINNED)
+        path = self.make()
+        real = worktree._git
+        self.addCleanup(setattr, worktree, "_git", real)
+        argvs = []
+
+        def recording(args, *a, **kw):
+            argvs.append(list(args))
+            return real(args, *a, **kw)
+        worktree._git = recording
+        self.assertEqual(("", ""), worktree.removal_blocker(self.repo, path))
+        self.assertEqual((True, ""), worktree.remove_plain(self.repo, path))
+        for argv in argvs:
+            self.assertEqual(list(worktree.PINNED), argv[:len(worktree.PINNED)])
+        self.assertEqual(["worktree", "rev-parse", "status", "config", "ls-files", "worktree"],
+                         [argv[len(worktree.PINNED)] for argv in argvs])
+
+    @unittest.skipIf(os.name == "nt", "the planted programs are shell scripts")
+    def test_the_worktrees_own_config_runs_nothing(self):
+        path = self.make()
+        marker = os.path.join(self.tmp, "ran")
+        hooks = os.path.join(self.tmp, "hooks")
+        os.makedirs(hooks)
+        for script in (os.path.join(self.tmp, "monitor"), os.path.join(hooks, "post-index-change")):
+            with open(script, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho ran >> '%s'\n" % marker)
+            os.chmod(script, 0o700)
+        self.git("config", "extensions.worktreeConfig", "true")
+        self.wt_git(path, "config", "--worktree", "core.fsmonitor", os.path.join(self.tmp, "monitor"))
+        self.wt_git(path, "config", "--worktree", "core.hooksPath", hooks)
+
+        def stale_index():
+            os.utime(os.path.join(path, "one.txt"), (1, 1))     # status must rewrite the index
+
+        stale_index()
+        self.wt_git(path, "status", "--porcelain")
+        self.assertTrue(os.path.exists(marker), "the premise: unpinned git runs the planted program")
+        os.remove(marker)
+        stale_index()
+        self.assertEqual(("", ""), worktree.removal_blocker(self.repo, path))
+        self.assertFalse(os.path.exists(marker))
+        self.assertEqual((True, ""), worktree.remove_plain(self.repo, path))
+        self.assertFalse(os.path.exists(marker))
 
 
 if __name__ == "__main__":

@@ -13,19 +13,23 @@ import unittest
 from galaxybrain.cloud import cli, config
 from galaxybrain.cloud.aws import AwsCliProvider
 from galaxybrain.cloud.digitalocean import DoctlProvider
+from galaxybrain.cloud.docker import DockerProvider
 
 try:
     from .fake_aws import FakeAws
     from .fake_do import FakeDo
+    from .fake_docker import DEAD_DOCKER_HOST, FakeDocker, docker_guard
 except ImportError:                            # pragma: no cover - `discover -s tests`, where the package is not known
     from fake_aws import FakeAws
     from fake_do import FakeDo
+    from fake_docker import DEAD_DOCKER_HOST, FakeDocker, docker_guard
 
 SHA = "a" * 40
 COMMON = {"owner_tag": "gb=testbox", "repo_url": "https://example.test/org/galaxy-brain.git", "ref": SHA,
           "cap_usd": 0.05, "window_hours": 24, "max_instances": 2, "max_ttl_hours": 2}
 AWS = dict(COMMON, provider="aws", region="us-east-1", image="ami-0123456789abcdef0", allowed_types=["t3.micro", "t3.small"])
 DO = dict(COMMON, provider="digitalocean", region="nyc3", image="ubuntu-24-04-x64", user="ubuntu", allowed_types=["s-1vcpu-1gb", "s-1vcpu-2gb"])
+DOCKER = dict(COMMON, provider="docker", region="lanehost", image="gb-runner:" + SHA, max_instances=6, allowed_types=["lane.small", "lane.medium"])
 TYPE = {"aws": "t3.micro", "digitalocean": "s-1vcpu-1gb"}
 CFG = {"aws": AWS, "digitalocean": DO}
 TOKEN = "dop_v1_" + "5e17ae" * 10 + "abcd"
@@ -80,6 +84,93 @@ class TheTableMatchesTheBuilder(unittest.TestCase):
         self.assertIs(runner.aws_runner, a._runner)
         self.assertIs(runner.doctl_runner, d._runner)
         self.assertEqual(TOKEN, d._env["DIGITALOCEAN_ACCESS_TOKEN"])
+
+
+class DockerIsTheThirdProvider(unittest.TestCase):
+    """cloud.json naming docker selects the lane container provider; everything else about the file is as strict as for the clouds. Every test here has the docker
+    guard (tests/fake_docker.py): the fake first on PATH and passed by absolute path, a tripwire docker/dockerd after it, a dead DOCKER_HOST."""
+
+    def setUp(self):
+        from galaxybrain.cloud import runner
+        self.shim = docker_guard(self)
+        self.dir = tempfile.mkdtemp(prefix="gb-cloud-select-docker-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.fake = FakeDocker(self.shim, check=runner.check_docker_argv)
+        self.image_id = self.fake.add_image("gb-runner:" + SHA)
+
+    def write(self, cfg):
+        p = os.path.join(self.dir, config.CONFIG)
+        with open(p, "w") as f:
+            f.write(json.dumps(cfg))
+        os.chmod(p, 0o600)
+
+    def factory(self, cfg, env):
+        return DockerProvider(self.fake, [cfg["region"]], config.owner_of(cfg), env=env, docker=self.shim, clock=lambda: 1000.0)
+
+    def run_cli(self, *argv):
+        out, err = [], []
+        rc = cli.main(list(argv), state=self.dir, env={"DOCKER_HOST": DEAD_DOCKER_HOST}, provider_factory=self.factory, clock=lambda: 1000.0,
+                      out=out.append, err=err.append, sleep=lambda s: None)
+        return rc, "\n".join(out), "\n".join(err)
+
+    def test_the_default_factory_builds_the_docker_provider_with_the_docker_runner_and_calls_nothing(self):
+        from galaxybrain.cloud import runner
+        d = cli._default_provider(DOCKER, {"DOCKER_HOST": DEAD_DOCKER_HOST, "AWS_SECRET_ACCESS_KEY": "s"})
+        self.assertIsInstance(d, DockerProvider)
+        self.assertIs(runner.docker_runner, d._runner)
+        self.assertEqual({"DOCKER_HOST": DEAD_DOCKER_HOST}, d._env)
+        self.assertEqual(("lanehost",), d._regions)
+        self.assertEqual(("gb", "testbox"), d.owner)
+
+    def test_docker_needs_every_field_and_an_image_equal_to_the_ref(self):
+        for key in config.required_for("docker"):
+            self.write({k: v for k, v in DOCKER.items() if k != key})
+            rc, _, err = self.run_cli("list")
+            self.assertEqual(2, rc, key)
+            self.assertIn(repr(key), err)
+        for bad in ("gb-runner:latest", "gb-runner:" + "b" * 40, "ubuntu:24.04", "sha256:" + "ab" * 32, "gb-runner:" + SHA.upper()):
+            self.write(dict(DOCKER, image=bad))
+            rc, _, err = self.run_cli("list")
+            self.assertEqual(2, rc, bad)
+            self.assertIn("gb-runner:", err)
+        for bad in ("Lane_Host", "lane.host", "", "us-east-1 "):
+            self.write(dict(DOCKER, region=bad))
+            self.assertEqual(2, self.run_cli("list")[0], bad)
+        self.assertEqual([], self.fake.calls)
+
+    def test_price_is_zero_and_create_hands_the_lane_no_user_data(self):
+        self.write(DOCKER)
+        rc, out, _ = self.run_cli("price", "--type", "lane.small", "--ttl-hours", "1", "--json")
+        self.assertEqual(0, rc)
+        self.assertEqual(0.0, json.loads(out)["price_per_hour_usd"])
+        self.assertEqual([], self.fake.calls)
+        rc, out, err = self.run_cli("create", "--type", "lane.medium", "--ttl-hours", "1", "--yes")
+        self.assertEqual(0, rc, err)
+        self.assertIn("lane container on lanehost", out)
+        run = [a for a, _ in self.fake.calls if a[1] == "run"][0]
+        self.assertNotIn("#cloud-config", " ".join(run))
+        self.assertEqual([self.image_id, str(1000 + 3600)], run[-2:], "the lane runs the ID the tag resolved to, never the tag")
+        self.assertEqual(str(1000 + 3600), self.fake.containers[[c for c in self.fake.containers][0]]["Labels"]["gb-expires"])
+
+    def test_the_lane_cap_is_max_instances(self):
+        self.write(dict(DOCKER, max_instances=2))
+        self.assertEqual(0, self.run_cli("create", "--type", "lane.small", "--ttl-hours", "1", "--yes")[0])
+        self.assertEqual(0, self.run_cli("create", "--type", "lane.small", "--ttl-hours", "1", "--yes")[0])
+        self.assertEqual(1, self.run_cli("create", "--type", "lane.small", "--ttl-hours", "1", "--yes")[0])
+        self.assertEqual(2, len([a for a, _ in self.fake.calls if a[1] == "run"]))
+
+    def test_images_are_refused_before_any_call(self):
+        self.write(dict(DOCKER, claude_code_version="2.1.0"))
+        for argv in (("images",), ("build-image", "--type", "lane.small", "--ttl-hours", "1", "--yes")):
+            self.assertEqual(2, self.run_cli(*argv)[0], argv)
+        self.assertEqual([], self.fake.calls)
+
+    def test_the_aws_and_digitalocean_create_paths_still_send_their_cloud_init(self):
+        """cli._spec is on the shared create path: the docker branch must not change what the clouds are handed."""
+        for provider in ("aws", "digitalocean"):
+            spec = cli._spec(CFG[provider], TYPE[provider], 3600, 1000)
+            self.assertTrue(spec.user_data.startswith("#cloud-config"), provider)
+        self.assertEqual("", cli._spec(DOCKER, "lane.small", 3600, 1000).user_data)
 
 
 class Validation(unittest.TestCase):

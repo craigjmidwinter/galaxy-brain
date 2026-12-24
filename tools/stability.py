@@ -22,7 +22,8 @@ WHAT IS IN IT (v1):
     that does not build its parser with argparse is recorded as {"argparse": false}: its surface
     is not captured yet, and the file says so rather than inventing one.
   * routes: gbd's route table (galaxybrain.api.ROUTES) and stemd's served routes
-    (stemd.served_routes()). The control and sensitive routes STABILITY.md lists carry
+    (stemd.served_routes(), plus every route an eye door may serve, stemd.eye_routes(), so a
+    door-only route is never invisible here). The control and sensitive routes STABILITY.md lists carry
     `"unstable": true`.
 
   * events: the bus line format. The ten base keys, the payload keys, the `session` prefixes and
@@ -70,8 +71,11 @@ PROBES = ("--help", "--stability-probe")
 
 #: STABILITY.md, "Control and sensitive routes: published, never stable". A route is unstable when
 #: its path equals one of these or starts with one ending in "/".
+#: /api/sessions-index and /api/focus (eye-contract/1, SC-05) stay unstable until the eye has
+#: shipped to every node; the eye's promise is its contract number, not this class.
 UNSTABLE_ROUTES = ("/api/type", "/api/press", "/api/send", "/api/enqueue", "/api/pane/",
-                   "/api/transcript", "/api/unlock", "/api/secret-inventory")
+                   "/api/transcript", "/api/unlock", "/api/secret-inventory",
+                   "/api/sessions-index", "/api/focus")
 
 # The child: run one script with argparse intercepted, print its tree after MARK.
 _CLI_CHILD = r'''
@@ -146,7 +150,8 @@ sys.path.insert(0, bindir)
 loader = importlib.machinery.SourceFileLoader("_stemd_surface", os.path.join(bindir, "stemd"))
 mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("_stemd_surface", loader))
 loader.exec_module(mod)
-stemd = sorted([m, p] for m, p in mod.served_routes())
+eye = getattr(mod, "eye_routes", None)            # the eye doors' routes: visible here too
+stemd = sorted([m, p] for m, p in set(mod.served_routes()) | (set(eye()) if eye else set()))
 sys.stdout.write(MARK + json.dumps({"gbd": gbd, "stemd": stemd}) + "\n")
 '''
 
@@ -163,7 +168,8 @@ out = {"base_keys": list(events.BASE_KEYS), "payload_keys": list(events.PAYLOAD_
        "states": sorted(events.ALL_STATES),
        "session_prefixes": sorted({f("x").split("/")[0] + "/" for f in (
            events.job_subject, lambda x: events.session_subject("r", x), events.runner_subject,
-           lambda x: events.envelope_subject(x))})}
+           lambda x: events.envelope_subject(x), events.project_subject,
+           lambda x: events.lane_subject("p", x), events.link_subject, events.key_subject)})}
 docs = {}
 for mod, attr in (("spec", "SPEC_VERSION"), ("envelope", "VERSION"), ("projectfile", "VERSION")):
     try:
@@ -391,21 +397,44 @@ def _token(item):
     return item.split()[-1] if not item.endswith((" schema", " version")) else item.split()[-2]
 
 
+def _widened(item, old, new):
+    """The words an Added line must contain when a flag or argument only accepts MORE than it did, else None (the change
+    is breaking). Two widenings count, and nothing else about the item may differ:
+      * choices were added and none was removed: each added choice is named;
+      * a flag taking one value became repeatable (store -> append): the flag is named.
+    Every call that worked before still works, so these are additions. The reverse of either is a change."""
+    if not item.startswith(("flag ", "argument ")):
+        return None
+    a, b = json.loads(old), json.loads(new)
+    words = []
+    if "choices" in a and "choices" in b and a["choices"] != b["choices"]:
+        if not set(a["choices"]) < set(b["choices"]):
+            return None
+        words += sorted(set(b["choices"]) - set(a["choices"]))
+        a["choices"] = b["choices"]
+    if item.startswith("flag ") and (a.get("action"), b.get("action")) == ("StoreAction", "AppendAction"):
+        words.append(_token(item))
+        a["action"] = b["action"]
+    return words if words and a == b else None
+
+
 def compare(old, new, old_version, new_version, old_changelog, new_changelog):
     """[problem] when `new` breaks a rule against `old`; [] when the release may ship."""
     a, b = flatten(old), flatten(new)
     added = sorted(set(b) - set(a))
     removed = sorted(set(a) - set(b))
-    changed = sorted(k for k in set(a) & set(b) if a[k] != b[k])
+    differs = sorted(k for k in set(a) & set(b) if a[k] != b[k])
+    widened = {k: w for k, w in ((k, _widened(k, a[k], b[k])) for k in differs) if w}
+    changed = [k for k in differs if k not in widened]
     probs = []
     ov, nv = _semver(old_version), _semver(new_version)
     if ov is None or nv is None:
         return ["a version is not MAJOR.MINOR.PATCH: %r -> %r" % (old_version, new_version)]
-    if not (added or removed or changed):
+    if not (added or removed or changed or widened):
         return []
     if nv[:2] == ov[:2]:
         probs.append("%s -> %s is a PATCH, and the surface changed (%d added, %d removed, %d changed)"
-                     % (old_version, new_version, len(added), len(removed), len(changed)))
+                     % (old_version, new_version, len(added) + len(widened), len(removed), len(changed)))
     deprecated = "\n".join(_subsection(_section(old_changelog, v), "Deprecated")
                            for v in re.findall(r"^## (\S+)", old_changelog or "", re.M))
     for item in removed + changed:
@@ -417,6 +446,11 @@ def compare(old, new, old_version, new_version, old_changelog, new_changelog):
         if _token(item) not in added_text:
             probs.append("%s: added with no Added line naming %s under ## %s"
                          % (item, _token(item), new_version))
+    for item, words in sorted(widened.items()):
+        for word in words:
+            if not re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(word), added_text):
+                probs.append("%s: accepts more than before with no Added line naming %s under ## %s"
+                             % (item, word, new_version))
     return probs
 
 
@@ -488,6 +522,32 @@ def compare_selftest():
     retyped["cli"]["bin/gb"]["options"][0]["nargs"] = 1
     p = compare(old, retyped, "0.2.0", "0.3.0", cl, cl)
     assert p and "--json" in p[0] and "changed" in p[0], p
+    # An item that only accepts more is an addition; one that accepts less is still a change.
+    narrow = json.loads(json.dumps(old))
+    narrow["cli"]["bin/gb"]["options"].append({"action": "StoreAction", "flags": ["--set"], "nargs": None,
+                                               "required": False})
+    narrow["cli"]["bin/gb"]["positionals"].append({"action": "StoreAction", "name": "verb", "nargs": None,
+                                                   "choices": ["list", "show"]})
+    wide = json.loads(json.dumps(narrow))
+    wide["cli"]["bin/gb"]["options"][1]["action"] = "AppendAction"
+    wide["cli"]["bin/gb"]["positionals"][0]["choices"] = ["export", "list", "show"]
+    wide_cl = cl + "\n## 0.3.0\n\n### Added\n\n- `verb` gains `export`; `--set` can be repeated\n"
+    assert compare(narrow, wide, "0.2.0", "0.3.0", cl, wide_cl) == [], \
+        compare(narrow, wide, "0.2.0", "0.3.0", cl, wide_cl)
+    p = compare(narrow, wide, "0.2.0", "0.3.0", cl, cl + "\n## 0.3.0\n\n### Added\n\n- `--settle`, exports\n")
+    assert len(p) == 2 and "naming export" in p[0] and "naming --set" in p[1], p
+    assert any("is a PATCH" in x for x in compare(narrow, wide, "0.2.0", "0.2.1", cl, cl)), "not in a PATCH"
+    p = compare(wide, narrow, "0.2.0", "0.3.0", cl, wide_cl)
+    assert len(p) == 2 and all("changed" in x and "Deprecated" in x for x in p), \
+        "a removed choice, and a repeatable flag made single, stay breaking: %r" % p
+    swapped = json.loads(json.dumps(wide))
+    swapped["cli"]["bin/gb"]["positionals"][0]["choices"] = ["export", "list"]
+    p = compare(narrow, swapped, "0.2.0", "0.3.0", cl, wide_cl)
+    assert len(p) == 1 and "verb" in p[0] and "changed" in p[0], "one choice added and one removed: %r" % p
+    stricter = json.loads(json.dumps(wide))
+    stricter["cli"]["bin/gb"]["options"][1]["required"] = True
+    p = compare(narrow, stricter, "0.2.0", "0.3.0", cl, wide_cl)
+    assert len(p) == 1 and "--set" in p[0] and "changed" in p[0], "repeatable but now required: %r" % p
     bumped = json.loads(json.dumps(old))
     bumped["input_documents"]["spec"] = 2
     assert any("spec" in x for x in compare(old, bumped, "0.2.0", "0.3.0", cl, cl))
@@ -524,6 +584,10 @@ def job_subject(x): return "job/" + x
 def session_subject(r, x): return "fsession/%s/%s" % (r, x)
 def runner_subject(x): return "runner/" + x
 def envelope_subject(x): return "envelope/" + x
+def project_subject(x): return "project/" + x
+def lane_subject(p, x): return "lane/%s/%s" % (p, x)
+def link_subject(x): return "link/" + x
+def key_subject(x): return "key/" + x
 '''
 
 
@@ -612,12 +676,25 @@ def selftest():
         with open(os.path.join(root, SURFACE), "w", encoding="utf-8") as f:
             f.write(render(generate(root)))
         assert check(root, out=sink) == 0
+        # FAULT 2b: a route only an eye door serves (stemd.eye_routes(), not Handler) is surface
+        # too, so adding one without regenerating fails (the B0-4 follow-up review ruling).
+        good = render(generate(root))
+        _fake_tree(tmp, extra_route='\ndef eye_routes():\n    return {("GET", "/api/eye-door-only")}')
+        assert any(r["path"] == "/api/eye-door-only" for r in generate(root)["routes"]["stemd"]), \
+            "an eye door's route is read beside served_routes()"
+        with open(os.path.join(root, SURFACE), "w", encoding="utf-8") as f:
+            f.write(good)
+        assert check(root, out=sink) == 1, "an added eye-door route must fail the gate"
+        _fake_tree(tmp)
+        with open(os.path.join(root, SURFACE), "w", encoding="utf-8") as f:
+            f.write(render(generate(root)))
         assert is_unstable("/api/transcript/x") and not is_unstable("/api/typewriter")
         ev = s["events"]
         assert ev["galaxy_brain_states"] == ["job-done", "job-queued"], ev
         assert ev["brainstem_kinds"] == ["done", "working"], ev
         assert ev["schema_not_1"] == {"grant-recorded": 2}, ev
-        assert ev["session_prefixes"] == ["envelope/", "fsession/", "job/", "runner/"], ev
+        assert ev["session_prefixes"] == ["envelope/", "fsession/", "job/", "key/", "lane/", "link/",
+                                          "project/", "runner/"], ev
         assert s["input_documents"] == {"spec": 1}, s["input_documents"]
         # FAULT 3: an added event state without regenerating fails.
         good = render(generate(root))

@@ -1,0 +1,10 @@
+{
+  "route": "GET /api/sessions-index",
+  "case": "unavailable",
+  "note": "The session index is missing, unreadable or not one (or the records have not been folded yet, at a daemon's start): 503, never an empty list.",
+  "given": "index-unreadable",
+  "request": {"method": "GET", "path": "/api/sessions-index"},
+  "status": 503,
+  "exact": ["$.available", "$.kind"],
+  "body": {"available": false, "at": 1700000000, "kind": "sessions-index", "error": "the session index cannot be read"}
+}

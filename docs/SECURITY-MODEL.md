@@ -75,10 +75,13 @@ the cited file is right and this page is stale.
 - **The bind address comes from a credential, and there is no flag for it.** With no `lan-token` file stemd binds
   `127.0.0.1` only. `stemd --grant-lan` mints the token, and the next start binds `0.0.0.0`
   (`brainstem/bin/stemd:192`, `:1563`; `brainstem/SECURITY.md:32-38`).
+- **The one bind flag only narrows.** `stemd --loopback-only` binds `127.0.0.1` even when a token exists and leaves
+  the token untouched; without a token it changes nothing. The Windows stack supervisor passes it unless `-Bind lan`
+  is given, and refuses to adopt a running stemd that listens off loopback (`brainstem/SECURITY.md:40-46`).
 - **The token** is 256 bits from `secrets.token_urlsafe`, stored at `$CC_COCKPIT_STATE/lan-token` mode `0600`,
   compared in constant time, and checked before a request body is read (`brainstem/bin/stemd:407`;
-  `brainstem/SECURITY.md:40-44`).
-- **RFC1918-only deployment is a property of your network, not of this code** (`brainstem/SECURITY.md:46-48`).
+  `brainstem/SECURITY.md:48-52`).
+- **RFC1918-only deployment is a property of your network, not of this code** (`brainstem/SECURITY.md:54-56`).
 
 ### The gates on every request, in order
 
@@ -319,7 +322,7 @@ spending cap. Nothing is hosted and no account but the operator's is involved
   runner (`galaxy-brain/galaxybrain/cloud/cloudinit.py:8-10`).
 - **`gb cloud create --join` is on main and refused unless the operator turns it on:** `cloud.json` needs a `join`
   object with `enabled: true`, and the command needs `--join`, `--name` and `--yes`
-  (`galaxy-brain/galaxybrain/cloud/config.py:143-156`). It checks the machine's gb fingerprint over ssh pinned to the
+  (`galaxy-brain/galaxybrain/cloud/config.py:151-169`). It checks the machine's gb fingerprint over ssh pinned to the
   host keys from the machine's console, refuses a fingerprint the fleet already knows and a firewall that opens the gb
   port, exchanges per-node credentials by hash only, and reaches the machine through a loopback ssh tunnel; any failure
   destroys the machine. `destroy`, `reap` and `kill` revoke the credentials, the `runners` line and the admission before
@@ -350,16 +353,23 @@ spending cap. Nothing is hosted and no account but the operator's is involved
 - **The unlock throttle is global, so one LAN peer can lock out the right token.** Past 10 wrong tokens a minute,
   counted over every client, `POST /api/unlock` answers `429` without comparing anything, the correct token
   included (`brainstem/bin/stemd:257`; `brainstem/docs/API.md:280`). A per-client budget is the planned fix.
-- **Machine-to-machine fetches send the bearer before they authenticate the server (known issue, 2026-12-08; fix
-  in progress).** galaxy-brain's own fetches (a runner's poll of its conductor, the conductor's mirror of each
-  runner, job and log fetches) use plain HTTP whatever a peer's `bearer=` label says. The only check made before
-  sending is that the address is in `trusted-networks` (`galaxy-brain/galaxybrain/transport.py:2273-2312`). The
-  fingerprint is checked after the request has gone out, and a reply with no fingerprint header is not refused
-  (`transport.py:156-161`, `:202-218`). So a device that can read that network, or answer at a peer's address, can
-  capture the credential, and a server that answers at the conductor's address can serve a runner job bodies that
-  it runs. brainstem's `bearer=lan-http` likewise sends the bearer in cleartext
-  (`brainstem/SECURITY.md:106`); `bearer=pin:<sha256>` is the only mode that verifies the server first. Until the fix
-  ships, use plain LAN links only on a network where you trust every device, and otherwise tunnel them (SSH,
-  WireGuard, Tailscale). See [SECURITY.md](../SECURITY.md).
+- **Machine-to-machine fetches send the bearer before they authenticate the server (known issue, 2026-12-08; still
+  open).** galaxy-brain's own fetches (a runner's poll of its conductor, the conductor's mirror of each runner, job
+  and log fetches) use plain HTTP whatever a peer's `bearer=` label says. The only check made before sending is that
+  the address is loopback or in `trusted-networks`. So a device that can read that network, or answer at a peer's
+  address, can capture the credential. Two checks limit what else such a device can do:
+  - **Fingerprint checking fails closed:** a reply with no fingerprint header, or the wrong one, is refused. It is
+    made on the reply, after the bearer has gone, and the header is a claim, not a proof: a server that knows the
+    fingerprint can state it.
+  - **Exec lines are signed and verified:** the conductor signs `job-queued`, `job-cancel-requested` and
+    `session-requested`, and a runner verifies each against the conductor key it pinned, and that it was signed
+    recently, before it runs or cancels anything.
+
+  What remains open is that the bearer leaves before the responder is authenticated, until pinned TLS is built and
+  switched on. It is designed
+  ([DESIGN-link-auth](../galaxy-brain/docs/notes/DESIGN-link-auth-2026-12-22.md)) and not built. brainstem's
+  `bearer=lan-http` likewise sends the bearer in cleartext (`brainstem/SECURITY.md:106`); `bearer=pin:<sha256>` is
+  the only mode that verifies the server first. Carry links over an SSH tunnel (`gb link`), or a WireGuard or
+  Tailscale link you set up; plain LAN HTTP is not recommended. See [SECURITY.md](../SECURITY.md).
 - **About a third of Brainstem's rules are charter-only**, prose that nothing enforces
   (`brainstem/SECURITY.md:229-238`; [`ENFORCEMENT.md`](../brainstem/docs/ENFORCEMENT.md)).

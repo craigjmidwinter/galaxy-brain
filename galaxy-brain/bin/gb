@@ -35,6 +35,7 @@ Python 3.8, stdlib only (CONTRACT §0). `argparse`, `json`, and nothing else new
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import re
@@ -59,8 +60,10 @@ from galaxybrain import addresses                        # noqa: E402
 from galaxybrain import agents as agents_mod             # noqa: E402
 from galaxybrain import bus                              # noqa: E402
 from galaxybrain import claim as claim_mod               # noqa: E402
+from galaxybrain import clearance                        # noqa: E402
 from galaxybrain import dispatch                         # noqa: E402
 from galaxybrain import events                           # noqa: E402
+from galaxybrain import eyedevices                       # noqa: E402
 from galaxybrain import federation                       # noqa: E402
 from galaxybrain import ids                              # noqa: E402
 from galaxybrain import jobarchive                       # noqa: E402
@@ -400,6 +403,27 @@ def cmd_cloud(args):
     return cli.main(list(args.rest))
 
 
+#: Verbs handed whole to a module of their own: verb -> `galaxybrain.<module>`, which has `main(argv)`.
+EXT_VERBS = {"project": "projectcli", "lane": "lanecli", "link": "linkcli", "keys": "keyscli",
+             "secret": "secretcli", "invite": "joincli", "join": "joincli"}
+
+
+def cmd_ext(args):
+    """Pass one of `EXT_VERBS` to its module; 2 when this install does not have it."""
+    name = "galaxybrain." + EXT_VERBS[args.verb]
+    try:
+        module = importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name != name:
+            raise                                      # the module is there and something it imports is not
+        err("gb %s: not built in this version" % args.verb)
+        return 2
+    rest = list(args.rest)
+    if args.verb in ("invite", "join"):
+        rest.insert(0, args.verb)                      # one module serves both, so it is told which
+    return module.main(rest)
+
+
 def cmd_down(args):
     """End a project's sessions ON THIS MACHINE (docs/notes/PROPOSALS-FAB-UP.md).
 
@@ -595,7 +619,8 @@ def cmd_jobs_archive(args):
     for item in report["worktree_left_reasons"]:
         out("worktree left  %s  (%s)" % (item["job_id"], item["reason"]))
     for item in report["worktree_failed"]:
-        err("worktree not removed  %s  (%s)" % (item["job_id"], item["reason"]))
+        err("worktree not removed  %s  (%s)%s" % (item["job_id"], item["reason"],
+                                                  "  at %s" % item["path"] if item.get("path") else ""))
     gone = report["would_remove_worktree"] if args.dry_run else report["worktree_removed"]
     out("%s %d job(s) into %s; %d too recent, %d not finished (running or never claimed: "
         "never touched), %d skipped, %d failed; worktrees: %d %s, %d left in place, %d not removed"
@@ -716,19 +741,43 @@ def cmd_runners(args):
     return 0
 
 
+def _device_rows(now):
+    """The eye devices for `gb peers`: names, scopes, days left and last seen. Never a digest."""
+    seen = eyedevices.last_seen()
+    rows = eyedevices.list_devices(now)
+    for row in rows:
+        row["last_seen"] = seen.get(row["name"])
+    return rows
+
+
 def cmd_peers(args):
-    """Admitted peers — the file C-6 is about. Fingerprints only; they are not secrets."""
+    """Admitted peers — the file C-6 is about — then the eye devices (SC-03). Fingerprints,
+    names and scopes only; none of them is a secret."""
     admitted = transport.read_admitted()
+    now = int(time.time())
+    devices = _device_rows(now)
+    store = eyedevices.load()
     if args.json:
-        dump({"peers": admitted, "path": transport.admitted_path()})
+        dump({"peers": admitted, "path": transport.admitted_path(), "devices": devices,
+              "devices_path": eyedevices.path(), "devices_trusted": store["ok"]})
         return 0
     if not admitted:
         out("no admitted peers in %s" % transport.admitted_path())
         out("admit one with `gb admit <fingerprint> <name>` after verifying the "
             "out-of-band announce bundle by hand (C-6)")
-        return 0
     for fingerprint in sorted(admitted, key=lambda fp: admitted[fp]):
         out("%-14s %s" % (admitted[fingerprint] or "?", fingerprint))
+    if not store["ok"]:
+        err("eye devices: %s is not trusted (%s); every device is refused until it is fixed"
+            % (eyedevices.path(), store["why"]))
+    elif devices:
+        out("")
+        out("%-20s %-18s %-9s %s" % ("EYE DEVICE", "SCOPES", "DAYS LEFT", "LAST SEEN"))
+        for row in devices:
+            last = row["last_seen"]
+            out("%-20s %-18s %-9s %s" % (
+                row["name"], ",".join(row["scopes"]), "expired" if row["expired"] else row["days_left"],
+                "-" if last is None else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last))))
     return 0
 
 
@@ -932,6 +981,111 @@ def _legacy_switch(args, path):
     return 1
 
 
+def _caller():
+    """Who ran this command, as identifiers only: uid, pid and parent pid.
+    Recorded on a device-scope-granted line (decision 6) so the claim of a clearance names the
+    process that made it. It is the caller's claim about itself and proves nothing."""
+    who = {"pid": os.getpid()}
+    for key, fn in (("uid", "getuid"), ("ppid", "getppid")):
+        f = getattr(os, fn, None)
+        if f is not None:
+            who[key] = f()
+    return who
+
+
+def _device_line(state, name, payload, msg):
+    """Append one device line. False (and a warning) when the bus would not take it: the change
+    is made anyway, and stemd reports any change it did not see announced (C15)."""
+    if bus.append(events.device_event(state, name, payload, msg, "gb")):
+        return True
+    err("gb peer-token: WARNING: the %s line was not written to the bus; stemd will report the "
+        "change itself as eye-device-changed" % state)
+    return False
+
+
+def _accept_device(args):
+    """`gb peer-token accept-device <name> <sha256> --scope eye-read|eye-act [--rotate]` (SC-03).
+
+    Records only the digest the device printed. `eye-act` is a second accept of the same digest
+    and claims an unspent `eye-act` clearance for the device first (decision 6); `--rotate` gives
+    `eye-read` only (C3). Every outcome that writes puts one waking line on the bus."""
+    name = (args.name or "").strip()
+    digest = eyedevices.normalize_digest(args.digest)
+    now = int(time.time())
+    if not eyedevices.valid_name(name):
+        err("gb peer-token accept-device: a device name is 3 to 32 of a-z, 0-9 and -; nothing written")
+        return 1
+    if not digest:
+        err("gb peer-token accept-device: the digest must be the 64-hex sha256 the device printed; "
+            "nothing written")
+        return 1
+    clearance_id = None
+    if args.scope == eyedevices.SCOPE_ACT:
+        if args.rotate:
+            err("gb peer-token accept-device: --rotate yields eye-read only; grant eye-act after it, "
+                "with a new clearance; nothing written")
+            return 2
+        why = eyedevices.eye_act_ready(name, digest, now)
+        if why:
+            err("gb peer-token accept-device: %s; nothing written" % why)
+            return 1
+        found = clearance.find("eye-act", name, now=now, need_signed=False)
+        if not found:
+            err("gb peer-token accept-device: eye-act for %s needs the operator's typed grant "
+                "(stem-grant, capability eye-act)" % name)
+            return 2
+        if not clearance.claim(found["id"]):
+            err("gb peer-token accept-device: eye-act for %s needs the operator's typed grant "
+                "(stem-grant, capability eye-act): that clearance was already spent" % name)
+            return 2
+        clearance_id = found["id"]
+    try:
+        done = eyedevices.accept(name, digest, args.scope, now, rotate=args.rotate,
+                                 clearance_id=clearance_id)
+    except (ValueError, OSError) as exc:
+        err("gb peer-token accept-device: %s" % exc)
+        if clearance_id:
+            err("  (clearance %s was claimed and is now spent)" % clearance_id)
+        return 1
+    payload = {"scopes": done["scopes"], "expires_at": done["expires_at"], "digest_id": done["digest_id"]}
+    if done["change"] == "scope-added":
+        payload.update(scope=eyedevices.SCOPE_ACT, clearance_id=clearance_id, by=_caller())
+        _device_line("device-scope-granted", name, payload,
+                     "eye device %s granted eye-act with clearance %s" % (name, clearance_id))
+    elif done["change"] == "rotated":
+        payload.update(dropped_eye_act=done["dropped_eye_act"])
+        _device_line("device-rotated", name, payload,
+                     "eye device %s rotated to a new digest (eye-read only)" % name)
+    else:
+        _device_line("device-accepted", name, payload, "eye device %s accepted (eye-read)" % name)
+    out("%s %s: %s until %s (digest id %s; the digest itself is not printed)" % (
+        done["change"], name, ",".join(done["scopes"]),
+        time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(done["expires_at"])), done["digest_id"]))
+    if done["dropped_eye_act"]:
+        out("eye-act was dropped by the rotation; it needs a new clearance and a second accept")
+    return 0
+
+
+def _revoke_device(args):
+    """`gb peer-token revoke <device>`: the device's digest moves to the tombstones, which the
+    verifier refuses at its next stat (decision 3). Exit 0 revoked, 1 unknown. It never touches
+    brainstem's answer-keys.json: stemd removes that device's key when it sees the change (the C4
+    review ruling of 2026-12-23)."""
+    name = (args.device or "").strip()
+    try:
+        done = eyedevices.revoke(name, int(time.time()))
+    except (ValueError, OSError) as exc:
+        err("gb peer-token revoke: %s" % exc)
+        return 1
+    if done is None:
+        err("gb peer-token revoke: %s is not a live eye device here; nothing changed" % (name or "?"))
+        return 1
+    _device_line("device-revoked", name, {"scopes": done["scopes"], "digest_id": done["digest_id"]},
+                 "eye device %s revoked" % name)
+    out("revoked eye device %s (digest id %s): its next request is refused" % (name, done["digest_id"]))
+    return 0
+
+
 def cmd_peer_token(args):
     """Per-node credentials (auto-join R1): create on the sender, accept on the receiver.
 
@@ -941,6 +1095,10 @@ def cmd_peer_token(args):
     (M-1). There is no flag that prints a secret.
     """
     action = args.action
+    if action == "accept-device":
+        return _accept_device(args)
+    if action == "revoke":
+        return _revoke_device(args)
     if action == "create":
         try:
             fingerprint, name = _resolve_peer(args.peer)
@@ -1507,6 +1665,11 @@ def cmd_session_request(args):
 def cmd_session_end(args):
     """End a gb session **on this machine**. Local act, like `gb logs`.
 
+    With `--node NODE` (LN-04) it instead appends one signed `session-end-requested` for that
+    inventory node (`galaxybrain/sessionend.py`); that node's gbd verifies it and calls the same
+    `sessions.end`, with both identity checks below. The rest of this docstring is the local path,
+    written before that state existed.
+
     WHY THIS IS NOT A REQUEST THE WAY `cancel` IS. Cancellation has a state
     (`job-cancel-requested`) that a runner can pull; ending a session has none, and inventing
     `session-end-requested` is a conductor's ruling rather than a builder's (CONTRACT §16.28
@@ -1522,6 +1685,23 @@ def cmd_session_end(args):
     if not SAFE_NAME.match(args.name or ""):
         err("gb session end: name %r is not a safe name" % (args.name,))
         return 1
+    if getattr(args, "node", None):
+        # LN-04: on another node, by a signed `session-end-requested` that node's gbd verifies and
+        # decides (galaxybrain/sessionend.py). The local path below is unchanged.
+        from galaxybrain import sessionend        # noqa: WPS433
+        try:
+            ev = sessionend.request_end(args.name, args.node, args.reason or "requested")
+        except sessionend.SessionEndError as exc:
+            err("gb session end: refused (%s)%s" % (exc.code, (": %s" % exc.detail) if exc.detail else ""))
+            return 2
+        sess = ev.get("sess") or {}
+        node = (sess.get("assignee") or {}).get("name") or args.node
+        if args.json:
+            dump({"outcome": "requested", "name": args.name, "node": node,
+                  "req_id": sess.get("req_id") or "", "reason": sess.get("reason") or ""})
+            return 0
+        out("requested end of %s on %s" % (args.name, node))
+        return 0
     try:
         from galaxybrain import sessions          # noqa: WPS433 - optional on a jobs-only install
     except ImportError:
@@ -1839,6 +2019,34 @@ def build_parser():
                    help="price | create | list | images | build-image | destroy | reap | kill | reset, with their options (gb cloud --help)")
     p.set_defaults(func=cmd_cloud)
 
+    p = subs.add_parser("project", help="projects across machines")
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_ext, verb="project")
+
+    p = subs.add_parser("lane", help="lanes")
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_ext, verb="lane")
+
+    p = subs.add_parser("link", help="links between machines")
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_ext, verb="link")
+
+    p = subs.add_parser("keys", help="access keys")
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_ext, verb="keys")
+
+    p = subs.add_parser("secret", help="secrets")
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_ext, verb="secret")
+
+    p = subs.add_parser("invite", help="invite a machine to join")
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_ext, verb="invite")
+
+    p = subs.add_parser("join", help="join with an invitation")
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_ext, verb="join")
+
     p = subs.add_parser("down",
                         help="end a project's sessions on THIS machine (.fabric.yml)")
     p.add_argument("-f", "--file", default="",
@@ -1944,6 +2152,18 @@ def build_parser():
                     help="off: switch off without the sunset evidence; on: re-enable after "
                          "a switch-off retired the token. Both are recorded")
     lg.set_defaults(func=cmd_peer_token, action="legacy")
+    ad = sub2.add_parser("accept-device",
+                         help="record an eye device's token digest (never a secret); eye-act "
+                              "needs an unspent eye-act clearance")
+    ad.add_argument("name", help="the device, e.g. laptop-eye (3 to 32 of a-z, 0-9, -)")
+    ad.add_argument("digest", help="the 64-hex sha256 the device printed")
+    ad.add_argument("--scope", choices=eyedevices.SCOPES, required=True)
+    ad.add_argument("--rotate", action="store_true",
+                    help="replace the device's digest; the record is eye-read only afterwards")
+    ad.set_defaults(func=cmd_peer_token, action="accept-device")
+    rv = sub2.add_parser("revoke", help="revoke an eye device's credential (a node: `gb revoke`)")
+    rv.add_argument("device")
+    rv.set_defaults(func=cmd_peer_token, action="revoke")
     p.set_defaults(func=cmd_peer_token, action="list", json=False)
 
     p = subs.add_parser("conductor",
@@ -2026,10 +2246,12 @@ def build_parser():
     req.add_argument("command", nargs="*", metavar="-- ARGV...",
                      help="the argv to run, after a literal `--`. Omit for an idle shell.")
     req.set_defaults(func=cmd_session_request, action="request")
-    endp = sub3.add_parser("end", help="end a session ON THIS MACHINE (there is no remote "
-                                       "end: see the command's help)")
+    endp = sub3.add_parser("end", help="end a session on this machine, or with --node request its end "
+                                       "on another (a signed session-end-requested)")
     endp.add_argument("name")
-    endp.add_argument("--reason", default="")
+    endp.add_argument("--node", default="",
+                      help="the inventory node to ask (signed request; its gbd decides). Omit to end locally")
+    endp.add_argument("--reason", default="", help="with --node: a slug, default 'requested'")
     endp.add_argument("--json", action="store_true")
     endp.set_defaults(func=cmd_session_end, action="end")
 
@@ -2058,11 +2280,16 @@ def main(argv=None):
     # `command` positionals on `post`/`session request` still document `[-- ARGV...]` in --help
     # and still capture bare (no-`--`) trailing args as before.
     trailing = None
-    if "--" in raw:
+    # A pass-through verb's words belong to its module, options and `--` included. argparse would refuse an
+    # option that comes first (`nargs=REMAINDER` does not take it), so these never reach the parser.
+    ext = bool(raw) and raw[0] in EXT_VERBS
+    if not ext and "--" in raw:
         cut = raw.index("--")
         raw, trailing = raw[:cut], raw[cut + 1:]
-    parser = build_parser()
-    args = parser.parse_args(raw)
+    if ext:
+        args = argparse.Namespace(func=cmd_ext, verb=raw[0], rest=raw[1:])
+    else:
+        args = build_parser().parse_args(raw)
     if trailing is not None:
         # Only post/session-request declare `command`; a `--` given to any other subcommand
         # is a user error we surface rather than silently drop.

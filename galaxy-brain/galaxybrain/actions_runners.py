@@ -1659,7 +1659,7 @@ def _is_admin():
     if os.name == "nt":
         try:
             import ctypes
-            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+            return bool(ctypes.WinDLL("shell32").IsUserAnAdmin())   # its own instance
         except (ImportError, AttributeError, OSError):
             return False
     return hasattr(os, "geteuid") and os.geteuid() == 0

@@ -22,10 +22,10 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from galaxybrain import bus, dispatch, runner as runner_mod, shard  # noqa: E402
+from galaxybrain import bus, dispatch, runner as runner_mod, shard, transport  # noqa: E402
 from galaxybrain.cloud import autoscale  # noqa: E402
 
-ENV_KEYS = ("GB_STATE", "FABRIC_STATE", "GB_BUS", "FABRIC_BUS", "HOME")
+ENV_KEYS = ("GB_STATE", "FABRIC_STATE", "GB_BUS", "FABRIC_BUS", "HOME", "GB_CONDUCTOR", "FABRIC_CONDUCTOR")
 FP_A = "SHA256:SHARDAAAASHARDAAAASHARDAAAASHARDAAAASHARDA"
 FP_B = "SHA256:SHARDBBBBSHARDBBBBSHARDBBBBSHARDBBBBSHARDB"
 
@@ -49,6 +49,22 @@ def git(args, cwd):
                           stderr=subprocess.PIPE).stdout.decode().strip()
 
 
+class OwnCursorRunner(runner_mod.Runner):
+    """A Runner whose position in the conductor's bus is a file of its OWN.
+
+    The two runners below share one state home (GB_STATE is per process), and `Runner.cursor_path` is
+    `state_home()/peers/<conductor>.cursor`, so two plain Runners shared ONE cursor. Each moves it past every line it
+    reads, its own job or not, so a job-queued line read first by the OTHER runner was never seen by the runner it was
+    for: no claim, no refusal, no log line, and the shard "did not finish within 1020s". That needs the two job-queued
+    lines to land in different ticks, which slow signing under a loaded full-suite run made likely and an idle machine
+    rare (measured: with 0.6 s between the posts, 3 of 3 runs lost a shard on the shared cursor, 0 of 3 on this one).
+    In a real deployment every runner has its own state home, and so its own cursor; this gives each one that here."""
+
+    def cursor_path(self):
+        shared = runner_mod.Runner.cursor_path(self)
+        return os.path.join(os.path.dirname(shared), "%s@%s" % (self.name, os.path.basename(shared)))
+
+
 @unittest.skipIf(sys.platform == "win32", "the runner's POSIX child path; Windows has its own ratchet")
 class ShardEndToEnd(unittest.TestCase):
 
@@ -60,6 +76,8 @@ class ShardEndToEnd(unittest.TestCase):
         os.environ.update(GB_STATE=state, FABRIC_STATE=state, HOME=self.tmp,
                           GB_BUS=os.path.join(state, "events.jsonl"),
                           FABRIC_BUS=os.path.join(state, "events.jsonl"))
+        os.environ.pop("GB_CONDUCTOR", None)          # this state is the conductor: no conductor.json (F7)
+        os.environ.pop("FABRIC_CONDUCTOR", None)
         with open(os.path.join(state, "runners"), "w", encoding="utf-8") as f:
             f.write("%s node-a os=linux\n%s node-b os=linux\n" % (FP_A, FP_B))
         self.daemons, self.threads = [], []
@@ -91,9 +109,13 @@ class ShardEndToEnd(unittest.TestCase):
 
     def runners(self):
         for name, fp in (("node-a", FP_A), ("node-b", FP_B)):
-            d = runner_mod.Runner(name=name, identity={"fingerprint": fp}, bind="127.0.0.1",
-                                  conductor={"name": "conductor"}, fetch=lambda off: bus.read_from(off))
+            d = OwnCursorRunner(name=name, identity={"fingerprint": fp}, bind="127.0.0.1",
+                                # the conductor is pinned: this state's gb identity, which signs every dispatch
+                                conductor={"name": "conductor", "fingerprint": transport.ensure_identity()["fingerprint"]},
+                                fetch=lambda off: bus.read_from(off))
             self.daemons.append(d)
+            # one cursor per runner, or a job read first by the other runner is lost (OwnCursorRunner)
+            self.assertEqual(len(self.daemons), len(set(x.cursor_path() for x in self.daemons)))
 
             def loop(d=d):
                 while not d.stop.is_set():
@@ -696,6 +718,83 @@ class PlanningRunsRefCodeBounded(unittest.TestCase):
         with self.assertRaises(shard.ShardError) as caught:
             shard.count_playwright("/nowhere", run=run)
         self.assertIn("ran past", str(caught.exception))
+
+
+class WaitSplitsOnNewlineOnly(unittest.TestCase):
+    """Finding F6 of the #2 review (8f23ba31): `wait` used str.splitlines(), which also breaks on U+2028, U+2029, U+0085 and
+    \\x1c-\\x1e; the bus is written with ensure_ascii=False, so one of those raw inside a terminal line split it in two
+    unparseable halves and the job's end was never seen."""
+
+    def test_a_terminal_line_holding_unicode_line_breaks_is_seen(self):
+        import json as _json
+        from galaxybrain import events as _events, shard as _shard
+        state = sorted(_events.TERMINAL_JOB_STATES)[0]
+        line = _json.dumps({"state": state, "job": {"job_id": "j1"}, "msg": "a\u2028b\u2029c\u0085d\x1ce"}, ensure_ascii=False)
+        self.assertGreater(len(line.splitlines()), 1, "the fixture really holds a splitlines() break")
+        found = _shard.wait(["j1"], lambda off: (line + "\n", off + 1), 0, deadline_s=0, sleep=lambda s: None)
+        self.assertEqual(state, found["j1"]["state"])
+
+
+class AForgedTerminalDoesNotEndTheWait(unittest.TestCase):
+    """The security review's N5: a runner that refuses a forged job-queued names whatever job_id the forger chose, and
+    the conductor's mirror copies that line in. It must not end a shard wait for a genuine job of that id."""
+
+    J = "20261209-120000-0000aa"
+
+    def wait(self, *events, **kw):
+        sent = ["".join(json.dumps(e) + "\n" for e in events)]
+        now = [0.0]
+
+        def clock():
+            now[0] += 10.0
+            return now[0]
+        return shard.wait([self.J], lambda off: ((sent.pop(0) if sent else ""), off + 1), 0, 25,
+                          poll_s=0, clock=clock, sleep=lambda s: None, **kw)
+
+    def test_a_refusal_from_another_origin_does_not_end_the_wait(self):
+        forged = {"state": "job-refused", "job": {"job_id": self.J, "reason": "probe failed"}, "origin": "node-b"}
+        self.assertEqual({}, self.wait(forged, origins={self.J: {"node-a"}}))
+
+    def test_a_forgery_notice_never_ends_the_wait_even_from_the_assignee(self):
+        notice = {"state": "job-refused", "origin": "node-a",
+                  "job": {"job_id": self.J, "recorded": False, "signature": "unsigned"}}
+        self.assertEqual({}, self.wait(notice, origins={self.J: {"node-a"}}))
+        self.assertEqual({}, self.wait(dict(notice, origin=None)))
+
+    def test_the_assignees_own_answer_and_a_local_one_end_it(self):
+        forged = {"state": "job-refused", "job": {"job_id": self.J}, "origin": "node-b"}
+        genuine = {"state": "job-done", "job": {"job_id": self.J}, "origin": "node-a"}
+        got = self.wait(forged, genuine, origins={self.J: {"node-a"}})
+        self.assertEqual("job-done", got[self.J]["state"])
+        local = {"state": "job-failed", "job": {"job_id": self.J}}       # the conductor's own bus: no origin
+        self.assertEqual("job-failed", self.wait(local, origins={self.J: {"node-a"}})[self.J]["state"])
+
+    def test_expected_origins_are_the_assignees_peer_name_and_inventory_name(self):
+        jobs = [{"job_id": self.J, "node": "node-a", "fingerprint": FP_A},
+                {"job_id": "20261209-120000-0000bb", "node": "node-b", "fingerprint": FP_B}]
+        peers = [{"name": "node-a-peer", "fingerprint": FP_A}, {"name": "intruder", "fingerprint": "SHA256:x"}]
+        self.assertEqual({self.J: {"node-a", "node-a-peer"}, "20261209-120000-0000bb": {"node-b"}},
+                         shard.expected_origins(jobs, peers))
+
+    def test_execute_waits_only_for_the_assignees_origin(self):
+        plan = {"suite": "s", "kind": "python", "dir": "", "start": "tests", "ref": "a" * 40, "of": 1, "total": 1,
+                "shards": [{"index": 1, "tests": 1, "modules": [], "artifact": "out/shard-1.json"}]}
+
+        def post(**kw):
+            return {"outcome": "queued", "job_id": self.J, "assignee": {"name": "node-a", "fingerprint": FP_A}}
+        forged = {"state": "job-refused", "job": {"job_id": self.J}, "origin": "node-b"}
+        sent = [json.dumps(forged) + "\n"]
+        now, cancelled = [0.0], []
+
+        def clock():
+            now[0] += 1000.0
+            return now[0]
+        ok, line, problems, _jobs = shard.execute(
+            plan, "repo", ["node-a"], {}, 900, post, lambda off: ((sent.pop() if sent else ""), off + 1), 0,
+            lambda *a: "", lambda *a: "", cancel=lambda job_id, why: cancelled.append(job_id), poll_s=0,
+            clock=clock, sleep=lambda s: None, peers=[{"name": "node-a", "fingerprint": FP_A}])
+        self.assertFalse(ok)
+        self.assertEqual([self.J], cancelled, "the forged refusal ended the wait, so the shard was not withdrawn")
 
 
 if __name__ == "__main__":

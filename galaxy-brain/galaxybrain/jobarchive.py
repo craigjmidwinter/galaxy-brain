@@ -46,6 +46,8 @@ RULES.
       - the repo is unknown (no readable `.spec`): git's own record could not be pruned.
     A pid is kept unless it is shown to be gone: a recorded pid with no start time, or one
     whose start time cannot be read while the OS still shows the pid, keeps the worktree.
+    On Windows the OS is asked through `proc.pid_state`: only a definitive "no such process" is
+    gone, and a timeout or error keeps the worktree.
     A removal that did not finish is reported (`worktree_failed`) and the records stay
     archived.
   * **Atomic per job.** Files move one by one, the done record last; if any move fails, the
@@ -57,9 +59,18 @@ RULES.
     `{"op": "archive"|"unarchive", "job_id", "files": [names], "at": epoch, "ended_at", "outcome"}`.
     `unarchive` reads the archive directory itself, not only the manifest, so files a human
     moved into `archive/` by hand come back too.
-  * **Off by default.** gbd does not run this on a schedule; it runs when someone types
-    `gb jobs archive`. A scheduled archive would decide on its own that history is old, and
-    nothing in the policy asks for that yet.
+  * **Off by default.** It runs when someone types `gb jobs archive`, or once a day when the
+    operator started gbd with `--jobs-keep-days N` (`housekeeping`, LN-14).
+  * **Unattended means never forced (`safe_worktrees=True`).** The daemon's daily run passes
+    it. Then, before a job's records move, its worktree is checked (`worktree.removal_blocker`):
+    a worktree that is locked, dirty (any change, untracked or IGNORED file) or that cannot be
+    checked keeps the WHOLE job where it is, records and worktree, reported in `held` with
+    its code (`locked`, `dirty`, `unchecked`). The removal is a plain `git worktree remove`
+    (`worktree.remove_plain`): no `--force`, no deleting the directory, no `prune`, and a
+    refusal is reported in `worktree_failed` with code `remove_refused` and never retried.
+    The check runs a second time right before the removal (after the records moved); a
+    blocker then means no removal at all, reported in `worktree_failed` with code `changed`.
+    The operator's `gb jobs archive` keeps the forcing `worktree.teardown`.
 """
 from __future__ import annotations
 
@@ -86,13 +97,30 @@ RECORD_SUFFIXES = ("claim", "done", "child", "spec", "log")
 _rename = os.rename
 
 #: Seams: the liveness probe and the teardown, so the tests need neither a process nor git.
-_start_of = proc.pid_start        # a pid's current start time; "" = gone OR unreadable
+_start_of = proc.pid_start        # a pid's current start time; "" = gone OR unreadable (POSIX path)
+_state_of = proc.pid_state        # (alive|gone|unknown, start): the Windows path
+
+
+def _is_windows():
+    return os.name == "nt"
 
 
 def _pid_exists(pid):
-    """True unless the OS says there is no such process. Where it cannot say (Windows), True."""
-    if os.name == "nt":
-        return True
+    """True unless the OS says there is no such process.
+
+    WINDOWS ASKS `proc.pid_state` (fix/runner-orphan-after-spawn, 2026-12-10). This used to
+    answer True for every pid on Windows ("it cannot say"), so a dead child never counted as
+    gone and `gb jobs archive` kept every finished worktree. `os.kill(pid, 0)` is no answer
+    there (it is GenerateConsoleCtrlEvent(CTRL_C_EVENT) on Windows; see
+    observed._process_alive). `proc.pid_state` is: kernel32 says definitively when there is no
+    such process. Only that DEFINITIVE answer is "gone"; a timeout or error is UNKNOWN, which
+    for deletion counts as existing. POSIX is unchanged.
+    """
+    if _is_windows():
+        try:
+            return _state_of(pid)[0] != proc.PID_GONE
+        except Exception:                                 # noqa: BLE001 - pid_state never raises; a fake might
+            return True
     try:
         os.kill(int(pid), 0)
     except ProcessLookupError:
@@ -101,6 +129,16 @@ def _pid_exists(pid):
         return True                    # EPERM: exists, not ours. Anything odd: assume yes.
     return True
 _teardown = worktree_mod.teardown
+#: Seams for the unattended mode: the check and the non-forcing removal.
+_blocker = worktree_mod.removal_blocker
+_remove_plain = worktree_mod.remove_plain
+
+#: The code a non-forcing removal that git refused is reported with (`worktree_failed`).
+REMOVE_REFUSED = "remove_refused"
+#: The code for a worktree the second check (run again right before the removal, after the
+#: records moved) found locked, dirty or uncheckable: no removal is attempted (`worktree_failed`,
+#: the reason names the blocker's own code and detail).
+REMOVE_CHANGED = "changed"
 
 
 def _inside(path, root, mod=os.path):
@@ -145,10 +183,15 @@ def _may_run(rec):
     FOR DELETION AN UNVERIFIABLE PROCESS IS A LIVE ONE. `proc.alive` answers False for an empty
     recorded start and for a start time it could not read (a Windows PowerShell failure or
     timeout gives ""), which is the right answer for "may I adopt this child" and the wrong one
-    for "may I delete its directory". So: a pid with no recorded start time is kept; a pid whose
-    current start time cannot be read is kept while the OS still shows the pid (and always on
-    Windows, which cannot say); only a pid that is gone, or readable with a DIFFERENT start
-    time (recycled), lets the worktree go.
+    for "may I delete its directory". So, on POSIX: a pid with no recorded start time is kept
+    while the OS shows it; a pid whose current start time cannot be read is kept while the OS
+    still shows the pid; only a pid that is gone, or readable with a DIFFERENT start time
+    (recycled), lets the worktree go.
+
+    On Windows the question goes to `proc.pid_state`, three-valued: GONE (kernel32 says no such
+    process) lets it go; ALIVE with the recorded start time keeps it, with a different start time
+    (a reused pid) lets it go, with no recorded start time keeps it; UNKNOWN (a PowerShell/WMI
+    timeout or any error) KEEPS it.
     """
     pid = rec.get("pid")
     try:
@@ -158,6 +201,21 @@ def _may_run(rec):
     if pid <= 0:
         return None
     want = proc.normalize_start(rec.get("pid_start"))
+    if _is_windows():
+        try:
+            state, now_start = _state_of(pid)
+        except Exception:                                 # noqa: BLE001
+            state, now_start = proc.PID_UNKNOWN, ""
+        if state == proc.PID_GONE:
+            return None
+        if state != proc.PID_ALIVE:
+            return ("pid %s could not be checked (a timeout or error), so it cannot be shown to be "
+                    "gone" % pid)
+        if not want:
+            return "pid %s is recorded without a start time and that pid is running" % pid
+        if proc.normalize_start(now_start) == want:
+            return "pid %s is still running" % pid
+        return None                                       # a reused pid: a different process
     if not want:
         if _pid_exists(pid):
             return "pid %s is recorded without a start time, so it cannot be shown to be gone" % pid
@@ -307,7 +365,7 @@ def _ended_at(job_id, base):
         return None, done
 
 
-def archive(older_than_s, dry_run=False, when=None, keep_worktrees=False):
+def archive(older_than_s, dry_run=False, when=None, keep_worktrees=False, safe_worktrees=False):
     """Move every finished job whose done record is older than `older_than_s` into the archive.
 
     Returns `{"archived": [job_id], "would_archive": [job_id], "skipped": [{job_id, reason}],
@@ -317,6 +375,14 @@ def archive(older_than_s, dry_run=False, when=None, keep_worktrees=False):
     "worktree_failed": [{job_id, reason}], "archive_dir": str, "dry_run": bool}`.
     `dry_run` reads and reports, and moves, removes and creates nothing. `keep_worktrees`
     archives the records and leaves every worktree (the escape, `--keep-worktrees`).
+
+    `safe_worktrees` is the unattended mode (housekeeping): a job whose worktree would be
+    removed is first checked, and one that is `locked`, `dirty` or `unchecked` is not archived
+    at all; it is listed in `"held": [{job_id, code, reason}]`. The removal is
+    `worktree.remove_plain`, never `teardown`. The check runs again right before it; a blocker
+    then is a `worktree_failed` entry with `"code": "changed"` and no removal. A removal git
+    refuses is a `worktree_failed` entry with `"code": "remove_refused"`. Either way the
+    directory stays; every `worktree_failed` entry in this mode also carries `"path"`.
     """
     when = now() if when is None else when
     cutoff = when - int(older_than_s)
@@ -325,7 +391,7 @@ def archive(older_than_s, dry_run=False, when=None, keep_worktrees=False):
     report = {"archived": [], "would_archive": [], "skipped": [], "failed": [],
               "too_recent": 0, "unfinished": 0, "worktree_left": [], "worktree_left_reasons": [],
               "worktree_removed": [], "would_remove_worktree": [], "worktree_failed": [],
-              "archive_dir": dst, "dry_run": bool(dry_run)}
+              "held": [], "archive_dir": dst, "dry_run": bool(dry_run)}
     groups = _group(live)
     for job_id in sorted(groups):
         names = groups[job_id]
@@ -337,6 +403,11 @@ def archive(older_than_s, dry_run=False, when=None, keep_worktrees=False):
             report["too_recent"] += 1
             continue
         wt, repo, keep_reason = _worktree_plan(job_id, live, keep_worktrees)   # read BEFORE the move: .spec moves
+        if safe_worktrees and wt is not None and keep_reason is None:
+            code, why = _check(repo, wt)
+            if code:
+                report["held"].append({"job_id": job_id, "code": code, "reason": why})
+                continue
         if wt is not None and keep_reason is not None:
             report["worktree_left"].append(job_id)
             report["worktree_left_reasons"].append({"job_id": job_id, "reason": keep_reason})
@@ -360,7 +431,10 @@ def archive(older_than_s, dry_run=False, when=None, keep_worktrees=False):
         if error is None:
             report["archived"].append(job_id)
             if wt is not None and keep_reason is None:
-                _remove_worktree(job_id, wt, repo, report)
+                if safe_worktrees:
+                    _remove_worktree_plain(job_id, wt, repo, report)
+                else:
+                    _remove_worktree(job_id, wt, repo, report)
         elif error.endswith("exists in %s" % dst):
             report["skipped"].append({"job_id": job_id, "reason": error})
         else:
@@ -378,6 +452,39 @@ def _remove_worktree(job_id, path, repo, report):
         report["worktree_failed"].append({"job_id": job_id, "reason": "directory still present after teardown"})
     else:
         report["worktree_removed"].append(job_id)
+
+
+def _check(repo, path):
+    """`_blocker(repo, path)`, never raising and always answering with a code in `BLOCK_CODES`."""
+    try:
+        code, why = _blocker(repo, path)
+    except Exception as exc:                      # noqa: BLE001 - the check is meant not to raise
+        return worktree_mod.BLOCK_UNCHECKED, "the check raised %s" % type(exc).__name__
+    if code and code not in worktree_mod.BLOCK_CODES:
+        code = worktree_mod.BLOCK_UNCHECKED
+    return code, why
+
+
+def _remove_worktree_plain(job_id, path, repo, report):
+    """The unattended removal: checked once more, then one plain `git worktree remove`.
+
+    A blocker found now (something changed since the first check) means no removal at all
+    (`changed`); a refusal by git leaves the directory too (`remove_refused`).
+    """
+    code, why = _check(repo, path)
+    if code:
+        report["worktree_failed"].append({"job_id": job_id, "code": REMOVE_CHANGED, "path": path,
+                                          "reason": "%s: %s" % (code, why)})
+        return
+    try:
+        ok, why = _remove_plain(repo, path)
+    except Exception as exc:                      # noqa: BLE001 - remove_plain is meant not to raise
+        ok, why = False, "the removal raised %s" % type(exc).__name__
+    if ok and not os.path.lexists(path):
+        report["worktree_removed"].append(job_id)
+    else:
+        report["worktree_failed"].append({"job_id": job_id, "code": REMOVE_REFUSED, "path": path,
+                                          "reason": why or "directory still present after git worktree remove"})
 
 
 def unarchive(job_ids=None, dry_run=False, when=None):

@@ -1,0 +1,10 @@
+{
+  "route": "GET /api/screen/<x>",
+  "case": "remote-withheld",
+  "note": "The runner's line grants no bearer: never connected to. reason is one word from the fixed list (not-granted, paused, no-credential, ...).",
+  "request": {"method": "GET", "path": "/api/screen/gamma%40rwith"},
+  "status": 403,
+  "exact": ["$.code"],
+  "body": {"session": "gamma@rwith", "runner": "rwith", "remote": true, "status": 403,
+           "code": "withheld", "reason": "not-granted", "error": "bearer not granted"}
+}

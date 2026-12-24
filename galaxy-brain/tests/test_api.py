@@ -230,8 +230,8 @@ class GetOnlyInvariant(ApiTestCase):
         self.assertEqual([], api.route_table_problems())
         self.assertEqual(sorted(api.CONTRACT_PATHS),
                          sorted(route.path for route in api.ROUTES))
-        self.assertEqual(10, len(api.ROUTES),
-                         "CONTRACT §10.1 fixes ten routes; the table has %d"
+        self.assertEqual(11, len(api.ROUTES),
+                         "CONTRACT §10.1 fixes eleven routes; the table has %d"
                          % len(api.ROUTES))
 
     def test_the_method_set_is_exactly_get(self):
@@ -579,8 +579,9 @@ class LoopbackConfersNoIdentity(ApiTestCase):
 
     def test_every_identity_route_refuses_a_bare_loopback_caller(self):
         # 8 since argv-cap's job-bodies route merged (review R5 on c1763b5), 9 since H2's screen
-        # route (security review C1-C6, 2026-11-28): re-read P1 if not.
-        self.assertEqual(9, len(self.identity_routes()), "the table changed: re-read P1")
+        # route (security review C1-C6, 2026-11-28), 10 since remote send's text route (the default-on ruling,
+        # 2026-12-08): re-read P1 if not.
+        self.assertEqual(10, len(self.identity_routes()), "the table changed: re-read P1")
         self.assertIn("/api/job-bodies/<digest>", [r.path for r in self.identity_routes()])
         self.assertIn("/api/sessions/<name>/screen", [r.path for r in self.identity_routes()])
         for peer in self.LOOPBACKS:
@@ -1044,7 +1045,8 @@ class BusRoute(ApiTestCase):
         small = bus.size()
         self.assertLess(small, big)
 
-        _ctx, host, port = self.start()
+        # the server states who it is: the client pins RUNNER_FP and refuses an answer that names nobody
+        _ctx, host, port = self.start(api.Context(name="testrunner", bind="127.0.0.1", fingerprint=RUNNER_FP))
         _status, headers, body = raw_request(host, port, "GET", "/api/bus?from=%d" % big)
         served = int(headers[transport.OFFSET_HEADER.lower()])
         self.assertEqual(0, served, "a past-EOF read replays from 0 and must say so")
@@ -1374,6 +1376,77 @@ REF_SHA = "4f2c1d8a9b3e5f7061c2d4e6f8a0b2c4d6e8f012"
 def _hash(secret):
     import hashlib
     return "sha256:" + hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+class RemoteSendTextRoute(ApiTestCase):
+    """`/api/remote-send-text/<rid>` (the default-on ruling of 2026-12-08: a request's text never travels on a bus): conductor
+    only, per-node credentials only, and only to the runner the request names, while it is fresh and the kill file is absent.
+    Every refusal is the same 404 or the transport's 401."""
+
+    RID = "0123456789abcdef"
+
+    def setUp(self):
+        ApiTestCase.setUp(self)
+        for key in ("GB_CONDUCTOR", "FABRIC_CONDUCTOR"):
+            self._saved.setdefault(key, os.environ.get(key))
+            os.environ.pop(key, None)
+        for fp, name, secret in ((FP_A, "pi-1", SECRET_A), (FP_B, "pi-2", SECRET_B)):
+            with open(transport.admitted_path(), "a", encoding="utf-8") as f:
+                f.write("%s %s\n" % (fp, name))
+            transport.accept_peer_token(name, _hash(secret), role="runner")
+        from galaxybrain import remotesig
+        import time as _t
+        self.rs = remotesig
+        self.assertEqual("", remotesig.store_text(self.tmp, self.RID, "PI-1", "type this", int(_t.time())))
+
+    def get(self, rid=None, secret=None):
+        headers = {"Authorization": "Bearer %s" % secret} if secret else {}
+        handler = _BodyHandler("192.0.2.50", "/api/remote-send-text/%s" % (rid or self.RID), headers)
+        handler.do_GET()
+        return handler.answers[0]
+
+    def test_the_named_runner_gets_the_text(self):
+        self.assertEqual((200, {"rid": self.RID, "text": "type this"}), self.get(secret=SECRET_A))
+
+    def test_another_runner_gets_404(self):
+        self.assertEqual(404, self.get(secret=SECRET_B)[0])
+
+    def test_the_legacy_token_and_no_credential_are_refused(self):
+        token = transport.ensure_token()
+        open(transport.legacy_switch_path(), "w").close()
+        self.assertEqual(401, self.get(secret=token)[0])
+        self.assertEqual(401, self.get()[0])
+
+    def test_the_kill_file_closes_it(self):
+        open(os.path.join(self.tmp, self.rs.OFF_FILE), "w").close()
+        self.assertEqual(404, self.get(secret=SECRET_A)[0])
+
+    def test_a_runner_serves_nothing(self):
+        with open(transport.conductor_path(), "w", encoding="utf-8") as f:
+            f.write("{}")
+        self.assertEqual(404, self.get(secret=SECRET_A)[0])
+
+    def test_a_stale_missing_or_malformed_request_is_404(self):
+        import json as _j
+        path = self.rs.text_path(self.tmp, self.RID)
+        rec = _j.load(open(path))
+        rec["ts"] -= self.rs.TEXT_TTL + 5
+        with open(path, "w") as f:
+            _j.dump(rec, f)
+        self.assertEqual(404, self.get(secret=SECRET_A)[0], "stale")
+        self.assertEqual(404, self.get(rid="fedcba9876543210", secret=SECRET_A)[0], "missing")
+        self.assertEqual(404, self.get(rid="../etc", secret=SECRET_A)[0], "malformed")
+
+    @unittest.skipIf(os.name == "nt", "POSIX modes")
+    def test_a_record_others_can_read_is_not_served(self):
+        os.chmod(self.rs.text_path(self.tmp, self.RID), 0o644)
+        self.assertEqual(404, self.get(secret=SECRET_A)[0])
+
+    def test_a_runner_credential_may_call_it_and_the_legacy_list_does_not_hold_it(self):
+        self.assertIn("/api/remote-send-text/<rid>", api.RUNNER_PATHS)
+        route = [r for r in api.ROUTES if r.path == "/api/remote-send-text/<rid>"][0]
+        self.assertFalse(route.legacy)
+        self.assertEqual(("GET",), route.methods)
 
 
 class JobBodyRoute(ApiTestCase):
@@ -1997,6 +2070,101 @@ class Binding(ApiTestCase):
         ctx, _host, port = self.start(api.Context(bind="127.0.0.1", port=0))
         self.assertEqual(port, ctx.port)
         self.assertNotEqual(0, ctx.port)
+
+
+class _BusHandler(_BodyHandler):
+    """`/api/bus` with the response headers kept."""
+
+    def _text(self, text, code=200, headers=(), content_type=None):
+        self.answers.append((code, dict(headers)))
+
+
+@unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen (the conductor's signature)")
+class RemoteSendProofOnBusAnswers(ApiTestCase):
+    """Finding F1 of the #2 review (8f23ba31): the conductor PROVES remote send is on, to a per-node peer that sent a nonce, with
+    its identity's signature over that nonce and its kill epoch. The plain header stays a claim."""
+
+    NONCE = "0f" * 16
+
+    def setUp(self):
+        ApiTestCase.setUp(self)
+        for key in ("GB_CONDUCTOR", "FABRIC_CONDUCTOR"):
+            self._saved.setdefault(key, os.environ.get(key))
+            os.environ.pop(key, None)
+        with open(transport.admitted_path(), "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (FP_A, "pi-1"))
+        transport.accept_peer_token("pi-1", _hash(SECRET_A), role="runner")
+        from galaxybrain import remotesig
+        self.rs = remotesig
+        remotesig.reset_proof_limits()                    # each test starts with no proof spent (the limit is per process)
+        self.addCleanup(remotesig.reset_proof_limits)
+        self.pin = transport.ensure_identity()["fingerprint"]
+
+    def bus(self, secret=SECRET_A, nonce=NONCE):
+        headers = {"Authorization": "Bearer %s" % secret}
+        if nonce:
+            headers[transport.REMOTE_SEND_NONCE_HEADER] = nonce
+        handler = _BusHandler("192.0.2.50", "/api/bus", headers)
+        handler.do_GET()
+        code, out = handler.answers[0]
+        self.assertEqual(200, code)
+        return out.get(transport.REMOTE_SEND_HEADER), out.get(transport.REMOTE_SEND_PROOF_HEADER)
+
+    def test_a_per_node_peers_nonce_is_answered_with_a_proof_that_verifies(self):
+        said, proof = self.bus()
+        self.assertEqual("on", said)
+        why, doc = self.rs.verify_statement(proof, self.pin, self.NONCE)
+        self.assertEqual(("", "on", 0), (why, doc and doc["state"], doc and doc["epoch"]))
+        self.assertEqual("stale-proof", self.rs.verify_statement(proof, self.pin, "aa" * 16)[0], "bound to that nonce only")
+        self.assertEqual("not-the-conductor", self.rs.verify_statement(proof, FP_B, self.NONCE)[0])
+
+    def test_no_nonce_or_a_malformed_one_gets_the_claim_only(self):
+        self.assertEqual(("on", None), self.bus(nonce=""))
+        self.assertEqual(("on", None), self.bus(nonce="zz" * 16))
+        self.assertEqual(("on", None), self.bus(nonce="0f" * 40))
+
+    def test_the_legacy_token_gets_no_proof(self):
+        token = transport.ensure_token()
+        open(transport.legacy_switch_path(), "w").close()
+        self.assertIsNone(self.bus(secret=token)[1], "a legacy-token holder could be anyone: nothing is signed for it")
+
+    def test_killed_there_is_no_proof_and_the_epoch_is_carried_once_lifted(self):
+        import time as _t
+        off = os.path.join(self.tmp, self.rs.OFF_FILE)
+        open(off, "w").close()
+        before = int(_t.time())
+        self.assertEqual(("off", None), self.bus(), "the kill: nothing provable is said")
+        os.unlink(off)
+        said, proof = self.bus()
+        why, doc = self.rs.verify_statement(proof, self.pin, self.NONCE)
+        self.assertEqual(("on", ""), (said, why))
+        self.assertGreaterEqual(doc["epoch"], before, "every request signed before the kill ended is dead on every runner")
+
+    def test_a_flood_of_nonces_from_one_peer_signs_once_per_window(self):
+        """N3: every proof is one ssh-keygen spawn. A peer that sends a fresh nonce on every read gets one signature per
+        PROOF_SIGN_MIN_S; the rest of the flood is answered with the claim only."""
+        spawned = []
+        real = self.rs.sign_statement
+
+        def counting(nonce, epoch, *a, **kw):
+            spawned.append(nonce)
+            return real(nonce, epoch, *a, **kw)
+        saved = self.rs.sign_statement
+        self.rs.sign_statement = counting
+        self.addCleanup(setattr, self.rs, "sign_statement", saved)
+        answers = [self.bus(nonce="%032x" % i) for i in range(1, 41)]
+        self.assertEqual(1, len(spawned), "forty reads inside one window cost one signature")
+        self.assertEqual(["on"] * 40, [a[0] for a in answers], "the claim is still answered on every read")
+        self.assertEqual(1, len([a for a in answers if a[1]]))
+        why, _doc = self.rs.verify_statement(answers[0][1], self.pin, "%032x" % 1)
+        self.assertEqual("", why, "the one that was signed is a good proof")
+        again = self.bus(nonce="%032x" % 1)
+        self.assertEqual((answers[0][1], 1), (again[1], len(spawned)), "the same nonce again: the same proof, no new spawn")
+
+    def test_a_runner_proves_nothing(self):
+        with open(transport.conductor_path(), "w", encoding="utf-8") as f:
+            f.write("{}")
+        self.assertEqual(("on", None), self.bus(), "only the conductor signs the fleet's state")
 
 
 if __name__ == "__main__":

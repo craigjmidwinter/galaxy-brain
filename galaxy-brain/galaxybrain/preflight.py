@@ -244,7 +244,7 @@ def _windows_firewall_rule(runner=None):
     """Return metadata for the stack-owned Windows firewall rule, or `{}`.
 
     This reads firewall policy only. The PowerShell process receives no fabric secret and
-    emits only rule metadata. An absent rule and a failed query both fail closed in the check.
+    emits only rule metadata. An absent rule and a failed query look the same to the check.
     """
     script = (
         "$ErrorActionPreference='Stop'; "
@@ -284,15 +284,40 @@ def _as_networks(values):
     return out
 
 
+def _trusted_loopback_only():
+    """True when `trusted-networks` admits nothing beyond loopback, so gbd cannot listen off it.
+
+    The record of the stack's `-Bind` as this process can read it: the Windows supervisor holds
+    the file to 127.0.0.1/32 on a loopback bind and adds the LAN's CIDR on `-Bind lan`. No file
+    is loopback-only too (`transport.is_allowed_bind`). A file that cannot be read is not.
+    """
+    try:
+        with open(transport.trusted_networks_path(), "rb"):
+            pass
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        return all(net.is_loopback for net in transport.read_trusted_networks())
+    except ValueError:                  # not UTF-8
+        return False
+
+
 def check_windows_firewall(platform_name=None, inspector=None):
-    """The native stack's inbound rule exists and is narrower than `Any`."""
+    """The native stack's inbound rule is narrower than `Any`; only a LAN bind needs one."""
     runtime = os.name if platform_name is None else str(platform_name)
     if runtime != "nt":
         return Check("firewall", NOTE, "not applicable: this runner is not Windows")
     rule = (inspector or _windows_firewall_rule)()
+    remedy = "run install/install-windows-stack.ps1 -Bind lan -Elevated from an elevated PowerShell"
     if not rule:
+        if _trusted_loopback_only():
+            return Check("firewall", NOTE,
+                         "not needed: the stack listens on loopback only; "
+                         "install-windows-stack.ps1 -Bind lan -Elevated adds it")
         return Check("firewall", FAIL, "%r is absent or unreadable" % WINDOWS_FIREWALL_NAME,
-                     "run install/install-windows-stack.ps1 once from an elevated PowerShell")
+                     remedy)
     ports = {str(p) for p in (rule.get("ports") or [])}
     remotes = {str(a) for a in (rule.get("remote") or [])}
     protocol = str(rule.get("protocol") or "").upper()
@@ -315,8 +340,7 @@ def check_windows_firewall(platform_name=None, inspector=None):
         problems.append("program is %s, expected %s" % (rule.get("program") or "absent",
                                                          sys.executable))
     if problems:
-        return Check("firewall", FAIL, "; ".join(problems),
-                     "rerun install/install-windows-stack.ps1 from an elevated PowerShell")
+        return Check("firewall", FAIL, "; ".join(problems), remedy)
     return Check("firewall", PASS,
                  "TCP 7431,8787 from %s for %s" % (",".join(sorted(remotes)),
                                                     rule.get("program")))
@@ -470,6 +494,44 @@ def check_conductor():
                  % ("pin the conductor's fingerprint first (`gb conductor set --fingerprint "
                     "...`), then" if not fp else "no credential", summary["name"] or
                     "<conductor>"))
+
+
+def check_conductor_pin():
+    """Whose signature this machine's runner obeys (the security review's C4). FAIL when nobody's.
+
+    A runner runs a job, a session request or a cancel only when the conductor whose fingerprint it pinned signed it
+    (`remotesig.verify_exec`). A `conductor.json` without a `fingerprint` therefore runs NOTHING, every line refused as
+    `no-pinned-conductor`, while the daemon looks healthy and idle. `check_conductor` passes such a record on the legacy
+    shared token, so this line is separate, named for a fleet-wide grep (`gb preflight | grep conductor-pin`), and FAILs.
+    On the conductor itself (no record) the pin is its own identity's fingerprint, read from `peer/fingerprint` without
+    creating anything. Nothing here reads a secret: the record goes through `transport.conductor_summary`.
+    """
+    summary = transport.conductor_summary()
+    if summary["present"]:
+        fp = summary["fingerprint"].strip()
+        if fp:
+            return Check("conductor-pin", PASS, "runs only lines signed by the conductor %s (%s)"
+                         % (fp, summary["name"] or "?"))
+        return Check("conductor-pin", FAIL,
+                     "%s pins no conductor fingerprint: this runner refuses every job, session and cancel "
+                     "(no-pinned-conductor) while looking idle" % summary["path"],
+                     "run `gb conductor set --fingerprint <the conductor's fingerprint>` (the conductor's own "
+                     "`gb identity` prints it), then restart gbd")
+    path = transport.fingerprint_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            own = f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        own = ""
+    if own:
+        return Check("conductor-pin", PASS, "no conductor.json: this is the conductor, and it runs only lines signed "
+                                            "by its own identity %s" % own)
+    # A NOTE, not a FAIL: a machine with no identity is a fresh install, and the `token` line already fails on it with
+    # the same fix; a second red line for one missing step is how an installer's summary reads as broken.
+    return Check("conductor-pin", NOTE, "no conductor.json and no identity fingerprint at %s: as the conductor this "
+                                        "machine obeys nothing and runs no job" % path,
+                 "run `gb identity` on this machine; on a RUNNER, point it at the conductor with `gb conductor set "
+                 "... --fingerprint <the conductor's fingerprint>`")
 
 
 def _one_machine():
@@ -981,6 +1043,77 @@ def check_loopback_trust(bind=False):
 
 #: Order matters: it is reading order for a human. Environment first (can this machine run
 #: the code at all), then the network boundary, then the agent, then the fabric's own files.
+def check_remote_send():
+    """Remote send (`stem-send --host`) on this machine: on or off, and why (the default-on ruling of 2026-12-08, section 6).
+    Off is a note, never a failure: off is a legitimate choice. The same reading brainstem's `stem-status --remote-send` gives.
+    ON IS A PASS ONLY OVER A TUNNEL: a runner that would take requests in over a link to a non-loopback conductor address
+    (plain LAN HTTP) FAILS, because remote send is supported only over an ssh tunnel until the responder is authenticated."""
+    from . import federation, remotesig, state_home
+    state = state_home()
+    cc = remotesig.cockpit_state()
+    if remotesig.off_here(state):                  # either state dir counts (finding F3 of the #2 review of 8f23ba31)
+        return Check("remote-send", NOTE, "off: %s is there (this machine's opt-out%s)"
+                     % (os.path.join(state if remotesig.off(state) else cc, remotesig.OFF_FILE),
+                        "" if os.path.exists(transport.conductor_path()) else "; on the conductor it is the fleet kill switch"),
+                     "remove that file to turn it back on")
+    rec = transport.read_conductor()
+    if not rec:
+        return Check("remote-send", NOTE, "conductor: requests are signed with this machine's identity and sent to the "
+                     "runners that pinned it; `remote-send-off` here stops them fleet-wide"
+                     if federation.remote_send_on(state) else "off (the fleet kill switch)")
+    fp = str(rec.get("fingerprint") or "").strip()
+    if not fp:
+        return Check("remote-send", NOTE, "takes nothing in: conductor.json pins no fingerprint",
+                     "re-point this runner at its conductor with the conductor's fingerprint")
+    if not transport.read_peer_cred(fp):
+        return Check("remote-send", NOTE, "takes nothing in: the link to the conductor uses the legacy token",
+                     "issue a per-node credential (`gb peer-token create` / `accept`)")
+    if os.path.lexists(os.path.join(state, remotesig.FLEET_OFF_MARK)):
+        return Check("remote-send", NOTE, "off: the conductor's kill switch is on as this runner last recorded it, or the "
+                     "conductor's answer said on without its signed proof (an older conductor, or not the conductor)")
+    if not remotesig.REMOTE_SEND_DEFAULT_ON:
+        ip = os.path.join(state, remotesig.INTAKE_FILE)
+        if not os.path.isfile(ip) or os.path.islink(ip):
+            return Check("remote-send", NOTE, "off: remote send is opt-in on this build and %s is not there" % ip,
+                         "create that file to take in requests from the pinned conductor")
+    link, tunnelled = _remote_send_link(rec)
+    if not tunnelled:
+        return Check("remote-send", FAIL, "on over a link that is not tunnelled: this runner reaches its conductor at %s, not "
+                     "at a loopback address. Remote send is supported only over a tunnel (an ssh -L forward to loopback) until "
+                     "the responder at the conductor's address is authenticated: on plain LAN HTTP this runner's bearer and the "
+                     "on-proof exchange cross the network to whoever answers there" % link,
+                     "point conductor.json at the loopback end of an ssh tunnel to the conductor (`gb conductor set --host "
+                     "127.0.0.1 --port <forwarded port> ...`), or turn remote send off here (create %s)"
+                     % os.path.join(state, remotesig.OFF_FILE))
+    return Check("remote-send", PASS, "on: takes in requests signed by its pinned conductor %s over a per-node link, tunnelled "
+                 "to %s (brainstem's send-hosts %s)" % (rec.get("name") or fp, link,
+                                                  "decides which sessions; with none, nothing is typed"
+                                                  if not remotesig.REMOTE_SEND_DEFAULT_ON else
+                                                  "when present, decides which sessions"))
+
+
+def _remote_send_link(rec):
+    """(where the runner reaches its conductor, tunnelled?) for the remote-send check. Tunnelled means a loopback address: the
+    local end of an ssh forward. Anything else, a LAN address or a name, http or https (galaxy-brain pins no TLS certificate),
+    is a link on which whoever answers at the conductor's address is not authenticated before the bearer is sent."""
+    url = str(rec.get("url") or "").strip()
+    if url:
+        try:
+            from urllib.parse import urlsplit
+            host = urlsplit(url).hostname or ""
+        except ValueError:
+            host = ""
+        shown = url
+    else:
+        host = str(rec.get("host") or "").strip()
+        shown = "%s:%s" % (host, rec.get("port") or transport.DEFAULT_PORT)
+    try:
+        loop = ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        loop = host.lower() == "localhost"
+    return shown or "(no address)", bool(loop)
+
+
 CHECKS = (
     check_python,
     check_git,
@@ -991,6 +1124,7 @@ CHECKS = (
     check_admitted_peers,
     check_inventory,
     check_conductor,
+    check_conductor_pin,
     check_token,
     check_runner_env,
     check_loopback_trust,
@@ -999,6 +1133,7 @@ CHECKS = (
     check_bus_capacity,
     check_bus_split,
     check_service_unit,
+    check_remote_send,
 )
 
 

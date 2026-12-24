@@ -1036,7 +1036,7 @@ class IndexedRowsTest(unittest.TestCase):
     else the fleet host's over ssh -- in place of the ~16s `fab sessions` round trip."""
 
     DOC = ('{"schema": "sessions-index/1", "sessions": ['
-           '{"id": "host-b/tv-debloat", "name": "tv-debloat", "runner": "host-b", '
+           '{"id": "host-b/media-tool", "name": "media-tool", "runner": "host-b", '
            '"state": "started", "live": "believed", "project": "tv"}], '
            '"snoozed": ["recyclarr", "scroller"]}')
 
@@ -1073,7 +1073,7 @@ class IndexedRowsTest(unittest.TestCase):
         calls = self._swap_capture([self.DOC])
         rows, snoozed = cli._indexed_rows("alice@falcon")
         self.assertEqual([(r["name"], r["node"], r["project"]) for r in rows],
-                         [("tv-debloat", "host-b", "tv")])
+                         [("media-tool", "host-b", "tv")])
         # the snoozed names ride in the same payload (brainstem's stem-sessions --json)
         self.assertEqual(snoozed, frozenset({"recyclarr", "scroller"}))
         self.assertEqual(calls, [[self.SS, "--json"]])
@@ -1081,7 +1081,7 @@ class IndexedRowsTest(unittest.TestCase):
     def test_no_local_index_reads_the_fleet_host_over_ssh(self):
         calls = self._swap_capture([None, self.DOC])
         rows, snoozed = cli._indexed_rows("alice@falcon")
-        self.assertEqual([r["name"] for r in rows], ["tv-debloat"])
+        self.assertEqual([r["name"] for r in rows], ["media-tool"])
         self.assertEqual(snoozed, frozenset({"recyclarr", "scroller"}))
         self.assertEqual(calls[0], [self.SS, "--json"])
         self.assertEqual(calls[1][0], "ssh")
@@ -1092,7 +1092,7 @@ class IndexedRowsTest(unittest.TestCase):
         # host-b's picker answers from stem-sessions --json, not fab, so project snooze's
         # Hop hiding has to ride that payload: the names come back with the rows, and the
         # picker drops them unless --all.
-        self._swap_capture([self.DOC.replace('"name": "tv-debloat"', '"name": "scroller"')])
+        self._swap_capture([self.DOC.replace('"name": "media-tool"', '"name": "scroller"')])
         rows, snoozed = cli._fabric_payload_rows({"fleet": "alice@falcon"})
         self.assertEqual([r["name"] for r in rows], ["scroller"])
         self.assertEqual(snoozed, frozenset({"recyclarr", "scroller"}))
@@ -1113,13 +1113,13 @@ class IndexedRowsTest(unittest.TestCase):
         calls = self._swap_capture([self.DOC], which=lambda name: (
             shim if name == "stem-sessions.cmd" else None))
         rows, _ = cli._indexed_rows("alice@falcon")
-        self.assertEqual([r["name"] for r in rows], ["tv-debloat"])
+        self.assertEqual([r["name"] for r in rows], ["media-tool"])
         self.assertEqual(calls, [[shim, "--json"]])
 
     def test_no_local_stem_sessions_goes_straight_to_the_fleet_host(self):
         calls = self._swap_capture([self.DOC], which=lambda name: None)
         self.assertEqual([r["name"] for r in cli._indexed_rows("alice@falcon")[0]],
-                         ["tv-debloat"])
+                         ["media-tool"])
         self.assertEqual([c[0] for c in calls], ["ssh"])
 
     def test_live_and_source_ride_through_to_the_rows(self):
@@ -1137,7 +1137,7 @@ class IndexedRowsTest(unittest.TestCase):
     def test_fabric_pick_rows_returns_the_index_before_the_slow_path(self):
         calls = self._swap_capture([self.DOC])
         rows = cli._fabric_pick_rows({"fleet": "alice@falcon"})
-        self.assertEqual([r["name"] for r in rows], ["tv-debloat"])
+        self.assertEqual([r["name"] for r in rows], ["media-tool"])
         self.assertEqual(calls, [[self.SS, "--json"]])
 
 
@@ -1267,7 +1267,7 @@ class PickSwitchTest(unittest.TestCase):
         self.assertEqual(new[:6], ["tmux", "new-session", "-d", "-s", "operator-b@falcon", "sh"])
         import shlex
         remote = ws.REMOTE_TMUX_PATH + " tmux attach -t '=operator-b'"
-        self.assertIn("-t 10.0.0.9 " + shlex.quote(remote), new[-1])
+        self.assertIn("-t -- 10.0.0.9 " + shlex.quote(remote), new[-1])
         self.assertIn("ServerAliveInterval=15", new[-1])
         # set-option takes a PANE target: `=name` alone matches window names and finds nothing.
         self.assertEqual(opt, ["tmux", "set-option", "-t", "=operator-b@falcon:",
@@ -1293,7 +1293,7 @@ class PickSwitchTest(unittest.TestCase):
         self.assertEqual(respawn[:6], ["tmux", "respawn-pane", "-k", "-t", "=operator-b@falcon:", "--"])
         script = self._decoded(respawn)
         remote = ws.REMOTE_TMUX_PATH + " tmux attach -t '=operator-b'"
-        self.assertIn("'-t' '10.0.0.9' " + ws._psq(remote), script)
+        self.assertIn("'-t' '--' '10.0.0.9' " + ws._psq(remote), script)
         self.assertIn("& 'C:\\OpenSSH\\ssh.exe' '-o' 'ServerAliveInterval=15'", script)
         self.assertFalse([r for r in runs if "detach-on-destroy" in r])
         self.assertEqual(switch, ["tmux", "switch-client", "-t", "=operator-b@falcon"])
@@ -1518,28 +1518,29 @@ class LiveAgentHopListTest(unittest.TestCase):
 class FleetHostsTest(unittest.TestCase):
     """The fleet host's inventory fills addresses this machine's inventory lacks."""
 
-    def test_inventory_lines_become_addresses_with_the_fleets_user_as_default(self):
-        hosts = cli._fleet_hosts("laptop\t192.0.2.11\t\nfalcon\t192.0.2.13\talice\n"
-                                 "mac\t10.0.0.5\tcm\nbroken\t\t\n", "alice@192.0.2.13")
-        self.assertEqual(hosts, {"laptop": "alice@192.0.2.11",
-                                 "falcon": "alice@192.0.2.13", "mac": "cm@10.0.0.5"})
+    def test_inventory_lines_become_targets_with_the_fleets_user_as_default(self):
+        """`name<TAB>ssh label<TAB>user`: the label, else the node name; never a `host=`."""
+        hosts = cli._fleet_hosts("laptop\t\t\nfalcon\talice@falcon.example\tbob\n"
+                                 "mac\tmac.example\tcm\n\t\t\n", "alice@192.0.2.13")
+        self.assertEqual(hosts, {"laptop": "alice@laptop",
+                                 "falcon": "alice@falcon.example", "mac": "cm@mac.example"})
 
     def test_the_fourth_section_of_the_round_trip_fills_the_fallback(self):
         self._isolate()
         cli._capture = lambda argv, timeout: ('{"rows": []}\n\x1e\nfalcon\n\x1e\nconductor\n'
-                                              '\x1e\nlaptop\t192.0.2.11\t\n')
+                                              '\x1e\nlaptop\tlaptop.example\t\n')
         cli._fleet_rows("alice@192.0.2.13")
-        self.assertEqual(cli._host_for("laptop"), "alice@192.0.2.11")
+        self.assertEqual(cli._host_for("laptop"), "alice@laptop.example")
         self.assertEqual(cli._host_for("nowhere"), "")
 
     def test_a_LATER_process_finds_the_address_on_disk(self):
         """The panel picker learns the address; `eye repoint hop` runs in a new process."""
         self._isolate()
         cli._capture = lambda argv, timeout: ('{"rows": []}\n\x1e\nfalcon\n\x1e\n\n'
-                                              '\x1e\nlaptop\t192.0.2.11\t\n')
+                                              '\x1e\nlaptop\tlaptop.example\t\n')
         cli._fleet_rows("alice@192.0.2.13")
         cli._FLEET_HOSTS.clear()                    # what a fresh process starts with
-        self.assertEqual(cli._host_for("laptop"), "alice@192.0.2.11")
+        self.assertEqual(cli._host_for("laptop"), "alice@laptop.example")
 
     def _isolate(self):
         """Never the operator's real state home: the hosts file goes to a temp dir."""
@@ -1548,11 +1549,14 @@ class FleetHostsTest(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         saved = (cli._capture, dict(cli._FLEET_HOSTS), cli.skein.host_for,
                  cli._fleet_hosts_path)
+        saved_problem = cli.skein.ssh_problem
         cli.skein.host_for = lambda node: ""
+        cli.skein.ssh_problem = lambda node: ""
         cli._fleet_hosts_path = lambda: os.path.join(tmp, cli.FLEET_HOSTS_FILENAME)
 
         def restore():
             cli._capture, hosts, cli.skein.host_for, cli._fleet_hosts_path = saved
+            cli.skein.ssh_problem = saved_problem
             cli._FLEET_HOSTS.clear()
             cli._FLEET_HOSTS.update(hosts)
             shutil.rmtree(tmp, ignore_errors=True)

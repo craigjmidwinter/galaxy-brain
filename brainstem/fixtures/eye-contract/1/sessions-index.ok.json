@@ -1,0 +1,65 @@
+{
+  "route": "GET /api/sessions-index",
+  "case": "ok",
+  "note": "What `stem-sessions --json --all` prints (sessions-index/1, ended and unconfirmed-gone rows included), plus `records`: `stem-sessions --records --json`'s list. One row this machine started (its `pane` is the survey's class), one a runner started and one it ended (no pane: not this machine's to read). `focus` is null when no focus line has been folded. A mirrored record's `heard` may be null.",
+  "request": {"method": "GET", "path": "/api/sessions-index"},
+  "status": 200,
+  "exact": ["$.schema"],
+  "body": {
+    "schema": "sessions-index/1",
+    "at": 1700000000,
+    "reconciled_at": 0,
+    "self": "host-a",
+    "sessions": [
+      {
+        "id": "host-a/alpha",
+        "name": "alpha",
+        "runner": "host-a",
+        "state": "started",
+        "live": "unconfirmed-gone",
+        "ts": 1700000000,
+        "kind": "agent",
+        "project": "proj",
+        "source": "bus",
+        "observed": "",
+        "harness": "",
+        "pane": "prompt-idle"
+      },
+      {
+        "id": "host-b/omega",
+        "name": "omega",
+        "runner": "host-b",
+        "state": "ended",
+        "live": "ended",
+        "ts": 1700000003,
+        "kind": "agent",
+        "project": "proj",
+        "source": "bus",
+        "observed": "",
+        "harness": "",
+        "pane": ""
+      }
+    ],
+    "snoozed": [],
+    "focus": {"session": "alpha", "ts": 1700000005, "source": "stem-focus"},
+    "records": [
+      {
+        "id": "host-a/delta/%9@1700000000",
+        "host": "host-a",
+        "session": "delta",
+        "project": "",
+        "harness": "claude",
+        "instance": "%9:4249:1700000000",
+        "state": "idle",
+        "prev": "working",
+        "since": 1700000004,
+        "observed_at": 1700000004,
+        "source": "stemd",
+        "ts": 1700000004,
+        "mirrored": false,
+        "shown": "idle",
+        "heard": 1700000060
+      }
+    ]
+  }
+}

@@ -12,7 +12,7 @@ development repository and is not part of a release.
   (see [STABILITY.md](../STABILITY.md) for what the version number promises).
 - **Per-machine credentials everywhere.** Every cross-machine read presents a per-node credential, never a shared
   token: this covers the federation view and the remote screen. The legacy shared token is then removed.
-- **Windows as a first-class runner.** [WINDOWS.md](WINDOWS.md) has no partial row left (31 works, 4 n/a); what
+- **Windows as a first-class runner.** [WINDOWS.md](WINDOWS.md) has no partial row left (32 works, 3 n/a); what
   remains is brainstem's own test suite on Windows, six suites still failing in CI.
 - **Cross-machine sessions that talk both ways.** A session on another machine reports its turn endings to the
   conductor, and messages reach it in both directions. Typing into a session on another machine is built and off

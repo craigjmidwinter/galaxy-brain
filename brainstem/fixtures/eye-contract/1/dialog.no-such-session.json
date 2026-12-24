@@ -1,0 +1,8 @@
+{
+  "route": "GET /api/dialog/<x>",
+  "case": "no-such-session",
+  "request": {"method": "GET", "path": "/api/dialog/nosuch"},
+  "status": 404,
+  "exact": ["$.code"],
+  "body": {"error": "no such session", "code": "no-such-session", "session": "nosuch"}
+}

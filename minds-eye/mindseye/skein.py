@@ -9,7 +9,8 @@ The surface is then a file you can read in ten seconds:
     state_home()   where fab keeps its state; eye puts its layout beside it
     ensure_dir()   the same 0700 directory discipline skein uses
     observe        session enumeration — what sessions exist, on which node, how to reach them
-    host_for()     a runner name's `host=` label (with its ssh user), for a remote slot
+    host_for()     a runner name's ssh target (its `ssh=` label, else its name; never `host=`)
+    ssh_target()   the same, with why when the target is refused; ssh_problem() is the why
     navigator_min_cols()  the narrowest pane `fab` renders in, asked rather than copied
 
 That last one is the interesting dependency and the correct one. eye composes arrangements of
@@ -96,20 +97,41 @@ class _NoObserver(object):
 observe = _observe if _observe is not None else _NoObserver()
 
 
-def host_for(node):
-    """Resolve a runner name to its ``host=`` inventory label."""
+def _runner_labels(node):
+    """The inventory labels of the runner named `node`, or None when the inventory has none."""
     if not node or _labels is None:
-        return ""
+        return None
     try:
         for _fingerprint, record in (_labels.read_inventory() or {}).items():
             if record.get("name") == node:
-                labels = record.get("labels") or {}
-                host = labels.get("host", "")
-                user = labels.get("ssh_user", "") or labels.get("user", "")
-                return ("%s@%s" % (user, host)) if user and host else host
+                return dict(record.get("labels") or {})
     except Exception:
         pass
-    return ""
+    return None
+
+
+def ssh_target(node):
+    """`(target, problem)` for a runner name: where eye may ssh to reach it.
+
+    The line's `ssh=` label, else the node name, and never its `host=` label, which is where
+    the node's API answers (loopback behind a tunnel). `("", "")` for a node the inventory
+    does not list; `("", problem)` for one whose target is refused (`workspace.ssh_target`).
+    """
+    labels = _runner_labels(node)
+    if labels is None:
+        return "", ""
+    from . import workspace
+    return workspace.ssh_target(node, labels)
+
+
+def host_for(node):
+    """The ssh target for a runner name, or "" when there is none or it is refused."""
+    return ssh_target(node)[0]
+
+
+def ssh_problem(node):
+    """Why the runner `node` has no usable ssh target, or "" (also for an unlisted node)."""
+    return ssh_target(node)[1]
 
 
 def navigator_min_cols():

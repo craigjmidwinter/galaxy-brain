@@ -4,8 +4,8 @@
 `<state>/cloud.json` exists and is safe (a regular file, not a symlink, owned by the user running `gb`, not writable by group or other). There are NO built-in values:
 every field below is required, and a missing one is a refusal that names it.
 
-  provider         "aws" or "digitalocean" (PROVIDERS below: each has its own required fields and formats, and none has a default)
-  region           the one region machines are started in (aws: us-east-1; digitalocean: nyc3)
+  provider         "aws", "digitalocean" or "docker" (PROVIDERS below: each has its own required fields and formats, and none has a default)
+  region           the one region machines are started in (aws: us-east-1; digitalocean: nyc3; docker: the lane host's own name)
   cap_usd          the spend cap, in dollars, over the rolling window
   window_hours     the length of that window: what ended machines cost longer ago than this no longer counts
   max_instances    the most machines that may carry the owner tag at once (counted from the provider's own listing, not only the ledger)
@@ -13,7 +13,7 @@ every field below is required, and a missing one is a refusal that names it.
   allowed_types    the instance types that may be started; any other is refused before a provider call
   owner_tag        "key=value", the tag every machine carries (it must match the operator's IAM policy condition, e.g. gb=testbox): how a machine is found, counted,
                    reaped, and the ONLY thing that lets `destroy` terminate one
-  image            the machine image (aws: an ami-... id; digitalocean: an image slug or numeric id)
+  image            the machine image (aws: an ami-... id; digitalocean: an image slug or numeric id; docker: gb-runner:<ref>, the lane image built from `ref`)
   repo_url, ref    what the machine installs: an https URL and a full 40-hex commit
   user             the unprivileged account the install runs as. aws: optional (default ubuntu). digitalocean: REQUIRED, no default: a DigitalOcean image
                    has root and no such account unless the image you name holds it, and the cloud-init that installs as it does not create it
@@ -51,6 +51,12 @@ PROVIDERS = {
                      "region": re.compile(r"\A[a-z]{3}[0-9]\Z"), "region_hint": "one region slug such as nyc3",
                      "image": re.compile(r"\A(?:[0-9]{1,15}|[a-z0-9][a-z0-9-]{1,62})\Z"), "image_hint": "an image slug such as ubuntu-24-04-x64, or a numeric image id",
                      "owner": re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,62}\Z")},
+    # Lane containers on ONE host (docker.py): the region is that host's own name and the image is the lane image built from `ref`, named gb-runner:<ref>
+    # (checked equal below). Default off like the others: nothing docker runs unless cloud.json names it.
+    "docker": {"required": ("region", "image"),
+               "region": re.compile(r"\A[a-z0-9][a-z0-9-]{0,62}\Z"), "region_hint": "the lane host's own name, such as lanehost",
+               "image": re.compile(r"\Agb-runner:[0-9a-f]{40}\Z"), "image_hint": "gb-runner:<40 hex>, the lane image built from ref",
+               "owner": re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,62}\Z")},
 }
 _USER = re.compile(r"\A[a-z_][a-z0-9_-]{0,31}\Z")
 _OPTIONAL = {"user", "claude_code_version", "autoscale", "join"}
@@ -120,6 +126,8 @@ def load_config(state):
         raise ConfigError("cloud.json region for provider %s must be %s, got %r" % (provider, fmt["region_hint"], cfg["region"]))
     if not (isinstance(cfg["image"], str) and fmt["image"].match(cfg["image"])):
         raise ConfigError("cloud.json image for provider %s must be %s, got %r" % (provider, fmt["image_hint"], cfg["image"]))
+    if provider == "docker" and cfg["image"] != "gb-runner:%s" % (cfg["ref"],):
+        raise ConfigError("cloud.json image for provider docker must be gb-runner:<ref>, the lane image built from ref %r, got %r" % (cfg["ref"], cfg["image"]))
     if "user" in cfg and not (isinstance(cfg["user"], str) and _USER.match(cfg["user"])):
         raise ConfigError("cloud.json user must be a plain account name, got %r" % (cfg["user"],))
     for key in ("window_hours", "max_ttl_hours"):

@@ -198,7 +198,7 @@ analogue of screenshots here.
   below. Jobs arrive by the runner *pulling*, and every one of the runner's HTTP routes is
   GET-only: the process answers a non-GET verb with 405 on all ten of them (measured by
   `gbd --selftest` above), so no request *to* a runner starts work. That is not the same as
-  safe, because a runner runs what it pulls. **Known issue, under repair ([SECURITY.md](../SECURITY.md)):** a machine sends its credential before checking who answered at a peer's address, and a runner runs the jobs that whatever server it pulls from hands it. Until the fix ships, keep to one machine, or carry federation over SSH tunnels (or WireGuard, or Tailscale), and do not treat the LAN as a security boundary.
+  safe. **Known issue, under repair ([SECURITY.md](../SECURITY.md)):** a machine sends its credential before checking who answered at a peer's address, so a server there can capture it. It cannot hand a runner work: a runner runs a job only when the conductor it pinned has signed it. Until the fix ships, keep to one machine, or carry federation over SSH tunnels (or WireGuard, or Tailscale), and do not treat the LAN as a security boundary.
 - **A CLI that runs local acts only.** `gb post`/`gb submit`/`gb cancel` are never
   network-exposed — the only conductor-side control is a human typing `gb` on that machine
   (CONTRACT §10.2).
@@ -552,7 +552,7 @@ subcommand, every flag, exit codes, real captured output): **[docs/CLI.md](docs/
 
 ## Transport: your LAN, not a tailnet
 
-**Known issue, under repair ([SECURITY.md](../SECURITY.md)):** a machine sends its credential before checking who answered at a peer's address, and a runner runs the jobs that whatever server it pulls from hands it. Until the fix ships, keep to one machine, or carry federation over SSH tunnels (or WireGuard, or Tailscale), and do not treat the LAN as a security boundary.
+**Known issue, under repair ([SECURITY.md](../SECURITY.md)):** a machine sends its credential before checking who answered at a peer's address, so a server there can capture it. It cannot hand a runner work: a runner runs a job only when the conductor it pinned has signed it. Until the fix ships, keep to one machine, or carry federation over SSH tunnels (or WireGuard, or Tailscale), and do not treat the LAN as a security boundary.
 
 Settled 2026-08-17 after three review rounds (`CONTRACT.md` §16.1). Two earlier designs were
 superseded and are kept in the contract only for the record: an SSH-reverse-tunnel-to-a-
@@ -679,7 +679,7 @@ what the project claims just from the test names, per this repo's own standard.
 
 Not yet true, stated plainly:
 
-- **One release so far: `v0.1.0` (2026-12-07), the first public one.** It is pre-1.0, and
+- **Two releases so far: `v0.1.0` (2026-12-07), the first public one, and `v0.2.0`.** It is pre-1.0, and
   [STABILITY.md](../STABILITY.md) says what a 0.x version does and does not promise. The
   history before it is private (see the root [CHANGELOG.md](../CHANGELOG.md)).
 - **CI runs the full suite on a real Python 3.8 interpreter** (a `python:3.8` container) and on
@@ -718,8 +718,8 @@ Not yet true, stated plainly:
 
 Built and proven, with dates, not adjectives:
 
-- **2882 tests pass** on this machine today (`python3 -m unittest discover -s tests -q`, 400 s
-  on a 6-core VM under Python 3.12.3 on 2026-12-06, 6 skips) — job spec/validation, placement, claiming, worktree isolation, the runner loop, crash
+- **4085 tests pass** on this machine today (`python3 -m unittest discover -s tests -q`,
+  a 6-core VM under Python 3.12.3 on 2026-12-24, 8 skips) — job spec/validation, placement, claiming, worktree isolation, the runner loop, crash
   reconciliation and adoption, the GET-only HTTP surface and its bind guard, the `gb` CLI, the
   MCP read tools, `gb preflight`, and the darwin/linux installer.
 - **The first cross-machine proof is green** (2026-08-17): a job posted on a laptop was claimed,

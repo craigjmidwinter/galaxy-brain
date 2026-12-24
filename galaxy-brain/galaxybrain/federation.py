@@ -8,7 +8,9 @@ THE FOUR PROPERTIES THIS FILE EXISTS TO HOLD
 --------------------------------------------
 1. **A mirrored line is verbatim plus exactly two keys.** `origin` (the peer's name) and
    `origin_offset` (the byte offset of that line's first byte in the origin's file). Nothing
-   else changes — not `ts`, not `source`, not `msg`. **Identity is the pair
+   else changes — not `ts`, not `source` — except that only allow-listed keys cross
+   (`foreign_line`, below): ids, states, enums, times, counts and names; `last_msg` arrives
+   empty and `msg` empty outside this package's own templates. **Identity is the pair
    `(origin, origin_offset)`**, and local byte offset is not identity: the same event lands at
    a different offset here than it had there.
 
@@ -287,8 +289,10 @@ class MirrorResult(object):
     def __init__(self, peer, offset, served_offset=None, mirrored=0, skipped_mirrored=0,
                  skipped_duplicate=0, skipped_unparseable=0, last_mirrored_offset=-1,
                  origin_size=0, unreachable=False, stopped=False, reason="",
-                 append_failed=False):
+                 append_failed=False, skipped_switched_off=0, skipped_exec=0):
         self.peer = peer
+        self.skipped_exec = skipped_exec                    # command lines a runner's bus held: never imported
+        self.skipped_switched_off = skipped_switched_off    # remote-send lines dropped because the fleet switch is off
         self.offset = offset                      # cursor position after this pass
         self.served_offset = served_offset        # where the far end said the bytes started
         self.mirrored = mirrored
@@ -311,6 +315,8 @@ class MirrorResult(object):
             "skipped_mirrored": self.skipped_mirrored,
             "skipped_duplicate": self.skipped_duplicate,
             "skipped_unparseable": self.skipped_unparseable,
+            **({"skipped_switched_off": self.skipped_switched_off} if self.skipped_switched_off else {}),
+            **({"skipped_exec": self.skipped_exec} if self.skipped_exec else {}),
             CURSOR_LAST_MIRRORED: self.last_mirrored_offset,
             CURSOR_ORIGIN_SIZE: self.origin_size,
             "unreachable": self.unreachable,
@@ -373,11 +379,37 @@ def is_mirrored(ev):
     return "origin" in ev or "origin_offset" in ev
 
 
+#: The remote-send kinds (brainstem/schema/events.md, "Remote send"). A narrow, fixed list, matched by name and never by
+#: pattern: adding a kind here is a decision, not a side effect. The runner's intake takes in only these.
+REMOTE_SEND_KINDS = ("send-requested", "send-request-accepted", "send-request-refused", "send-request-outcome")
+#: Lines that make a runner RUN or stop something. The conductor writes them; a runner never does. So the mirror never imports
+#: one from a runner's bus (FIX-SCOPE-gb-federation-auth item 3): a line there claiming to be one is a forgery or a mistake, and
+#: once mirrored it would sit on the conductor's bus where every runner tails. (Runners also refuse any not signed by the
+#: conductor; this keeps them off the conductor's bus at all.)
+EXEC_KINDS_NEVER_MIRRORED = ("job-queued", "session-requested", "job-cancel-requested", "session-end-requested",
+                             "project-open-requested", "project-evict-requested")
+#: THE FLEET KILL SWITCH for remote send (the H1 review's condition 6; the default-on ruling of 2026-12-08, section 5): remote
+#: send is ON unless `remote-send-off` is in the CONDUCTOR's state dir. While it is there this mirror carries none of the four
+#: kinds, the conductor's stemd signs and records nothing, and its `/api/bus` answers say `off`, which every runner records so
+#: its target refuses too. Creating that one file stops remote typing fleet-wide.
+REMOTE_SEND_OFF = "remote-send-off"
+
+
+def remote_send_on(state=None):
+    """False while the operator's off file is there (anything at that name: refusing is the safe reading). Read on every
+    call: turning it off takes effect on the next line, with no restart."""
+    from . import remotesig
+    if state is not None:
+        return not os.path.lexists(os.path.join(state, REMOTE_SEND_OFF))
+    return not remotesig.off_here()      # this machine: galaxy-brain's state dir OR brainstem's (finding F3 on 8f23ba31)
+
+
 def mirrored_line(raw, origin, origin_offset):
     """The source line, verbatim, plus `origin` and `origin_offset`. Nothing else.
 
     `raw` is a JSON line (str/bytes) or an already-parsed dict. The two keys are appended
     last, so a mirrored line reads the way docs/EVENTS.md §8's worked example prints it.
+    Only allow-listed keys cross (`foreign_line`): every mirrored line is a foreign line.
 
     **This function is where loop prevention lives** (property 2 of the module docstring). It
     raises `ValueError` when the line already carries `origin`/`origin_offset`, so no caller
@@ -410,7 +442,7 @@ def mirrored_line(raw, origin, origin_offset):
             "construction (PROPOSALS §3.2)."
             % (source_ev.get("origin"), source_ev.get("origin_offset")))
 
-    line = dict(source_ev)
+    line = foreign_line(source_ev)
     line["origin"] = name
     line["origin_offset"] = offset
     return line
@@ -420,6 +452,407 @@ def _check_origin(origin):
     if not isinstance(origin, str) or not _NAME_RE.match(origin or ""):
         raise ValueError("not an origin name: %r" % (origin,))
     return origin
+
+
+# ----- only named fields cross: the foreign-line allow-list -------------------
+#
+# The one exception to property 1. A peer's bus carries agent prose (a hook's `last_msg`, up to
+# 2000 chars; a `msg` that is a notification's or a pane's own words; a delegate's `what`; an
+# ask's `text`, a groom flag's `evidence`, a steward note's `take`, a failed job's `detail`), and
+# the floor "no pane or dialog text crosses machines; last_msg does not cross on the bus" (the
+# remote-send default-on ruling of 2026-12-08, section 4) holds on every path. So a mirrored line
+# carries ONLY the keys named below, at every depth: ids, states, enums, timestamps, counts,
+# hashes and names. A key nobody named is dropped, so a field a writer adds tomorrow stays home
+# until somebody decides it may travel (the security review after the mirror-no-prose PASS: an
+# allow-list, not a deny-list). Applied HERE, inside the only function that builds a mirrored
+# line, for the same reason loop prevention is: a filter in the caller is one refactor away from
+# running in the wrong order. A local line is never built here, so it is untouched. Lines already
+# on a bus are not rewritten (append-only).
+#
+# The list is derived from what the conductor's readers take from a MIRRORED line: the session
+# folds (brainstem `_stem_sessions`, `stem-sessions`), the ask/task/placement/liveness folds, the
+# wake gate and digest (`_stem.quiet_info`, `stem-events`), and this package's TUI fold, shard
+# reader and placement health reader (`tui/busfold`, `shard`, `dispatch`); the forgery-notice and
+# retry marks (`recorded`, `signature`, `retryable`) that `events.is_terminal_job_event` and
+# `events.is_final_session_refusal` read on a mirrored line cross for that reason. Measured against the
+# keys mirrored lines actually carried on the fleet's conductor bus (91 kinds, 2026-12-09).
+#
+# WHAT A SPEC IS. `S`: a scalar (str, int, float, bool, None) or a flat list of scalars; anything
+# deeper is dropped. A `_Tok`: the same, but a string must FULLY match its pattern (an id, an
+# enum, a slug) or the key is dropped. A dict: an object whose keys are again allow-listed (None
+# passes as None). `_Map(spec)`: an open map (labels, selectors, agents) whose keys must be short
+# slugs and whose values follow `spec`. A `_Raw`: a string kept byte for byte (no cleaning) only
+# when it fully matches its pattern: the remote-send signature, which must verify on arrival.
+#
+# EVERY KEPT VALUE IS BOUNDED (the review's C2 on 6d56101b): a string loses its C0 and C1 control
+# characters (an ANSI escape is ESC plus printable bytes: without the ESC it renders as text), the
+# Unicode line and paragraph separators, and the bidi and zero-width format characters, then is cut to STR_MAX characters; a list keeps at
+# most LIST_MAX items and a map at most MAP_MAX keys. The invisible set (`_UNSAFE_CHARS`) also takes the other
+# characters that render as nothing or reorder what is shown (the reviewer's nit on 7df423ff): the TAG block
+# U+E0000-E007F (an invisible copy of ASCII), the word joiner and invisible operators U+2060-2064, the Arabic
+# letter mark U+061C, the Mongolian vowel separator U+180E and the interlinear annotation marks U+FFF9-FFFB. A `_Tok` string is never cleaned into
+# shape: it matches as it arrived or it does not cross.
+
+S = None
+STR_MAX = 256
+LIST_MAX = 64
+MAP_MAX = 32
+_UNSAFE_CHARS = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2064"
+                           "\u2066-\u2069\ufeff\ufff9-\ufffb\U000e0000-\U000e007f]")
+
+
+class _Tok(object):
+    """A string that must fully match `pattern` (and at most STR_MAX long). `scalars`: a bool or a
+    number passes too (a label value); otherwise only a string or None."""
+    __slots__ = ("rx", "scalars")
+
+    def __init__(self, pattern, scalars=False):
+        self.rx = re.compile(r"(?:%s)\Z" % pattern)
+        self.scalars = scalars
+
+
+class _Raw(object):
+    """A string kept exactly as it arrived, only when it fully matches `pattern`."""
+    __slots__ = ("rx",)
+
+    def __init__(self, pattern):
+        self.rx = re.compile(r"(?:%s)\Z" % pattern)
+
+
+class _Map(object):
+    """An open map: at most MAP_MAX keys, every key a short slug, every value allowed by `spec`."""
+    __slots__ = ("spec",)
+
+    def __init__(self, spec=S):
+        self.spec = spec
+
+
+_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+#: Label and selector values (labels.LABEL_VALUE_RE's shape, bounded): `linux`, `x86_64`, `true`.
+_LABEL_VALUE = _Tok(r"[A-Za-z0-9_.:@/+=-]{0,128}", scalars=True)
+LABELS = _Map(_LABEL_VALUE)
+#: A subagent type or an agent kind (`Explore`, `general-purpose`, `claude`): the strongest free-text
+#: channel a model writes, so a short identifier or nothing.
+_AGENT = _Tok(r"[A-Za-z][A-Za-z0-9_.:-]{0,63}")
+#: An enum-shaped word: `peer`, `session-state`, `clean-stop`, `sent`.
+_ENUM = _Tok(r"[a-z][a-z0-9_.:-]{0,63}")
+#: stem-codex-hook WAITING_TOKENS, the closed set the hook writes (a token not listed is dropped).
+WAITING_TOKENS = ("watching", "monitoring", "polling", "background", "when-done", "check-back",
+                  "notified", "resume-when", "waiting-on")
+#: Checked top-level keys; every other top-level key in TOP_LEVEL_KEYS is a plain `S`. A base key
+#: (events.BASE_KEYS) that fails its check arrives as "" rather than absent, so readers and
+#: events.validate still find it.
+TOP_LEVEL_SPECS = {
+    "state": _ENUM,
+    "agent": _AGENT,
+    "tool": _AGENT,
+    "harness": _Tok(r"[a-z][a-z0-9_-]{0,31}"),
+    "waiting": _Tok("|".join(WAITING_TOKENS)),
+    "ntype": _Tok(r"(?:[A-Za-z0-9][A-Za-z0-9_.:-]{0,63})?"),
+    "source": _Tok(r"(?:[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,127})?"),
+    "sender_how": _ENUM,
+    "superseded_by": _ENUM,
+    "after": _ENUM,
+    "outcome": _ENUM,
+    "window": _Tok(r"(?:[@%$]?[A-Za-z0-9_.:-]{1,63})?"),
+    "mid": _Tok(r"(?:[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,127})?"),
+    "rid": _Tok(r"[0-9a-f]{12,32}"),
+}
+
+
+def _obj(*keys, **nested):
+    out = dict.fromkeys(keys, S)
+    out.update(nested)
+    return out
+
+
+_ASSIGNEE = _obj("name", "fingerprint")
+_AUTH = _obj("present", "expires_at", "refresh_expires_at", "subscription", "state", "source")
+_PLACE_TO = _obj("project", "kind")
+
+#: Payload objects that may cross, each with the keys inside it that may. Deliberately NOT named,
+#: so dropped: every `reason`, `why`, `detail`, `error`, `text`, `note`, `what`, `evidence` (a pane
+#: quote), `title`, `next`, `take`, `recommendation`, `label`, `prompt`, `command`, `requires`
+#: (probe commands), `spec`, `claimed` (a peer's unchecked string), an auth `path`, and the whole
+#: of `integrity`, `resurface` and every payload this table does not name.
+PAYLOAD_SPECS = {
+    # galaxy-brain's own vocabulary (events.PAYLOAD_KEYS)
+    "job": _obj("job_id", "ref", "artifact", "artifact_sha256", "artifact_bytes", "pid", "pid_start",
+                "spec_sha256", "worktree", "checked_out", "outcome", "exit_code", "duration_s", "log",
+                "kill_stage", "kill_signal", "killed_pids", "eligible", "considered", "requested_by",
+                "requester", "timeout_s", "needs", "credential", "signature", "recorded",
+                "refused_unverified", "folded", "retryable", "signed_ts", "refused_stale",
+                agent=_AGENT, assignee=_ASSIGNEE, selectors=LABELS, command_ref=_obj("sha256", "bytes"),
+                evidence=_obj("pid", "pid_start", "observed_start", "adopted", "kill_stage", "pid_source")),
+    "sess": _obj("runner", "name", "kind", "backend", "tmux", "workspace", "stream", "observer", "mode",
+                 "offset", "duration_s", "outcome", "spec_sha256", "needs", "requested_by", "credential",
+                 "signature", "recorded", "refused_unverified", "folded", "retryable", "signed_ts",
+                 "refused_stale", "req_id",
+                 labels=LABELS, selectors=LABELS, assignee=_ASSIGNEE, rule=_ENUM),
+    "fab": _obj("runner", "fingerprint", "jobs_running", "load1", "disk_free_bytes", "cpus",
+                "mem_available_bytes", "version", "bind", "port", "python", "last_seen", "addresses",
+                "job_bodies", "source_ip", "suppressed", "rotated", "role", "by", "name", "peer_tokens",
+                "admitted", "runners", "peer_creds", "orphaned_jobs", "forced", "on", "via",
+                "cursor_offset", "origin_size_at_cursor", "observed_size", "mirroring", "old", "new",
+                "seen_from", "cause",
+                labels=LABELS, agent_auth=_AUTH, agents=_Map(_obj("present", auth=_AUTH))),
+    # not `operation`: on a refusal it is the caller's unmatched argv (submit._refuse)
+    "env": _obj("project", "job_id", "auth_sha256", "targets", "requester", "rule"),
+    # the projects, lanes, links and keys families (events.PROJECT_STATES, LANE_STATES, LINK_STATES, KEY_STATES);
+    # closed codes ride `rule`, `step`, `reason` and `class` as `_ENUM`
+    "proj": _obj("id", "name", "from", "to", "by", "req_id", "clearance_id", "file_sha256", "remote", "sha",
+                 "created", "path", "rules", "freed_bytes", "branch", "dry", "repo_config", rule=_ENUM),
+    "lane": _obj("lane", "project", "name", "node", "role", "push", "isolation", "template", "spec_sha8",
+                 "ttl_until", "idle_reap_s", "on_merged", "worktree_owner", "by", "req_id", "clearance_id",
+                 "session", "path", "sha", "hold_id", "until", "freed_bytes", "evicted", "rules", "session_live",
+                 "last_commit_ts", "stream_mtime", "bytes", "key_state",
+                 step=_ENUM, rule=_ENUM, reason=_ENUM, **{"class": _ENUM}),
+    # `invite` is the invitation's id, never its token or any secret: mirrors copy it to every peer
+    "link": _obj("peer", "mode", "fails", "since", "name", "invite", "by", "expires_at", "source_ip",
+                 reason=_ENUM),
+    "key": _obj("key_id", "repo", "node", "lane", "template", "spec_sha8", "title", "fingerprint", "forge_id",
+                "write", "by"),
+    # brainstem's (brainstem/schema/events.md)
+    "liveness": _obj("id", "host", "session", "logical", "project", "harness", "instance", "state",
+                     "prev", "since", "observed_at", "source", "records", "classifier", "stuck",
+                     "age_s", "flag", "last_flag"),
+    "place": _obj("host", "session", "project", "logical", "kind", "by"),
+    "place_change": _obj("host", "session", "source", "by", **{"from": _PLACE_TO, "to": _PLACE_TO}),
+    "task": _obj("id", "owner", "project", "kind", "steward", "to", "blocker", "rung", "to_host",
+                 "to_owner", "beat_every", "due", "line_offset", "outcome", "episode", "since",
+                 "seq", "host", "links"),
+    "lease": _obj("box", "task", "mode", "holder", "until", "id", "seq", "renews", "rung"),
+    "ask": _obj("id", "project", "by", "kind", "until", "src_offset"),
+    "groom": _obj("id", "target", "rule"),
+    "channel_projection": _obj("consumer", "generation"),
+    "chan": _obj("adapter", "record_id", "project_id", "manager_id", "manager_name", "target_session",
+                 "message_id", "kind", "stable_id", "action_digest", "route_state", "delivery_state",
+                 "discord_message_id", "consumer", "key", "lifecycle", "claim_id", "claim_generation"),
+    "sweep": _obj("skill_findings", "bus_splits", "pid"),
+    "skill": _obj("scope", "scope_key", "name", "hash", "actor", "role", "harness", "host", "target",
+                  "kind", "path"),
+    "board": _obj("id", "choice"),
+    "answer": _obj("id", "project", "confidence", "priority_claim"),
+    "note": _obj("project", "steward"),
+    "bus": _obj("lost_bytes",
+                was=_obj("ino", "size", "head_len", "head", "first_ts"),
+                now=_obj("ino", "size", "head_len", "head", "first_ts")),
+    "sms": _obj("ask", "parts", "sent"),
+    "unwatched": _obj("token", "idle_secs", "turn_ts"),
+    "project": _obj("id", "by", "origin", "wire_action", "sessions", "open_asks", "stale_at_snooze",
+                    "trigger", "slept"),
+    "board_feed": _obj("result", "since", "hours", "status", "rules"),
+    "op": _obj("panel", "capability", "request_id", "dry_run", "status", "ids"),
+    "reply": _obj("panel", "request_id", "at"),
+    "mismatch": _obj("panel", "request_ids", "kind"),
+    # not `clearance`: a clearance never crosses machines
+    "lanereap": _obj("lane", "node", "idle_s", "ttl_expired"),
+    "hooks": _obj("missing", "settings_index"),
+    "tell": _obj("tid", "from", "to", "bytes", "sha256", "grant_id", "outcome", reason=_ENUM),
+    "lanegrant": _obj("lane", "template", "template_sha8", "spec_sha8", "grant_id", "actor"),
+}
+
+#: Top-level keys that may cross besides the payload objects. `msg` and `last_msg` are base keys
+#: (events.BASE_KEYS) kept present so readers and `events.validate` keep finding them; their
+#: VALUES are decided in `foreign_line`. The rest are ids, names, enums, fixed tokens and numbers:
+#: `waiting` is a closed token set (stem-codex-hook WAITING_TOKENS), `tool`/`agent` a delegate's
+#: tool and subagent type (its `what` stays home), `harness`/`sender_how`/`superseded_by`/
+#: `after`/`outcome` enums, `build`/`commit`/`classifier` hashes, `actor`/`sender`/`peer` names.
+TOP_LEVEL_KEYS = frozenset(events.BASE_KEYS) | frozenset((
+    events.SCHEMA_KEY, "harness", "waiting", "tool", "agent", "quiet_for", "superseded_by", "actor",
+    "sender", "sender_how", "verified", "empty_between", "restored", "collision", "after", "build",
+    "commit", "classifier", "age", "rid", "to_host", "from_host", "outcome", "days_left",
+    "source_ingress_id", "source_message_id", "peer"))
+
+#: `last_msg` is always emptied. `msg` is kept only when it FULLY matches one of its state's
+#: templates below and is printable ASCII of at most MSG_MAX characters; otherwise it arrives as "".
+#: The templates are the writers' own (runner.py, sessions.py, api.py, stemd's remote-send and
+#: channel lines) over ids, numbers and the closed reason codes of `events.MSG_REASONS`, so a line
+#: that merely has the right SHAPE (events.validate) cannot carry prose in its msg (the review's C1
+#: on 6d56101b). A state with no template here (the conductor's own dispatch lines, a hook's,
+#: stemd's) never keeps its msg.
+PROSE_ALWAYS = ("last_msg",)
+MSG_MAX = 300
+_N = r"[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,63}"                 # a runner, session or job name
+_I = r"-?[0-9]{1,18}"
+_D = r"[0-9]{1,18}(?:\.[0-9]{1,9})?"                         # a duration
+_ADDR = r"[A-Za-z0-9.:%_\[\]-]{1,64}"                        # an IP, `loopback`, a bind address
+_TOKEN = r"(?:[A-Za-z0-9_.:@/+-]{1,64}|\?)"                  # labels.msg_token's output
+_CRED = r"[A-Z][A-Z0-9_]{0,63}"                               # spec.NEEDS_RE
+_R = "|".join(re.escape(r) for r in events.MSG_REASONS)
+_V = "|".join(re.escape(r) for r in events.VERIFY_REASONS)
+
+
+def _templates(*patterns):
+    return tuple(re.compile(r"(?:%s)\Z" % p) for p in patterns)
+
+
+FOREIGN_MSG_TEMPLATES = {
+    "job-claimed": _templates(r"claimed by %s \(pid %s\)" % (_N, _I)),
+    "job-running": _templates(r"running on %s \(pid %s\) in worktree" % (_N, _I)),
+    "job-done": _templates(r"done on %s in %ss: (?:%s|\(no artifact\))" % (_N, _D, _TOKEN)),
+    "job-failed": _templates(r"failed on %s: (?:%s|failed)(?: \(exit %s\))?" % (_N, _R, _I)),
+    "job-refused": _templates(
+        r"refused by %s: (?:%s|refused)(?:: %s)?" % (_N, _R, _CRED),
+        r"refused by %s: unverified job-queued \((?:%s)\); %s more since the last line, nothing "
+        r"recorded" % (_N, _V, _I)),
+    "job-cancelled": _templates(r"cancelled on %s: (?:%s|cancelled)" % (_N, _R),
+                                r"cancelled on %s after %ss" % (_N, _D)),
+    "session-refused": _templates(r"session %s refused by %s: (?:%s|refused)(?:: %s)?"
+                                  % (_N, _N, _R, _CRED)),
+    "session-started": _templates(r"session %s started on %s" % (_N, _N)),
+    "session-ended": _templates(r"session %s ended on %s" % (_N, _N)),
+    "session-attached": _templates(r"%s attached read-only to %s" % (_ADDR, _N)),
+    "session-detached": _templates(r"%s detached from %s" % (_ADDR, _N)),
+    "runner-online": _templates(r"runner %s online on %s:%s" % (_N, _ADDR, _I)),
+    "runner-health": _templates(r"runner %s healthy: %s job\(s\) running" % (_N, _I)),
+    "runner-offline": _templates(r"runner %s offline: daemon stopped" % _N),
+    "legacy-auth": _templates(r"the shared legacy token was used from %s" % _ADDR),
+    "legacy-auth-refused": _templates(r"refused the shared legacy token from %s: the switch is off" % _ADDR),
+    "auth-refused": _templates(r"refused (?:revoked|not-admitted) credential for (?:%s|\?) from %s" % (_N, _ADDR),
+                               r"refused an unrecognised bearer from %s" % _ADDR),
+    # brainstem's (schema/events.md): the channel projector's counts, which stemd's wake gate reads
+    # from `msg` (`_stem.projection_counts`), and the remote-send protocol's fixed lines
+    "channel-projection": _templates(r"gen [0-9]{1,18}: [0-9]{1,18} pending, [0-9]{1,18} settled "
+                                     r"of [0-9]{1,18} offered"),
+    "send-requested": _templates(r"send requested for %s on %s" % (_N, _N)),
+    "send-request-accepted": _templates(r"remote send accepted: [a-z][a-z0-9-]{0,63}"),
+    "send-request-refused": _templates(r"remote send refused: [a-z][a-z0-9-]{0,63}"),
+    "send-request-outcome": _templates(r"remote send [0-9a-f]{12,32}: [a-z][a-z0-9-]{0,63}"),
+}
+#: The remote-send protocol (REMOTE_SEND_KINDS, above), carried only while its switch and a per-node
+#: link allow (mirror_once), crosses on ITS OWN allow-list (the review's nit on 6d56101b: no longer
+#: copied whole): the base keys, the request's ids, its signed fields, and the signature kept byte for
+#: byte (it must verify on arrival: remotesig.signed_payload). The text is never on the line.
+#: Exec kinds never reach here at all (EXEC_KINDS_NEVER_MIRRORED).
+PROSE_KEPT_KINDS = REMOTE_SEND_KINDS
+REMOTE_SEND_KEYS = frozenset(events.BASE_KEYS) | frozenset((
+    events.SCHEMA_KEY, "rid", "to_host", "from_host", "text_sha256", "text_bytes", "sender", "sender_how",
+    "actor", "signer", "sig", "sig_pub", "outcome", "verified", "reason"))
+#: The names on a remote-send line are tokens too (the reviewer's nit on 7df423ff), so no free text rides them: `session`
+#: (the base key, signed: brainstem _stem_remote_send.SESSION_RE's shape; one that fails arrives "" and the request then fails
+#: its signature, closed), `sender` (the socket peer's tmux session, the same shape), `actor` (stemd's `fyi_actor` claim: one
+#: name-shaped word, else dropped) and `signer` (signed: a gb fingerprint, `SHA256:` and 43 unpadded base64 characters, as
+#: remotesig.pub_fingerprint prints it; a malformed one is dropped and the request fails verify, closed).
+REMOTE_SEND_SESSION = _Tok(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+REMOTE_SEND_SPECS = {
+    "session": REMOTE_SEND_SESSION,
+    "sender": REMOTE_SEND_SESSION,
+    "actor": _Tok(r"[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,63}"),
+    "signer": _Tok(r"SHA256:[A-Za-z0-9+/]{43}"),
+    "sig": _Raw(r"-----BEGIN SSH SIGNATURE-----\n[A-Za-z0-9+/=\n]{1,4000}-----END SSH SIGNATURE-----\n?"),
+    "sig_pub": _Raw(r"ssh-ed25519 [A-Za-z0-9+/]{60,80}={0,2}"),
+    "text_sha256": _Tok(r"[0-9a-f]{64}"),
+    "reason": _ENUM,
+    "to_host": _Tok(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"),
+    "from_host": _Tok(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"),
+}
+
+
+def _clean(text):
+    return _UNSAFE_CHARS.sub("", text)[:STR_MAX]
+
+
+def _scalar(value, spec):
+    """`(True, kept)` or `(False, None)` for one scalar under `S`, a `_Tok` or a `_Raw`."""
+    if isinstance(value, str):
+        if isinstance(spec, _Raw):
+            return (True, value) if spec.rx.match(value) else (False, None)
+        if isinstance(spec, _Tok):
+            return (True, value) if len(value) <= STR_MAX and spec.rx.match(value) else (False, None)
+        return True, _clean(value)
+    if value is None:
+        return True, None
+    if isinstance(value, (bool, int, float)):
+        if isinstance(spec, (_Tok, _Raw)) and not getattr(spec, "scalars", False):
+            return False, None
+        return True, value
+    return False, None
+
+
+def _allowed(value, spec):
+    """`(True, filtered)` when `value` may cross under `spec`, else `(False, None)`."""
+    if spec is S or isinstance(spec, (_Tok, _Raw)):
+        if isinstance(value, list):
+            if not all(value_item is None or isinstance(value_item, (str, int, float, bool))
+                       for value_item in value):
+                return False, None
+            out = []
+            for item in value[:LIST_MAX]:
+                ok, kept = _scalar(item, spec)
+                if ok:
+                    out.append(kept)
+            return True, out
+        return _scalar(value, spec)
+    if value is None:
+        return True, None
+    if not isinstance(value, dict):
+        return False, None
+    out = {}
+    if isinstance(spec, _Map):
+        for key, item in value.items():
+            if len(out) >= MAP_MAX:
+                break
+            if isinstance(key, str) and _SLUG.match(key):
+                ok, kept = _allowed(item, spec.spec)
+                if ok:
+                    out[key] = kept
+        return True, out
+    for key, sub in spec.items():
+        if key in value:
+            ok, kept = _allowed(value[key], sub)
+            if ok:
+                out[key] = kept
+    return True, out
+
+
+def _printable_ascii(text):
+    return all(" " <= ch <= "~" for ch in text)
+
+
+def _foreign_msg(ev):
+    msg = ev.get("msg")
+    if not isinstance(msg, str) or len(msg) > MSG_MAX or not _printable_ascii(msg):
+        return ""
+    for template in FOREIGN_MSG_TEMPLATES.get(ev.get("state"), ()):
+        if template.match(msg):
+            return msg
+    return ""
+
+
+def foreign_line(ev):
+    """A copy of `ev` holding only what may cross machines: the keys of TOP_LEVEL_KEYS and of
+    PAYLOAD_SPECS (a remote-send line: REMOTE_SEND_KEYS), at every depth, each value bounded and
+    checked, with `last_msg` "" and `msg` "" unless it matches its state's template. The caller's
+    dict is never touched."""
+    remote_send = ev.get("state") in PROSE_KEPT_KINDS
+    line = {}
+    for key, value in ev.items():
+        if remote_send:
+            if key not in REMOTE_SEND_KEYS:
+                continue
+            spec = REMOTE_SEND_SPECS.get(key, TOP_LEVEL_SPECS.get(key, S))
+            ok, kept = _allowed(value, spec)
+            if ok and isinstance(kept, list) and spec is not S:
+                ok = False                         # a checked key is one value, never a list
+        elif key in PAYLOAD_SPECS:
+            ok, kept = _allowed(value, PAYLOAD_SPECS[key])
+        elif key in TOP_LEVEL_KEYS:
+            ok, kept = _allowed(value, TOP_LEVEL_SPECS.get(key, S))
+            if ok and isinstance(kept, list) and key in TOP_LEVEL_SPECS:
+                ok = False                         # a checked key is one value, never a list
+        else:
+            continue
+        if ok:
+            line[key] = kept
+        elif key in events.BASE_KEYS:
+            line[key] = ""                         # present, as readers and events.validate expect
+    for key in PROSE_ALWAYS:
+        if key in line:
+            line[key] = ""
+    if "msg" in line:
+        line["msg"] = _foreign_msg(ev)
+    return line
 
 
 # ----- per-origin state -----------------------------------------------------
@@ -551,7 +984,8 @@ def mirror_once(peer, timeout_s=30):
                prior_generation=prior_generation,
                observed_generation=observed_generation)          # never returns; raises
 
-    mirrored = skipped_mirrored = skipped_duplicate = skipped_unparseable = 0
+    mirrored = skipped_mirrored = skipped_duplicate = skipped_unparseable = skipped_switched_off = skipped_exec = 0
+    send_on = None                                 # the remote-send switch, read once per batch and only if a line needs it
     resume = observed
     append_failed = False
 
@@ -568,6 +1002,18 @@ def mirror_once(peer, timeout_s=30):
         if origin_offset <= last:
             skipped_duplicate += 1                 # property 3: one integer compare
             continue
+        if ev.get("state") in EXEC_KINDS_NEVER_MIRRORED:
+            skipped_exec += 1                      # a runner's bus is a source of results, never of commands
+            continue
+        if ev.get("state") in REMOTE_SEND_KINDS:
+            if send_on is None:
+                # the fleet switch (condition 6) AND a per-node link to this peer (condition 4): a peer reached with the
+                # legacy shared token could be anyone holding it, so its remote-send lines are not carried
+                fp = str(peer.get("fingerprint") or "").strip() if isinstance(peer, dict) else ""
+                send_on = remote_send_on() and bool(fp and transport.read_peer_cred(fp))
+            if not send_on:
+                skipped_switched_off += 1          # off, or a legacy link: dropped, never carried later
+                continue
         # stamp=False: a mirror is verbatim; the origin's own line keeps its own schema marker
         if not bus.append(mirrored_line(ev, name, origin_offset), stamp=False):
             # A full disk (bus.append never raises). Stop the batch AT this line and record a
@@ -605,7 +1051,8 @@ def mirror_once(peer, timeout_s=30):
                         skipped_duplicate=skipped_duplicate,
                         skipped_unparseable=skipped_unparseable,
                         last_mirrored_offset=last, origin_size=size_now,
-                        append_failed=append_failed)
+                        append_failed=append_failed, skipped_switched_off=skipped_switched_off,
+                        skipped_exec=skipped_exec)
 
 
 def _reset(name, path, offset, last, prior_size, observed,
@@ -814,8 +1261,12 @@ def mirror_all(peers, report=None, interval=POLL_INTERVAL_S):
     return mirror_pass(peers, summary, report=report, interval=interval)
 
 
-def mirror_loop(peers, stop=None, interval=5.0, report=None, summary=None):
+def mirror_loop(peers, stop=None, interval=5.0, report=None, summary=None, refresh=None):
     """Poll every peer forever (until `stop`), mirroring what is new. Returns a summary dict.
+
+    `refresh`, when given, replaces `peers` before every pass, so a changed `runners` line or credential is what the
+    next pass dials. A peer whose record changed starts without the old record's backoff. A refresh that raises
+    mirrors nobody for that pass: stale pairing is never used.
 
     `stop` may be a `threading.Event`, any zero-argument callable, or None to run until the
     process ends. Peers are polled independently: one unreachable laptop must not delay a
@@ -849,6 +1300,18 @@ def mirror_loop(peers, stop=None, interval=5.0, report=None, summary=None):
 
     while not _should_stop(stop):
         summary["passes"] += 1
+        if refresh is not None:
+            try:
+                fresh = list(refresh())
+            except Exception as exc:                           # noqa: BLE001 -- the thread must outlive a bad file
+                fresh = []
+                _tell(report, CONDITION_ERROR, "", "cannot re-read the mirror's peers: %s" % type(exc).__name__)
+            before = dict((p.get("name"), p) for p in peers or ())
+            for p in fresh:
+                if before.get(p.get("name")) != p:
+                    for state in (delay, due, flagged, refusals):
+                        state.pop(p.get("name"), None)
+            peers = fresh
         mirror_pass(peers, summary, delay, due, flagged, stop=stop, interval=interval,
                     report=report, refusals=refusals)
         if _should_stop(stop):
@@ -1082,8 +1545,16 @@ def mirror_plan(inventory=None, path=None, conductor_path=None, token=None):
         reason = ("conductor: %s names no other machine, so there is nothing to mirror yet "
                   "(normal until a runner is admitted and given a line there)"
                   % (labels_mod.inventory_path(path),))
-    return {"conductor": True, "fingerprint": fingerprint, "peers": peers,
+    plan = {"conductor": True, "fingerprint": fingerprint, "peers": peers,
             "problems": problems, "reason": reason}
+    if inventory is None:
+        # Read from the file, so it can be read again: the running mirror calls this before every pass.
+        def replan():
+            if not is_conductor(conductor_path):
+                return []
+            return inventory_peers(exclude_fingerprint=fingerprint, token=token, path=path)[0]
+        plan["replan"] = replan
+    return plan
 
 
 class Mirror(object):
@@ -1099,8 +1570,9 @@ class Mirror(object):
     in wall-clock time.
     """
 
-    def __init__(self, peers, stop=None, interval=POLL_INTERVAL_S, report=None):
+    def __init__(self, peers, stop=None, interval=POLL_INTERVAL_S, report=None, refresh=None):
         self.peers = list(peers or ())
+        self.refresh = refresh
         self.stop = stop if stop is not None else threading.Event()
         self.interval = interval
         self.report = report
@@ -1124,7 +1596,7 @@ class Mirror(object):
         # The loop accumulates into OUR dict, so `mirror.summary` is live rather than a value
         # that only exists once the daemon has stopped — which for a daemon is never.
         mirror_loop(self.peers, stop=self.stop, interval=self.interval, report=self.report,
-                    summary=self.summary)
+                    summary=self.summary, refresh=self.refresh)
 
     def shutdown(self, timeout=5.0):
         """Ask the loop to stop and wait for it. True when the thread is really gone."""
@@ -1151,4 +1623,5 @@ def start_mirror(stop=None, interval=POLL_INTERVAL_S, report=None, plan=None, in
     decided = mirror_plan(inventory=inventory) if plan is None else plan
     if not decided.get("peers"):
         return None
-    return Mirror(decided["peers"], stop=stop, interval=interval, report=report).start()
+    return Mirror(decided["peers"], stop=stop, interval=interval, report=report,
+                  refresh=decided.get("replan")).start()

@@ -259,4 +259,13 @@ through it.
   6) without a good publish, for any reason (refused, no token, a failed PUT), the feed
   puts `board-feed-refused` on the bus, and again once a day while it stays down. It
   escalates in the router, so the Conductor's digest shows it.
+- **Dropped sessions:** a session whose name or host trips a privacy rule is left off the
+  snapshot and counted (`counts.session_dropped` in the state file), so one bad name never
+  refuses the whole board. When the per-runner counts appear or change, the feed puts one
+  `board-feed-dropped` line on the bus, at most one an hour, naming the count and the runner
+  and never the session (`board-feed: 1 session dropped by privacy filter on worker-1`);
+  a runner whose own name trips a rule is written `an unnamed runner`.
+  A steady count does not repeat; a count back at zero is forgotten silently.
+  The line is quiet information for the Conductor (from source `board-feed` only); the
+  `board-feed-refused` alert still wakes it.
 - **Off:** set `"enabled": false`, or `STEM_BOARD_FEED=off` in stemd's environment.

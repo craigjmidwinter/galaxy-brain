@@ -476,6 +476,10 @@ class TestSpawnToFileWin32Branch(unittest.TestCase):
 
 
 class TestWindowsAclHardening(unittest.TestCase):
+    def setUp(self):
+        proc.forget_verified_dirs()
+        self.addCleanup(proc.forget_verified_dirs)
+
     def result(self, code):
         return type("Result", (), {"returncode": code})()
 
@@ -530,11 +534,16 @@ class TestWindowsAclHardening(unittest.TestCase):
         self.assertIn("':'+$f+'(F)'", grant)
 
     def test_the_parent_is_protected_before_the_path(self):
-        """C2: the parent directory first, by the same routine, then the path."""
+        """C2: the parent directory first, by the same routine, then the path. Since
+        fix/runner-orphan-after-spawn the parent is CHECKED first and re-applied only when its
+        ACL is wrong (a re-apply on `.fabric\\jobs` re-propagated through every worktree)."""
         body = self.body_of(self.script_for(r"C:\state\token"))
-        self.assertTrue(body.startswith("$parent=Split-Path -Parent $p; if($parent){ Protect-Path $parent }; "), body)
+        self.assertTrue(body.startswith(
+            "$parent=Split-Path -Parent $p; if($parent){ if(-not (Test-Protected $parent)){ "
+            "Protect-Path $parent; if(-not (Test-Protected $parent)){exit 5} } }; "), body)
         self.assertLess(body.index("Protect-Path $parent"), body.rindex("Protect-Path $p"))
-        self.assertTrue(body.rstrip().endswith("Protect-Path $p"))
+        self.assertIn("} else { Protect-Path $p }; ", body, "a file always gets its own ACL")
+        self.assertTrue(body.rstrip().endswith("[Console]::Out.Write($me)"))
 
     def test_every_path_ends_verified(self):
         """C1: after the removals AND after the orphan fallback, the ACL is read back and any

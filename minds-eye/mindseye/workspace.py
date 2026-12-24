@@ -890,6 +890,117 @@ def slot_by_id(layout, slot_id):
     return None
 
 
+#: What an ssh target must look like: an optional `user@`, then a plain host name or address.
+#: Letters, digits, `.`, `_` and `-` only, and never a leading `-`: the target is one argv
+#: element to ssh, and one that starts with `-` would be read as an option (`-oProxyCommand=…`
+#: runs a local command). No spaces, no shell characters, no `:` or `/`.
+SSH_TARGET_RE = re.compile(
+    r"(?:[A-Za-z0-9_][A-Za-z0-9._-]{0,31}@)?[A-Za-z0-9][A-Za-z0-9._-]{0,252}")
+
+_LOOPBACK_NAMES = ("localhost", "ip6-localhost", "ip6-loopback")
+
+#: One dotted part of a host that is a NUMBER to a resolver: `0x` then hex digits (or none), or
+#: digits. A host made only of such parts is an address, never a name.
+_NUMERIC_PART_RE = re.compile(r"0x[0-9a-f]*|[0-9]+")
+
+
+def is_loopback_host(host):
+    """Whether `host` (no `user@`) names THIS machine by loopback: `localhost` in any case,
+    127.0.0.0/8, 0.0.0.0/8, `::1`, `::`, and the short and hex spellings the resolver also takes
+    (`127.1`, `0x7f.0.0.1`, `2130706433`). ALSO True for an all-numeric host that is not a
+    valid address at all (`0x`, `127.0x`, `256.0.0.1`): refused with the loopbacks, not
+    guessed at. Pure: nothing is resolved, so a DNS name that happens to resolve to loopback
+    is not caught here."""
+    name = str(host or "").strip().lower().strip("[]").rstrip(".")
+    if not name:
+        return False
+    if name in _LOOPBACK_NAMES or name.endswith(".localhost") or name.startswith("localhost."):
+        return True
+    if ":" in name:
+        try:
+            import ipaddress
+            address = ipaddress.ip_address(name.split("%", 1)[0])
+        except ValueError:
+            return False
+        mapped = getattr(address, "ipv4_mapped", None)
+        if mapped is not None:
+            return mapped.is_loopback or mapped.is_unspecified
+        return address.is_loopback or address.is_unspecified
+    parts = name.split(".")
+    if not all(_NUMERIC_PART_RE.fullmatch(part) for part in parts):
+        return False                                    # a name, not a number
+    # Every part is a number (`0x` hex, leading-`0` octal, decimal), so this is an address or
+    # it is nothing. One that does not parse (`0x`, `127.0x`, `09.0.0.1`, five parts, a part
+    # too large) is REFUSED with the loopbacks rather than guessed at: resolvers have differed
+    # on such spellings (an old inet_aton reads a bare `0x` as 0).
+    if len(parts) > 4:
+        return True
+    numbers = []
+    for part in parts:
+        try:
+            if part.startswith("0x"):
+                numbers.append(int(part[2:], 16))
+            elif len(part) > 1 and part.startswith("0"):
+                numbers.append(int(part, 8))
+            else:
+                numbers.append(int(part, 10))
+        except ValueError:
+            return True
+    # inet_aton's rule: the last number fills every byte the earlier ones left.
+    if any(n > 255 for n in numbers[:-1]) or numbers[-1] >= 256 ** (5 - len(numbers)):
+        return True
+    value = numbers[-1]
+    for index, number in enumerate(numbers[:-1]):
+        value += number << (8 * (3 - index))
+    return (value >> 24) in (0, 127)
+
+
+def ssh_target_problem(target):
+    """Why `target` may not be handed to ssh as its destination, or "" when it may. Pure.
+
+    Loopback is refused because an ssh to it lands on THIS machine: after a tunnel cutover a
+    runner's API address is `127.0.0.1`, and an attach sent there opened the local machine's
+    session under the remote one's name."""
+    if not isinstance(target, str) or not target:
+        return "is empty"
+    if target.count("@") > 1:
+        return "is not a plain [user@]host name"
+    host = target.rpartition("@")[2]
+    if is_loopback_host(host):
+        return "is a loopback address, which is this machine (or a number that is no address)"
+    if not SSH_TARGET_RE.fullmatch(target):
+        return "is not a plain [user@]host name"
+    return ""
+
+
+def ssh_target(node, labels):
+    """`(target, problem)`: where to ssh for the runner `node` with inventory `labels`. Pure.
+
+    The `ssh=` label when the line has one, else the NODE NAME (the operator's ssh alias for
+    the machine). NEVER the `host=` label: that is where the node's API answers, and behind a
+    tunnel it is loopback. An `ssh_user=` (or `user=`) label is put in front when the target
+    names no user itself. A target that fails `ssh_target_problem` is refused: `target` is ""
+    and `problem` says which node, what was wrong and what to write, and nothing is used in
+    its place."""
+    labels = labels if isinstance(labels, dict) else {}
+    node = node if isinstance(node, str) else ""
+    label = labels.get("ssh")
+    label = label if isinstance(label, str) else ""
+    base = label or node
+    user = labels.get("ssh_user") or labels.get("user") or ""
+    target = "%s@%s" % (user, base) if (user and isinstance(user, str) and base
+                                         and "@" not in base) else base
+    bad = ssh_target_problem(target)
+    if not bad:
+        return target, ""
+    shown = node if SSH_TARGET_RE.fullmatch(node or "") else "?"
+    if label:
+        return "", ("node %s: its ssh= label %s; set ssh=<alias or user@host> on its runners "
+                    "line to an address that reaches it" % (shown, bad))
+    return "", ("node %s: its name %s, so it cannot be the ssh target; add "
+                "ssh=<alias or user@host> to its runners line" % (shown, bad))
+
+
 #: ssh options for every connection a slot holds open.
 #:
 #: Without them a connection that died while the machine slept (or the network moved under it)
@@ -901,8 +1012,13 @@ SSH_KEEPALIVE = ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
 
 
 def ssh_argv(host, remote_command):
-    """`ssh` with the keepalive options and a tty, running `remote_command` on `host`."""
-    return ["ssh"] + SSH_KEEPALIVE + ["-t", host, remote_command]
+    """`ssh` with the keepalive options and a tty, running `remote_command` on `host`, or None
+    when `host` is not a target ssh may be given (`ssh_target_problem`).
+
+    `--` comes before the host, so ssh can never read it as an option whatever it holds."""
+    if ssh_target_problem(host):
+        return None
+    return ["ssh"] + SSH_KEEPALIVE + ["-t", "--", host, remote_command]
 
 
 #: DECRST for every terminal mode a remote program can leave switched ON in a slot's pane.
@@ -991,21 +1107,60 @@ def _is_ssh(argv):
 #: NO QUOTES, on purpose. A shell assignment is not field-split, so the value needs none, and on
 #: Windows this string goes through PowerShell 5.1, which does not escape a `"` embedded in a
 #: native argument. A quoted form would reach ssh mangled.
+#:
+#: A POSIX FAR SHELL IS ASSUMED, and for a Windows node that is not established. Windows sshd
+#: hands the command to cmd.exe, or to PowerShell when DefaultShell is set, and neither reads
+#: `PATH=$PATH:… tmux …` as an assignment followed by a command, so the attach FAILS there
+#: (nothing is injected: every word is a fixed string or a name that passed
+#: `remote_name_problem`). It is left as it is rather than guessed at: which shell the Windows
+#: nodes run, and what attach line psmux accepts under it, has not been measured
+#: (docs/LAYOUT.md says so, and says what to measure).
 REMOTE_TMUX_PATH = "PATH=$PATH:/opt/homebrew/bin:/usr/local/bin"
 
 
 def _remote_quote(part):
-    """`shlex.quote`, except a word starting with `=` is ALWAYS quoted.
+    """One word of a command for another host, quoted for the shell there. A word `shlex.quote`
+    would leave bare stays bare, except one starting with `=`, which is ALWAYS quoted;
+    everything else is single-quoted by `_sq`, which never writes a double quote.
 
-    `shlex.quote` counts `=` as safe, so `=pac-dashboard` went out bare, and zsh (the macOS
-    login shell) expands a leading `=` as a command lookup: `zsh:1: pac-dashboard not found`,
-    measured from the Windows machine against the laptop, 2026-10-02. bash leaves the word alone, which
-    is why every attach to fabric worked. Quoted, both pass it to tmux as written.
+    WHY `=`. `shlex.quote` counts `=` as safe, so `=demo-frontend` went out bare, and zsh (the
+    macOS login shell) expands a leading `=` as a command lookup: `zsh:1: demo-frontend not
+    found`, measured from the Windows machine against the laptop, 2026-10-02. bash leaves the
+    word alone, which is why every attach to fabric worked. Quoted, both pass it to tmux as
+    written.
+
+    WHY NOT `shlex.quote` FOR THE REST. It writes `'"'"'` for an embedded `'`, and from a
+    Windows eye that `"` meets PowerShell 5.1 and then ssh.exe's argument parser, which strip
+    it, and the quoting falls open on the far host (the relay's B1).
     """
-    quoted = shlex.quote(part)
-    if quoted == part and part.startswith("="):
-        return "'%s'" % part
-    return quoted
+    part = str(part)
+    if shlex.quote(part) == part and not part.startswith("="):
+        return part
+    return _sq(part)
+
+
+#: What a SESSION NAME must look like to go into a command for ANOTHER host, where a shell on
+#: the far side parses it (and, from a Windows client, PowerShell and ssh.exe's argument parser
+#: before that). Letters, digits and `_ @ + -`, never a leading `-`, `@` or `+`, at most 128.
+#: No space, quote, `;`, `$`, backtick, `|`, `&`, `<>`, `*`, `%`, `=`, `,`, `:` or `/`: nothing
+#: a POSIX shell, cmd.exe or PowerShell acts on. And no `.`: tmux reads `a.b` in a target as
+#: window `a`, pane `b`, and never gives a session a name with `.` or `:` in it.
+REMOTE_SESSION_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_@+-]{0,127}")
+
+#: The same for a tmux SOCKET LABEL (`-L <label>`), which keeps `.`: the label is a file name
+#: in tmux's socket directory, one argv word that tmux never parses as a target, and `.`
+#: means nothing to any of the shells. Never a leading `.` or `-`, and never `/`.
+REMOTE_SOCKET_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@+-]{0,127}")
+
+
+def remote_name_problem(session, socket=""):
+    """Why a session name (and its socket label, when there is one) may not go into a command
+    for another host, or "" when both may. Pure. The reason never repeats the refused value."""
+    if not isinstance(session, str) or not REMOTE_SESSION_RE.fullmatch(session):
+        return "its session name is not a plain name (letters, digits and _ @ + -)"
+    if socket and (not isinstance(socket, str) or not REMOTE_SOCKET_RE.fullmatch(socket)):
+        return "its tmux socket is not a plain name (letters, digits and _ . @ + -)"
+    return ""
 
 
 def slot_command(slot, local_node="", host=""):
@@ -1018,7 +1173,7 @@ def slot_command(slot, local_node="", host=""):
                      `join-pane`. Returning None is how the caller knows to drive tmux instead of
                      spawning something. The one exception is a session the join would destroy,
                      which the caller attaches instead (`local_attach_argv`).
-      remote session `ssh -t <host> tmux attach`. A different tmux server at the far end, so no
+      remote session `ssh -t -- <host> tmux attach`. A different tmux server at the far end, so no
                      prefix or client is shared with ours and the nested-attach fragilities do
                      not arise. This is the case the PTY work still answers.
     """
@@ -1033,7 +1188,12 @@ def slot_command(slot, local_node="", host=""):
             # to the node that holds the asks: `eye slot board --node fabric`.
             if not host:
                 return None
-            return ssh_argv(host, " ".join(_remote_quote(part) for part in argv))
+            # The argv is the OPERATOR'S, from the layout, so no name rule applies to it. Each
+            # word is quoted for the far shell, and a command holding a `"` anywhere is not sent
+            # (`remote_command_problem`): from a Windows eye no quoting survives one.
+            if remote_command_problem(argv):
+                return None
+            return _no_double_quote(ssh_argv(host, " ".join(_remote_quote(part) for part in argv)))
         return argv
     target = slot.get("target") or ""
     if not target:
@@ -1042,18 +1202,53 @@ def slot_command(slot, local_node="", host=""):
     if node and local_node and node != local_node:
         if not host:
             return None
+        # THE NAME AND THE SOCKET COME OFF THE BUS (whoever reported the session), and here they
+        # become part of a string a shell on the far host parses. Quoting alone is not enough:
+        # from a Windows eye the string passes PowerShell 5.1 and ssh.exe's argument parser
+        # first, where a `'` in a name reopens the quoting on the far host, and a cmd.exe far
+        # end ignores single quotes altogether. So anything that is not a plain name is
+        # REFUSED (`remote_name_problem`): None, nothing run, and never a local attach instead.
+        if remote_name_problem(target, slot.get("socket") or ""):
+            return None
         inner = ["tmux"] + (["-L", slot["socket"]] if slot.get("socket") else [])
         # `-t =<name>`: tmux's exact-match form. Without the `=`, `chess` attaches to
         # `orchard`, which is unnerving when the destination is a live conversation.
         inner += ["attach", "-t", "=%s" % target]
-        # QUOTED, because ssh's remote command is a STRING handed to a shell on the far host —
-        # the one place in eye where a name becomes shell syntax rather than an argv element.
-        # Session names come off the fabric, from whoever created the session, so they are not
-        # a trust boundary. `shlex.quote` is a no-op on every ordinary name, so the command this
-        # produces is unchanged for every real session anyone has pointed a panel at.
-        return ssh_argv(host,
-                        REMOTE_TMUX_PATH + " " + " ".join(_remote_quote(part) for part in inner))
+        # QUOTED as well, because ssh's remote command is a STRING handed to a shell on the far
+        # host. On a plain name the quoting changes nothing but the `=` word, so the command is
+        # the one every real session has always got.
+        return _no_double_quote(ssh_argv(
+            host, REMOTE_TMUX_PATH + " " + " ".join(_remote_quote(part) for part in inner)))
     return None
+
+
+def remote_command_problem(argv):
+    """Why a command slot's argv may not be sent to another node, or "". Pure."""
+    if any('"' in str(part) for part in argv or ()):
+        return "its command holds a double quote, which eye does not send to another node"
+    return ""
+
+
+def _no_double_quote(argv):
+    """`argv`, or None when any element holds a `"` (or `argv` is None). The last check on
+    every command for another host: on Windows, PowerShell 5.1 and ssh.exe's argument parser
+    read the argv before any POSIX shell does, and a `"` in it collapses the quoting."""
+    if argv is None or any('"' in part for part in argv):
+        return None
+    return argv
+
+
+def slot_refusal(slot, local_node=""):
+    """Why a slot on ANOTHER node gets no command from `slot_command` whatever its address, or
+    "". Pure, and the reason never repeats the refused name or command."""
+    node = slot.get("node") or ""
+    if not (node and local_node and node != local_node):
+        return ""
+    if slot.get("kind") == SLOT_COMMAND:
+        return remote_command_problem(slot.get("command") or ())
+    if slot.get("target"):
+        return remote_name_problem(slot.get("target"), slot.get("socket") or "")
+    return ""
 
 
 def local_attach_argv(slot):
@@ -1258,9 +1453,21 @@ def switch_command(session, tty=""):
     return argv + ["-t", "=%s" % session]
 
 
+#: Every character PowerShell reads as a SINGLE quote: the ASCII one and the four curly ones
+#: (U+2018, U+2019, U+201A, U+201B). Any of them ends a single-quoted string.
+_PS_SINGLE_QUOTES = "'\u2018\u2019\u201a\u201b"
+
+
 def _psq(value):
-    """Single-quote one PowerShell argument."""
-    return "'" + str(value).replace("'", "''") + "'"
+    """Single-quote one PowerShell argument. EVERY single-quote character PowerShell knows is
+    doubled, the curly ones as well as the ASCII one: PowerShell ends a single-quoted string
+    on any of them, so a value holding U+2019 would otherwise close the quote and the rest
+    would be read as code. Doubling is PowerShell's own escape for each of them. (The curly
+    DOUBLE quotes, U+201C to U+201E, mean nothing inside single quotes.)"""
+    text = str(value)
+    for quote in _PS_SINGLE_QUOTES:
+        text = text.replace(quote, quote * 2)
+    return "'" + text + "'"
 
 
 def shell_command(argv, shell="posix"):
@@ -1292,6 +1499,10 @@ def pane_arguments(script, shell="posix"):
 def shell_for(argv, placeholder="", label="", filler="", shell="posix"):
     """One shell string for tmux, which takes pane commands as a string, not an argv.
 
+    `label` and `placeholder` are PRINTED in the pane, and a label is usually the slot's
+    target, a name off the bus: both go through `shown` first, so neither can carry an escape
+    sequence to the terminal.
+
     AN EMPTY SLOT IS NOT A DEAD END. The operator's first run showed `slot pinned has no target yet`
     with no instruction — a message that reports the state and not the remedy, which on a first
     run is the entire interaction. An empty pane now RUNS THE THING THAT FILLS IT (`filler`,
@@ -1317,10 +1528,10 @@ def shell_for(argv, placeholder="", label="", filler="", shell="posix"):
             if filler:
                 return start + ("while ($true) { & { %s }; if (-not $?) { break } }; "
                                 "while ($true) { [void](Read-Host) }") % filler
-            message = placeholder or "empty slot"
+            message = shown(placeholder) or "empty slot"
             return start + "Write-Output %s; while ($true) { [void](Read-Host) }" % _psq(message)
         body = shell_command(argv, shell)
-        slot_label = _psq(label or "this slot")
+        slot_label = _psq(shown(label) or "this slot")
         # psmux refuses a nested attach on `PSMUX_SESSION` as well as `$TMUX` ("sessions
         # should be nested with care, unset PSMUX_SESSION to force", measured 2026-10-02): with
         # only `$TMUX` cleared, every LOCAL session attached in a panel exited at once.
@@ -1357,11 +1568,11 @@ def shell_for(argv, placeholder="", label="", filler="", shell="posix"):
         if filler:
             # `|| break` so a filler that fails does not spin; `exec cat` then holds the pane.
             return start + "while :; do %s || break; done; exec cat" % filler
-        message = placeholder or "empty slot"
+        message = shown(placeholder) or "empty slot"
         return start + "printf '%%s\\n' %s; exec cat" % _q(message)
 
     body = " ".join(_q(a) for a in argv)
-    label = _q(label or "this slot")
+    label = _q(shown(label) or "this slot")
     # The same reset (at the start of every occupant, and when it ends), reconnect and backoff
     # as the PowerShell loop above. `NESTED_PSMUX_ENV` is not applied: the nested-client defect
     # was measured on psmux, and `SSH_TTY` means something real to a POSIX shell.
@@ -2071,10 +2282,6 @@ def relay_problem(relay):
     return ""
 
 
-#: The only characters a session name or socket may have to be passed through a relay (the security review B1).
-RELAY_NAME_RE = re.compile(r"[A-Za-z0-9_@%+,./=-]+")
-
-
 def _sq(part):
     """POSIX single quoting that NEVER emits a double quote: `'` becomes `'\\''`. `shlex.quote`
     writes `'"'"'`, and on Windows that `"` meets PowerShell 5.1 (which does not escape an
@@ -2100,20 +2307,18 @@ def relay_attach_argv(via_host, relay, target, socket="", typing=False):
     AND THE NAME IS CHECKED FIRST, because on Windows a third and fourth parser sit in front of
     those shells (PowerShell 5.1, then ssh.exe's CRT) that no POSIX quoting survives intact if it
     contains a double quote (the security review's B1: `q"; touch /tmp/p3; "` ran on the via host). So a target
-    or socket outside `RELAY_NAME_RE` is refused, every layer is quoted with `_sq`, and an argv
+    or socket that is not a plain name (`remote_name_problem`, the one rule for every command
+    eye sends to another host) is refused, every layer is quoted with `_sq`, and an argv
     that would still carry a `"` anywhere (an operator's command part) is refused too.
     """
-    if not RELAY_NAME_RE.fullmatch(target or "") \
-            or (socket and not RELAY_NAME_RE.fullmatch(socket)):
+    if remote_name_problem(target, socket):
         return None
     read_only = not (typing is True and relay.get("typing") is True)
     inner = ["tmux"] + (["-L", socket] if socket else []) + ["attach"] \
         + (["-r"] if read_only else []) + ["-t", "=%s" % target]
     far = " ".join(_sq(part) for part in inner)
-    argv = ssh_argv(via_host, " ".join(_sq(part) for part in list(relay["command"]) + [far]))
-    if any('"' in part for part in argv):
-        return None
-    return argv
+    return _no_double_quote(
+        ssh_argv(via_host, " ".join(_sq(part) for part in list(relay["command"]) + [far])))
 
 
 def mark_read_only(rows, host_for):
@@ -2210,9 +2415,21 @@ def merge_sessions(local, fabric, workspace_session="", borrowed=None, local_nod
     return rows
 
 
+def shown(text, limit=0):
+    """`text` as it may be PRINTED: every character a terminal could act on rather than draw
+    (control characters, ESC, the C1 range, bidi overrides, zero-width and other format
+    characters, line and paragraph separators: whatever `str.isprintable` refuses) becomes
+    `?`, and with a `limit` the result is cut to it with an ellipsis. Pure.
+
+    Session names, node names, labels and projects come off the bus, from whoever reported
+    the session. Printed raw, one holding an escape sequence would be obeyed by the
+    operator's terminal."""
+    text = "".join(c if c.isprintable() else "?" for c in str("" if text is None else text))
+    return text if not limit or len(text) <= limit else text[:max(0, limit - 1)] + "…"
+
+
 def _clip(text, width):
-    text = str(text or "")
-    return text if len(text) <= width else text[:max(0, width - 1)] + "…"
+    return shown(text or "", width)
 
 
 def pick_line(row):
@@ -2247,7 +2464,7 @@ def pick_line(row):
                                             _clip(row.get("project") or "-", 9),
                                             where)
     if row.get("slot"):
-        line += " · in %s" % row["slot"]
+        line += " · in %s" % shown(row["slot"], 32)
     return line.rstrip()
 
 

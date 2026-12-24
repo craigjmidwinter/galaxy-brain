@@ -30,6 +30,8 @@ NEEDS_NO_ACL = {
                                                "no secret, under the runner root's root-only state directory",
     ("actions_runners.py", "remove_plan"): "Linux runner hosts only: the same slot map, rewritten without the "
                                             "removed slot",
+    ("eyedevices.py", "_lock"): "the eye device store's O_EXCL lock file: created empty and closed at once, no "
+                                 "content; the store files it guards carry their own ACL",
     ("actions_runners.py", "__enter__"): "helper_lock's lock file under the runner root's root-only state directory: "
                                           "no content, Linux runner hosts only",
     ("actions_runners.py", "write_uid_census"): "Linux runner hosts only: uid and gid numbers, under the runner "
@@ -37,6 +39,7 @@ NEEDS_NO_ACL = {
     ("actions_runners.py", "write_scan_cache"): "Linux runner hosts only: the scan's paths and a count, under the "
                                                  "runner root's root-only state directory",
     ("bus.py", "bus_lock"): "a lock file: no content",
+    ("remotesig.py", "_locked"): "the exec-seen lock file: no content",
     ("bus.py", "_mint_generation"): "the bus generation id: not secret",
     ("bus.py", "append"): "the bus: inherits the state dir's ACL (a private Windows profile, or ~/.fabric that "
                           "gb identity protects); an ACL call per event would be a PowerShell per append",
@@ -46,8 +49,16 @@ NEEDS_NO_ACL = {
     ("sessions.py", "__enter__"): "a lock that returns before creating anything where fcntl is absent (Windows)",
     ("submit.py", "_flock"): "a conductor lock file: no content",
     ("transport.py", "legacy_lock"): "a lock file: no content",
+    ("runner.py", "note_remote_send"): "the remote-send-fleet-off marker: an empty file whose presence is the signal, no content",
+    ("remotesig.py", "_trim"): "the intake's decided request ids: random ids, no text and no secret",
+    ("remotesig.py", "claim"): "the same file, appended",
     ("cloud/join.py", "lock"): "the join lock file: no content",
+    ("keyledger.py", "_writer_lock"): "the key ledger's lock file: no content",
+    ("secretstore.py", "<module>"): "_FILE_MODE, a constant: values are written by _write_private, which ACLs "
+                                     "them; the other use, the receipts log, holds names, sizes and short hashes",
     ("transport.py", "write_legacy_marker"): "the legacy marker (how and when the switch was set): not secret",
+    ("lanepolicy.py", "_read_private"): "reads, never writes: the operator's lane-policy.json is refused unless already "
+                                        "0600 and owned (on Windows checked with winacl.owner_only_problem)",
 }
 
 

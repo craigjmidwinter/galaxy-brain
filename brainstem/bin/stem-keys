@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""stem-keys: enrol an eye device's key, or remove answer keys by label, by hand.
+
+    stem-keys add-device LABEL PUB CREDENTIAL_ID   enrol one device's WebAuthn ES256 key
+    stem-keys remove LABEL      remove every entry whose "label" is LABEL
+    stem-keys --selftest
+
+add-device writes one entry {alg: es256, status: active, pub, credential_id, rp_id, label: LABEL,
+assurance: click} to answer-keys.json. PUB is the base64url (no padding) of the device's
+65-byte uncompressed P-256 public key and CREDENTIAL_ID the base64url of its WebAuthn
+credential id; rp_id is the eye's fixed relying party id. It refuses a key not on the curve,
+a kid already listed, and a LABEL that already has a key (one key per device: remove it first).
+The kid is the first 16 hex of sha256 over the 65 key bytes. Each enrolment writes one waking
+`answer-key-changed` line ({change: added, label, kids, alg, assurance, via: "stem-keys"}): the
+kid and the label only, never the key. Only the eye door's signed writes verify against such a
+key, and only while LABEL is an eye device holding eye-act. Exit: 0 enrolled, 2 usage or
+refused (nothing written).
+
+answer-keys.json ($CC_COCKPIT_STATE) lists the keys that may answer an ask. Brainstem owns that
+file: `gb peer-token revoke` never writes it. When an eye device is revoked, rotated, or loses
+eye-act, stemd removes the entries labelled with the device's name by itself and writes a waking
+`answer-key-removed` line. This is the manual path for the same removal: when stemd is not
+running, or for a label that is not a device's.
+
+The file is re-read, checked (a regular file, owner-only, at most its size limit, valid JSON) and
+rewritten atomically, owner-only, with only the matching entries gone; every other entry and
+field is kept (the file is written back as indented JSON). Nothing is written when no entry
+matches. Each removal
+writes one waking `answer-key-removed` line ({label, kids, via: "stem-keys"}) to the bus: key ids
+and the label only, never a key.
+
+A LABEL is 3 to 32 of a-z, 0-9 and "-".
+
+Exit: 0 removed, 1 no entry carries that label (or there is no file), 2 usage, or the file is
+unsafe or malformed (nothing written).
+"""
+import os
+import shutil
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import _stem as C  # noqa: E402
+import _stem_eyedevices as ED  # noqa: E402
+import _stem_operator as OP  # noqa: E402
+
+
+def main(argv, append=None, home=None):
+    if argv == ["--selftest"]:
+        return selftest()
+    if argv in (["--help"], ["-h"]):
+        sys.stdout.write(__doc__)
+        return 0
+    if len(argv) == 4 and argv[0] == "add-device":
+        label, pub, cid = argv[1:]
+        try:
+            kid = ED.add_key(label, pub, cid, "stem-keys", append=append or C.append_event, home=home)
+        except ValueError as e:
+            sys.stderr.write("stem-keys: answer-keys.json not changed: %s\n" % e)
+            return 2
+        print("enrolled the es256 key %s for device %s (assurance click)" % (kid, label))
+        return 0
+    if len(argv) != 2 or argv[0] != "remove":
+        sys.stderr.write(__doc__)
+        return 2
+    label = argv[1]
+    if not OP.DEVICE_NAME_RE.match(label):
+        sys.stderr.write("stem-keys: a label is 3 to 32 of a-z, 0-9 and -\n")
+        return 2
+    try:
+        kids = ED.remove_keys(label, "stem-keys", append=append or C.append_event, home=home)
+    except ValueError as e:
+        sys.stderr.write("stem-keys: answer-keys.json not changed: %s\n" % e)
+        return 2
+    if not kids:
+        print("no answer key is labelled %s" % label)
+        return 1
+    print("removed %d answer key%s labelled %s: %s" % (len(kids), "" if len(kids) == 1 else "s",
+                                                       label, " ".join(kids)))
+    return 0
+
+
+def selftest():
+    """The removal through main(), on a scratch home passed explicitly, with bus appends caught in
+    memory (never the live bus); then the watch's and the key loader's own selftests."""
+    import json
+    import _stem_answersig as A
+    import _stem_winacl as WACL
+    n = [0]
+
+    def check(cond, what):
+        n[0] += 1
+        assert cond, what
+
+    tmp = tempfile.mkdtemp(prefix="stem-keys-")
+    got = []
+    try:
+        raw1, raw2 = bytes.fromhex(A.RFC8032[0][0]), bytes.fromhex(A.RFC8032[1][0])
+        k1, k2 = A.kid_of(raw1), A.kid_of(raw2)
+        kp = os.path.join(tmp, OP.KEYS_FILE)
+        with open(kp, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"version": 1, "keys": {
+                k1: {"alg": "ed25519", "status": "active", "pub": A._b64url(raw1), "label": "old-eye"},
+                k2: {"alg": "ed25519", "status": "active", "pub": A._b64url(raw2)}}}))
+        os.chmod(kp, 0o600)
+        WACL.fixture_owner_only(kp)
+        check(main(["remove", "old-eye"], append=got.append, home=tmp) == 0, "removed")
+        with open(kp, encoding="utf-8") as f:
+            check(set(json.load(f)["keys"]) == {k2}, "only the labelled entry went")
+        check(len(got) == 1 and got[0]["state"] == ED.KEY_REMOVED
+              and got[0]["answer_key"] == {"label": "old-eye", "kids": [k1], "via": "stem-keys"}, got)
+        check(C.quiet_info(got[0]) == "", "the removal wakes")
+        check(main(["remove", "old-eye"], append=got.append, home=tmp) == 1 and len(got) == 1,
+              "nothing left: exit 1, no line")
+        for bad in ([], ["remove"], ["remove", "Old Eye"], ["drop", "old-eye"], ["remove", "a", "b"]):
+            check(main(bad, append=got.append, home=tmp) == 2, bad)
+        check(len(got) == 1, "usage writes nothing")
+        if os.name != "nt":
+            # unsafe for any uid, as _stem_operator's own selftest builds it: group-writable
+            # (0o644 is NOT unsafe: the trust rule refuses write bits, not read bits), then a
+            # symlink (opened with O_NOFOLLOW). Each still carries a matching label.
+            with open(kp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"version": 1, "keys": {
+                    k1: {"alg": "ed25519", "status": "active", "pub": A._b64url(raw1), "label": "old-eye"}}}))
+            os.chmod(kp, 0o664)
+            body = open(kp, encoding="utf-8").read()
+            check(main(["remove", "old-eye"], append=got.append, home=tmp) == 2, "group-writable: refused")
+            check(open(kp, encoding="utf-8").read() == body and len(got) == 1, "nothing written, no line")
+            os.chmod(kp, 0o600)
+            os.rename(kp, kp + ".real")
+            os.symlink(kp + ".real", kp)
+            check(main(["remove", "old-eye"], append=got.append, home=tmp) == 2, "a symlink: refused")
+            check(open(kp + ".real", encoding="utf-8").read() == body and len(got) == 1, "nothing written")
+            os.unlink(kp)
+            os.rename(kp + ".real", kp)
+        os.unlink(kp)
+        check(main(["remove", "old-eye"], append=got.append, home=tmp) == 1, "no file: nothing to remove")
+        # add-device: one es256 key per device, a waking line each, refusals write nothing
+        import _stem_eyewrite as EW
+        import _stem_eyewrite_testkit as TK
+        pub = EW.b64u(TK.pub_raw(TK.KEY_D))
+        del got[:]
+        check(main(["add-device", "new-eye", pub, EW.b64u(b"cred")], append=got.append, home=tmp) == 0,
+              "enrolled into an absent file")
+        check(len(got) == 1 and got[0]["state"] == ED.KEY_CHANGED and got[0]["answer_key"]["label"] == "new-eye"
+              and C.quiet_info(got[0]) == "" and pub not in json.dumps(got), got)
+        with open(kp, encoding="utf-8") as f:
+            e = list(json.load(f)["keys"].values())[0]
+        check(e["alg"] == "es256" and e["assurance"] == "click" and e["rp_id"] == EW.EYE_WEBAUTHN_RP_ID, e)
+        check(main(["add-device", "new-eye", pub, EW.b64u(b"cred")], append=got.append, home=tmp) == 2
+              and len(got) == 1, "a second key for the device is refused, no line")
+        check(main(["add-device", "new-eye", pub], append=got.append, home=tmp) == 2, "usage")
+        check(main(["remove", "new-eye"], append=got.append, home=tmp) == 0 and got[-1]["state"] == ED.KEY_REMOVED,
+              "removed, and that wakes too")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    n[0] += ED.selftest()
+    n[0] += OP.selftest()
+    print("stem-keys selftest ok — %d checks" % n[0])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

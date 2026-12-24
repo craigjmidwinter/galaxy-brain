@@ -381,7 +381,7 @@ Write-Host "  powershell -ExecutionPolicy Bypass -File $(Join-Path $Src 'install
 Write-Host 'Or start the daemon by hand, in a console you can read:'
 Write-Host "  $(Join-Path $BinDir 'gbd.cmd')"
 Write-Host "Daemon log on the other two targets is $State\gbd.log; started by hand here the"
-Write-Host 'console IS the log unless you redirect it yourself (install-service.ps1 redirects it).'
+Write-Host 'console IS the log unless you redirect it yourself (the stack supervisor writes gbd.log).'
 Write-Host ''
 Write-Host 'AND THE CONSOLE IS NOT AN ACCIDENT. Cancelling a job gracefully on Windows means'
 Write-Host 'CTRL_BREAK_EVENT (CONTRACT 17.1), which is GenerateConsoleCtrlEvent, which delivers'

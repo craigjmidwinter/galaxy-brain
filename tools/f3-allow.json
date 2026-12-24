@@ -1,21 +1,65 @@
 {
- "_doc": "f3_gate.py exemptions BY DESIGN: each entry has a glob (** = any directories), a reason, and optionally ids (the pattern ids it exempts; absent = all). Debt that is going away belongs in f3-baseline.json, where it can only shrink, never here. Owners of the baseline debt: F4 (slice 1, the root needs-<owner> list and the build-VM VM runbook and scripts, moved out of the repo on 2026-11-28; the build-VM host term stays caught), deploy item 6 (brainstem/deploy/*), the vendored panel-ops copy (fix upstream, re-vendor), READINESS-REPORT, and the 456a712 code, test and recorded-fixture class. PINNED lines (the \"pinned\" list: path, reason, and the sha256 of each exempt line, from `python3 -I tools/f3_gate.py --line-digest FILE:LINE`) are for the few lines that name a role because the line IS the thing: a legacy input being migrated from, a value another host matches byte for byte, a signed vector, or a real URL. A pin exempts one line by content in a file the gate reads whole; edit the line and the pin stops applying (and fails as stale).",
+ "_doc": "f3_gate.py exemptions BY DESIGN: each entry has a glob (** = any directories), a reason, and ids (the pattern ids it exempts; REQUIRED since 2026-12-23, so a new pattern class is never exempt under an old glob). Debt that is going away belongs in f3-baseline.json, where it can only shrink, never here. Owners of the baseline debt: F4 (slice 1, the root needs-<owner> list and the build-VM VM runbook and scripts, moved out of the repo on 2026-11-28; the build-VM host term stays caught), deploy item 6 (brainstem/deploy/*), the vendored panel-ops copy (fix upstream, re-vendor), READINESS-REPORT, and the 456a712 code, test and recorded-fixture class. PINNED lines (the \"pinned\" list: path, reason, and the sha256 of each exempt line, from `python3 -I tools/f3_gate.py --line-digest FILE:LINE`) are for the few lines that name a role because the line IS the thing: a legacy input being migrated from, a value another host matches byte for byte, a signed vector, or a real URL. A pin exempts one line by content in a file the gate reads whole; edit the line and the pin stops applying (and fails as stale).",
  "allow": [
   {
    "glob": "**/history/**",
-   "reason": "dated history, kept as it was written"
+   "reason": "dated history, kept as it was written; private project names are NOT exempt (Bosun 2026-12-22: neutralise, no exemptions)",
+   "ids": [
+    "domain",
+    "handle",
+    "home",
+    "fleet-role",
+    "steward",
+    "fleet-ip",
+    "fleet-host",
+    "fingerprint",
+    "person"
+   ]
   },
   {
    "glob": "**/receipts/**",
-   "reason": "measured receipts of past runs, kept as recorded"
+   "reason": "measured receipts of past runs, kept as recorded; private project names are NOT exempt (Bosun 2026-12-22: neutralise, no exemptions)",
+   "ids": [
+    "domain",
+    "handle",
+    "home",
+    "fleet-role",
+    "steward",
+    "fleet-ip",
+    "fleet-host",
+    "fingerprint",
+    "person"
+   ]
   },
   {
    "glob": "katra/**",
-   "reason": "the monorepo katra: dated entries, decisions and epics"
+   "reason": "the monorepo katra: dated entries, decisions and epics; private project names are NOT exempt (Bosun 2026-12-22: neutralise, no exemptions)",
+   "ids": [
+    "domain",
+    "handle",
+    "home",
+    "fleet-role",
+    "steward",
+    "fleet-ip",
+    "fleet-host",
+    "fingerprint",
+    "person"
+   ]
   },
   {
    "glob": "brainstem/katra/**",
-   "reason": "brainstem's frozen katra, kept as written"
+   "reason": "brainstem's frozen katra, kept as written; private project names are NOT exempt (Bosun 2026-12-22: neutralise, no exemptions)",
+   "ids": [
+    "domain",
+    "handle",
+    "home",
+    "fleet-role",
+    "steward",
+    "fleet-ip",
+    "fleet-host",
+    "fingerprint",
+    "person"
+   ]
   },
   {
    "glob": "tools/f3_gate.py",
@@ -33,6 +77,13 @@
    "ids": [
     "fleet-role",
     "steward"
+   ]
+  },
+  {
+   "glob": "galaxy-brain/tests/test_links.py",
+   "reason": "a made-up Windows profile path (user x) the IN-05 spec requires: a forward target a link declaration must refuse",
+   "ids": [
+    "home"
    ]
   },
   {

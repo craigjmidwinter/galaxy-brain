@@ -76,6 +76,14 @@ Two differences from a job, both deliberate:
   session module never resolves. If a session genuinely needs a secret in its environment, that
   is a job.
 
+EXTENSION MODULES SEE ONLY VERIFIED EXEC LINES (C3)
+--------------------------------------------------
+The optional modules (`_ext_module`) are reached two ways. A request kind in `EXT_EXEC_HANDLERS` goes to its module's
+`handle` only through `Runner._dispatch_ext`, which checks the addressing, the seen-set, the pinned conductor's
+signature, its freshness window and the seen-set's room first, and marks the line seen after the call (R1); a raise out of the handler or its import is logged by type and decides the line, so it cannot stall the
+bus. A tick hook in `TICK_HOOKS` gets the runner and acts on an exec kind only through `verified_exec` /
+`verified_exec_events` (held by a static test).
+
 WHAT AN UNREAPABLE CHILD'S RESULT LOOKS LIKE
 --------------------------------------------
 A child this process spawned is polled through its `Popen` and its exit code is real. A child
@@ -101,10 +109,13 @@ TerminateProcess exit are different facts and the bus carries facts.
 """
 from __future__ import annotations
 
+import collections
+import importlib
 import json
 import os
 import shutil
 import platform
+import secrets
 import signal
 import sys
 import tempfile
@@ -121,7 +132,9 @@ from . import creds
 from . import dispatch as dispatch_mod
 from . import events
 from . import federation
+from . import remotesig
 from . import ids
+from . import jobarchive
 from . import jobbodies
 from . import labels as labels_mod
 from . import proc
@@ -194,6 +207,28 @@ KILL_STAGE_UNREACHABLE = "unreachable"
 CONDUCTOR_FILE = transport.CONDUCTOR_FILE
 
 
+def _ext_module(name):
+    """`galaxybrain.<name>`, or None when this install does not have that module.
+
+    Only that one absence is answered with None: a module that is there and fails to import something of its
+    own raises, so a broken install is never mistaken for one without the feature.
+
+    THE CONTRACT FOR WHAT THESE MODULES SEE (C3). A request handler (EXT_EXEC_HANDLERS) is called only by
+    `Runner._dispatch_ext`, and only with a line addressed to this runner, not already decided, signed by its pinned conductor and inside the
+    freshness window; the line is marked seen after the call returns or raises (R1); a raise
+    out of it, or out of its import, is logged and the line is decided, so it cannot stall the bus. A tick hook
+    (TICK_HOOKS) gets the runner itself, and when it acts on any remotesig.EXEC_KINDS line it must take that line from
+    `Runner.verified_exec_events` or check it with `Runner.verified_exec` first.
+    """
+    full = "%s.%s" % (__package__, name)
+    try:
+        return importlib.import_module(full)
+    except ModuleNotFoundError as exc:
+        if exc.name != full:
+            raise
+        return None
+
+
 def conductor_path():
     """`transport.conductor_path()` — see §16.22. Kept as a name, not as a second copy."""
     return transport.conductor_path()
@@ -204,7 +239,7 @@ def read_conductor():
     return transport.read_conductor()
 
 
-def write_json_private(path, obj):
+def write_json_private(path, obj, prefix=".spec-"):
     """Atomic 0600 write of one JSON object. temp + fsync + rename.
 
     Used for the spec sidecar. Private because a spec carries a prompt, and 0600 is the
@@ -216,7 +251,7 @@ def write_json_private(path, obj):
         os.makedirs(parent, mode=0o700, exist_ok=True)
     except OSError:
         pass
-    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".spec-")
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=prefix)
     try:
         # os.fchmod is ABSENT on win32 (raises AttributeError, not OSError), so a bare call
         # takes the whole claim down here — this is the line that silently killed every
@@ -225,7 +260,8 @@ def write_json_private(path, obj):
         fchmod = getattr(os, "fchmod", None)
         if os.name == "nt":
             if not proc.restrict_windows_acl(tmp):
-                raise OSError("could not protect temporary Windows spec ACL")
+                raise OSError("could not protect temporary Windows spec ACL"
+                              + proc.acl_error_detail())
         elif fchmod is not None:
             fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -235,7 +271,7 @@ def write_json_private(path, obj):
         os.replace(tmp, path)
         if os.name == "nt":
             if not proc.restrict_windows_acl(path):
-                raise OSError("could not protect Windows spec ACL")
+                raise OSError("could not protect Windows spec ACL" + proc.acl_error_detail())
         elif fchmod is None:
             try:
                 os.chmod(path, 0o600)
@@ -390,7 +426,8 @@ def kill_posix(pid, pid_start="", popen=None, grace_s=KILL_GRACE_S, alive_fn=Non
 
 
 def kill_windows(pid, pid_start="", popen=None, grace_s=KILL_GRACE_S, signal_fn=None,
-                 tree_kill_fn=None, alive_fn=None, sleep_fn=None, clock_fn=None):
+                 tree_kill_fn=None, alive_fn=None, sleep_fn=None, clock_fn=None,
+                 job_kill_fn=None):
     """Two-stage cancellation for native win32 (CONTRACT §17.1). Returns a `_kill_result`.
 
     WHY THIS CANNOT BE THE POSIX FUNCTION WITH DIFFERENT SIGNAL NUMBERS. Windows has no
@@ -406,9 +443,10 @@ def kill_windows(pid, pid_start="", popen=None, grace_s=KILL_GRACE_S, signal_fn=
     the child's pid a group id, and there is no way to add a running process to a new group
     afterwards. A child spawned without it can only ever be killed forcefully.
 
-    Stage 2, forceful: `taskkill /T /F /PID` — the tree, with the snapshot race
-    `proc.taskkill_tree` documents. A Job Object is the more correct mechanism and is named
-    there as the intended successor.
+    Stage 2, forceful: `TerminateJobObject` on the Job Object the child was put in at spawn
+    (`proc.terminate_job_object`), which reaches every descendant with no snapshot race. A child
+    with no job here (assignment failed, or adopted after a restart) gets `taskkill /T /F /PID`,
+    the tree with the snapshot race `proc.taskkill_tree` documents, by pid and never by name.
 
     **CONSOLE CAVEAT, and it decides how `fabricd` may be supervised on Windows.**
     `GenerateConsoleCtrlEvent` delivers to a process group *within the caller's console*. A
@@ -421,6 +459,7 @@ def kill_windows(pid, pid_start="", popen=None, grace_s=KILL_GRACE_S, signal_fn=
     """
     signal_fn = signal_fn or os.kill
     tree_kill_fn = tree_kill_fn or proc.taskkill_tree
+    job_kill_fn = job_kill_fn or proc.terminate_job_object
     alive_fn = alive_fn or proc.alive
     sleep_fn = sleep_fn or time.sleep
     clock_fn = clock_fn or time.time
@@ -454,8 +493,17 @@ def kill_windows(pid, pid_start="", popen=None, grace_s=KILL_GRACE_S, signal_fn=
                                     signal_name="CTRL_BREAK_EVENT")
             sleep_fn(0.1)
 
-    code, terminated = tree_kill_fn(pid)
     prefix = "" if delivered else "CTRL_BREAK_EVENT could not be delivered; "
+    try:
+        by_job = job_kill_fn(pid)
+    except Exception:                                     # noqa: BLE001 - fall back to taskkill
+        by_job = False
+    if by_job:
+        return _kill_result(
+            KILL_STAGE_FORCEFUL,
+            "%sTerminateJobObject on the child's Job Object" % prefix,
+            signal_name="TerminateJobObject")
+    code, terminated = tree_kill_fn(pid)
     if code == 0:
         return _kill_result(
             KILL_STAGE_FORCEFUL,
@@ -473,9 +521,68 @@ def kill_windows(pid, pid_start="", popen=None, grace_s=KILL_GRACE_S, signal_fn=
 
 #: The remote-send kinds a runner takes in (brainstem/schema/events.md, "Remote send"). A narrow, fixed list, matched by name and
 #: never by pattern: adding a kind here is a decision, not a side effect.
-REMOTE_SEND_KINDS = ("send-requested", "send-request-accepted", "send-request-refused", "send-request-outcome")
-#: The operator's switch for taking them in: absent means OFF.
-INTAKE_SWITCH = "remote-send-intake"
+REMOTE_SEND_KINDS = federation.REMOTE_SEND_KINDS
+#: The exec kinds (remotesig.EXEC_KINDS) this file handles itself; each handler verifies the signature after its own
+#: cheap addressing and replay checks.
+BUILTIN_EXEC_KINDS = ("job-queued", "session-requested", "job-cancel-requested")
+#: The exec kinds handled by an optional extension module (C-01b), and which module. They reach that module ONLY through
+#: `Runner._dispatch_ext`, which verifies the conductor's signature and freshness first (C3, R1): an extension handler never sees an
+#: unverified exec line. Together with BUILTIN_EXEC_KINDS this is every remotesig.EXEC_KINDS member (tested), so a new
+#: exec kind cannot be wired to a handler without going through one of the two.
+EXT_EXEC_HANDLERS = (("project-open-requested", "projectops"),
+                     ("project-evict-requested", "projectops"),
+                     ("session-end-requested", "sessionend"))
+#: The tick hooks (C-01b), called with the runner once per tick before the bus is fetched. A hook that acts on an exec
+#: kind must do so only through `Runner.verified_exec` / `Runner.verified_exec_events` (C3).
+TICK_HOOKS = ("lanefacts", "housekeeping")
+#: The durable seen-set of signed session requests already decided (remotesig.ExecSeen), under the state home.
+EXEC_SEEN_FILE = "exec-seen"
+#: A line that fails its signature check is somebody's forgery or a misconfigured pin (the security review's C2). It
+#: writes NOTHING durable (no done record, no file per line), so an impostor streaming forged lines can neither fill the
+#: disk nor squat a job id a genuine line will use later. What it leaves is a counter (`Runner.signature_refusals`) and,
+#: per kind and reason, at most one log line and one refusal on the bus per this many seconds, carrying how many were
+#: folded into it. One line per ten minutes is enough for a human or the conductor to see that a runner is refusing
+#: (a missing pin shows up within one poll) and too few for a flood to be anything but a counter.
+SIGNATURE_REFUSAL_EVERY_S = 600
+#: When each (kind, reason) last put a refusal line on the bus, under the state home (A'' C2-persist). The limiter above
+#: lived in memory, so a gbd restart re-armed it and a restart loop multiplied the lines; this small owner-only file keeps
+#: the last line's wall-clock time and running total per key. Written only when a line is emitted (at most once per key
+#: per SIGNATURE_REFUSAL_EVERY_S), at most SIGNATURE_REFUSAL_KEYS keys (the kinds times the reason codes, an enum).
+SIGNATURE_REFUSALS_FILE = "signature-refusals"
+SIGNATURE_REFUSAL_KEYS = 32
+#: A job's or session's `requires` probe result, kept per signed line so a line that stays undecided (an exception after
+#: the probe, the cursor held, the line replayed every poll) probes once, not once per poll (A'' P6). Bounded, oldest out.
+PROBE_CACHE_MAX = 256
+#: Cancels for jobs this runner does not hold, kept UNVERIFIED until one of them could matter (A'' F4): verified only when
+#: the job turns up here. Bounded per job and overall, oldest out.
+PENDING_CANCELS_MAX = 1024
+PENDING_CANCELS_PER_JOB = 4
+#: A kept cancel line larger than this is dropped unverified (a genuine one is well under 2 KiB with its signature).
+#: KNOWN LIMITS, stated: whoever can put lines on the stream this runner reads can still crowd the list (4 per job,
+#: 1024 jobs) and so push out a genuine cancel that arrived BEFORE its job (the rare order); a cancel that arrives
+#: after its job starts is verified at once and never waits here. And a kept cancel is judged fresh at first sight;
+#: its job, signed before it, would itself be stale by the time a stale cancel mattered.
+PENDING_CANCEL_MAX_BYTES = 8192
+
+
+#: Backoff for a done record whose protected write failed: 5 s, doubling, at most 5 minutes.
+DONE_RETRY_BASE_S = 5
+DONE_RETRY_MAX_S = 300
+
+
+def _done_backoff(attempts):
+    return min(DONE_RETRY_MAX_S, DONE_RETRY_BASE_S * (2 ** max(0, int(attempts) - 1)))
+
+
+class HoldBatch(Exception):
+    """Raised by a line's handler when it cannot be DECIDED yet and must be read again: `handle_batch` stops at that line and
+    does not advance the cursor past it, so the next tick replays it (the mirror's rule for a failed append)."""
+
+
+def remotesig_nonce():
+    """A fresh 128-bit challenge for the conductor's remote-send proof."""
+    import secrets
+    return secrets.token_hex(16)
 
 
 class Runner(object):
@@ -490,7 +597,7 @@ class Runner(object):
     def __init__(self, name=None, bind="127.0.0.1", port=None, conductor=None,
                  fetch=None, argv_for=None, probe_fn=None, source=None,
                  poll_s=POLL_S, identity=None, platform_name=None, kill_hooks=None,
-                 local_addresses=None, body_fetch=None):
+                 local_addresses=None, body_fetch=None, jobs_keep_days=None):
         #: Which platform's cancellation mechanism this daemon uses (§17.1). Injectable for
         #: the same reason `proc.pid_start` takes `platform=`: there is no win32 here, and the
         #: only alternative to a seam is shipping a kill path nobody has executed. `kill_hooks`
@@ -515,7 +622,9 @@ class Runner(object):
         self.lan_mode = (str(bind or "").strip().lower() == LAN_BIND)
         self.bind = "127.0.0.1" if self.lan_mode else bind
         self.port = transport.DEFAULT_PORT if port is None else int(port)
-        self.conductor = dict(conductor) if isinstance(conductor, dict) else read_conductor()
+        #: A record handed in is kept; one read from `conductor.json` is re-read each pass (`refresh_conductor`).
+        self._conductor_given = isinstance(conductor, dict)
+        self.conductor = dict(conductor) if self._conductor_given else read_conductor()
         #: This machine's current usable LAN addresses (`addresses.lan_addresses`), best first.
         #: Reported to the conductor and carried on every heartbeat.
         self.addresses = []
@@ -528,6 +637,11 @@ class Runner(object):
         #: addr -> (httpd, thread) for every socket this daemon is serving on.
         self._servers = {}
         self.poll_s = float(poll_s)
+        #: `gbd --jobs-keep-days N` (LN-14): archive jobs finished more than N days ago, once a day,
+        #: never forcing a worktree (`housekeeping.tick`). None = off. Only the daemon's argv sets
+        #: it (set by the operator's service unit; a change there takes effect only on restart);
+        #: nothing under the state home, and no file gb reads, does.
+        self.jobs_keep_days = jobs_keep_days
         self.started_at = ids.now()
         self.stop = threading.Event()
 
@@ -542,6 +656,13 @@ class Runner(object):
         #: job_id -> a live-child record. The daemon's own view; the filesystem's view is
         #: the claim/done records, and `/api/jobs` reads those rather than this.
         self.running = {}
+        #: This daemon instance, written into every claim it makes. A replay compares it to tell
+        #: this instance's own orphaned claim from a concurrent daemon's (`held_claim_is_mine_to_decide`).
+        self.instance_id = "%d-%s" % (os.getpid(), secrets.token_hex(6))
+        #: job_id -> a decided outcome whose done record could not be written yet (the protected
+        #: write failed): {record, attempts, error, next_at}. Retried by `retry_pending_done`.
+        self._pending_done = {}
+        self._clock = time.time
         #: Cancel intents seen on the bus for jobs this runner does not (yet) hold. Kept so
         #: a cancel that arrives in the same batch as its dispatch is not lost.
         self.cancelled = set()
@@ -555,6 +676,18 @@ class Runner(object):
         #: records on disk and on every create, rather than by enumerating the tmux server:
         #: a daemon that listed a human's tmux fleet is one careless line from acting on it.
         self.session_names = set()
+        #: (kind, reason) -> how many lines failed their signature check (C2), or were refused as stale sessions (N4).
+        #: The last line's (wall time, total) per key is persisted (C2-persist), so a restart does not re-arm the limiter.
+        self.wall_fn = time.time
+        self._signature_refusal_last = self._load_refusal_marks()
+        self.signature_refusals = dict((k, v[1]) for k, v in self._signature_refusal_last.items())
+        #: Lines dropped because the seen-set already holds their signed payload: decided before, nothing to do.
+        self.replays_dropped = 0
+        #: Extension modules whose import failed, already logged this tick (C3): one line per module per tick.
+        self._ext_broken_logged = set()
+        self._probe_cache = collections.OrderedDict()
+        #: job_id -> [unverified cancel lines] for jobs this runner does not hold yet (F4).
+        self._pending_cancels = collections.OrderedDict()
         self._last_health = 0
         self._httpd = None
         self._http_thread = None
@@ -722,10 +855,69 @@ class Runner(object):
         peer = dict(self.conductor)
         if report:
             peer["_report"] = addresses_mod.encode_report(report)
+        if self.remote_send_proof_due():
+            peer["_remote_send_nonce"] = remotesig_nonce()     # "prove remote send is on": answered with the conductor's signature
         result = transport.fetch_since(peer, offset)
         if report:
             self.report_sent(report, peer.get("_report_result"))
+        self.note_remote_send(peer)
         return result
+
+    def remote_send_proof_due(self):
+        """True when the next pull must carry a nonce: the kill mark is there (only a proof made for THIS pull may clear it),
+        or no proof was verified in the last `remotesig.PROOF_ASK_S`."""
+        if os.path.lexists(os.path.join(state_home(), remotesig.FLEET_OFF_MARK)):
+            return True
+        at = getattr(self, "_remote_send_proven_at", None)
+        return at is None or time.monotonic() - at > remotesig.PROOF_ASK_S
+
+    def note_remote_send(self, peer):
+        """Record what the conductor's last bus answer said about remote send. `remote-send-fleet-off` in this machine's state
+        dir is the conductor's kill switch as this runner knows it: the target's stemd refuses while it is there, so the kill
+        reaches every target, in-flight requests included.
+
+        OFF IS BELIEVED FROM ANYONE; ON ONLY FROM THE CONDUCTOR (finding F1 on 8f23ba31: an impostor at the conductor's
+        address said `on`, the mark went, and a request stopped by the kill was typed). The plain header and the fingerprint
+        header are claims. So:
+          * an answer that does not say "on", or names no fingerprint, sets the mark, at once;
+          * the mark is CLEARED only by a proof made for this very pull: the conductor's signature (the key this runner pinned)
+            over the nonce this pull sent (`remotesig.verify_statement`). No clock is trusted and an old proof cannot be
+            shown again;
+          * with no mark, "on" stays believed for `remotesig.PROOF_TTL_S` after the last verified proof. The runner starts
+            asking again after `PROOF_ASK_S`, on every pull, so a conductor that fails to sign once is asked again two
+            seconds later; an "on" with no new proof by the TTL sets the mark.
+        A verified proof also carries the conductor's kill epoch, kept in `remote-send-kill-epoch` (it never goes down): a
+        request signed at or before it is dead here whatever the mark says."""
+        said_on = (peer.get("_remote_send") or "") == "on" and bool(peer.get("_fingerprint_stated"))
+        nonce = peer.get("_remote_send_nonce") or ""
+        mark = os.path.join(state_home(), remotesig.FLEET_OFF_MARK)
+        fresh = False                                    # a proof verified for THIS pull
+        if said_on and nonce:
+            pinned = str((self.conductor or {}).get("fingerprint") or "").strip()
+            why, doc = remotesig.verify_statement(peer.get("_remote_send_proof"), pinned, nonce)
+            if not why:
+                fresh = True
+                self._remote_send_proven_at = time.monotonic()
+                self._remote_send_ever_proven = True     # since this process started (N5: `held_for_first_proof`)
+                remotesig.raise_kill_epoch(state_home(), doc["epoch"])
+            elif why != getattr(self, "_remote_send_unproven", ""):
+                self.log("remote send stays off: the conductor's answer said on but proved nothing (%s)" % why)
+            self._remote_send_unproven = "" if fresh else why
+        at = getattr(self, "_remote_send_proven_at", None)
+        believed = said_on and (fresh or (at is not None and time.monotonic() - at <= remotesig.PROOF_TTL_S))
+        if not believed:
+            self._remote_send_proven_at = None
+        self._remote_send_meta = {"state": peer.get("_remote_send") or "", "stated": bool(peer.get("_fingerprint_stated")),
+                                  "proven": bool(believed)}
+        try:
+            if fresh:
+                if os.path.lexists(mark):
+                    os.unlink(mark)
+            elif not believed and not os.path.lexists(mark):
+                fd = os.open(mark, os.O_WRONLY | os.O_CREAT, 0o600)
+                os.close(fd)
+        except OSError:
+            pass
 
     # ----- where this machine is (addresses.py) -----------------------------
 
@@ -776,6 +968,23 @@ class Runner(object):
 
     # ----- one pass ---------------------------------------------------------
 
+    def refresh_conductor(self):
+        """Re-read `conductor.json` before a pass, so a rewritten record is the conductor tailed next. Read every time:
+        an `(mtime_ns, size)` check can miss a rewrite, and this is who the runner obeys. False when the file is there
+        but yields no record (half written, unreadable): no record would mean "I am the conductor", so the caller must
+        not fetch."""
+        if self._conductor_given:
+            return True
+        record = read_conductor()
+        if not record and os.path.lexists(conductor_path()):
+            return False
+        if record != self.conductor:
+            self.conductor = record
+            # What was proven to, or reported to, the old record does not count for the new one.
+            self._remote_send_proven_at = None
+            self._reported = None
+        return True
+
     def tick(self):
         """One pass: poll children, then tail the bus, then decide. Returns a small report.
 
@@ -783,6 +992,8 @@ class Runner(object):
         work would report a result later than it knew it, and a `job-done` whose timestamp
         is a poll interval late is a measurement nobody can trust afterwards.
         """
+        self.retry_pending_done()
+        known = self.refresh_conductor()
         report = {"finished": self.poll_children(), "handled": 0, "fetch_error": "",
                   # Trimmed here rather than after the fetch, because a session keeps printing
                   # while the conductor is unreachable and an unbounded ring buffer is the
@@ -790,6 +1001,23 @@ class Runner(object):
                   # avoid. An absence of dispatch is not a reason to stop housekeeping.
                   "sessions_trimmed": self.trim_sessions()}
         self.maybe_prune_job_bodies()
+        self._ext_broken_logged = set()
+        # The tick hooks (C-01b). A hook acts on an exec kind (remotesig.EXEC_KINDS) only through verified_exec /
+        # verified_exec_events (C3): it gets the whole runner, so that is a contract, held by a static test over the
+        # hook modules. A raise is logged by type and never stops this tick's fetch below.
+        for name in TICK_HOOKS:
+            try:
+                module = _ext_module(name)
+                if module is not None:
+                    module.tick(self)
+            except Exception as exc:                  # noqa: BLE001 - an add-on never takes the daemon down
+                self.log("%s tick failed: %s" % (name, type(exc).__name__))
+        if not self.conductor and self._fetch is None:
+            remotesig.observe_kill()                      # the conductor keeps its kill epoch even when no runner is asking
+        if not known:
+            self.last_fetch_error = "conductor.json is there but holds no record: nothing fetched"
+            report["fetch_error"] = self.last_fetch_error
+            return report
         offset, _extra = bus.read_cursor(self.cursor_path())
         try:
             text, new_offset = self.fetch(offset)
@@ -828,7 +1056,7 @@ class Runner(object):
         start = max(0, new_offset - len(text.encode("utf-8")))
         previous, _extra = bus.read_cursor(self.cursor_path())
         cursor = start
-        for raw in text.splitlines(True):
+        for raw in bus.split_lines(text, True):       # "\n" only: a U+2028 or U+0085 inside a line is not an end
             line_end = cursor + len(raw.encode("utf-8"))
             line = raw.strip()
             if line:
@@ -838,6 +1066,9 @@ class Runner(object):
                     try:
                         if self.handle_event(ev):
                             handled += 1
+                    except HoldBatch as exc:
+                        self.log("held at offset %d: %s" % (cursor, exc))   # read again next tick, nothing decided
+                        break
                     except Exception as exc:                       # noqa: BLE001
                         # An undecided event: stop here and do NOT advance past it. The
                         # cursor stays behind this line, the next tick replays it, and the
@@ -848,6 +1079,12 @@ class Runner(object):
                                  % (cursor, type(exc).__name__, exc))
                         break
             cursor = line_end
+        if cursor < previous:
+            # Said out loud (finding F7 on 8f23ba31): the far bus answered shorter than this runner had read. A rotated bus
+            # does that honestly; so does anything else answering at the conductor's address before the responder is
+            # authenticated. Either way everything from here is a REPLAY, which claims make harmless (jobs: the claim;
+            # remote send: remote-send-intake-seen).
+            self.log("the conductor's bus position went BACK from %d to %d: lines from there are read again" % (previous, cursor))
         if cursor != previous:
             # Written only when the position actually moved — including *backwards*, which is
             # what a far-end shrink looks like from here (bus.read_from replays from 0). An
@@ -879,17 +1116,219 @@ class Runner(object):
             return self.handle_session_request(ev)
         if state in REMOTE_SEND_KINDS:
             return self.handle_remote_send(ev)
+        module_name = dict(EXT_EXEC_HANDLERS).get(state)
+        if module_name is not None:
+            return self._dispatch_ext(module_name, ev)
         return False
+
+    def _dispatch_ext(self, module_name, ev):
+        """Hand one extension exec line to `galaxybrain.<module_name>.handle`, VERIFIED FIRST (C3). The only way an
+        extension handler is reached.
+
+        In the order the built-in handlers use, cheapest first:
+          1. addressed to me? (`for_me` on the body's `assignee`) -> not mine: False, no ssh-keygen, no import;
+          2. already decided? (the seen-set, keyed on the signed payload) -> dropped and counted, nothing acts;
+          3. signed by the pinned conductor? -> `refuse_unverified` (rate-limited log, nothing durable), decided;
+          4. signed recently? (`remotesig.exec_freshness` on the signed ts) -> refused as `stale-signature`
+             (rate-limited per (kind, reason) like a forgery, nothing durable), decided, NOT marked: the window refuses
+             every later copy too (R1);
+          5. room in the seen-set? -> refused as `seen-set-full` with an ALARM, decided, NOT marked (fail closed, as
+             `handle_session_request` does: admitting it would need a live entry forgotten) (R1);
+          6. the module: absent -> False (not ours, as before); its import raises -> logged once per tick, decided;
+          7. the module's `handle`: a raise is logged by type only and the line is decided. Whatever it did (True,
+             False, a raise), the line is then marked seen in a `finally:`, so a replay of it is refused at step 2
+             even by a handler that forgot to mark it (R1). A failed mark is logged by `mark_seen` and the line stays
+             decided; the window still bounds a replay.
+        Steps 4-7 run before the module is imported or called (except 7, by definition). The mark comes AFTER the call,
+        never before it: the real handlers check this same seen-set first and would take a pre-marked line for a replay
+        and never act; their own mark-before-act is what gives crash safety, this mark is the central floor.
+        Steps 6 and 7 decide the line rather than holding it, unlike the built-in kinds' stop-and-replay: an extension
+        that always raises would otherwise stop this runner reading its bus for good. The handler still runs its own
+        checks; this is the floor under them, not a replacement.
+        """
+        state = ev.get("state")
+        body = ev.get(remotesig.BODY_KEYS.get(state, ""))
+        if not isinstance(body, dict) or not self.for_me(body.get("assignee")):
+            return False
+        seen = self.exec_seen()
+        if remotesig.exec_seen_key(ev) in seen:
+            self.replays_dropped += 1
+            return True
+        problem = self.exec_signature_problem(ev)
+        if problem:
+            name = body.get("name")
+            return self.refuse_unverified(state, problem, name=name if isinstance(name, str) else None)
+        if remotesig.exec_freshness(ev):
+            return self._refuse_ext(state, remotesig.STALE_SIGNATURE)
+        if not seen.has_room():
+            self.log("ALARM: %s holds %d requests inside the replay window; refusing a %s (%s)"
+                     % (EXEC_SEEN_FILE, remotesig.EXEC_SEEN_MAX, state, remotesig.SEEN_SET_FULL))
+            return self._refuse_ext(state, remotesig.SEEN_SET_FULL)
+        try:
+            module = _ext_module(module_name)
+        except Exception as exc:                          # noqa: BLE001 - a broken add-on never stalls the bus
+            if module_name not in self._ext_broken_logged:
+                self._ext_broken_logged.add(module_name)
+                self.log("%s could not be imported (%s): %s line decided, not acted on"
+                         % (module_name, type(exc).__name__, state))
+            return True
+        if module is None:
+            return False
+        try:
+            return module.handle(self, ev)
+        except Exception as exc:                          # noqa: BLE001 - type only: the message may quote the line
+            self.log("%s handle raised %s: %s line decided, not acted on" % (module_name, type(exc).__name__, state))
+            return True
+        finally:
+            try:
+                self.mark_seen(ev)                        # after the call, never before: see step 7 (R1)
+            except Exception as exc:                      # noqa: BLE001 - decided all the same; never stall the bus
+                self.log("ALARM: marking a decided %s seen raised %s" % (state, type(exc).__name__))
+
+    def _refuse_ext(self, kind, reason):
+        """An extension line refused centrally for `reason` (stale-signature, seen-set-full) before its module was
+        imported. Counted and rate-limited per (kind, reason) like `refuse_unverified`; nothing durable, nothing on the
+        bus (the dispatcher does not know the extension's refusal kind). True: decided."""
+        limited = self._limited_refusal(kind, reason)
+        if limited is not None:
+            total, folded = limited
+            self.log("refused a %s (%s): %d so far, %d since the last line; nothing ran"
+                     % (kind, reason, total, folded))
+        return True
+
+    def verified_exec(self, ev):
+        """True only when `ev` is a remotesig.EXEC_KINDS line signed by this runner's pinned conductor and inside the
+        freshness window (`remotesig.exec_freshness`, so a stale line is never verified). THE way a tick hook (TICK_HOOKS)
+        may decide to act on an exec line (C3). Addressing, replay (`exec_seen` / `remotesig.exec_seen_key`), seen-set
+        room and `mark_seen` after deciding stay the CALLER's: this answers "is it genuine and recent", not "has it
+        already been acted on". Never raises."""
+        if not isinstance(ev, dict) or ev.get("state") not in remotesig.EXEC_KINDS:
+            return False
+        try:
+            return not self.exec_signature_problem(ev) and not remotesig.exec_freshness(ev)
+        except Exception:                                 # noqa: BLE001 - "not verified" is the only safe answer
+            return False
+
+    def verified_exec_events(self, text, addressed=True):
+        """Yield the exec lines in bus text `text` (as `bus.read_from` returns it) that pass `verified_exec`; with
+        `addressed` (the default) only those whose body's `assignee` names this runner, checked first so other runners'
+        lines cost no ssh-keygen. For a tick hook that reads a bus for exec kinds (C3)."""
+        for raw in bus.split_lines(text, True):
+            ev = bus.parse(raw.strip()) if raw.strip() else None
+            if not isinstance(ev, dict) or ev.get("state") not in remotesig.EXEC_KINDS:
+                continue
+            if addressed:
+                body = ev.get(remotesig.BODY_KEYS.get(ev.get("state"), ""))
+                if not isinstance(body, dict) or not self.for_me(body.get("assignee")):
+                    continue
+            if self.verified_exec(ev):
+                yield ev
 
     # ----- remote send: take in the lines addressed to this machine ----------
 
     def intake_enabled(self):
-        """True only while the operator has put `remote-send-intake` in the state dir: a regular file, not a symlink.
+        """ON BY DEFAULT for a runner with a conductor (the default-on ruling of 2026-12-08, section 3), and only while: this
+        machine's own `remote-send-off` is absent, the conductor's last bus answer said remote send is on and named its
+        fingerprint (no `remote-send-fleet-off` mark), and the link to the conductor uses a per-node credential (checked per
+        line in `handle_remote_send`). Read per line, no restart.
 
-        OFF BY DEFAULT, and a file rather than a flag so turning it on is one visible act per machine, read per line with no
-        restart (the same shape as `legacy-token-ok`). With it off a runner copies nothing off the conductor's bus."""
-        path = os.path.join(state_home(), INTAKE_SWITCH)
-        return os.path.isfile(path) and not os.path.islink(path)
+        THE DEFAULT IS ONE CONSTANT, `remotesig.REMOTE_SEND_DEFAULT_ON` (agreeing with brainstem's). When it is False the
+        intake is the per-pair opt-in instead: off unless the operator's `remote-send-intake` file is in the state dir (a
+        regular file, not a symlink), with every other check above still applying."""
+        state = state_home()
+        if remotesig.off_here(state) or os.path.lexists(os.path.join(state, remotesig.FLEET_OFF_MARK)):
+            return False                                 # the opt-out, in galaxy-brain's state dir or brainstem's (F3), or the kill
+        if not remotesig.REMOTE_SEND_DEFAULT_ON:
+            path = os.path.join(state, remotesig.INTAKE_FILE)
+            if not os.path.isfile(path) or os.path.islink(path):
+                return False
+        meta = getattr(self, "_remote_send_meta", None)
+        if self._fetch is None and (not meta or meta.get("state") != "on" or not meta.get("stated")
+                                    or not meta.get("proven")):
+            return False                                 # "on" is believed only with the conductor's proof (F1)
+        return True
+
+    def intake_seen(self):
+        """The request ids this intake has decided (`remotesig.IntakeSeen`), loaded once."""
+        seen = getattr(self, "_intake_seen", None)
+        if seen is None or seen.path != os.path.join(state_home(), remotesig.INTAKE_SEEN_FILE):
+            seen = self._intake_seen = remotesig.IntakeSeen(state_home())
+        return seen
+
+    def intake_stop_reason(self, ev, now=None):
+        """Why a signed request addressed here is STOPPED at the intake, or "": `switched-off` (this machine's opt-out, the
+        conductor's kill as recorded here, or no proof that the conductor is on), `stopped-by-kill` (signed at or before the
+        conductor's kill epoch) or `expired` (older than `remotesig.EXPIRES_S`, or undated)."""
+        if not self.intake_enabled():
+            return "switched-off"
+        ts = ev.get("ts")
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            return "expired"
+        if ts <= remotesig.read_kill_epoch(state_home()):
+            return "stopped-by-kill"
+        if (time.time() if now is None else now) - ts > remotesig.EXPIRES_S:
+            return "expired"
+        return ""
+
+    def held_for_first_proof(self, ev):
+        """True when a request stopped as `switched-off` is to be HELD for the first retry pull instead of stopped for good
+        (N5 of the M1 review, narrowed by C1 of the N2-N6 review): right after a gbd (re)start no proof has been verified yet,
+        so one slow or failed signing on the conductor would set the mark and kill the requests in that batch.
+
+        ONE HOLD PER DAEMON START, not one per request id: the first hold stops the batch (`HoldBatch`, the cursor behind
+        it), the next tick's pull carries a fresh nonce, and from then on nothing is held again: that retry decides every
+        request as on, or stops and claims it as before. So a restart over a backlog costs at most one tick of bus intake.
+        Granted only while ALL of these hold:
+          * this daemon reads the conductor over the network (gbd's own fetch) and has verified no proof since it started,
+            and has not held before;
+          * the switch-off is not the operator's (no `remote-send-off` here; the opt-in file is there on an opt-in build);
+          * the conductor's answer SAID "on" and named its fingerprint (only the proof was missing): an answer that said
+            "off", or said nothing, is the conductor's kill and is never held;
+          * the request would otherwise be taken in: dated, not older than `remotesig.EXPIRES_S`, and signed after the kill
+            epoch on record (an expired or killed request is stopped at once)."""
+        if self._fetch is not None or getattr(self, "_remote_send_ever_proven", False):
+            return False
+        if getattr(self, "_remote_send_first_hold_used", False):
+            return False
+        meta = getattr(self, "_remote_send_meta", None) or {}
+        if meta.get("state") != "on" or not meta.get("stated"):
+            return False                                 # the conductor said off (or nothing): its kill, never held
+        state = state_home()
+        if remotesig.off_here(state):
+            return False
+        if not remotesig.REMOTE_SEND_DEFAULT_ON:
+            path = os.path.join(state, remotesig.INTAKE_FILE)
+            if not os.path.isfile(path) or os.path.islink(path):
+                return False
+        ts = ev.get("ts")
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            return False
+        if ts <= remotesig.read_kill_epoch(state) or time.time() - ts > remotesig.EXPIRES_S:
+            return False                                 # killed or expired: stopped now, whatever a retry would say
+        self._remote_send_first_hold_used = True
+        return True
+
+    def stop_remote_send(self, ev, why, conductor):
+        """A STOPPED REQUEST IS DEAD (finding F7, the two-machine run on 8f23ba31: a request dropped at the intake by the
+        opt-out was read again after the cursor went back, and typed 171 s later with the switch off again). The id is
+        claimed durably BEFORE anything else, so no later read of the conductor's bus, from any offset, takes it in; then one
+        `send-request-refused` line with the reason code goes on this machine's bus, addressed to the conductor, so the
+        sender hears a reason instead of a timeout. No text is fetched and none is in the line.
+
+        A CLAIM THAT CANNOT BE WRITTEN HOLDS THE BATCH (N4 of the M1 review): with the id not on record (a full disk, a
+        read-only state dir) a later re-read could revive the request once the switch is back on. So nothing is answered and
+        `HoldBatch` stops the batch at this line with the cursor behind it: the line is decided again next tick, once the
+        claim can be written. NOTE: until then EVERY line after it on the conductor's bus waits too, job-queued and
+        job-cancel-requested included; on a full disk this runner takes nothing in from its conductor (it could record
+        nothing anyway), and the log says so each tick."""
+        rid = str(ev.get("rid") or "")
+        if not self.intake_seen().claim(rid):
+            raise HoldBatch("remote send %s: stopped (%s) but the claim could not be written; ALL intake from the "
+                            "conductor's bus (jobs and cancels too) waits here until it can be" % (rid, why))
+        bus.append({"ts": int(time.time()), "session": str(ev.get("session") or "")[:64], "window": "",
+                    "state": "send-request-refused", "source": "gb-intake", "rid": rid, "to_host": conductor,
+                    "from_host": str(self.name or "").strip().lower(), "reason": why,
+                    "msg": "remote send refused: %s" % why, "last_msg": ""})
 
     def handle_remote_send(self, ev):
         """Take in one remote-send line (H1, Option 1 of katra/tasks/2026-11-29-decision-for-the-conductor-...). True when it was
@@ -902,36 +1341,88 @@ class Runner(object):
 
         WHERE `origin` COMES FROM. Never from the body. A line the conductor's bus carries with no `origin` is the
         CONDUCTOR'S OWN, and is stamped with the conductor's name from this runner's own `conductor.json`
-        (`federation.mirrored_line`, the one stamping function, so the same rules apply). A line that arrives already stamped
-        was stamped by the conductor's mirror when it carried a runner's line, and is copied as it came: NEVER RESTAMPED, so
-        a middle hop cannot rename who a request came from. A line carrying `origin` without the integer `origin_offset` a
-        mirror always adds is malformed, not mirrored, and is refused; so is one whose origin is this machine itself (its own
-        line coming back) and one whose origin is not a valid name.
+        (`federation.mirrored_line`, the one stamping function, so the same rules apply).
+
+        ONLY A SIGNED REQUEST, OVER A PER-NODE LINK (conditions 2 and 4). A `send-requested` line is taken in only when it
+        carries the conductor's signature by the key whose fingerprint this runner pinned in `conductor.json`
+        (`remotesig.verify`): a machine answering at the conductor's address cannot make one. And nothing remote-send is
+        taken in while this runner reaches the conductor with the legacy shared token rather than its own per-node
+        credential (`peer-creds/<conductor fingerprint>`): a legacy-token holder could otherwise stand in for the conductor.
+        The answers (accepted, refused, outcome) carry no text to type and need no signature.
+
+        A LINE THAT ARRIVES ALREADY STAMPED IS REFUSED (the H1 review's condition 3). Anything carrying `origin` or
+        `origin_offset` claims to come from a third machine through the conductor's mirror, but any process that can write
+        the conductor's bus can write that claim, so the target's allow file would not decide who types. Until a line
+        carries a signature from the machine it names (a later condition), only the conductor's OWN lines are taken in, and a
+        target's `send-hosts` therefore names the conductor and nothing else.
+
+        ONE DECISION PER REQUEST ID (finding F7 on 8f23ba31). A signed request addressed here that a switch stops (this
+        machine's opt-out, the conductor's kill, no proof the conductor is on), or that was signed at or before the
+        conductor's kill epoch, or that is older than EXPIRES_S, is CLAIMED as refused in `remote-send-intake-seen` and
+        answered with one `send-request-refused` reason line (`stop_remote_send`). A request taken in is claimed too. A
+        claimed id is never looked at again, so a cursor that goes back (a shrunk bus, an impostor's shorter answer)
+        replays nothing into a pane. An unsigned or wrongly signed line claims nothing and gets no answer.
 
         LOOP GUARD. A line taken in carries an `origin`, so the conductor's mirror will not mirror it back
-        (`federation.mirror_once` skips every line that carries one), and a line whose origin is this machine is not taken
-        in again.
+        (`federation.mirror_once` skips every line that carries one).
         """
-        if not self.intake_enabled() or not self.conductor:
+        if not self.conductor:
             return False
         if str(ev.get("to_host") or "").strip().lower() != str(self.name or "").strip().lower():
             return False
         conductor = str(self.conductor.get("name") or "").strip()
         if "origin" in ev or "origin_offset" in ev:
-            origin, off = ev.get("origin"), ev.get("origin_offset")
-            if not isinstance(origin, str) or not federation._NAME_RE.match(origin):
-                return False
-            if not isinstance(off, int) or isinstance(off, bool) or off < 0:
-                return False
-            if origin.lower() == str(self.name or "").lower():
-                return False
-            line = dict(ev)                              # already stamped by the conductor's mirror: copied as it came
+            return False                                 # pre-stamped: refused (condition 3), never copied
+        pinned = str(self.conductor.get("fingerprint") or "").strip()
+        if not pinned or not transport.read_peer_cred(pinned):
+            return False                                 # no pinned conductor, or a legacy-token link: nothing taken in (4)
+        request = ev.get("state") == "send-requested"
+        if not request:
+            if not self.intake_enabled():
+                return False                             # the answers carry nothing to type; off, they are simply not copied
         else:
-            try:
-                line = federation.mirrored_line(ev, conductor, getattr(self, "_line_offset", 0))
-            except ValueError:
-                return False                             # no usable conductor name: nothing can be stamped
-        return bool(bus.append(line, stamp=False))
+            rid = str(ev.get("rid") or "")
+            if not remotesig.RID_RE.match(rid):
+                return False
+            seen = self.intake_seen()
+            if seen.has(rid):
+                return False                             # DECIDED ONCE: a re-read of the conductor's bus revives nothing (F7)
+            stopped = self.intake_stop_reason(ev)
+            if remotesig.verify(ev, pinned):
+                return False                             # not signed by the pinned conductor (2): never claims an id
+            if stopped:
+                if stopped == "switched-off" and self.held_for_first_proof(ev):
+                    raise HoldBatch("remote send %s: no proof from the conductor yet since this daemon started; the batch "
+                                    "is read again once, after the next pull" % rid)
+                self.stop_remote_send(ev, stopped, conductor)
+                return False
+            self.take_remote_text(ev)                    # the text, off the bus; a miss is the target's refusal to give
+        try:
+            line = federation.mirrored_line(ev, conductor, getattr(self, "_line_offset", 0))
+        except ValueError:
+            return False                                 # no usable conductor name: nothing can be stamped
+        took = bool(bus.append(line, stamp=False))
+        if took and request:
+            self.intake_seen().claim(rid)                # after the copy: a crash between the two repeats the copy, and the
+        return took                                      # target's own claim (send-requests-seen) makes that harmless
+
+    def take_remote_text(self, ev):
+        """Fetch a signed request's text from the conductor (never the bus), check it against the signed sha256 and keep it
+        owner-only for the target's stemd. True when kept. Failing quietly is right: the target then answers the request with
+        `text-unavailable`, so the sender still hears back."""
+        rid = str(ev.get("rid") or "")
+        if not remotesig.RID_RE.match(rid):
+            return False
+        fetch = getattr(self, "_fetch_text", None) or (lambda r: transport.fetch_remote_text(self.conductor, r))
+        try:
+            text = fetch(rid)
+        except Exception as e:                           # noqa: BLE001 -- any failure is "no text", never a crash
+            self.log("remote send %s: no text from the conductor (%s)" % (rid, type(e).__name__))
+            return False
+        if remotesig.text_sha256(text) != ev.get("text_sha256"):
+            self.log("remote send %s: the conductor's text does not match the signed sha256; not kept" % rid)
+            return False
+        return not remotesig.store_text(state_home(), rid, ev.get("to_host"), text, int(ev.get("ts") or 0))
 
     # ----- dispatch ---------------------------------------------------------
 
@@ -950,6 +1441,170 @@ class Runner(object):
         name = str(assignee.get("name") or "").strip()
         return bool(name) and name == self.name
 
+    def exec_pin(self):
+        """The fingerprint whose signature this runner obeys: its conductor's, pinned in conductor.json; on the conductor
+        itself (no conductor.json) its own. "" when a conductor is configured without a fingerprint: nothing runs."""
+        if self.conductor:
+            return str(self.conductor.get("fingerprint") or "").strip()
+        return str(self.fingerprint or "").strip()
+
+    def job_already_decided(self, job_id):
+        """True when `job_id` has a done or claim record in `jobs/`, or any record in `jobs-archive/` (C1)."""
+        if claim.has_done(job_id) or claim.has_claim(job_id):
+            return True
+        try:
+            return jobarchive.archived_base(job_id) is not None
+        except ValueError:
+            return True                                    # an unsafe id: never ours to start
+
+    def stale_reason(self, ev):
+        ts = ev.get("ts")
+        return ("%s: signed at %s, outside the %d s a runner accepts at first sight (or more than %d s ahead of its "
+                "clock); nothing ran: re-post it if it is still wanted"
+                % (remotesig.STALE_SIGNATURE, ts if isinstance(ts, int) else "?", remotesig.EXEC_MAX_AGE_S,
+                   remotesig.EXEC_MAX_FUTURE_S))
+
+    def exec_seen(self):
+        return remotesig.ExecSeen(os.path.join(state_home(), EXEC_SEEN_FILE))
+
+    def mark_seen(self, ev):
+        """Record a decided exec request (a session request, or an extension line via `_dispatch_ext`) in the seen-set
+        (C1, R1). A failed write is logged, not raised: the request was decided, and the freshness window still bounds a
+        replay of it."""
+        try:
+            self.exec_seen().add(remotesig.exec_seen_key(ev), ev.get("ts"))
+        except OSError as exc:
+            self.log("ALARM: could not record a decided session request in %s: %s" % (EXEC_SEEN_FILE, exc))
+
+    def _refusals_path(self):
+        return os.path.join(state_home(), SIGNATURE_REFUSALS_FILE)
+
+    def _load_refusal_marks(self):
+        """{(kind, reason): (wall ts of the last line, running total then)} from SIGNATURE_REFUSALS_FILE; {} when absent
+        or unreadable (the limiter then starts fresh, as it did before C2-persist)."""
+        try:
+            with open(self._refusals_path(), "r", encoding="utf-8") as f:
+                doc = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        out = {}
+        for item in (doc.get("marks") if isinstance(doc, dict) else None) or []:
+            if len(out) >= SIGNATURE_REFUSAL_KEYS:
+                break
+            try:
+                kind, reason, ts, total = item
+            except (TypeError, ValueError):
+                continue
+            if (isinstance(kind, str) and isinstance(reason, str) and len(kind) < 64 and len(reason) < 64
+                    and isinstance(ts, (int, float)) and not isinstance(ts, bool)
+                    and isinstance(total, int) and not isinstance(total, bool) and total >= 0):
+                out[(kind, reason)] = (float(ts), total)
+        return out
+
+    def _save_refusal_marks(self):
+        marks = sorted(self._signature_refusal_last.items(), key=lambda kv: kv[1][0], reverse=True)
+        doc = {"marks": [[k[0], k[1], v[0], v[1]] for k, v in marks[:SIGNATURE_REFUSAL_KEYS]]}
+        try:
+            write_json_private(self._refusals_path(), doc, prefix=".signature-refusals-")
+        except OSError as exc:
+            self.log("could not persist the refusal limiter in %s: %s (it holds in memory until a restart)"
+                     % (SIGNATURE_REFUSALS_FILE, exc))
+
+    def _limited_refusal(self, kind, reason):
+        """Count one refusal of (kind, reason). None when a line for that key went out less than
+        SIGNATURE_REFUSAL_EVERY_S ago (by the wall clock, persisted across restarts); else (total, folded) and the
+        caller emits ONE line. A last line stamped in the future (a clock stepped back) does not silence the key."""
+        key = (kind, reason)
+        total = self.signature_refusals.get(key, 0) + 1
+        self.signature_refusals[key] = total
+        now = float(self.wall_fn())
+        last = self._signature_refusal_last.get(key)
+        if last is not None and 0 <= now - last[0] < SIGNATURE_REFUSAL_EVERY_S:
+            return None
+        folded = max(0, total - 1 - (last[1] if last else 0))
+        self._signature_refusal_last[key] = (now, total)
+        self._save_refusal_marks()
+        return total, folded
+
+    def refuse_unverified(self, kind, reason, job_id=None, assignee=None, name=None):
+        """A line that failed its signature check (C2). True: decided, so the cursor moves past it.
+
+        Nothing durable is written: no done record (a forged id must not squat a genuine job's id), no per-line file.
+        The counter always moves; the log line and the bus refusal are rate-limited per (kind, reason) to one per
+        SIGNATURE_REFUSAL_EVERY_S, across restarts, and say how many were folded in since the last one. The forged
+        assignee is trimmed to the two strings a reader needs (N5); `recorded: false` is what tells the conductor this
+        is not the job's terminal answer (shard.wait and every terminal fold skip it, events.is_terminal_job_event)."""
+        limited = self._limited_refusal(kind, reason)
+        if limited is None:
+            return True
+        total, folded = limited
+        self.log("refused an unverified %s (%s): %d so far, %d since the last line; nothing recorded"
+                 % (kind, reason, total, folded))
+        extra = {"signature": reason, "recorded": False, "refused_unverified": total, "folded": folded}
+        text = "not signed by this runner's conductor: %s" % reason
+        if kind == "job-queued":
+            src = assignee if isinstance(assignee, dict) else {}
+            trimmed = dict((k, str(src.get(k) or "")[:128]) for k in ("name", "fingerprint"))
+            payload = {"reason": text, "assignee": trimmed}
+            payload.update(extra)
+            self.emit(events.job_event(
+                "job-refused", job_id, payload,
+                "refused by %s: unverified job-queued (%s); %d more since the last line, nothing recorded"
+                % (self.name, reason, folded), self.source, cwd=""))
+        elif kind == events.SESSION_REQUEST_STATE:
+            self.refuse_session(name, text, extra)
+        return True
+
+    def refuse_stale_session(self, ev, name):
+        """A genuine session request signed outside the window (N4): nothing created, and like a forgery the refusal is
+        counted and rate-limited per (kind, reason) instead of one bus line per copy, so an impostor re-serving old
+        genuine lines gets a counter. The first copy in each window still names the session and the signed time."""
+        limited = self._limited_refusal(events.SESSION_REQUEST_STATE, remotesig.STALE_SIGNATURE)
+        if limited is None:
+            return True
+        total, folded = limited
+        return self.refuse_session(name, self.stale_reason(ev),
+                                   {"signature": remotesig.STALE_SIGNATURE, "signed_ts": ev.get("ts"),
+                                    "refused_stale": total, "folded": folded})
+
+    def probe_once(self, key, requires):
+        """`self._probe_fn(requires)`, at most once per signed line (P6): the result is cached under `key` (the line's
+        seen-key), so a line replayed while undecided does not re-run its probes every poll."""
+        if not key:
+            return self._probe_fn(requires)
+        hit = self._probe_cache.get(key)
+        if hit is not None:
+            self._probe_cache.move_to_end(key)
+            return hit
+        result = self._probe_fn(requires)
+        self._probe_cache[key] = result
+        while len(self._probe_cache) > PROBE_CACHE_MAX:
+            self._probe_cache.popitem(last=False)
+        return result
+
+    def log_exec_pin(self):
+        """One line at start saying whose signature this daemon obeys, LOUD when nobody's (the security review's C4): a
+        runner whose conductor.json pins no fingerprint refuses every job and session, and must not look merely idle.
+        Returns the line."""
+        pin = self.exec_pin()
+        if pin:
+            line = "runs only lines signed by %s (%s)" % (pin, "the conductor pinned in conductor.json" if self.conductor
+                                                         else "this machine's own identity: it is the conductor")
+        elif self.conductor:
+            line = ("ALARM: conductor.json pins no conductor fingerprint, so this runner refuses EVERY job, session and "
+                    "cancel (no-pinned-conductor). Fix: gb conductor set --fingerprint <the conductor's fingerprint>; "
+                    "check: gb preflight, line conductor-pin")
+        else:
+            line = ("ALARM: this machine has no gb identity fingerprint, so as the conductor it obeys nothing and runs "
+                    "no job (no-pinned-conductor). Fix: gb identity; check: gb preflight, line conductor-pin")
+        self.log(line)
+        return line
+
+    def exec_signature_problem(self, ev):
+        """"" when `ev` (job-queued, session-requested, job-cancel-requested) carries a valid signature by exec_pin(); else
+        the reason code. Checked only for lines addressed to this machine, so other runners' work costs nothing."""
+        return remotesig.verify_exec(ev, self.exec_pin())
+
     def handle_queued(self, ev):
         """One dispatch, in the order the module docstring fixes. True if it was ours."""
         payload = ev.get("job") or {}
@@ -966,8 +1621,37 @@ class Runner(object):
 
         # Already decided. A replayed cursor, a duplicated dispatch and a second daemon all
         # land here and start nothing (D-10). Checked before anything is created.
-        if claim.has_done(job_id) or claim.has_claim(job_id):
+        # The archive counts too (C1): `gb jobs archive` moves done records out of `jobs/`, and a replayed line for an
+        # archived job must not run it again.
+        if self.job_already_decided(job_id):
+            # A HELD CLAIM WITH NOTHING RUNNING FOR IT is decided here, in place, the way startup
+            # reconciliation decides it (fix/runner-orphan-after-spawn): this early return is
+            # where a replayed line used to skip an orphan until the next daemon restart. It
+            # runs before the signature check on purpose, like the return it sits in: it starts
+            # nothing and trusts nothing from the line, only this daemon's own claim, child
+            # record and the OS, so an unsigned replay can at most make an orphan be decided
+            # sooner. A running job, a decided one and another daemon's claim are left alone.
+            self.reconcile_held_claim(job_id, "replayed job-queued")
             return True
+
+        # SIGNED BY THE PINNED CONDUCTOR, OR NOTHING RUNS (FIX-SCOPE-gb-federation-auth item 2): before the spec is read, a
+        # command_ref fetched, a probe run, a claim written or a worktree made. A failure writes nothing durable (C2).
+        unsigned = self.exec_signature_problem(ev)
+        if unsigned:
+            return self.refuse_unverified("job-queued", unsigned, job_id=job_id, assignee=payload.get("assignee"))
+
+        # SIGNED RECENTLY, OR NOTHING RUNS (C1): judged on the signed ts, the first time this runner sees the line. The
+        # line is the conductor's own, so the refusal is an ordinary terminal one (a done record, exactly once per id)
+        # and says what to do about it.
+        stale = remotesig.exec_freshness(ev)
+        if stale:
+            return self.refuse(job_id, self.stale_reason(ev), {"signature": stale, "signed_ts": ev.get("ts")},
+                               assignee=payload.get("assignee"))
+
+        # A FULL DISK TAKES NO NEW JOB (LN-14): before a body is fetched, a probe run or anything claimed.
+        housekeeping = _ext_module("housekeeping")
+        if housekeeping is not None and housekeeping.claim_refusal(state_home(), _disk_free):
+            return self.refuse(job_id, "disk-floor", {"retryable": True}, assignee=payload.get("assignee"))
 
         # A COMMAND argv moved off the bus (DESIGN-job-queued-argv-cap-2026-11-27). Resolved
         # HERE: after the assignee match, so no runner ever fetches a body for a job that is not
@@ -1006,12 +1690,12 @@ class Runner(object):
 
         # Then the probes, still before the claim: a machine that lacks a binary refuses
         # instead of discovering it eight minutes in (PROPOSALS §2.4).
-        ok, failed = self._probe_fn(job_spec.requires or [])
+        ok, failed = self.probe_once(remotesig.exec_seen_key(ev), job_spec.requires or [])
         if not ok:
             return self.refuse(job_id, "probe failed", {"probe": failed},
                                assignee=job_spec.assignee)
 
-        if job_id in self.cancelled:
+        if self.cancel_intent(job_id):
             # Cancelled before it ever started. Recorded as a terminal outcome so the id has
             # exactly one, and no worktree is ever created for it.
             return self.finish_unstarted(job_id, job_spec, "cancelled before it started")
@@ -1024,9 +1708,15 @@ class Runner(object):
             "worktree": claim.worktree_path(job_id),
             "assignee": dict(job_spec.assignee or {}),
             "spec_sha256": job_spec.sha256(),
+            # Which daemon instance holds it, so a replay can tell its own orphan from a claim
+            # a concurrent daemon on the same state home made after this one started.
+            "runner_instance": self.instance_id,
         }
         if not claim.claim(job_id, record):
-            # Somebody already holds it. Not an error — this IS the at-most-one mechanism.
+            # Somebody already holds it. Not an error — this IS the at-most-one mechanism. But
+            # a held claim with nothing running for it here is decided now, the way startup
+            # reconciliation decides it, rather than skipped until the next restart.
+            self.reconcile_held_claim(job_id, "claim already held at claim time")
             return True
 
         return self.start(job_id, job_spec, child_env, record)
@@ -1184,40 +1874,122 @@ class Runner(object):
         except (OSError, ValueError) as exc:
             return self.fail(job_id, job_spec, "spawn failed", str(exc), worktree=worktree)
 
+        # FROM HERE A CHILD EXISTS, and nothing below may let an exception escape this method
+        # with the job in neither `self.running` nor a done record (fix/runner-orphan-after-spawn).
+        # That was the live bug: `record_child` raised on a failed win32 ACL step, the exception
+        # left `start()` before the job was registered, the batch logged the line undecided, and
+        # the replay found the claim held and skipped it, so the job read "running" until the
+        # next daemon restart. Two outcomes only, chosen per failure:
+        #   (b) the child record could not be written: kill the tree, fail the job (`abort_spawned`);
+        #   (a) anything after that: the job is registered first, so poll and completion own it,
+        #       and the failure is a warning on the entry and in the log.
+        warnings = []
+
         # The identity record, post-spawn, O_EXCL (CONTRACT §16.1). False here means a
         # second child record for one job_id, which would mean a second attempt: worth an
         # alarm, never a merge.
-        if not claim.record_child(job_id, pid, pid_start):
+        try:
+            recorded = claim.record_child(job_id, pid, pid_start)
+        except claim.ChildRecordUnprotected as exc:
+            # FAIL CLOSED: the ACL step that makes the job's files owner-only failed, and the
+            # same step protects the claim, the log and the done record. A job whose records
+            # cannot be made private does not keep running.
+            return self.abort_spawned(job_id, job_spec, pid, pid_start, worktree,
+                                      "child record unprotected", str(exc))
+        except Exception as exc:                          # noqa: BLE001
+            # FAIL CLOSED here too: without the sidecar the claim carries no identity, so after
+            # any daemon restart this child is unverifiable (`reconcile` fails it while it keeps
+            # running). A process nobody can identify later is not one to leave running now.
+            return self.abort_spawned(job_id, job_spec, pid, pid_start, worktree,
+                                      "child record failed",
+                                      "%s: %s" % (type(exc).__name__, exc))
+        if not recorded:
             self.log("ALARM: a child record already exists for %s" % job_id)
+            warnings.append("a child record already existed for this job_id")
+        job_problem = proc.job_object_problem(pid)
+        if job_problem:
+            # (a): the files are protected; only the Job Object is missing, and cancel falls
+            # back to `taskkill /T /F /PID`.
+            warnings.append("no Job Object (%s): cancel falls back to taskkill /T /F /PID"
+                            % job_problem)
 
-        started_at = ids.now()
         self.running[job_id] = {
             "job_id": job_id,
             "spec": job_spec,
             "pid": pid,
             "pid_start": pid_start,
-            "started_at": started_at,
+            "started_at": ids.now(),
             "worktree": worktree,
             "checked_out": checked_out,
             "adopted": False,
             "cancelled": False,
+            "warnings": warnings,
         }
+        try:
+            self._announce_started(job_id, job_spec, pid, pid_start, worktree, checked_out,
+                                   warnings)
+        except Exception as exc:                          # noqa: BLE001
+            warnings.append("post-spawn bookkeeping failed: %s: %s" % (type(exc).__name__, exc))
+        for warning in warnings:
+            self.log("WARNING %s (pid %s): %s" % (job_id, pid, warning))
+        return True
+
+    def _announce_started(self, job_id, job_spec, pid, pid_start, worktree, checked_out, warnings):
+        """`job-claimed` and `job-running`, then a same-batch cancel. Runs with the job already
+        registered, so a failure in here can lose an event but never the job."""
+        extra = {"warnings": list(warnings)} if warnings else {}
+        claimed = {"pid": pid, "pid_start": pid_start, "spec_sha256": job_spec.sha256(),
+                   "worktree": worktree, "assignee": dict(job_spec.assignee or {})}
+        claimed.update(extra)
         self.emit(events.job_event(
-            "job-claimed", job_id,
-            {"pid": pid, "pid_start": pid_start, "spec_sha256": job_spec.sha256(),
-             "worktree": worktree, "assignee": dict(job_spec.assignee or {})},
+            "job-claimed", job_id, claimed,
             "claimed by %s (pid %s)" % (self.name, pid), self.source, cwd=worktree))
+        running = {"pid": pid, "pid_start": pid_start, "ref": job_spec.ref,
+                   "checked_out": checked_out, "worktree": worktree}
+        running.update(extra)
         self.emit(events.job_event(
-            "job-running", job_id,
-            {"pid": pid, "pid_start": pid_start, "ref": job_spec.ref,
-             "checked_out": checked_out, "worktree": worktree},
-            "running on %s: %s in worktree" % (self.name, os.path.basename(argv[0])),
+            "job-running", job_id, running,
+            "running on %s (pid %s) in worktree" % (self.name, pid),
             self.source, cwd=worktree))
-        if job_id in self.cancelled:
+        if self.cancel_intent(job_id):
             # The cancel arrived in the same batch as the dispatch. Honour it immediately
             # rather than one tick later; the child has existed for microseconds.
             self.cancel_running(job_id)
-        return True
+
+    def abort_spawned(self, job_id, job_spec, pid, pid_start, worktree, reason, detail):
+        """Outcome (b): kill a just-spawned child's whole tree and fail its job. Never raises.
+
+        The kill is the platform's ordinary cancel (`_kill`: the process group on POSIX; the Job
+        Object, else `taskkill /T /F /PID`, on win32), so "whole tree" means exactly what a
+        cancel means. The done record is written by `fail()` before `job-failed` as always, so a
+        replay finds the job decided. If the kill could not be confirmed the job is still
+        failed, and the evidence and an ALARM line say the process may be alive.
+        """
+        entry = {"pid": pid, "pid_start": pid_start}
+        try:
+            kill = self._kill(entry) or {}
+        except Exception as exc:                          # noqa: BLE001
+            kill = {"stage": KILL_STAGE_UNREACHABLE,
+                    "detail": "kill raised %s: %s" % (type(exc).__name__, exc)}
+        if kill.get("stage") == KILL_STAGE_UNREACHABLE:
+            self.log("ALARM: %s failed after spawn (%s) and pid %s could not be confirmed dead: %s"
+                     % (job_id, reason, pid, kill.get("detail")))
+        popen = proc.spawned_popen(pid)
+        exit_code = None
+        if popen is not None:
+            try:
+                exit_code = popen.wait(timeout=KILL_GRACE_S)
+            except Exception:                             # noqa: BLE001 - still alive: say so below
+                exit_code = popen.poll()
+        try:
+            proc.release_job_object(pid)
+        except Exception:                                 # noqa: BLE001
+            pass
+        return self.fail(job_id, job_spec, reason, detail, worktree=worktree,
+                         evidence={"pid": pid, "pid_start": pid_start,
+                                   "kill_stage": kill.get("stage") or "",
+                                   "kill_detail": kill.get("detail") or ""},
+                         exit_code=exit_code)
 
     # ----- terminal outcomes ------------------------------------------------
 
@@ -1235,11 +2007,7 @@ class Runner(object):
         """
         payload = {"reason": reason, "assignee": dict(assignee or {})}
         payload.update(extra or {})
-        detail = ""
-        for key in ("probe", "credential"):
-            if payload.get(key):
-                detail = ": %s" % payload[key]
-                break
+        detail = _msg_detail(payload)
         record = {"outcome": "refused", "reason": reason, "exit_code": None,
                   "job_id": job_id}
         record.update(extra or {})
@@ -1249,7 +2017,7 @@ class Runner(object):
             self.log("could not record the refusal of %s: %s" % (job_id, exc))
         self.emit(events.job_event(
             "job-refused", job_id, payload,
-            "refused by %s: %s%s" % (self.name, reason, detail), self.source, cwd=""))
+            "refused by %s: %s%s" % (self.name, events.msg_reason(reason, payload), detail), self.source, cwd=""))
         return True
 
     def finish_unstarted(self, job_id, job_spec, reason):
@@ -1264,7 +2032,8 @@ class Runner(object):
         self.emit(events.job_event(
             "job-cancelled", job_id,
             {"reason": reason, "assignee": dict(job_spec.assignee or {})},
-            "cancelled on %s: %s" % (self.name, reason), self.source, cwd=""))
+            "cancelled on %s: %s" % (self.name, events.msg_reason(reason, default="cancelled")), self.source,
+            cwd=""))
         return True
 
     def fail(self, job_id, job_spec, reason, detail="", worktree="", evidence=None,
@@ -1288,18 +2057,18 @@ class Runner(object):
         }
         if evidence:
             record["evidence"] = dict(evidence)
-        try:
-            claim.write_done(job_id, record)
-        except OSError as exc:
-            self.log("could not record the failure of %s: %s" % (job_id, exc))
         payload = dict(record)
         payload["job_id"] = job_id
-        message = "failed on %s: %s" % (self.name, reason)
-        if detail:
-            message += " (%s)" % _one_line(detail)
+        self._write_done_or_defer(job_id, record, payload, "failure")
+        # `msg` is a template over ids and codes (it crosses machines: federation.foreign_line).
+        # `detail` can be an exception's text, git's stderr or a spec path, so it stays in the
+        # payload, which the mirror does not carry; the exit code is a number and may travel.
+        message = "failed on %s: %s" % (self.name, events.msg_reason(reason, default="failed"))
+        if exit_code is not None:
+            message += " (exit %s)" % exit_code
         self.emit(events.job_event("job-failed", job_id, payload, message, self.source,
                                    cwd=worktree))
-        self.running.pop(job_id, None)
+        self._forget_running(job_id)
         return True
 
     def succeed(self, job_id, job_spec, worktree, duration_s, exit_code):
@@ -1317,18 +2086,78 @@ class Runner(object):
             "log": claim.log_path(job_id), "worktree": worktree,
             "assignee": dict((job_spec.assignee if job_spec else None) or {}),
         }
-        try:
-            claim.write_done(job_id, record)
-        except OSError as exc:
-            self.log("could not record the success of %s: %s" % (job_id, exc))
         payload = dict(record)
         payload["job_id"] = job_id
+        self._write_done_or_defer(job_id, record, payload, "success")
         self.emit(events.job_event(
             "job-done", job_id, payload,
-            "done on %s in %ss: %s" % (self.name, duration_s, artifact or "(no artifact)"),
+            # the artifact path is the spec's: a plain token or "?" (msg crosses machines)
+            "done on %s in %ss: %s" % (self.name, duration_s,
+                                        labels_mod.msg_token(artifact) if artifact else "(no artifact)"),
             self.source, cwd=worktree))
-        self.running.pop(job_id, None)
+        self._forget_running(job_id)
         return True
+
+    def _write_done_or_defer(self, job_id, record, payload, what):
+        """Write the done record; if it cannot be written, FAIL CLOSED and keep trying.
+
+        A done record that cannot be protected is never written unprotected. Instead the
+        outcome is held in memory (`self._pending_done`), the result event that follows carries
+        `done_record_error` naming the error, and `retry_pending_done` retries the same
+        protected write with backoff each tick. Until it lands, a replay or a cancel for the job
+        is not re-decided (`held_claim_is_mine_to_decide`), so this daemon never puts a second
+        outcome on the bus. Before this, such a job read "running" on disk forever.
+        """
+        try:
+            claim.write_done(job_id, record)
+            self._pending_done.pop(job_id, None)
+            return ""
+        except OSError as exc:
+            error = "%s: %s" % (type(exc).__name__, exc)
+        self.log("could not record the %s of %s: %s; held in memory, retrying with backoff"
+                 % (what, job_id, error))
+        self._pending_done[job_id] = {"record": dict(record), "attempts": 1, "error": error,
+                                      "next_at": self._clock() + _done_backoff(1)}
+        payload["done_record_error"] = error
+        return error
+
+    def retry_pending_done(self):
+        """Retry each held done record whose backoff has passed. Returns the job_ids written."""
+        written = []
+        now = self._clock()
+        for job_id in list(self._pending_done):
+            pending = self._pending_done[job_id]
+            if pending["next_at"] > now:
+                continue
+            try:
+                claim.write_done(job_id, pending["record"])
+            except OSError as exc:
+                pending["attempts"] += 1
+                pending["error"] = "%s: %s" % (type(exc).__name__, exc)
+                pending["next_at"] = now + _done_backoff(pending["attempts"])
+                self.log("done record for %s still unwritten (attempt %d): %s"
+                         % (job_id, pending["attempts"], pending["error"]))
+                continue
+            self._pending_done.pop(job_id, None)
+            self.log("done record for %s written on attempt %d"
+                     % (job_id, pending["attempts"] + 1))
+            written.append(job_id)
+        return written
+
+    def _forget_running(self, job_id):
+        """Drop a decided job from the live set and close its win32 Job Object handle, if any.
+
+        The close kills nothing (the job has no KILL_ON_JOB_CLOSE). On either platform a lingering
+        grandchild is not killed at completion, but it never holds the job "running" either,
+        because completion keys on the direct child's exit and the output is a regular file.
+        """
+        entry = self.running.pop(job_id, None)
+        pid = (entry or {}).get("pid")
+        if pid:
+            try:
+                proc.release_job_object(pid)
+            except Exception:                             # noqa: BLE001
+                pass
 
     def _artifact(self, job_spec, worktree):
         """`(relative_path, sha256, bytes)` for the spec's declared artifact.
@@ -1392,8 +2221,14 @@ class Runner(object):
                 self._finish_reaped(job_id, entry, code, age)
                 continue
 
-            # Adopted: no Popen, so identity is the only liveness test there is.
-            if proc.alive(entry.get("pid"), entry.get("pid_start")):
+            # Adopted: no Popen, so identity is the only liveness test there is. Three answers:
+            # UNKNOWN (a timeout, an error) is NOT gone, so the job is kept, never failed on it.
+            state = proc.alive_state(entry.get("pid"), entry.get("pid_start"))
+            if state != proc.PID_GONE:
+                if state == proc.PID_ALIVE:
+                    entry["unverified"] = False
+                    if entry.get("cancelled") and entry.get("kill_pending"):
+                        self._kill(entry)        # a cancel that could not verify the target, retried
                 continue
             finished.append(job_id)
             self._finish_unreaped(job_id, entry, age)
@@ -1416,16 +2251,13 @@ class Runner(object):
                       "kill_detail": kill.get("detail") or "",
                       "kill_signal": kill.get("signal") or "",
                       "killed_pids": list(kill.get("terminated_pids") or [])}
-            try:
-                claim.write_done(job_id, record)
-            except OSError:
-                pass
             payload = dict(record)
             payload["job_id"] = job_id
+            self._write_done_or_defer(job_id, record, payload, "cancellation")
             self.emit(events.job_event(
                 "job-cancelled", job_id, payload,
                 "cancelled on %s after %ss" % (self.name, age), self.source, cwd=worktree))
-            self.running.pop(job_id, None)
+            self._forget_running(job_id)
             return
         artifact, sha, _size = self._artifact(job_spec, worktree)
         if code == 0 and (not artifact or sha):
@@ -1484,6 +2316,25 @@ class Runner(object):
             return None
         popen = proc.spawned_popen(pid)
         pid_start = entry.get("pid_start") or ""
+        if popen is None:
+            # NOT OUR CHILD (adopted after a restart): the pid could be anyone's by now, and on win32
+            # there is no Job Object handle any more, so `taskkill /T /F /PID` is the mechanism.
+            # Nothing is signalled until the pid AND its start time match the claim.
+            state = proc.alive_state(pid, pid_start)
+            if state == proc.PID_GONE:
+                entry["kill_pending"] = False
+                result = _kill_result(KILL_STAGE_ALREADY_DEAD,
+                                      "pid %s is gone or is another process now" % pid)
+                entry["kill"] = result
+                return result
+            if state != proc.PID_ALIVE:
+                entry["kill_pending"] = True
+                result = _kill_result(KILL_STAGE_UNREACHABLE,
+                                      "pid %s could not be verified against the claim; nothing "
+                                      "was signalled (retried when it can be)" % pid)
+                entry["kill"] = result
+                return result
+            entry["kill_pending"] = False
         if proc.is_windows(self.platform_name):
             result = kill_windows(pid, pid_start=pid_start, popen=popen,
                                   grace_s=KILL_GRACE_S, **self._kill_hooks)
@@ -1503,19 +2354,93 @@ class Runner(object):
         true, and it is worth paying. The conductor's own `POST /api/jobs/<id>/cancel` returns
         202 for this reason — the runner acts on its next tail, and claiming otherwise would
         be a verdict the bus is not allowed to carry.
+
+        THE CHEAP TESTS COME FIRST (A'' F4). Every runner tails every cancel, and a signature check is an ssh-keygen spawn,
+        so a cancel is verified only when it could stop something HERE:
+          * a job this runner is running: verified now, and if it passes (and is fresh) the child is killed;
+          * a job already decided here (a done record, or archived): nothing to stop, dropped unverified;
+          * any other job (another runner's, or one not dispatched yet): its signed ts is checked for freshness (a stale
+            one is dropped: it could not have been fresh after verifying either), and the line is KEPT UNVERIFIED in a
+            bounded list. It is verified only if that job then turns up here (`cancel_intent`, from handle_queued and
+            start), so other runners' cancels cost this machine no ssh-keygen at all. An unverified cancel never stops
+            or skips anything: `cancel_intent` verifies before it answers True.
         """
         payload = ev.get("job") or {}
         job_id = str(payload.get("job_id") or "")
         if not job_id:
             return False
-        self.cancelled.add(job_id)
         if job_id in self.running:
+            if not self.verified_cancel(ev):
+                return False
+            self.cancelled.add(job_id)
             self.cancel_running(job_id)
             return True
+        if job_id in self.cancelled:
+            return False
+        try:
+            if claim.has_done(job_id) or jobarchive.archived_base(job_id) is not None:
+                return False
+        except ValueError:
+            return False                                  # an unsafe id: never ours
+        if self.held_claim_is_mine_to_decide(job_id):
+            # CLAIMED HERE BUT NOT RUNNING (fix/runner-orphan-after-spawn): verified now, like a
+            # cancel for a running job, and never parked. A live recorded child is adopted and
+            # killed through the ordinary cancel (its whole tree), and poll reports the result;
+            # no live child means the job is failed from its claim, now.
+            if not self.verified_cancel(ev):
+                return False
+            self.cancelled.add(job_id)
+            outcome = claim.reconcile_one(job_id)
+            if outcome is None:
+                return False
+            if outcome.get("outcome") in ("adopted", "unknown"):
+                self._apply_reconciled(outcome)
+                self.cancel_running(job_id)
+            else:
+                self._apply_reconciled(outcome, fail_reason="cancelled")
+            return True
+        if remotesig.exec_freshness(ev):
+            return False                                  # a replayed cancel (C1): it stops nothing, verified or not
+        try:
+            size = len(json.dumps(ev, sort_keys=True))
+        except (TypeError, ValueError):
+            return False
+        if size > PENDING_CANCEL_MAX_BYTES:
+            return False                                  # a genuine cancel is a few hundred bytes plus a signature
+        pending = self._pending_cancels.setdefault(job_id, [])
+        if len(pending) < PENDING_CANCELS_PER_JOB:
+            pending.append(ev)
+        self._pending_cancels.move_to_end(job_id)
+        while len(self._pending_cancels) > PENDING_CANCELS_MAX:
+            self._pending_cancels.popitem(last=False)
         # Not ours, or not started yet. Remembered, not answered: a cancel for a job this
-        # machine never held is not this machine's event to emit, and `handle_queued` checks
-        # `self.cancelled` so an intent that arrived in the same batch as its dispatch still
-        # takes effect.
+        # machine never held is not this machine's event to emit, and `handle_queued` asks
+        # `cancel_intent` so an intent that arrived before its dispatch still takes effect.
+        return False
+
+    def verified_cancel(self, ev):
+        """True when the cancel `ev` is signed by the pinned conductor and fresh; else counted (C1, C2) and False."""
+        problem = self.exec_signature_problem(ev)
+        if problem:                                       # an unsigned cancel is somebody's forgery: nothing stops
+            self.signature_refusals[("job-cancel-requested", problem)] = \
+                self.signature_refusals.get(("job-cancel-requested", problem), 0) + 1
+            return False
+        if remotesig.exec_freshness(ev):
+            # A replayed cancel (C1). Fail closed: a cancel signed too long ago stops nothing; a fresh one does.
+            self.signature_refusals[("job-cancel-requested", remotesig.STALE_SIGNATURE)] = \
+                self.signature_refusals.get(("job-cancel-requested", remotesig.STALE_SIGNATURE), 0) + 1
+            return False
+        return True
+
+    def cancel_intent(self, job_id):
+        """True when a VERIFIED cancel for `job_id` has been seen. A cancel kept unverified by handle_cancel is verified
+        here, the first time the job turns up on this runner, and only then counts."""
+        if job_id in self.cancelled:
+            return True
+        for ev in self._pending_cancels.pop(job_id, None) or []:
+            if self.verified_cancel(ev):
+                self.cancelled.add(job_id)
+                return True
         return False
 
     def cancel_running(self, job_id):
@@ -1540,8 +2465,10 @@ class Runner(object):
         2. **is the name usable?** — refused *without emitting anything*, exactly as an unsafe
            job_id is. The name becomes a filename and a tmux target; a bad one arriving off the
            bus is a bug or an attack, and neither deserves a bus event that quotes it back.
-        3. **has this request already been satisfied?** — the replay guard, before anything is
-           created, in the position `claim.has_done`/`has_claim` occupies for a job.
+        3. **has this request already been satisfied?** — the replay guards, before anything is
+           created, in the position `claim.has_done`/`has_claim` occupies for a job: the
+           seen-set of signed requests already decided (C1), then the conductor's signature and
+           its freshness window, then `session_already_created`.
         4. **is the spec well-formed?** — `dispatch.session_spec_problems`, the same function
            the conductor ran, re-run here because a pulled spec is remote text (§16.16). This is
            where a `command` that is a string and a spec carrying `env` are refused.
@@ -1564,6 +2491,43 @@ class Runner(object):
         if not isinstance(name, str) or not dispatch_mod.SESSION_NAME_RE.match(name):
             self.log("refusing an unsafe session name from the bus: %r" % (name,))
             return False
+        # THIS SIGNED REQUEST WAS ALREADY DECIDED (C1): the seen-set, keyed on the signed payload, not on "a live record
+        # exists", so a session that has since ended is not re-created by a replay. Read-only; a match does nothing.
+        #
+        # BEFORE the signature check, on purpose (A''): the key is sha256 of the canonical signed payload, and only a line
+        # that VERIFIED was ever added (mark_seen runs after verify, freshness and the decision). So a hit means "a line
+        # with these exact signed bytes was already decided here", whatever its `sig` text says, and the only action a
+        # hit takes is to do nothing. A copy of a decided request with a garbage or re-armored signature is dropped
+        # without an ssh-keygen spawn and is counted as a replay (`replays_dropped`), not as a forgery. A miss is
+        # verified exactly as before, so no unverified line can be acted on through this lookup.
+        seen = self.exec_seen()
+        key = remotesig.exec_seen_key(ev)
+        if key in seen:
+            self.replays_dropped += 1
+            return True
+
+        unsigned = self.exec_signature_problem(ev)       # before any probe or create (FIX-SCOPE item 2), and before
+        if unsigned:                                     # the jobs-only refusal below (F3); nothing durable (C2)
+            return self.refuse_unverified(events.SESSION_REQUEST_STATE, unsigned, name=name)
+        if remotesig.exec_freshness(ev):                 # signed recently, or nothing runs (C1); rate-limited (N4)
+            return self.refuse_stale_session(ev, name)
+        if not seen.has_room():
+            # N2: the seen-set holds EXEC_SEEN_MAX requests still inside the window. Admitting this one would need an
+            # entry that still guards a replay to be forgotten, so it is refused instead (fail closed), and LOUDLY.
+            self.log("ALARM: %s holds %d session requests inside the replay window; refusing session %s (%s)"
+                     % (EXEC_SEEN_FILE, remotesig.EXEC_SEEN_MAX, name, remotesig.SEEN_SET_FULL))
+            return self.refuse_session(name, "%s: this runner has decided %d session requests in the last %d s and "
+                                       "will not forget one that still guards a replay; nothing ran: re-request it "
+                                       "later" % (remotesig.SEEN_SET_FULL, remotesig.EXEC_SEEN_MAX,
+                                                  remotesig.EXEC_MAX_AGE_S),
+                                       {"signature": remotesig.SEEN_SET_FULL, "retryable": True})
+
+        result = self.handle_verified_session_request(payload, name, key)
+        self.mark_seen(ev)                               # decided (an exception above leaves it undecided: replayed)
+        return result
+
+    def handle_verified_session_request(self, payload, name, key=""):
+        """Steps 3-7 of handle_session_request, for a request whose signature and freshness passed."""
         if sessions_mod is None:
             # A jobs-only install (OQ9). Recorded rather than ignored: a request that silently
             # evaporates on a machine with no tmux is the failure nobody can debug, and the
@@ -1596,7 +2560,7 @@ class Runner(object):
         except creds.CredentialError as exc:
             return self.refuse_session(name, "credentials unavailable", {"detail": str(exc)})
 
-        ok, failed = self._probe_fn(payload.get("requires") or [])
+        ok, failed = self.probe_once(key, payload.get("requires") or [])
         if not ok:
             return self.refuse_session(name, "probe failed", {"probe": failed})
 
@@ -1677,14 +2641,10 @@ class Runner(object):
         """
         payload = {"outcome": "refused", "reason": reason, "kind": ""}
         payload.update(extra or {})
-        detail = ""
-        for key in ("probe", "credential"):
-            if payload.get(key):
-                detail = ": %s" % payload[key]
-                break
+        detail = _msg_detail(payload)
         self.emit(events.session_event(
             "session-refused", self.name, name, payload,
-            "session %s refused by %s: %s%s" % (name, self.name, reason, detail),
+            "session %s refused by %s: %s%s" % (name, self.name, events.msg_reason(reason, payload), detail),
             self.source))
         return True
 
@@ -1757,34 +2717,84 @@ class Runner(object):
         self.discover_sessions()
         outcomes = claim.reconcile()
         for outcome in outcomes:
-            job_id = outcome.get("job_id")
-            evidence = dict(outcome.get("evidence") or {})
-            job_spec = self._spec_for(job_id)
-            worktree = evidence.get("worktree") or claim.worktree_path(job_id)
-            if outcome.get("outcome") == "adopted":
-                self.running[job_id] = {
-                    "job_id": job_id,
-                    "spec": job_spec,
-                    "pid": evidence.get("pid"),
-                    "pid_start": evidence.get("pid_start"),
-                    "started_at": evidence.get("started_at") or ids.now(),
-                    "worktree": worktree,
-                    "checked_out": getattr(job_spec, "ref", "") if job_spec else "",
-                    "adopted": True,
-                    "cancelled": False,
-                }
-                self.log("adopted %s (pid %s): %s"
-                         % (job_id, evidence.get("pid"), evidence.get("reason")))
-                continue
-            started = evidence.get("started_at") or ids.now()
-            self.fail(job_id, job_spec, "process gone at reconciliation",
-                      str(evidence.get("reason") or ""), worktree=worktree,
-                      evidence={"pid": evidence.get("pid"),
-                                "pid_start": evidence.get("pid_start"),
-                                "pid_source": evidence.get("pid_source"),
-                                "observed_start": evidence.get("observed_pid_start") or ""},
-                      duration_s=max(0, ids.now() - int(started)))
+            self._apply_reconciled(outcome)
         return outcomes
+
+    def _apply_reconciled(self, outcome, fail_reason="process gone at reconciliation"):
+        """Act on one `claim.reconcile_one` outcome: register an adopted child, or fail the job."""
+        job_id = outcome.get("job_id")
+        evidence = dict(outcome.get("evidence") or {})
+        job_spec = self._spec_for(job_id)
+        worktree = evidence.get("worktree") or claim.worktree_path(job_id)
+        if outcome.get("outcome") in ("adopted", "unknown"):
+            # "unknown": the process could not be checked (a timeout, an error). Kept and watched
+            # exactly like an adopted child, never failed on that; poll decides it later.
+            self.running[job_id] = {
+                "job_id": job_id,
+                "spec": job_spec,
+                "pid": evidence.get("pid"),
+                "pid_start": evidence.get("pid_start"),
+                "started_at": evidence.get("started_at") or ids.now(),
+                "worktree": worktree,
+                "checked_out": getattr(job_spec, "ref", "") if job_spec else "",
+                "adopted": True,
+                "cancelled": False,
+                "unverified": outcome.get("outcome") == "unknown",
+            }
+            self.log("adopted %s (pid %s): %s"
+                     % (job_id, evidence.get("pid"), evidence.get("reason")))
+            return
+        started = evidence.get("started_at") or ids.now()
+        try:
+            started = int(started)
+        except (TypeError, ValueError):
+            started = ids.now()
+        self.fail(job_id, job_spec, fail_reason,
+                  str(evidence.get("reason") or ""), worktree=worktree,
+                  evidence={"pid": evidence.get("pid"),
+                            "pid_start": evidence.get("pid_start"),
+                            "pid_source": evidence.get("pid_source"),
+                            "observed_start": evidence.get("observed_pid_start") or ""},
+                  duration_s=max(0, ids.now() - started))
+
+    def held_claim_is_mine_to_decide(self, job_id):
+        """True when a claim with no done record and nothing in `self.running` is this daemon's to
+        reconcile now, after startup (fix/runner-orphan-after-spawn).
+
+        Startup `reconcile()` already decided every claim that existed when this daemon started
+        (adopted into `running`, or failed with a done record). So a held, undecided claim not in
+        `running` is either this instance's own orphan, a pre-instance-field claim, or a claim a
+        CONCURRENT daemon on the same state home made after this one started. The last is that
+        daemon's to run and is left alone, as is an unreadable claim (a writer mid-write).
+        """
+        if job_id in self.running or job_id in self._pending_done:
+            return False                                  # running, or decided with its record pending
+        try:
+            if claim.has_done(job_id) or not claim.has_claim(job_id):
+                return False
+        except ValueError:
+            return False                                  # an unsafe id: never ours
+        record = claim.read_claim(job_id)
+        if not record:
+            self.log("left %s alone: its claim is unreadable or empty" % job_id)
+            return False
+        owner = record.get("runner_instance")
+        if owner and owner != self.instance_id:
+            self.log("left %s alone: claimed by another daemon instance (%s)" % (job_id, owner))
+            return False
+        return True
+
+    def reconcile_held_claim(self, job_id, why):
+        """Decide one held claim in place, exactly as startup does. Returns the outcome or None."""
+        if not self.held_claim_is_mine_to_decide(job_id):
+            return None
+        outcome = claim.reconcile_one(job_id)
+        if outcome is None:
+            return None
+        self.log("reconciled %s in place (%s): %s"
+                 % (job_id, why, outcome.get("outcome")))
+        self._apply_reconciled(outcome)
+        return outcome
 
     def _spec_for(self, job_id):
         """The persisted spec for a job, as a JobSpec, or None.
@@ -1849,6 +2859,10 @@ class Runner(object):
             payload["fingerprint"] = self.fingerprint
         if self.last_fetch_error:
             payload["conductor"] = _one_line(self.last_fetch_error)
+        if self._pending_done:
+            # Decided and announced, not yet on disk: the local /api/jobs reads these as running
+            # until the retry lands, so the bus says which ones.
+            payload["done_records_pending"] = sorted(self._pending_done)[:20]
         self.emit(events.fabric_event(
             "runner-health", self.name, payload,
             "runner %s healthy: %d job(s) running" % (self.name, len(self.running)),
@@ -1959,11 +2973,21 @@ class Runner(object):
         return report
 
     def run_forever(self, serve_http=True):
-        """The daemon. Reconcile, announce, serve, then tick until stopped."""
-        self.reconcile()
+        """The daemon. Serve, reconcile, announce, then tick until stopped.
+
+        THE LISTENER COMES FIRST (fix/runner-orphan-after-spawn, scope update after the
+        2026-12-10 Windows-runner restart). Reconciliation writes done records, and on win32 each
+        one runs the ACL helper (powershell + icacls, up to WIN32_ACL_TIMEOUT_S per path); with
+        the helper failing, a reconcile ahead of the bind kept 8787 closed for ~100 s, and the
+        tunnel with it. The HTTP surface is GET-only and reads the files as they are, so
+        nothing it serves depends on reconciliation having finished; what DOES depend on it,
+        dispatch, still waits for it, because `tick()` runs only after `reconcile()` returns.
+        """
+        self.log_exec_pin()
         self.refresh_addresses(force=True)
         if serve_http:
             self.serve()
+        self.reconcile()
         self.announce()
         self.health_event()
         self._write_observed()
@@ -2004,6 +3028,18 @@ class Runner(object):
 
 def _one_line(text):
     return " ".join(str(text).split())[:200]
+
+
+def _msg_detail(payload):
+    """The part of a refusal's `msg` after its reason: a credential NAME (spec.NEEDS_RE), or "".
+
+    `msg` crosses machines (federation.foreign_line keeps a fabric template), so it carries ids
+    and codes only. A failed probe is a shell command from the spec (`env | grep TOKEN` is a
+    legal one) and stays in the payload, which the mirror does not carry."""
+    name = payload.get("credential")
+    if isinstance(name, str) and spec_mod.NEEDS_RE.match(name):
+        return ": %s" % name
+    return ""
 
 
 def _load1():

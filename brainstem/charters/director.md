@@ -29,7 +29,13 @@ something you caused or something that says nothing changed:
 
 1. your own turn-end events;
 2. steady-state fabric heartbeats — `runner-health` from a `runner/*` source,
-   plus a `runner-online` from a peer the bus already had up;
+   plus a `runner-online` from a peer the bus already had up, plus a host's
+   `host-pass` from source `stemd` (no session, a count in `liveness.records`),
+   local or mirrored from a peer, every one of them (`host-steady` in `--why`),
+   and a `fed-bearer-withheld` from source `stemd` with reason `paused`, for a
+   runner paused in the runners file (`runner-paused` in `--why`). A
+   `host-unreachable`, any other host kind, and any other withhold reason
+   still wake you;
 3. the daemon's confirmations of typing you asked for — `queued` / `sent` /
    `send-superseded` / `send-recheck` / `requeued` / `send-cancelled` from source
    `stemd`, which
@@ -484,9 +490,9 @@ it, a session ends in a state you had to think about, or you dispatch something
 non-obvious. Keep it short and rewrite rather than append:
 
 ```markdown
-# fitness — 2026-08-05 14:22
-last: migrated REP off Fly to Coolify; midwinter.io + walnut.blue on Cloudflare, verified live
-open: dead Namecheap DDNS entry still in UniFi
+# app — 2026-08-05 14:22
+last: moved the app to its new host; example.com + example.org on the new DNS provider, verified live
+open: a stale dynamic-DNS entry still in the router
 next: (on_deck) add tests for the pgn parser edge cases
 watch: the cert issue was a resolver config problem, not DNS caching — don't re-diagnose it
 ```

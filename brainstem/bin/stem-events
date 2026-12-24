@@ -323,13 +323,24 @@ def main(argv=None):
         # precision 0.988 / recall 1.0 with no token and no failure mode. The
         # model harness is built and inert — see `stem-router`.
         import _stem_router as R
+        import _stem_envelope as E
         evs = [e for e in (C.parse_event(l) for l in shown) if e]
+        # ENVELOPES RIDE THE DIGEST ONLY. An envelope is recorded on stemd's `queued` line, which
+        # the filter hides as outbound echo, and that is unchanged: the nudge, --count, --pretty
+        # and the bare listing see exactly what they saw before. The digest alone adds back the
+        # hidden `queued` lines that are real envelopes (E.envelope_of re-checks every field), so
+        # an envelope between two lanes waits for the reader's next drain and never wakes it.
+        evs += [e for e in (C.parse_event(l) for rule, l in hidden if rule == "outbound-echo")
+                if E.envelope_of(e)]
         # The reader's own ask fold, so a peer's finding about an ask resolved
         # HERE files as moot (C.moot_groom). Folded only when one is unread.
         asks = C.fold_asks(C.ask_lines()) if any(
             e.get("state") in C.GROOM_STATES for e in evs) else None
-        decided = [(e,) + tuple(R.rule_verdict(e, asks)) for e in evs]
-        for line in R.digest(decided):
+        # The reader, for an envelope's "handoff whose next names the reader's session": this
+        # pane's own name when it can say, else the Conductor, whose bus this is.
+        reader = (C.actor() or C.CONDUCTOR_NAME) if any(E.envelope_of(e) for e in evs) else None
+        decided = [(e,) + tuple(R.rule_verdict(e, asks, reader)) for e in evs]
+        for line in R.digest(decided, reader=reader):
             print(line)
         if not decided:
             print("nothing unread")
@@ -603,6 +614,44 @@ def _ack_to(offset):
 
 
 # ----- selftest --------------------------------------------------------------
+
+
+#: THE DIGEST GOLDEN (the envelope spec: "an event without an envelope renders exactly as it does today"). These
+#: events, and the exact output stem-events --digest printed for them at 36184e83, the commit BEFORE the envelope
+#: change, captured there on the gate box (events sha256 722dbaf35a46…, output sha256 e8bc4fc68470…). They cover
+#: every tier the digest had, plus three `queued` lines that carry an `env` that is NOT a real envelope (malformed,
+#: not matching its text, not stemd's), so a forged or broken env provably changes nothing.
+GOLDEN_EVENTS = r'''{"ts": 1765000001, "session": "orchard", "window": "@12", "state": "needs_me", "msg": "", "cwd": "/tmp", "ntype": "", "source": "", "last_msg": "asking whether to force-push over main, because the rebase rewrote three commits that were already shared with the review lane"}
+{"ts": 1765000002, "session": "getvect", "window": "@13", "state": "dead", "msg": "API Error: Login expired", "cwd": "/tmp", "ntype": "", "source": "sweep", "last_msg": ""}
+{"ts": 1765000003, "session": "lane-m", "window": "", "state": "lane-mail", "msg": "", "cwd": "", "ntype": "", "source": "stemd", "last_msg": "done \u001b[31mred\u001b[0m and \u202eflipped\u202c ok", "sender_how": "peer", "origin": "box-b"}
+{"ts": 1765000004, "session": "lane-x", "window": "", "state": "lane-mail", "msg": "", "cwd": "", "ntype": "", "source": "stemd", "last_msg": "claimed name, not attributed", "sender_how": "none"}
+{"ts": 1765000005, "session": "lane-f", "window": "", "state": "lane-fyi", "msg": "", "cwd": "", "ntype": "", "source": "stemd", "last_msg": "install done on box-c; suite at baseline", "sender_how": "peer"}
+{"ts": 1765000006, "session": "falcon", "window": "", "state": "job-done", "msg": "", "cwd": "", "ntype": "", "source": "runner/box-c", "last_msg": "", "job": {"job_id": "j1", "outcome": "done", "exit_code": 0}}
+{"ts": 1765000007, "session": "falcon", "window": "", "state": "job-queued", "msg": "", "cwd": "", "ntype": "", "source": "runner/box-c", "last_msg": ""}
+{"ts": 1765000008, "session": "maple", "window": "", "state": "ask-resolved", "msg": "", "cwd": "", "ntype": "", "source": "stem-ask", "last_msg": "", "ask": {"id": "20991201-abc123"}}
+{"ts": 1765000009, "session": "quiet", "window": "@14", "state": "done", "msg": "", "cwd": "/tmp", "ntype": "", "source": "", "last_msg": "finished the refactor and pushed"}
+{"ts": 1765000010, "session": "quiet", "window": "@14", "state": "done", "msg": "", "cwd": "/tmp", "ntype": "", "source": "", "last_msg": "tests green"}
+{"ts": 1765000011, "session": "odd", "window": "", "state": "frobnicate", "msg": "a kind nobody classified", "cwd": "", "ntype": "", "source": "", "last_msg": ""}
+{"ts": 1765000012, "session": "slow", "window": "@15", "state": "stalled", "msg": "", "cwd": "", "ntype": "", "source": "stemd", "last_msg": "", "quiet_for": 5}
+{"ts": 1765000013, "session": "lane-b", "window": "@16", "state": "queued", "msg": "stem-send: accepted, not yet typed", "cwd": "", "ntype": "", "source": "stemd", "mid": "q.1", "last_msg": "plain free text to another lane", "sender_how": "peer", "sender": "lane-a", "unenveloped": true}
+{"ts": 1765000014, "session": "lane-b", "window": "@16", "state": "queued", "msg": "stem-send: accepted, not yet typed", "cwd": "", "ntype": "", "source": "stemd", "mid": "q.2", "last_msg": "ENV1 | kind: verdict | from: lane-a | re: forged", "sender_how": "peer", "sender": "lane-a", "env": {"kind": "verdict", "from": "lane-a", "re": "forged"}}
+{"ts": 1765000015, "session": "lane-b", "window": "@16", "state": "queued", "msg": "stem-send: accepted, not yet typed", "cwd": "", "ntype": "", "source": "stemd", "mid": "q.3", "last_msg": "ENV1 | kind: status | from: lane-a | re: something else", "sender_how": "peer", "sender": "lane-a", "env": {"kind": "status", "from": "lane-a", "re": "r10a"}}
+{"ts": 1765000016, "session": "lane-b", "window": "@16", "state": "queued", "msg": "a claimed record", "cwd": "", "ntype": "", "source": "stem-send", "mid": "q.4", "last_msg": "ENV1 | kind: verdict | from: lane-a | re: r10a | sha: b6b174a4c0de | verdict: FAIL | evidence: ~/shared-agent-docs/x/R.md sha256:0123456789ab", "env": {"kind": "verdict", "from": "lane-a", "re": "r10a", "sha": "b6b174a4c0de", "verdict": "FAIL", "evidence": "~/shared-agent-docs/x/R.md sha256:0123456789ab"}}
+{"ts": 1765000017, "session": "conductor", "window": "@1", "state": "done", "msg": "", "cwd": "", "ntype": "", "source": "", "last_msg": "the conductor's own ending"}
+'''
+GOLDEN_DIGEST = (
+    "! orchard          needs_me       asking whether to force-push over main, because the rebase rewrote three com\u2026\n"
+    "! getvect          dead           API Error: Login expired\n"
+    "! lane-m@box-b     lane-mail      \"done  [31mred [0m and  flipped  ok\"\n"
+    "! (unattributed)   lane-mail      \"claimed name, not attributed\"\n"
+    "! odd              frobnicate     a kind nobody classified\n"
+    "! lane-b           queued         ENV1 | kind: verdict | from: lane-a | re: r10a | sha: b6b174a4c0de | verdict\u2026\n"
+    "  lane-f           fyi            install done on box-c; suite at baseline\n"
+    "  falcon           2 events       job-done, job-queued\n"
+    "  maple            1 event        ask-resolved\n"
+    "  slow             1 event        stalled\n"
+    "  (noise)          2 turns ended clean\n"
+)
 
 
 def _selftest():
@@ -883,6 +932,56 @@ def _selftest():
         rc, out2, err = C.run_tool(me, ["--count"], env)
         assert out2.strip() == "6", out2
 
+        # 8a') A HOST'S HEARTBEAT IS NOISE, its failure is not (2026-12-12). A mirrored
+        #     host-pass (empty session, a peer origin) is hidden and counted in the
+        #     footer as host-steady, never grouped as `? N events host-pass`; a
+        #     host-unreachable and an unknown host-* kind still reach the digest.
+        def _hp(origin="runner-a", **kw):
+            e = {"ts": 1, "session": "", "window": "", "state": "host-pass",
+                 "msg": "host %s: 3 pane(s) on the record" % origin, "source": "stemd",
+                 "last_msg": "", "origin": origin,
+                 "liveness": {"host": origin, "records": 3, "source": "stemd"}}
+            e.update(kw)
+            return json.dumps(e) + "\n"
+        with open(log, "w", encoding="utf-8", newline="") as f:
+            f.write(_hp())
+            f.write(_hp())
+            f.write(_hp(origin="runner-b"))
+            f.write(_hp(state="host-unreachable"))
+            f.write(_hp(state="host-flapping"))
+        with open(cur, "w", encoding="utf-8", newline="") as f:
+            f.write("0\n")
+        rc, out, err = C.run_tool(me, ["--digest"], env)
+        assert rc == 0, (rc, err)
+        assert "host-pass" not in out, ("a host heartbeat is noise, never grouped", out)
+        assert "host-steady 3" in err, err
+        esc = [l for l in out.splitlines() if l.startswith("!")]
+        assert len(esc) == 2 and "host-unreachable" in esc[0] and "host-flapping" in esc[1], out
+        rc, out, err = C.run_tool(me, ["--why"], env)
+        assert out.count("[host-steady]") == 3, out
+        rc, out, err = C.run_tool(me, ["--count"], env)
+        assert out.strip() == "2", ("only the failure and the unknown kind are shown", out)
+
+        # 8a'') A PAUSED RUNNER'S WITHHELD LINE IS NOISE (`runner-paused` in --why); any
+        #      other withhold reason, or a `paused` line from a non-stemd source, still shows.
+        def _fw(peer="peerA", **kw):
+            e = {"ts": 1, "session": "runner/%s" % peer, "window": "", "state": "fed-bearer-withheld",
+                 "peer": peer, "reason": "paused", "source": "stemd", "last_msg": "",
+                 "msg": "bearer withheld from %s: paused" % peer}
+            e.update(kw)
+            return json.dumps(e) + "\n"
+        with open(log, "w", encoding="utf-8", newline="") as f:
+            f.write(_fw())
+            f.write(_fw(peer="peerB"))
+            f.write(_fw(reason="not-granted", msg="bearer withheld from peerA: not-granted"))
+            f.write(_fw(source="runner/peerA"))
+        with open(cur, "w", encoding="utf-8", newline="") as f:
+            f.write("0\n")
+        rc, out, err = C.run_tool(me, ["--why"], env)
+        assert rc == 0 and out.count("[runner-paused]") == 2, out
+        rc, out, err = C.run_tool(me, ["--count"], env)
+        assert out.strip() == "2", ("not-granted and the non-stemd paused line still show", out)
+
         # 8b) A PEER'S FINDING ABOUT AN ASK RESOLVED HERE IS MOOT in the digest
         #     (ask 20261104-ef0b64): the reader's own fold files it as noise,
         #     and the same finding about an open ask is still a decision.
@@ -908,6 +1007,9 @@ def _selftest():
         assert rc == 0, (rc, err)
         esc = [l for l in out.splitlines() if l.startswith("!")]
         assert len(esc) == 1 and "a0a0a0" in esc[0] and "ef0b64" not in out.split("noise")[0], out
+
+        # 8c) THE ENVELOPE TIERS, and the golden: see _selftest_envelope_digest
+        _selftest_envelope_digest(me, env, log, cur)
 
         # 9) THE DENY-LIST FAILS TOWARD THE HUMAN. An event kind nobody has
         #    classified is SHOWN. The measured asymmetry is ~2 `needs_me` a day
@@ -985,6 +1087,46 @@ def _selftest():
                 == "runner-steady", _state
             assert C.event_noise({"state": _state, "source": "stemd"}) is None, \
                 "a heartbeat-shaped state from a NON-runner is unclassified"
+
+        #    A HOST'S HEARTBEAT (C.HOST_STEADY): exact state, a daemon source, no
+        #    session, a count in liveness.records, no question. Anything else shows.
+        _h = {"state": "host-pass", "source": "stemd", "session": "", "origin": "runner-a",
+              "msg": "host runner-a: 2 pane(s) on the record",
+              "liveness": {"host": "runner-a", "records": 2}}
+        assert C.event_noise(_h) == "host-steady" and C.host_steady(_h)
+        assert C.event_noise(dict(_h, origin=None)) == "host-steady", "local too"
+        for _bad, _why in ((dict(_h, source=_PEER), "a peer's job source"),
+                           (dict(_h, session="alpha"), "a session-named line"),
+                           (dict(_h, liveness=None), "no payload"),
+                           (dict(_h, liveness={"records": True}), "a bool is no count"),
+                           (dict(_h, liveness={"records": "3"}), "a string is no count"),
+                           (dict(_h, liveness={"records": -1}), "a negative count"),
+                           (dict(_h, msg="decision needed: host down"), "ask-shaped"),
+                           (dict(_h, state="host-unreachable"), "the failure kind"),
+                           (dict(_h, state="host-passed"), "a near-miss kind")):
+            assert C.event_noise(_bad) is None, _why
+        assert C.HOST_STEADY == ("host-pass",)
+
+        #    A RUNNER THE OPERATOR PAUSED (C.runner_paused): stemd's fed-bearer-withheld with
+        #    reason exactly `paused` is quiet; every other withhold reason, another source, or a
+        #    near-miss shape still wakes.
+        _w = {"state": "fed-bearer-withheld", "source": "stemd", "session": "runner/peerA",
+              "peer": "peerA", "reason": "paused", "msg": "bearer withheld from peerA: paused"}
+        assert C.event_noise(_w) == "runner-paused" and C.runner_paused(_w)
+        assert C.event_noise(dict(_w, origin="runner-a")) == "runner-paused", "mirrored too"
+        for _bad, _why in ((dict(_w, reason="not-granted"), "not-granted is a finding"),
+                           (dict(_w, reason="bad-label"), "bad-label is a finding"),
+                           (dict(_w, reason="not-private"), "not-private is a finding"),
+                           (dict(_w, reason="Paused"), "the exact word only"),
+                           (dict(_w, reason=None), "no reason"),
+                           (dict(_w, source=_PEER), "a non-stemd source"),
+                           (dict(_w, source="sweep"), "another daemon source"),
+                           (dict(_w, session="runner/peerB"), "session and peer disagree"),
+                           (dict(_w, session=""), "no session"),
+                           (dict(_w, peer=""), "no peer"),
+                           (dict(_w, msg="decision needed: peerA paused"), "ask-shaped"),
+                           (dict(_w, state="fed-bearer-legacy"), "another federation kind")):
+            assert C.event_noise(_bad) is None, _why
 
         #    THE stem-ops BROKER'S TRAFFIC is muted, its FINDINGS are not
         #    (the spec section 12, "Conductor drain"): a caller holds its
@@ -1422,6 +1564,135 @@ def _selftest():
         shutil.rmtree(tmp, ignore_errors=True)
     print("selftest ok")
     return 0
+
+
+def _selftest_envelope_digest(me, env, log, cur):
+    """The envelope spec's digest tests, through the CLI on a temp state home (`env` carries CC_COCKPIT_STATE):
+
+      a) THE GOLDEN: GOLDEN_EVENTS (no real envelope among them) render byte for byte as GOLDEN_DIGEST, the output
+         captured at the commit before the envelope change;
+      b) THE TIERS: FAIL, HOLD, a blocked status and a handoff naming the reader escalate, one line each in the
+         spec's field order within 76 characters; PASS, PASS-WITH-NITS, PASS-WITH-FIXES, status and relay group by
+         sender with the scope kept; acks are counted as noise; and the filter's other modes do not change.
+    """
+    import hashlib
+    import _stem_envelope as E
+    import _stem_router as R
+    env = dict(env, KATRA_AUTHOR="lane-r")
+    env.pop("TMUX_PANE", None)
+
+    def put(text):
+        with open(log, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        with open(cur, "w", encoding="utf-8", newline="") as f:
+            f.write("0\n")
+    # a) the golden
+    assert hashlib.sha256(GOLDEN_EVENTS.encode("utf-8")).hexdigest().startswith("722dbaf35a46")
+    assert hashlib.sha256("".join(GOLDEN_DIGEST).encode("utf-8")).hexdigest().startswith("e8bc4fc68470")
+    put(GOLDEN_EVENTS)
+    rc, out, err = C.run_tool(me, ["--digest"], env)
+    assert rc == 0 and out == "".join(GOLDEN_DIGEST), "an event without an envelope renders as it did:\n" + out
+
+    # b) the tiers
+    ev_x = "~/shared-agent-docs/x/REPORT.md sha256:0123456789ab"
+    ev_r = "~/shared-agent-docs/x/R.md sha256:0123456789ab"
+
+    def q(**fields):
+        text = E.check(fields)[0]
+        assert text, fields
+        return json.dumps({"ts": 1765000100, "session": "lane-b", "window": "@5", "state": "queued",
+                           "msg": "stem-send: accepted, not yet typed", "cwd": "", "ntype": "", "source": "stemd",
+                           "mid": "e.1", "last_msg": text, "sender_how": "peer", "sender": fields["from"],
+                           "env": fields}) + "\n"
+    v = dict(kind="verdict", sha="a3d8b781fc34")
+    lines = [
+        q(re="fix-public a3d8b781", verdict="FAIL", next="rework (ux-lane)", evidence=ev_x, **dict(v, **{"from": "lane-a"})),
+        q(re="r10a b6b174a4", verdict="HOLD", blocked="card ea940f", evidence=ev_r, **dict(v, **{"from": "lane-a"})),
+        q(re="fix-public", verdict="PASS-WITH-NITS (public)", evidence=ev_r, **dict(v, **{"from": "lane-a"})),
+        q(re="ux-z", verdict="PASS", evidence=ev_r, **dict(v, **{"from": "lane-a"})),
+        q(kind="status", re="gate 7 of 18", **{"from": "lane-a"}),
+        q(re="cut-2", verdict="PASS-WITH-FIXES (private)", evidence=ev_r, **dict(v, **{"from": "lane-c"})),
+        q(kind="relay", re="ruling 4f2a1c", **{"from": "lane-c"}),
+        q(kind="status", re="r10a", blocked="lane-d review", **{"from": "lane-c"}),
+        q(kind="handoff", re="r11", next="lane-r gates it", evidence=ev_r, **{"from": "lane-c"}),
+    ] + [q(kind="ack", re="r%d" % i, **{"from": "lane-a"}) for i in range(4)]
+    put("".join(lines))
+    rc, out, err = C.run_tool(me, ["--digest"], env)
+    assert rc == 0, (rc, err)
+    got = out.splitlines()
+    want = [
+        "! lane-a           verdict        FAIL  re fix-public a3d8b781  next: rework (ux-lane)  ev: …-docs/x/REPORT.md",
+        "! lane-a           verdict        HOLD  re r10a b6b174a4  blocked: card ea940f  ev: ~/shared-agent-docs/x/R.md",
+        "! lane-c           status         re r10a  blocked: lane-d review",
+        "! lane-c           handoff        re r11  next: lane-r gates it  ev: ~/shared-agent-docs/x/R.md",
+        "  lane-a           3 envelopes    PASS-WITH-NITS(public) re fix-public; PASS re ux-z; status",
+        "  lane-c           2 envelopes    PASS-WITH-FIXES(private) re cut-2; relay",
+        "  (noise)          4 acks",
+    ]
+    assert got == want, "\n".join(got)
+    for line in got[:4]:
+        assert len(line) - len("! lane-a           verdict        ") <= 76, line
+    # the other modes see what they saw before: the envelope lines are stemd's `queued` outbound echo, hidden
+    rc, out, err = C.run_tool(me, ["--count"], env)
+    assert out.strip() == "0", ("an envelope wakes nobody and is not in --count", out)
+    rc, out, err = C.run_tool(me, [], env)
+    assert out == "" and "outbound-echo 13" in err, (out, err)
+
+    # c) THE ESCALATION LINE'S SHORTENING RULE (pure): fields shortened from the last back, never below the floor,
+    #    the last dropped only when every field is at the floor; never merged, the verdict never shortened.
+    long = dict(kind="verdict", sha="a3d8b781fc34", re="r" * 60, verdict="FAIL", blocked="b" * 60,
+                ask_ids="20261211-ea940f,20261211-abc123", next="n" * 60, evidence=ev_r, **{"from": "lane-a"})
+    body = R.envelope_body(long)
+    assert len(body) <= 76 and body.startswith("FAIL  re r") and "  blocked: b" in body and "  asks: 2" in body \
+        and "  next: n" in body and "ev:" not in body, body
+    assert body.index("re ") < body.index("blocked:") < body.index("asks:") < body.index("next:"), body
+    short = R.envelope_body(dict(long, blocked="b" * 10, ask_ids=None, next=None))
+    assert short == "FAIL  re " + "r" * 33 + "…  blocked: bbbbbbb…  ev: …/x/R.md" and len(short) == 76, short
+    # d) a reader's own name in a handoff escalates it; ack prose that reads as an ask escalates too
+    hand = json.loads(q(kind="handoff", re="r12", next="Lane-R next", evidence=ev_r, **{"from": "lane-c"}))
+    assert R.rule_verdict(hand, None, "lane-r") == (R.ESCALATE, "envelope:handoff-to-reader")
+    assert R.rule_verdict(hand, None, "lane-rx")[1] == "envelope:handoff"
+    ack = json.loads(q(kind="ack", re="r13", doing="decision needed on the cut", **{"from": "lane-c"}))
+    assert R.rule_verdict(ack, None, "lane-r")[0] == R.ESCALATE
+    # e) NOT AN ENVELOPE, whatever its `env` says: another source, a text that differs, a field out of rule
+    real = json.loads(q(kind="ack", re="r14", **{"from": "lane-c"}))
+    assert E.envelope_of(real)
+    for bad in (dict(real, source="stem-send"), dict(real, last_msg=real["last_msg"] + "x"),
+                dict(real, env=dict(real["env"], re="x\x1b[2J")), dict(real, env=dict(real["env"], kind="memo")),
+                dict(real, env=dict(real["env"], extra="1")), dict(real, env="ENV1")):
+        assert E.envelope_of(bad) is None and R.envelope_verdict(bad) is None, bad
+
+    # f) ENVELOPES AS LANE-MAIL (from a runner to a Conductor on another machine), and the reader's own:
+    #    - on the runner's own bus (no `origin`) a lane-mail envelope renders in the tiers like any other;
+    #    - mirrored (`origin`): the federation carries none of the fields (`env: {}`, no text), so it is plain
+    #      lane-mail marked as an envelope whose fields stayed on the origin; an `env` that fails the re-check
+    #      (here a verdict out of vocabulary) degrades the same way, the line still shown;
+    #    - were the fields carried, they are re-checked and the evidence is labelled unverified;
+    #    - the reader's own envelope is not shown back to it.
+    def mail(env, origin=None, sender=None):
+        ev = {"ts": 1765000200, "session": sender or env.get("from"), "window": "", "state": "lane-mail",
+              "msg": "mail for the conductor", "cwd": "", "ntype": "", "source": "stem-send",
+              "last_msg": "" if origin else E.check(env)[0], "sender_how": "peer",
+              "sender": sender or env.get("from"), "env": env}
+        if origin:
+            ev["origin"] = origin
+        return json.dumps(ev) + "\n"
+    hold = dict(kind="verdict", sha="b6b174a4c0de", re="r20", verdict="HOLD", blocked="card ea940f",
+                evidence=ev_r, **{"from": "lane-x"})
+    put(mail(dict(kind="verdict", sha="b6b174a4c0de", re="r30", verdict="FAIL", evidence=ev_r, **{"from": "lane-a"}))
+        + mail(hold, origin="box-b")
+        + mail({}, origin="box-b", sender="lane-y")
+        + mail(dict(hold, verdict="SHIP", **{"from": "lane-z"}), origin="box-b")
+        + q(kind="status", re="mine", blocked="card ea940f", **{"from": "lane-r"}))
+    rc, out, err = C.run_tool(me, ["--digest"], env)
+    assert rc == 0, (rc, err)
+    assert out.splitlines() == [
+        "! lane-y@box-b     lane-mail      (an envelope; its fields stay on box-b: read it there)",
+        "! lane-z@box-b     lane-mail      (an envelope; its fields stay on box-b: read it there)",
+        "! lane-a           verdict        FAIL  re r30  ev: ~/shared-agent-docs/x/R.md",
+        "! lane-x@box-b     verdict        HOLD  re r20  blocked: card ea940f  ev@box-b(unverified): …agent-docs/x/R.md",
+    ], out
+    assert E.MAIL_STATE == C.MAIL_STATE
 
 
 def _selftest_flags(tmp, me):

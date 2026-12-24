@@ -4,7 +4,7 @@
     "name": "docs/BOUNDARIES.md",
     "canonical": "docs/BOUNDARIES.md (in this repository, at the monorepo root)",
     "repo_root_from_tools": "..",
-    "sha256": "74d2b3cfb59a096236c4ac6d34f15d55dad4fc5ffd39e4225df430016082255e",
+    "sha256": "d48770166897fb018a913f7fe2f37a239b1e296783bd4acdb6b781302cbee61e",
     "sha256_measured": "2026-11-28, pinned when docs/BOUNDARIES.md became the repo-owned map; --map verified every citation against these bytes",
     "pin_rule": "The map is owned by this repository. An edit to it changes its sha256 and fails the gate until the citations are re-read with --map and the pin is moved in the same commit."
   },
@@ -33,7 +33,8 @@
     "perch": "also a tmux session and actor label (Mind's Eye's dead name) that brainstem's fixtures and actor() read",
     "stem": "also an English word",
     "eye": "also the workspace's tmux session name, which fixtures and fleet diagnostics read as data",
-    "stem-project": "also the `source` value of project events on the bus, which tests write as data"
+    "stem-project": "also the `source` value of project events on the bus, which tests write as data",
+    "stem-grant": "also the `source` value of grant-clearance lines on the bus, which galaxy-brain's clearance reader matches as data"
   },
   "refusals": [
     {
@@ -196,6 +197,16 @@
         "ask Galaxy Brain's federation module"
       ],
       "evidence": "bin/_stem_sessions.py is_conductor(): imports galaxybrain.federation.is_conductor when it can, so both layers agree which machine is the conductor; falls back to the same conductor.json presence test when the import fails"
+    },
+    {
+      "from": "brainstem",
+      "to": "galaxy-brain",
+      "kind": "import",
+      "name": "galaxybrain.eyedevices",
+      "cites": [
+        "ask Galaxy Brain's device verifier"
+      ],
+      "evidence": "eye plan SC-03: bin/_stem_eyedevices.py watches the device store (stat_key, snapshot, diff, device_state) and bin/_stem_operator.py refuses an answer key whose label names a revoked device (device_state), both through _stem_eyedevices.gb_devices(), the one place that imports it, lazily. Where it is absent, gb_devices() uses bin/_stem_vendor_eyedevices.py, a vendored copy (no import edge: it imports nothing of galaxybrain; tools/vendor_eyedevices.py --check keeps it byte-identical to upstream but for state_home), and with neither every labelled key fails closed. Neither writes the store; stem-keys --selftest asserts no bin/ code calls a writer"
     }
   ],
   "gate_copies": {

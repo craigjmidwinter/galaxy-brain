@@ -148,7 +148,15 @@ def _process_alive(pid):
         # `use_last_error` so `get_last_error()` reports THIS call's error rather than whatever
         # happened last on the thread — the difference between "that pid is someone else's" and
         # "that pid is gone", which is the one distinction this branch exists to make.
+        from ctypes import wintypes
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # Declared prototypes: an undeclared OpenProcess returns a C int, truncating a 64-bit HANDLE.
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         handle = kernel32.OpenProcess(_SYNCHRONIZE, False, pid)
         if not handle:
             return ctypes.get_last_error() == _ERROR_ACCESS_DENIED

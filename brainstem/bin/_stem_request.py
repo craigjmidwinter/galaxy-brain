@@ -69,6 +69,14 @@ FEED_TEXT_MAX = 2000
 # so brainstem never publishes a value the other side would ignore.
 FEED_BY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 BOARD_PROJECT = "(board)"
+# CARD DISMISS (the security ruling of 2026-12-23; docs/INTERACTION-REQUESTS.md,
+# "Dismiss / not needed"). Every card in the feed ends with the reserved option
+# `dismiss` (C.DISMISS_LABEL). Answering it is a SIGNED answer like any click,
+# taken only on the signed respond route: there is no unsigned way to dismiss.
+# It resolves the ask with why=dismissed, verdict=no and never reads as a yes.
+DISMISS_KEY = "dismiss"
+RESERVED_REFUSAL = ("%r is reserved: every card already ends with it, as the operator's "
+                    "dismissal" % C.DISMISS_LABEL)
 
 
 PRIORITY_LEVELS = ("critical", "high", "normal", "low")
@@ -161,6 +169,8 @@ def card_spec(options=None, image=None, option_images=None):
         if not (2 <= len(opts) <= C.BOARD_MAX_OPTIONS) or len(opts) != len(options) \
                 or len(set(opts)) != len(opts):
             raise ValueError("a decision needs 2-%d distinct, non-empty options" % C.BOARD_MAX_OPTIONS)
+        if C.reserved_option_in(opts) is not None:
+            raise ValueError(RESERVED_REFUSAL)
         spec["options"] = opts
     if image:
         spec["image"], w = media_url(image)
@@ -251,6 +261,8 @@ def raise_choose(question, options, priority=0, prio_obj=None):
     opts = C.board_options(options)
     if not (2 <= len(opts) <= C.BOARD_MAX_OPTIONS):
         raise ValueError("choose needs 2-%d options" % C.BOARD_MAX_OPTIONS)
+    if C.reserved_option_in(opts) is not None:
+        raise ValueError(RESERVED_REFUSAL)
     question = (question or "").strip()
     if not question:
         raise ValueError("a decision needs the actual question — nothing to decide")
@@ -303,7 +315,10 @@ def collect(lines=None, board=None, asks=None, meta=None):
         if kind == "choose":
             opts = media.get("options")
             if not (isinstance(opts, list) and 2 <= len(opts) <= C.BOARD_MAX_OPTIONS
-                    and all(isinstance(o, str) and o for o in opts)):
+                    and all(isinstance(o, str) and o for o in opts)
+                    and C.reserved_option_in(opts) is None):
+                # malformed, or an option that spells the reserved dismissal
+                # (only a line written around stem-ask can carry one)
                 kind = "answer"          # malformed: still an open question, never a dead card
                 media.pop("options", None)
                 media.pop("option_images", None)
@@ -315,6 +330,10 @@ def collect(lines=None, board=None, asks=None, meta=None):
                 "opened": r.get("opened") or 0, "state": r["state"]}
         if C.ask_snoozed(r):
             item["snoozed_until"] = r["snoozed_until"]    # NOT in item_version
+        if r.get("dismissal"):
+            # an UNSIGNED dismissal was written for this open card: advisory only.
+            # Shown, never acted on; NOT in item_version or the signed subset.
+            item["dismissal"] = r["dismissal"]
         if kind == "choose":
             item["options"] = list(media["options"])
             oi = media.get("option_images")
@@ -332,6 +351,10 @@ def collect(lines=None, board=None, asks=None, meta=None):
         out.append(item)
     for r in C.fold_board(board).values():
         if not r["open"] or r["kind"] != C.BOARD_DECISION or r["choice"] is not None:
+            continue
+        if C.reserved_option_in(r["options"]) is not None:
+            # a decide line written around stem-board's refusal: never served as a
+            # card whose own option looks like the operator's dismissal
             continue
         item = {"id": r["id"], "kind": "choose", "store": "board",
                 "project": BOARD_PROJECT, "text": _clean(r["text"], FEED_TEXT_MAX),
@@ -361,7 +384,9 @@ def item_version(item):
 def public_item(item):
     """The wire shape shared by `stem-request list --json`, GET /api/requests and
     the daily report: {id, kind, store, project, text, opened (ISO), options?,
-    spec?, by?, priority?}. `by` is who asked, present only when that differs
+    spec?, by?, priority?, dismissal?, dismiss}; `dismissal` is "unverified" on
+    an open card somebody wrote an unsigned dismissal for (advisory only); `dismiss` (the reserved final option's
+    label) is always present and always last. `by` is who asked, present only when that differs
     from the filed project; Overview sends answers there (fbab812). Built from named keys, so a field added to the internal
     record is not published until someone decides it should be. `spec` for
     enter-secret is {name, sink} only — there is no field a value could be in.
@@ -392,6 +417,17 @@ def public_item(item):
         out["priority"] = dict(item["priority"])
     elif item.get("board_int"):
         out["priority"] = item["board_int"]
+    if item.get("dismissal"):
+        # "unverified": somebody wrote an unsigned "dismissed" for this card. It is
+        # still open and answerable; the operator's signed answer is the one taken.
+        out["dismissal"] = item["dismissal"]
+    # THE RESERVED FINAL OPTION, on every kind and always the LAST key: a UI
+    # renders it after every other option (and after approve/deny, the text box,
+    # or the delivered receipt) as a quiet secondary button. Answering it sends
+    # `"dismiss": true`, signed. It is outside `version` and outside the signed
+    # ask_sha256 subset (_stem_answersig.ASK_FIELDS), so every older answer still
+    # verifies against the item it was signed over.
+    out[DISMISS_KEY] = C.DISMISS_LABEL
     return out
 
 
@@ -457,7 +493,12 @@ def _responded_event(item, response, now=None, resolver="", version="", attested
             "request": req}
 
 
-def respond(rid, *, choice=None, text=None, decision=None, delivered=False,
+def dismiss_response():
+    """The response record of a dismissal: no choice, decision, text or receipt."""
+    return {"dismissed": True, "verdict": C.DISMISS_VERDICT, "summary": C.DISMISS_SUMMARY}
+
+
+def respond(rid, *, choice=None, text=None, decision=None, delivered=False, dismiss=False,
             lines=None, board=None, resolver="", version="", attested=None):
     """Record the operator's response to request `rid` and return a one-line result.
 
@@ -471,13 +512,42 @@ def respond(rid, *, choice=None, text=None, decision=None, delivered=False,
     {attest, answered_at, seq, ask_sha256, class}. It is written verbatim on
     the ask-resolved and request-responded lines, and the answer text is then
     stored byte for byte as signed, never collapsed (F4); only `summary` is
-    cleaned for display."""
+    cleaned for display.
+
+    `dismiss=True` is the card's reserved option ("Dismiss / not needed"): it
+    is taken ONLY with `attested` (a verified signature, respond_http), never
+    on the unsigned host path, and with no other answer. It resolves the ask
+    with why=dismissed, verdict=no (a board decision: the pin is taken down
+    with no choice), and the asking session reads "dismissed (not needed)"."""
+    if dismiss is not False:
+        if dismiss is not True or attested is None:
+            raise ValueError("a dismissal is only ever a signed answer (the respond route)")
+        if choice is not None or text is not None or decision is not None or delivered:
+            raise ValueError("a dismissal carries no other answer")
     items = {i["id"]: i for i in collect(lines, board)}
     item = items.get(rid)
     if item is None:
         raise ValueError("%s is not an open request (already answered, or never raised)" % rid)
     kind = item["kind"]
-    if kind == "choose" and item["store"] == "board":
+    if dismiss is True and item["store"] == "board":
+        if not C.append_board(C.board_dismiss_op(rid)):
+            raise OSError("could not write the board")
+        resp = dismiss_response()
+        C.append_event(_responded_event(item, resp, resolver=resolver, version=version,
+                                        attested=dict(attested, outcome=C.DISMISS_OUTCOME)))
+    elif dismiss is True:
+        resp = dismiss_response()
+        ev = C.ask_event(rid, C.ASK_RESOLVED, item["project"], C.DISMISS_SUMMARY)
+        if resolver:
+            ev["ask"]["resolver"] = resolver
+        ev["ask"].update(attested)
+        ev["ask"].update(outcome=C.DISMISS_OUTCOME, why=C.DISMISS_WHY,
+                         verdict=C.DISMISS_VERDICT)
+        if not C.append_event(ev):
+            raise OSError("could not write the bus")
+        C.append_event(_responded_event(item, resp, resolver=resolver, version=version,
+                                        attested=dict(attested, outcome=C.DISMISS_OUTCOME)))
+    elif kind == "choose" and item["store"] == "board":
         if choice is None or not (0 <= int(choice) < len(item["options"])):
             raise ValueError("choose needs --choice 0-%d" % (len(item["options"]) - 1))
         label = item["options"][int(choice)]
@@ -573,6 +643,8 @@ def _secret_in(text):
 
 def _same_response(prev, kind, body):
     """Is `body` the same answer as the recorded response `prev`?"""
+    if body.get(DISMISS_KEY) is True or prev.get("dismissed") is True:
+        return body.get(DISMISS_KEY) is True and prev.get("dismissed") is True
     if kind == "choose":
         return prev.get("choice") == body.get("choice")
     if kind in DECISIONS:
@@ -622,7 +694,7 @@ def _operator(op):
     return O.operator() if op is None else op
 
 
-def _check_attest(item, body, kw, resolver, keys=None, now=None, op=None):
+def _check_attest(item, body, kw, resolver, keys=None, now=None, op=None, eye=None):
     """The N5 fields of a respond body, checked: the dict respond() writes,
     or (status, json). The ask's hash and the signed object are rebuilt here
     from the open request; nothing the sender says about them is trusted. The
@@ -659,11 +731,20 @@ def _check_attest(item, body, kw, resolver, keys=None, now=None, op=None):
         return _bad_attest("answered before the ask was opened")
     if at > now + ANSWER_SKEW_S:
         return _bad_attest("answered_at is in the future")
+    cls = item.get("class")
+    if eye is not None:
+        # THE EYE DOOR (SC-11): a device's WebAuthn assertion in place of the ed25519 attest, checked
+        # by the door's verifier against the answer object rebuilt from `pub` here. Only the door
+        # passes `eye`; on 7431 such an attest is "no ed25519 attest", as before.
+        ok, why = eye.verify_answer(pub, att, at, seq, kw)
+        if not ok:
+            return _bad_attest(why)
+        return {"attest": eye.recorded(att), "answered_at": at, "seq": seq, "ask_sha256": ours,
+                "class": cls if isinstance(cls, str) and A.CLASS_RE.match(cls) else "unclassified"}
     ok, why = A.verify_answer(pub, att, answered_at=at, seq=seq, keys=_pin(keys), now=now,
                               for_=op["name"], resolver=want, **kw)
     if not ok:
         return _bad_attest(why)
-    cls = item.get("class")
     return {"attest": {"alg": att["alg"], "kid": att["kid"], "sig": att["sig"]},
             "answered_at": at, "seq": seq, "ask_sha256": ours,
             "class": cls if isinstance(cls, str) and A.CLASS_RE.match(cls) else "unclassified"}
@@ -682,13 +763,45 @@ def _resolve_lines(rid, lines):
     return out
 
 
-def verify_resolved(rid, lines=None, now=None, keys=None, op=None):
+#: What `stem-ask --verify` says for a verified dismissal, in place of the
+#: choice / verb / text. A verified dismissal is the operator's signed "no": `stem-ask
+#: --verify` exits 3 for it (0 is a verified answer), and it is never a yes, a GO or a grant.
+DISMISSED_LINE = "dismissed by the operator (not needed), verdict no"
+
+
+def is_dismissal(answer):
+    """True for the `ask` payload of a dismissal line (verified_answer's 4th
+    value). A caller that acts on a verified answer checks this first."""
+    return C.claims_dismissal(answer)
+
+
+def claimed_dismissal(rid, lines):
+    """True when any ask-resolved line for `rid` CLAIMS a dismissal, signed or
+    not. Used only where nothing verified, to say why; never as a no."""
+    return any(is_dismissal(a) for _i, a in _resolve_lines(rid, list(lines)))
+
+
+def verify_resolved(rid, lines=None, now=None, keys=None, op=None, eye_keys=None):
     """`stem-ask --verify ID`: (ok, line, notes). verified_answer() is the
-    whole check and says which answer line verified; this is its first three."""
-    return verified_answer(rid, lines, now, keys, op=op)[:3]
+    whole check and says which answer line verified; this is its first three.
+    An answer a device signed through the eye door verifies here too, against
+    answer-keys.json's es256 keys (`eye_keys` in selftests)."""
+    return verified_answer(rid, lines, now, keys, op=op, allow_eye=True, eye_keys=eye_keys)[:3]
 
 
-def verified_answer(rid, lines=None, now=None, keys=None, lapse=True, op=None):
+def _eye_pin(eye_keys, keys):
+    """The es256 device keys to verify an eye answer against: `eye_keys` when given; none when a
+    selftest pinned only ed25519 `keys`; else answer-keys.json's (device denial applied)."""
+    if eye_keys is not None:
+        return eye_keys
+    if keys is not None:
+        return {}
+    import _stem_operator as O
+    return O.answer_keys().get("es256") or {}
+
+
+def verified_answer(rid, lines=None, now=None, keys=None, lapse=True, op=None, allow_eye=False,
+                    eye_keys=None):
     """(ok, line, notes, answer): verify_resolved, plus the `ask` payload of
     the answer line that verified (None when none did).
 
@@ -734,6 +847,12 @@ def verified_answer(rid, lines=None, now=None, keys=None, lapse=True, op=None):
     keys = _pin(keys)
     skip = {i for i, _ in found}
     bad = 0
+    # CARD DISMISS (the security re-read of the follow-ups): an UNVERIFIED
+    # dismissal (unsigned, or a signature that does not verify) is advisory and is
+    # skipped like any line that does not verify, so a later SIGNED answer or
+    # signed dismissal is the one taken; no session can veto the operator's
+    # answer by dismissing first. A VERIFIED dismissal is final by the rule
+    # above: it is the first line that verifies, and nothing after it is taken.
     for n, (i, a) in enumerate(found):
         if a.get("resolver") != want:
             bad += 1
@@ -744,6 +863,9 @@ def verified_answer(rid, lines=None, now=None, keys=None, lapse=True, op=None):
             bad += 1
             continue
         kw = {}
+        if C.claims_dismissal(a):
+            # the reserved option: verified as a signed DISMISSAL, never as an answer
+            kw["dismiss"] = True
         if "choice" in a:
             kw["choice"] = a["choice"]
         if "verb" in a:
@@ -752,8 +874,22 @@ def verified_answer(rid, lines=None, now=None, keys=None, lapse=True, op=None):
             kw["text"] = a["answer_text"]
         at, seq = a.get("answered_at"), a.get("seq")
         pub = public_item(item)
-        ok, why = A.verify_answer(pub, a.get("attest"), answered_at=at, seq=seq, keys=keys,
-                                  now=now, for_=op["name"], resolver=want, **kw)
+        via = ""
+        if A.is_device_attest(a.get("attest")):
+            # an eye door answer: only for `stem-ask --verify`, never for the grant fold (a click
+            # key's answer is never a typed-words grant), against the es256 device keys, and only for
+            # the kinds the eye may answer (S-2: never free text, never a grant)
+            if not allow_eye or type(at) is not int:
+                bad += 1
+                continue
+            pin = _eye_pin(eye_keys, keys)
+            ok, why = A.verify_device_answer(pub, a, kw, pin)
+            if ok:
+                via = ", via eye device %s, assurance click" % pin[why]["label"]
+                a = dict(a, eye_device=pin[why]["label"], assurance="click")
+        else:
+            ok, why = A.verify_answer(pub, a.get("attest"), answered_at=at, seq=seq, keys=keys,
+                                      now=now, for_=op["name"], resolver=want, **kw)
         if ok and "ask_sha256" in a:
             # the hash written beside it must be the one just rebuilt
             ok = a["ask_sha256"] == A.ask_sha256(pub)
@@ -770,11 +906,15 @@ def verified_answer(rid, lines=None, now=None, keys=None, lapse=True, op=None):
         if lapse and now > lapses:
             return False, "%s: the answer of %s lapsed after %d days" % (
                 rid, when, VALID_S // 86400), notes, None
-        what = ("choice %d" % a["choice"] if "choice" in kw else
+        what = (DISMISSED_LINE if kw.get("dismiss") else
+                "choice %d" % a["choice"] if "choice" in kw else
                 "%s" % a["verb"] if "verb" in kw else "text")
-        return True, "%s verified: %s, %s, kid %s, seq %d, answered %s, lapses %s" % (
+        return True, "%s verified: %s, %s, kid %s, seq %d, answered %s, lapses %s%s" % (
             rid, what, want, why, seq, when,
-            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(lapses))), notes, a
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(lapses)), via), notes, a
+    if any(C.claims_dismissal(a) for _i, a in found):
+        return False, ("%s: no answer line verifies (%d checked); a dismissal among them is "
+                       "unverified, advisory only" % (rid, len(found))), [], None
     return False, "%s: no answer line verifies (%d checked)" % (rid, len(found)), [], None
 
 
@@ -790,7 +930,9 @@ def decided_attests(lines):
         if C.is_ask_line(line) and '"ask-resolved"' in line:
             ev = C.parse_event(line)
             a = ev.get("ask") if ev and ev.get("state") == C.ASK_RESOLVED else None
-            if isinstance(a, dict) and a.get("id") and a["id"] not in asks:
+            # an unsigned dismissal closed nothing (advisory): never the first close
+            if isinstance(a, dict) and a.get("id") and a["id"] not in asks \
+                    and not C.advisory_dismissal(a):
                 asks[a["id"]] = a
         elif RESPONDED in line:
             ev = C.parse_event(line)
@@ -811,13 +953,32 @@ def decided_attests(lines):
     return out
 
 
-def annotate_decided(items, lines):
-    """/api/decided items with `resolver` and `attest` where a line has them."""
+def annotate_decided(items, lines, keys=None, op=None):
+    """/api/decided items with `resolver` and `attest` where a line has them.
+
+    A DISMISSED item is labelled by a real signature check (review follow-up
+    on card dismiss): `dismissal` is "verified" only when its close verifies
+    as the operator's signed dismissal, else "unverified". `keys` and `op`
+    are for selftests."""
     found = decided_attests(lines)
-    return [dict(d, **found[d["id"]]) if d.get("id") in found else d for d in items]
+    out = [dict(d, **found[d["id"]]) if d.get("id") in found else d for d in items]
+    for n, d in enumerate(out):
+        if d.get("why") == C.DISMISS_WHY and isinstance(d.get("id"), str):
+            d = out[n] = dict(d)
+            mine = [line for line in lines if d["id"] in line]
+            ok, _l, _n, ans = verified_answer(d["id"], mine, keys=keys, lapse=False, op=op)
+            d["dismissal"] = (C.DISMISSAL_VERIFIED if ok and is_dismissal(ans)
+                              else C.DISMISSAL_UNVERIFIED)
+            if ok and not is_dismissal(ans):
+                # a signature-bearing dismissal that does not verify, superseded by
+                # the operator's later SIGNED answer: that answer is the ruling, so
+                # the item is not shown as a no
+                d.pop("why", None)
+                d.pop("verdict", None)
+    return out
 
 
-def respond_http(rid, body, lines=None, board=None, keys=None, now=None, op=None):
+def respond_http(rid, body, lines=None, board=None, keys=None, now=None, op=None, eye=None):
     """POST /api/requests/<id>/respond, as (status, json). Every check that can
     fail is here so stemd's handler is a thin shell and the selftest needs no
     socket.
@@ -834,8 +995,14 @@ def respond_http(rid, body, lines=None, board=None, keys=None, now=None, op=None
       200  ok; ALSO for an exact replay of the answer already recorded (the same
            version, login and answer): a double submit is idempotent (A3)
       422  bad shape, kind mismatch, no attested login, a secret-shaped text,
-           or enter-secret: ALWAYS, a secret request is closed only by the
-           LAN-direct form via `respond --delivered`
+           or enter-secret answered: ALWAYS, a secret request is closed only by
+           the LAN-direct form via `respond --delivered`, or dismissed
+           ("dismiss": true, signed, with no text and no receipt)
+
+    THE RESERVED OPTION (card dismiss): a body with `"dismiss": true` and no
+    choice, decision, text or receipt is the operator's "Dismiss / not needed".
+    It is checked exactly like any answer (resolver, version, kind, and a
+    signature over outcome "dismissed"), and an unsigned one is 422 bad_attest.
 
     The body must carry `version` (from GET /api/requests) and either
     `resolver` ('board:<label>') or `login` (stamped as 'board:<login>').
@@ -849,7 +1016,11 @@ def respond_http(rid, body, lines=None, board=None, keys=None, now=None, op=None
     ask's is 409 `version_changed`. `keys`, `op` and `now` are for selftests."""
     import _stem_operator as O
     op = _operator(op)
-    closed = O.answering_refusal(op=op, keys=keys)
+    # `eye` is the eye door's check (_stem_eyewrite, SC-11) and only the door passes it: the answer
+    # is then verified as a device's WebAuthn assertion instead of an ed25519 attest, answering is
+    # configured by that device key, and enter-secret is 400 `secret-not-here`. Every other check,
+    # and the record, are this route's own.
+    closed = O.answering_refusal(op=op, keys=keys if eye is None else eye.pin())
     if closed:
         return closed
     lines = bus_lines() if lines is None else lines
@@ -857,11 +1028,24 @@ def respond_http(rid, body, lines=None, board=None, keys=None, now=None, op=None
     known = set(_ask_meta(lines)) | set(C.fold_board(board))
     if rid not in known:
         return 404, {"error": "unknown request"}
-    meta = _ask_meta(lines).get(rid)
-    if meta and meta[0] == "enter-secret":
-        return 422, {"error": "a secret is never entered over this route"}
     if not isinstance(body, dict):
         return 422, {"error": "body must be an object"}
+    dismissing = DISMISS_KEY in body
+    if dismissing:
+        # THE RESERVED OPTION: exactly `"dismiss": true`, and no answer beside it.
+        # Every check below (resolver, version, kind, signature) still applies.
+        if body[DISMISS_KEY] is not True:
+            return 422, {"error": "dismiss must be true"}
+        if any(k in body for k in ("choice", "decision", "text", "delivered", "option_key")):
+            return 422, {"error": "a dismissal carries no other answer"}
+    meta = _ask_meta(lines).get(rid)
+    if meta and meta[0] == "enter-secret" and eye is not None:
+        # a device answers no secret request and dismisses none either
+        return 400, {"error": "a secret is never entered through the eye", "code": "secret-not-here"}
+    if meta and meta[0] == "enter-secret" and not dismissing:
+        # A secret request may be DISMISSED here (signed, carrying no value at
+        # all: no text, no receipt), and never answered here.
+        return 422, {"error": "a secret is never entered over this route"}
     resolver, version = _resolver(body), body.get("version")
     if resolver is None:
         return 400, {"error": "resolver 'board:<label>' or login, [a-z0-9._-]{1,40}, is required",
@@ -872,7 +1056,11 @@ def respond_http(rid, body, lines=None, board=None, keys=None, now=None, op=None
     if item is None:
         prev = _last_response(rid, lines)
         if (prev and prev.get("version") == version and prev.get("resolver") == resolver
-                and _same_response(prev.get("response") or {}, prev.get("kind"), body)):
+                and _same_response(prev.get("response") or {}, prev.get("kind"), body)
+                and (eye is None or (isinstance(body.get("attest"), dict)
+                                     and prev.get("attest") == eye.recorded(body["attest"])))):
+            # through the eye door a replay is idempotent only for the very assertion already
+            # recorded: anything else has not been verified, and says nothing (S-1)
             return 200, {"ok": True, "id": rid, "replay": True}
         if prev:
             return 409, {"error": "already answered, differently", "code": "different_answer"}
@@ -882,8 +1070,15 @@ def respond_http(rid, body, lines=None, board=None, keys=None, now=None, op=None
                      "code": "version_changed"}
     if body.get("kind") != item["kind"]:
         return 422, {"error": "kind does not match the request"}
+    if eye is not None and item["kind"] not in eye.kinds:
+        # S-2: a device's click never answers a free-text ask or a live-control grant
+        return 422, {"error": "this ask is not answered through the eye", "code": "kind-not-for-eye"}
     kind, kw = item["kind"], {}
-    if kind == "choose":
+    if dismissing:
+        kw["dismiss"] = True             # any kind, enter-secret included: no value rides it
+    elif kind == "enter-secret":
+        return 422, {"error": "a secret is never entered over this route"}
+    elif kind == "choose":
         c = body.get("choice")
         if not isinstance(c, int) or isinstance(c, bool) or not 0 <= c < len(item["options"]):
             return 422, {"error": "choice must be an option index"}
@@ -899,7 +1094,7 @@ def respond_http(rid, body, lines=None, board=None, keys=None, now=None, op=None
         if _secret_in(t):
             return 422, {"error": "the text looks like it contains a secret; not recorded"}
         kw["text"] = t
-    signed = _check_attest(item, body, kw, resolver, keys=keys, now=now, op=op)
+    signed = _check_attest(item, body, kw, resolver, keys=keys, now=now, op=op, eye=eye)
     if isinstance(signed, tuple):
         return signed
     try:

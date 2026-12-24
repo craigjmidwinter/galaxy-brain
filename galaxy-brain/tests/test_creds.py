@@ -20,7 +20,7 @@ import tempfile
 import time
 import unittest
 
-from galaxybrain import creds
+from galaxybrain import creds, secretstore
 
 # Deliberately token-shaped, so a substring search for it is a search for the real thing.
 CRED_SENTINEL = "sk-ant-oat01-FABRICSENTINEL-DO-NOT-LEAK-9f8e7d6c5b4a"
@@ -226,6 +226,65 @@ class TestEnvForWhitelist(CredsTestCase):
         first = creds.env_for(["A"])
         first["A"] = "mutated"
         self.assertEqual(creds.env_for(["A"]), {"A": "alpha"})
+
+
+class TestEnvForSecretStore(CredsTestCase):
+    """The store answers only a caller that names a project the secret is exposed to (H13)."""
+
+    STORED = "STORESENTINEL-77aa55cc"
+
+    def setUp(self):
+        CredsTestCase.setUp(self)
+        secretstore.put("cartesia-api-key", (self.STORED + "\n").encode("ascii"))
+
+    def missing(self, **kw):
+        with self.assertRaises(creds.MissingCredential) as ctx:
+            creds.env_for(["CARTESIA_API_KEY"], **kw)
+        self.assertNotIn(self.STORED, str(ctx.exception))
+
+    def test_exposed_to_the_job_project_is_found(self):
+        secretstore.expose("cartesia-api-key", ["alpha"])
+        self.assertEqual(creds.env_for(["CARTESIA_API_KEY"], project="alpha"),
+                         {"CARTESIA_API_KEY": self.STORED})
+
+    def test_star_exposes_to_any_project(self):
+        secretstore.expose("cartesia-api-key", ["*"])
+        self.assertEqual(creds.env_for(["CARTESIA_API_KEY"], project="zeta"),
+                         {"CARTESIA_API_KEY": self.STORED})
+
+    def test_no_expose_file_is_missing(self):
+        self.missing(project="alpha")
+
+    def test_unlisted_project_is_missing(self):
+        secretstore.expose("cartesia-api-key", ["alpha"])
+        self.missing(project="beta")
+        self.missing(project="alph")
+
+    def test_no_label_is_missing_even_when_exposed_to_all(self):
+        secretstore.expose("cartesia-api-key", ["*"])
+        self.missing()
+        self.missing(project="")
+
+    def test_a_loose_expose_file_exposes_nothing(self):
+        if os.name == "nt":
+            self.skipTest("POSIX mode bits")
+        secretstore.expose("cartesia-api-key", ["alpha"])
+        os.chmod(os.path.join(self.tmp, "secrets", "cartesia-api-key.expose"), 0o644)
+        self.missing(project="alpha")
+
+    def test_runner_env_wins(self):
+        self.write_env_file("CARTESIA_API_KEY=from-runner-env\n")
+        secretstore.expose("cartesia-api-key", ["*"])
+        self.assertEqual(creds.env_for(["CARTESIA_API_KEY"], project="alpha"),
+                         {"CARTESIA_API_KEY": "from-runner-env"})
+
+    def test_two_secrets_answering_one_name_are_refused(self):
+        secretstore.put("cartesia.api.key", b"other")
+        secretstore.expose("cartesia-api-key", ["*"])
+        secretstore.expose("cartesia.api.key", ["*"])
+        with self.assertRaises(creds.CredentialError) as ctx:
+            creds.env_for(["CARTESIA_API_KEY"], project="alpha")
+        self.assertNotIn(self.STORED, str(ctx.exception))
 
 
 class TestEnvParsing(CredsTestCase):

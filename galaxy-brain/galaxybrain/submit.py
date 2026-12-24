@@ -23,6 +23,7 @@ from . import dispatch as dispatch_mod
 from . import envelope as envelope_mod
 from . import events as events_mod
 from . import ids
+from . import labels as labels_mod
 from . import spec as spec_mod
 from . import state_home
 
@@ -94,7 +95,9 @@ def _refuse(requester, project, operation, rule, reason, append):
         "envelope-refused", requester,
         {"project": project, "operation": operation, "rule": rule,
          "reason": reason[:_REASON_CAP]},
-        "envelope refused %s for %s: %s" % (operation, requester, rule), SOURCE)
+        # `operation` is the caller's argv, unmatched on a resolve/operation refusal: a plain token
+        # or "?" in the msg, which crosses machines (federation.foreign_line); the payload keeps it
+        "envelope refused %s for %s: %s" % (labels_mod.msg_token(operation), requester, rule), SOURCE)
     append(ev)
     return {"outcome": "refused", "rule": rule, "reason": reason,
             "requester": requester, "operation": operation}

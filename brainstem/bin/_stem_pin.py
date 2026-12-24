@@ -25,17 +25,23 @@ whose selftest fails on the new pin counts only if it passes on the --onto pin
 the live pin line (stem-board-feed's check 7 once) is exactly the case that
 rule exists for.
 
+With --selftests-verified-at RECORD, a runner's evidence record that the changed tools passed
+on the SAME bytes elsewhere replaces those local selftests, and only the smoke runs here; see
+"selftests verified elsewhere" below for the record and every check it must pass.
+
 THE BUS. One line per outcome, and nothing in it but ids, shas, stamps and
 enums: no commit subjects, no paths, no error text. Where the human detail
 lives is the INSTALLED-<pin>.md record (a real run only) and stderr.
 """
 import _stem_flock as FL
+import calendar
 import hashlib
 import json
 import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -214,6 +220,9 @@ class Env:
         self.pins_dir = pins_dir
         self.bin_dir = bin_dir
         self.records_dir = records_dir
+        #: where a bare --selftests-verified-at run id is looked up
+        self.runs_dir = os.environ.get("STEM_PIN_RUNS_DIR") or \
+            os.path.join(os.path.expanduser("~"), RUNS_DIR_DEFAULT)
         self.restart = _restart_stemd
         self.status = self._status
         self.selftest = run_tool_selftest
@@ -460,7 +469,7 @@ def _plan(env, p, onto, commits, new_links):
         p.new_links.append(n)
 
 
-def plan_cli(env, onto, commits, new_links):
+def plan_cli(env, onto, commits, new_links, verified_at=None):
     p = make_plan(env, onto, commits, new_links)
     out = env.out
     out("onto      %s  (%s)" % (p.onto_pin or "?", (p.onto or onto)[:12]))
@@ -477,10 +486,378 @@ def plan_cli(env, onto, commits, new_links):
     if p.new_links:
         out("new links %s" % " ".join(p.new_links))
     out("selftests %s" % (" ".join(p.changed) or "(none: no tool changed)"))
+    if verified_at is not None:
+        for row in verdict_table(verify_record(env, verified_at, p.onto, p.final_tree, p.changed)):
+            out(row)
     out("build     %s  (sha256[:12] of the pin's bin/stemd; the daemon-start must name it)"
         % p.build)
     out("dry run: nothing was built, linked or restarted")
     return EXIT_OK
+
+
+# ----- selftests verified elsewhere (--selftests-verified-at) ------------------
+#
+# Bosun's design of 2026-12-01 and its content-matching amendment: the changed tools' selftests
+# may run on another host (a testbox run, a fleet node) instead of here, and an install skips
+# them locally when an EVIDENCE RECORD the runner wrote proves they passed on the same bytes.
+# The record is JSON, written by the runner (never by stem-pin):
+#   run_id, runner, host        plain ids (letters, digits, . _ -; at most 64)
+#   finished_at                 UTC ISO, e.g. 2026-12-01T22:38:54Z
+#   selftests                   {"<tool>": {"rc": 0, "seconds": N}, ...}
+#   blobs                       {"<name under bin/>": "<blob sha>", ...}   (optional)
+#   tree                        the tree of the tested bin/ dir             (optional)
+#   brainstem_tree              the tree of the tested brainstem root       (optional)
+# ALL of these must hold, else the local selftests run exactly as without the flag:
+#   1. the record is a regular file (lstat: never a symlink), this user's, and not group- or
+#      other-WRITABLE (_stem_winacl.trust_problem, the trust files' one test). A record of mode
+#      0660 (or 0640 plus a group-write ACL, which shows as the group write bit) is refused:
+#      the runner must write it 0600 or 0640.
+#      Looked up by RUN ID, two more (review N1): the runs dir itself is not a symlink, is this
+#      user's and not group- or other-writable (0700 or 0750; else record-untrusted), and the
+#      record's run_id IS the id asked for (else record-invalid: a record renamed onto another
+#      id). A path the operator typed is checked as the file alone.
+#   2. its content is the built pin's: the record's `tree` is the pin's `<commit>:bin`, or its
+#      `brainstem_tree` is the pin's root tree `<commit>^{tree}` (a galaxy-brain record writes
+#      `<gb sha>:brainstem`, which IS the standalone root tree when the two hold the same bytes),
+#      or, file by file, the record's `blobs` is the pin's WHOLE bin/ map: every file under bin/
+#      in the pin is listed with its blob `<commit>:bin/<name>`, and the record lists nothing the
+#      pin lacks (review M1: never only the files the record chose to list, since a changed
+#      tool's selftest loads unchanged libraries and sibling tools). A missing name is
+#      blob-missing; a differing blob, or a record file not in the pin, is blob-mismatch.
+#   3. every changed tool has selftests[tool].rc == 0; a changed tool missing fails.
+#   4. finished_at is at most 24 h old (and not more than 5 minutes in the future).
+# Any failure to parse the record (bad UTF-8, deep nesting, a huge number) is record-invalid,
+# and any unexpected error while checking it falls back too: the record is never a way to make
+# install raise past its clean-up and its bus line (review N2).
+
+#: where a bare run id is looked up: $STEM_PIN_RUNS_DIR, else this under the home directory
+RUNS_DIR_DEFAULT = os.path.join("shared-agent-docs", "bosun", "testbox-runs")
+RECORD_MAX_AGE = 24 * 3600
+RECORD_MAX_SKEW = 300
+RECORD_MAX_BYTES = 1 << 20
+RECORD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+RECORD_SHA_RE = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?\Z")
+RECORD_TIME_RE = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|\+00:00)\Z")
+SELFTESTS_VERIFIED = "verified"
+SELFTESTS_LOCAL = "local"
+# why a record was not used (an enum: it goes on the bus as selftests_fallback)
+V_UNREADABLE = "record-unreadable"
+V_SYMLINK = "record-symlink"
+V_NOT_REGULAR = "record-not-regular"
+V_UNTRUSTED = "record-untrusted"
+V_INVALID = "record-invalid"
+V_STALE = "record-stale"
+V_BLOB_MISSING = "blob-missing"
+V_BLOB_MISMATCH = "blob-mismatch"
+V_SELFTEST_MISSING = "selftest-missing"
+V_SELFTEST_FAILED = "selftest-failed"
+VERIFY_FALLBACKS = (V_UNREADABLE, V_SYMLINK, V_NOT_REGULAR, V_UNTRUSTED, V_INVALID, V_STALE,
+                    V_BLOB_MISSING, V_BLOB_MISMATCH, V_SELFTEST_MISSING, V_SELFTEST_FAILED)
+
+
+class Verdict:
+    """What a record proves about one pin. `code` is None when it proves everything."""
+
+    def __init__(self):
+        self.code = V_INVALID
+        self.detail = ""
+        self.run_id = self.runner = self.host = self.finished_at = ""
+        self.matched_by = ""          # "tree", "brainstem_tree" or "blobs"
+        self.tree8 = ""               # the built pin's bin/ tree, first 8 hex
+        self.tools = []               # the changed tools
+        self.rows = []                # (name, "match" | "DIFF" | "MISSING", pin blob, record blob)
+        self.rcs = []                 # (tool, rc or None)
+
+    @property
+    def ok(self):
+        return self.code is None
+
+    def line(self):
+        return "selftests verified at %s (%s %s, %d tools, tree %s); local: smoke only" % (
+            self.run_id, self.runner, self.host, len(self.tools), self.tree8)
+
+    def fallback_line(self):
+        return "stem-pin: selftests record not used (%s: %s); running the local selftests" % (
+            self.code, self.detail)
+
+
+def _is_path_arg(arg):
+    return os.sep in arg or "/" in arg or arg.endswith(".json")
+
+
+def resolve_record(env, arg):
+    """A record argument is a PATH when it has a separator or ends in .json, else a RUN ID looked
+    up as <runs dir>/<id>.json. Returns (path, None) or (None, (code, detail))."""
+    if _is_path_arg(arg):
+        return arg, None
+    if RECORD_ID_RE.match(arg):
+        return os.path.join(env.runs_dir, arg + ".json"), None
+    return None, (V_INVALID, "neither a path nor a run id")
+
+
+def record_trust_problem(st, path):
+    """None, or why a record whose stat is `st` is not trusted: the trust files' one owner and
+    writability test (POSIX: this uid, no group/other write bit; Windows: owner and ACL)."""
+    import _stem_winacl as WACL
+    return WACL.trust_problem(st, path)
+
+
+def runs_dir_problem(d):
+    """None, or why the runs dir a bare run id is read from is not trusted (review N1): it must
+    not be a symlink, must be a directory, and must pass the same owner and writability test as
+    the record (this user's, no group or other write bit). A dir that does not exist is None:
+    the record lookup then says "no such record"."""
+    try:
+        st = os.lstat(d)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return "cannot stat the runs dir: %s" % (e.strerror or e)
+    if stat.S_ISLNK(st.st_mode):
+        return "the runs dir is a symlink"
+    if not stat.S_ISDIR(st.st_mode):
+        return "the runs dir is not a directory"
+    why = record_trust_problem(st, d)
+    return "the runs dir: %s; it must be this user's, 0700 or 0750" % why if why else None
+
+
+def read_record(path):
+    """(the record, None) or (None, (code, detail)). The detail never names the path."""
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        return None, (V_UNREADABLE, "no such record")
+    except OSError as e:
+        return None, (V_UNREADABLE, "cannot stat it: %s" % (e.strerror or e))
+    if stat.S_ISLNK(lst.st_mode):
+        return None, (V_SYMLINK, "the record is a symlink")
+    if not stat.S_ISREG(lst.st_mode):
+        return None, (V_NOT_REGULAR, "the record is not a regular file")
+    fd = None
+    try:
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        except OSError as e:
+            return None, (V_UNREADABLE, "cannot open it: %s" % (e.strerror or e))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino):
+            return None, (V_NOT_REGULAR, "the record changed while it was opened")
+        why = record_trust_problem(st, path)
+        if why:
+            return None, (V_UNTRUSTED, "%s; the runner must write it 0600 or 0640" % why)
+        if st.st_size > RECORD_MAX_BYTES:
+            return None, (V_INVALID, "over %d bytes" % RECORD_MAX_BYTES)
+        with os.fdopen(fd, "rb") as f:
+            fd = None
+            raw = f.read(RECORD_MAX_BYTES + 1)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if len(raw) > RECORD_MAX_BYTES:
+        return None, (V_INVALID, "over %d bytes" % RECORD_MAX_BYTES)
+    try:
+        rec = json.loads(raw.decode("utf-8"))
+    except Exception:                        # noqa: BLE001 -- ANY parse failure (bad UTF-8, a
+        # syntax error, RecursionError from deep nesting, a number past the digit limit) is a
+        # record that is not used, never an exception out of install (review N2)
+        return None, (V_INVALID, "not parseable JSON")
+    if not isinstance(rec, dict):
+        return None, (V_INVALID, "not a JSON object")
+    return rec, None
+
+
+def _record_names(rec):
+    """The record's blobs keyed by name under bin/ ('bin/x' and 'brainstem/bin/x' are 'x'),
+    or None when they are malformed or two spellings of one name disagree."""
+    blobs = rec.get("blobs", {})
+    if not isinstance(blobs, dict):
+        return None
+    out = {}
+    for k, v in blobs.items():
+        if not isinstance(k, str) or not isinstance(v, str) or not RECORD_SHA_RE.match(v):
+            return None
+        for pre in ("brainstem/bin/", "bin/"):
+            if k.startswith(pre):
+                k = k[len(pre):]
+                break
+        if not k or out.get(k, v) != v:
+            return None
+        out[k] = v
+    return out
+
+
+def _parse_utc(s):
+    m = RECORD_TIME_RE.match(s) if isinstance(s, str) else None
+    if not m:
+        return None
+    try:
+        return calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return None
+
+
+def _bin_blobs(repo, rev):
+    """{name under bin/: blob sha} for every blob under bin/ in `rev` (a commit or a tree)."""
+    out = {}
+    for ent in _git(repo, "ls-tree", "-r", "-z", rev, "--", "bin/").stdout.split("\0"):
+        if "\t" not in ent:
+            continue
+        meta, path = ent.split("\t", 1)
+        parts = meta.split()
+        if len(parts) == 3 and parts[1] == "blob" and path.startswith("bin/"):
+            out[path[len("bin/"):]] = parts[2]
+    return out
+
+
+def _changed_bin_files(repo, old, new):
+    """Every path under bin/ (as a name under bin/) that differs between `old` and `new`."""
+    out = _git(repo, "diff-tree", "-r", "-z", "--name-only", old, new, "--", "bin/").stdout
+    return sorted(p[len("bin/"):] for p in out.split("\0") if p.startswith("bin/"))
+
+
+def verify_record(env, arg, onto_rev, pin_rev, tools):
+    """Check a --selftests-verified-at record against the pin `pin_rev` (the built commit, or
+    the planned tree) built on `onto_rev`, whose changed tools are `tools`. Read-only. A git
+    failure is a verdict that falls back to the local selftests, never a refusal."""
+    try:
+        return _verify_record(env, arg, onto_rev, pin_rev, tools)
+    except Refused:
+        v = Verdict()
+        v.tools = list(tools)
+        v.code, v.detail = V_INVALID, "git could not read the pin to compare it"
+        return v
+    except Exception as e:                   # noqa: BLE001 -- fail to the local selftests, so
+        # install still cleans up and writes its bus line (review N2); the type only, no text
+        v = Verdict()
+        v.tools = list(tools)
+        v.code, v.detail = V_INVALID, "the record could not be checked (%s)" % type(e).__name__
+        return v
+
+
+def _verify_record(env, arg, onto_rev, pin_rev, tools):
+    v = Verdict()
+    v.tools = list(tools)
+    repo = env.repo
+    v.tree8 = _git(repo, "rev-parse", pin_rev + ":bin", check=False).stdout.strip()[:8]
+    path, err = resolve_record(env, arg)
+    by_id = err is None and not _is_path_arg(arg)
+    if by_id:
+        why = runs_dir_problem(env.runs_dir)
+        if why:
+            err = (V_UNTRUSTED, why)
+    rec = None
+    if err is None:
+        rec, err = read_record(path)
+    if err is None:
+        for k in ("run_id", "runner", "host"):
+            if not isinstance(rec.get(k), str) or not RECORD_ID_RE.match(rec[k]):
+                err = (V_INVALID, "%s is missing or not a plain id" % k)
+                break
+    if err is None and by_id and rec["run_id"] != arg:
+        # a record looked up by run id must BE that run (review N1: a rename onto another id)
+        err = (V_INVALID, "the record's run_id is not the run id asked for")
+    names = None
+    if err is None:
+        names = _record_names(rec)
+        tests = rec.get("selftests", {})
+        if names is None:
+            err = (V_INVALID, "blobs is not a map of names to blob shas")
+        elif not isinstance(tests, dict) or not all(isinstance(x, dict) for x in tests.values()):
+            err = (V_INVALID, "selftests is not a map of tools to results")
+    if err is not None:
+        v.code, v.detail = err
+        return v
+    v.run_id, v.runner, v.host = rec["run_id"], rec["runner"], rec["host"]
+    v.finished_at = rec.get("finished_at") if isinstance(rec.get("finished_at"), str) else ""
+    fails = []
+    when = _parse_utc(rec.get("finished_at"))
+    now = env.now()
+    if when is None:
+        fails.append((V_INVALID, "finished_at is missing or not a UTC time"))
+    elif now - when > RECORD_MAX_AGE:
+        fails.append((V_STALE, "finished %d h ago; at most 24 h" % ((now - when) // 3600)))
+    elif when - now > RECORD_MAX_SKEW:
+        fails.append((V_STALE, "finished_at is in the future"))
+
+    bin_tree = _git(repo, "rev-parse", pin_rev + ":bin", check=False).stdout.strip()
+    root_tree = _git(repo, "rev-parse", pin_rev + "^{tree}").stdout.strip()
+    pin_blobs = _bin_blobs(repo, pin_rev)
+    # THE WHOLE bin/ MAP, never only what the record chose to list (review M1): every file under
+    # bin/ in the pin (unchanged libraries and sibling tools included: a changed tool's selftest
+    # loads them), every file the picks delete, and every file the record lists. That is the
+    # tree match, file by file: a missing name, a differing blob, or a record file the pin does
+    # not have, and the record is not used.
+    required = (set(pin_blobs) | set(_changed_bin_files(repo, onto_rev, pin_rev)) | set(tools)
+                | set(names))
+    if bin_tree and rec.get("tree") == bin_tree:
+        v.matched_by = "tree"
+    elif rec.get("brainstem_tree") == root_tree:
+        v.matched_by = "brainstem_tree"
+    else:
+        v.matched_by = "blobs"
+    for name in sorted(required):
+        pb, rb = pin_blobs.get(name), names.get(name)
+        if v.matched_by != "blobs":
+            state = "match"
+        elif pb is None:                       # not in the pin (deleted, or only in the record)
+            state = "match" if rb is None else "DIFF"
+        elif rb is None:
+            state = "MISSING"
+        else:
+            state = "match" if rb == pb else "DIFF"
+        v.rows.append((name, state, pb or "", rb or ""))
+    for name, state, pb, _rb in v.rows:
+        if state == "MISSING":
+            fails.append((V_BLOB_MISSING, "%s is required but not in the record's blobs" % name))
+            break
+        if state == "DIFF":
+            fails.append((V_BLOB_MISMATCH, ("%s differs from the record's blob" if pb
+                                            else "%s is in the record but not in the pin") % name))
+            break
+    tests = rec.get("selftests", {})
+    for t in v.tools:
+        rc = tests.get(t, {}).get("rc")
+        rc = rc if isinstance(rc, int) and not isinstance(rc, bool) else None
+        v.rcs.append((t, rc))
+    for t, rc in v.rcs:
+        if rc is None:
+            fails.append((V_SELFTEST_MISSING, "%s has no selftest rc in the record" % t))
+            break
+        if rc != 0:
+            fails.append((V_SELFTEST_FAILED, "%s rc %d in the record" % (t, rc)))
+            break
+    if fails:
+        v.code, v.detail = fails[0]
+    else:
+        v.code, v.detail = None, ""
+    return v
+
+
+def verdict_table(v):
+    """The per-file and per-tool rows of a verdict, for `plan`: names and blobs only."""
+    rows = []
+    if v.run_id:
+        rows.append("record    %s (%s %s, finished %s)" % (v.run_id, v.runner, v.host,
+                                                          v.finished_at or "?"))
+    if v.matched_by in ("tree", "brainstem_tree"):
+        rows.append("  content matched by the record's %s: every file is the pin's (bin/ tree %s)"
+                    % (v.matched_by, v.tree8))
+    for name, state, pb, rb in v.rows:
+        if v.matched_by != "blobs":
+            continue
+        if state == "match":
+            rows.append("  match    %-22s blob %s" % (name, (pb or "(absent)")[:12]))
+        elif state == "MISSING":
+            rows.append("  MISSING  %-22s pin %s, not in the record's blobs" % (name, pb[:12]))
+        else:
+            rows.append("  DIFF     %-22s pin %s record %s" % (name, (pb or "(absent)")[:12], rb[:12]))
+    for t, rc in v.rcs:
+        rows.append("  %-8s %s" % ("no rc" if rc is None else "rc %d" % rc, t))
+    if v.ok:
+        rows.append("verified  install would skip the local selftests: " + v.line())
+    else:
+        rows.append("NOT VERIFIED  %s: %s; install would run the local selftests" % (v.code, v.detail))
+    return rows
 
 
 # ----- the bus -----------------------------------------------------------------
@@ -617,11 +994,13 @@ def _unlock(fd):
         os.close(fd)
 
 
-def install(env, onto, commits, new_links):
+def install(env, onto, commits, new_links, verified_at=None):
+    """`verified_at`: a --selftests-verified-at record (a path or a run id), or None for the
+    local selftests exactly as before."""
     fd = None
     try:
         fd = _lock(env)
-        return _install(env, onto, commits, new_links)
+        return _install(env, onto, commits, new_links, verified_at)
     except Refused as r:
         env.err("stem-pin: REFUSED %s: %s" % (r.reason, r.detail))
         _emit(env, EV_REFUSED, reason=r.reason)
@@ -630,7 +1009,7 @@ def install(env, onto, commits, new_links):
         _unlock(fd)
 
 
-def _install(env, onto, commits, new_links):
+def _install(env, onto, commits, new_links, verified_at=None):
     p = make_plan(env, onto, commits, new_links)
     if p.reason:
         raise Refused(p.reason, p.detail)
@@ -664,10 +1043,23 @@ def _install(env, onto, commits, new_links):
         raise
     build_id = _file_build(os.path.join(target, "bin", "stemd"))
 
-    bad = selftest_regressions(env, target, p.onto_dir, p.changed)
-    if bad:
-        _remove_worktree(env, target)
-        raise Refused(R_SELFTEST, "new --selftest failures: %s" % ", ".join(bad))
+    # a record proving the changed tools passed elsewhere ON THESE BYTES replaces the local
+    # selftests; anything short of that runs them exactly as without the flag
+    ver = None
+    extra = {}
+    if verified_at is not None:
+        ver = verify_record(env, verified_at, p.onto, sha, p.changed)
+        if ver.ok:
+            env.out(ver.line())
+            extra = {"selftests": SELFTESTS_VERIFIED, "selftests_run": ver.run_id}
+        else:
+            env.err(ver.fallback_line())
+            extra = {"selftests": SELFTESTS_LOCAL, "selftests_fallback": ver.code}
+    if ver is None or not ver.ok:
+        bad = selftest_regressions(env, target, p.onto_dir, p.changed)
+        if bad:
+            _remove_worktree(env, target)
+            raise Refused(R_SELFTEST, "new --selftest failures: %s" % ", ".join(bad))
 
     # back up, then move: each backup is a copy of the live link, so the live
     # link is never absent, and revert is os.replace(bak, link)
@@ -684,9 +1076,9 @@ def _install(env, onto, commits, new_links):
     smoke = SMOKE_OK if why is None else SMOKE_FAILED
     _emit(env, EV_INSTALLED, pin=pin, build=build_id, commits=p.commits,
           links=list(LINKS), new_links=p.new_links, backup_stamp=stamp, smoke=smoke,
-          **{"from": p.onto_pin})
+          **dict(extra, **{"from": p.onto_pin}))
     info = {"pin": pin, "from": p.onto_pin, "build": build_id, "plan": p,
-            "stamp": stamp, "smoke": why}
+            "stamp": stamp, "smoke": why, "verified": ver}
     _record_install(env, info)
     if why is None:
         env.out("stem-pin: installed %s, build %s, smoke ok" % (pin, build_id))
@@ -814,8 +1206,19 @@ def _record_install(env, info):
              % (info["pin"], info["from"], len(p.commits), len(p.steps), len(p.commits))]
     for s in p.steps:
         lines.append("  - %s %s (patch-id %s)" % (s.commit[:12], s.subject, s.patch_id[:12]))
-    lines.append("- **Selftests (scratch state, 0 new failures):** %s"
-                 % (", ".join(p.changed) or "none: no tool changed"))
+    ver = info.get("verified")
+    if ver is not None and ver.ok:
+        lines.append("- **Selftests:** %s. Content-matched by the record's %s%s; rc 0 in the "
+                     "record for: %s." % (ver.line(), ver.matched_by,
+                                          " on all %d bin/ files" % len(ver.rows)
+                                          if ver.matched_by == "blobs" and ver.rows else "",
+                                          ", ".join(ver.tools) or "none: no tool changed"))
+    else:
+        lines.append("- **Selftests (scratch state, 0 new failures):** %s"
+                     % (", ".join(p.changed) or "none: no tool changed"))
+        if ver is not None:
+            lines.append("  - the --selftests-verified-at record was not used (%s: %s)"
+                         % (ver.code, ver.detail))
     lines += ["", "## Links moved (backups: <link>.bak-%s)" % info["stamp"],
               "%s: %s -> %s." % (", ".join(LINKS), info["from"], info["pin"])]
     if p.new_links:

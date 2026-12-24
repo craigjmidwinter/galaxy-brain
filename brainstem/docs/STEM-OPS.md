@@ -44,7 +44,8 @@ directories and a fake panel bound to 127.0.0.1.
 Commit ids in this section (b2482ee, 0eef4ac and the earlier copies) belong to the panel's own
 repository, not to this one.
 
-`vendor/panel-ops-b2482ee/` holds 90 files at their upstream paths, each byte-identical to the
+`vendor/panel-ops-b2482ee/` holds 90 files at their upstream paths. In 18 test vectors one example client name is
+replaced by `demo-frontend` (`VENDORED.txt`); every other file is byte-identical to the
 same path in the panel owner's review package for b2482ee (its tarball and `SHA256SUMS` are recorded in
 `VENDORED.txt`). The copy holds:
 
@@ -58,7 +59,7 @@ same path in the panel owner's review package for b2482ee (its tarball and `SHA2
 Not vendored since b2482ee: `contract/PANEL-OPS.md` and `sdk/`. The earlier copies (0eef4ac, 4b7f25d,
 7355341, ab2c9d5, a403649, a8fcaa8) were replaced entirely.
 
-**The pin.** `VENDOR_SUMS_SHA256` in `bin/_stem_opscheck.py` is `992f8aea…`.
+**The pin.** `VENDOR_SUMS_SHA256` in `bin/_stem_opscheck.py` is `cab82efc…`.
 It pins the vendored `SHA256SUMS`, and that file pins every file. The broker
 refuses to start on any mismatch.
 

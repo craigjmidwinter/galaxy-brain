@@ -83,6 +83,7 @@ replacement for it.
 import re
 
 import _stem as C
+import _stem_envelope as E
 
 # Characters a lane's mail must not carry to the Conductor's screen: C0/C1
 # controls (ESC included), zero-width, bidi overrides and isolates, and the
@@ -137,6 +138,10 @@ FLOOR_STATES = frozenset((
     # mail to the Conductor from a lane on another machine (stem-send on a
     # runner): a plain send, so a decision or a reply it owes a look at.
     C.MAIL_STATE,
+    # a lane's rotation was abandoned three times in a row (stemd's per-lane
+    # rotation, envelope spec Part 2): its context is still large and nothing
+    # will fix that by itself. The other lane-rotate-* lines are quiet.
+    "lane-rotate-stuck",
 ))
 
 # States that are real news but not a decision anybody owes. The digest's job.
@@ -219,12 +224,55 @@ def stall_verdict(ev):
         q, C.STALL_ESCALATE)
 
 
-def rule_verdict(ev, asks=None):
+def names_session(text, session):
+    """True when `session` appears in `text` as a whole name (not inside a longer one)."""
+    if not session or not text:
+        return False
+    return re.search(r"(?<![A-Za-z0-9._-])%s(?![A-Za-z0-9_-])" % re.escape(session), text, re.I) is not None
+
+
+def envelope_verdict(ev, reader=None):
+    """(verdict, why) for an envelope line (_stem_envelope.envelope_of), None for anything else.
+
+    The envelope spec's tiers, in its words: ESCALATE for an envelope with a non-empty
+    `blocked` or `ask_ids`, a FAIL or HOLD verdict, or a handoff whose `next` names the
+    reader's session; INFORMATIONAL for the PASS verdicts and status and relay envelopes;
+    NOISE for an ack, counted. One more escalation, the module's standing bias: an envelope
+    whose fields read as an ask (C.ask_shaped) escalates whatever its kind, so no kind can
+    carry a question past the reader."""
+    env = E.envelope_of(ev)
+    if env is None:
+        return None
+    word, _scope = E.verdict_word(env)
+    if env.get("blocked") or env.get("ask_ids"):
+        return ESCALATE, "envelope:blocked-or-asks"
+    if word in ("FAIL", "HOLD"):
+        return ESCALATE, "envelope:%s" % word
+    if env["kind"] == "handoff" and names_session(env.get("next"), reader):
+        return ESCALATE, "envelope:handoff-to-reader"
+    if env["kind"] == "handoff":
+        # A handoff to someone else is in no tier the spec lists; the stricter reading files it
+        # where nothing can be lost: its own line, never grouped.
+        return ESCALATE, "envelope:handoff"
+    hit = C.ask_shaped(" ".join(env.get(k) or "" for k in ("re", "doing", "next")))
+    if hit:
+        return ESCALATE, "envelope:ask-shaped:%r" % hit
+    if env["kind"] == "ack":
+        return NOISE, "envelope:ack"
+    return INFO, "envelope:%s" % env["kind"]
+
+
+def rule_verdict(ev, asks=None, reader=None):
     """(verdict, why) from evidence alone — no model, no ambiguity.
 
     This is a FLOOR, not an answer. The model may raise any of these and may
     lower none of them. `asks` is the reader's own fold_asks result, when it
-    has one: a groom finding about an ask that fold has resolved is moot."""
+    has one: a groom finding about an ask that fold has resolved is moot.
+    `reader` is the reading session's name, which only an envelope's handoff
+    rule consults (envelope_verdict)."""
+    envv = envelope_verdict(ev, reader)
+    if envv is not None:
+        return envv
     state = ev.get("state")
     moot = C.moot_groom(ev, asks)
     if moot:
@@ -351,9 +399,64 @@ def parse_reply(text, count):
 
 
 FYI_WIDTH = 400   # an FYI's words are its whole content; --pretty has the rest
+ENV_FIELD_MIN = 8  # an envelope field is never shortened below this many characters of its value
 
 
-def digest(decided, width=76):
+def _verdict_shown(env):
+    """`PASS-WITH-NITS(public)`: the verdict with its scope, without the space."""
+    word, scope = E.verdict_word(env)
+    return word + ("(%s)" % scope if scope else "")
+
+
+def envelope_body(env, width=76, origin=None):
+    """An escalated envelope's text after the session and kind columns, at most `width`.
+
+    THE ORDER IS THE SPEC'S: the verdict, `re`, then `blocked`, `next` and `ev` (the evidence
+    path, without its hash), with `asks` (the ask ids) after `blocked`, where an envelope that
+    escalates only for its ask ids still says why. Too long: the fields are shortened from the
+    last one back (the evidence path keeps its tail, `…/REPORT.md`; the rest keep their head),
+    none below ENV_FIELD_MIN characters; only when every field is at that floor and it still
+    does not fit is the last field dropped, and the rest are tried again at full length. A
+    field is never merged into another and the verdict is never shortened."""
+    parts = []
+    if env.get("verdict"):
+        parts.append(["", _verdict_shown(env), None])            # never shortened
+    parts.append(["re ", env["re"], False])
+    for label, key in (("blocked: ", "blocked"), ("asks: ", "ask_ids"), ("next: ", "next")):
+        if env.get(key):
+            parts.append([label, env[key], False])
+    if env.get("evidence"):
+        # FROM ANOTHER MACHINE the path cannot be read here, so the label says so: `ev@ORIGIN(unverified): `.
+        label = ("ev@%s(unverified): " % _MAIL_INVISIBLE.sub("", str(origin))[:24]) if origin else "ev: "
+        parts.append([label, env["evidence"].rsplit(" sha256:", 1)[0], True])
+
+    def joined(ps):
+        return "  ".join(lab + val for lab, val, _l in ps)
+    for n in range(len(parts), 0, -1):
+        cur = [list(p) for p in parts[:n]]
+        for i in range(n - 1, -1, -1):
+            over = len(joined(cur)) - width
+            if over <= 0:
+                break
+            lab, val, left = cur[i]
+            if left is None or len(val) <= ENV_FIELD_MIN:
+                continue
+            keep = max(ENV_FIELD_MIN - 1, len(val) - over - 1)
+            cur[i][1] = ("…" + val[-keep:]) if left else (val[:keep] + "…")
+        if len(joined(cur)) <= width:
+            return joined(cur)
+    text = joined(parts[:1])
+    return text[:width] + "…" if len(text) > width else text
+
+
+def envelope_item(env):
+    """One envelope in its sender's group line: `PASS re ux-z`, or the kind (`status`)."""
+    if env["kind"] == "verdict":
+        return "%s re %s" % (_verdict_shown(env), env["re"])
+    return env["kind"]
+
+
+def digest(decided, width=76, reader=None):
     """The unread residual as a few lines a human reads in one glance.
 
     SHIPPED, AND DETERMINISTIC. The ratified architecture named a Haiku router
@@ -369,7 +472,23 @@ def digest(decided, width=76):
     for, and noise is a number.
     """
     esc, fyi, info, noise = [], [], {}, 0
+    env_esc, env_info, env_acks = [], {}, 0
     for ev, verdict, _why in decided:
+        env = E.envelope_of(ev)
+        if env is not None and reader and env["from"] == reader and not ev.get("origin"):
+            continue              # the reader's OWN envelope: it knows what it sent
+        if env is not None:
+            # AN ENVELOPE renders in the envelope spec's three tiers (envelope_line, the group
+            # line, the ack count), after everything else. An event without one never comes
+            # here, so the lines below are byte-for-byte what they were before envelopes.
+            if verdict == ESCALATE:
+                env_esc.append((env, ev.get("origin")))
+            elif verdict == INFO:
+                env_info.setdefault(env["from"] + ("@%s" % _MAIL_INVISIBLE.sub("", str(ev["origin"]))
+                                                   if ev.get("origin") else ""), []).append(env)
+            else:
+                env_acks += 1
+            continue
         if verdict == ESCALATE:
             esc.append(ev)
         elif verdict == INFO and ev.get("state") == C.FYI_STATE:
@@ -392,6 +511,11 @@ def digest(decided, width=76):
             # text in a lane's words reaches the Conductor's screen as anything
             # but characters. Nothing here acts on the text.
             text = '"%s"' % _MAIL_INVISIBLE.sub(" ", ev.get("last_msg") or "").strip()
+            if "env" in ev and ev.get("origin"):
+                # AN ENVELOPE FROM ANOTHER MACHINE whose fields did not cross (the federation
+                # allow-list carries none): said as such, in fixed words, never guessed at.
+                text = "(an envelope; its fields stay on %s: read it there)" % _MAIL_INVISIBLE.sub(
+                    "", str(ev["origin"]))[:24]
             who = ev.get("session") if ev.get("sender_how") == "peer" else ""
             who = _MAIL_INVISIBLE.sub("", who or "")
             who = (who or "(unattributed)") + ("@%s" % ev["origin"] if ev.get("origin") else "")
@@ -399,6 +523,10 @@ def digest(decided, width=76):
                    % (who[:24] if ev.get("state") == C.MAIL_STATE else who[:16],
                       ev.get("state") or "?",
                       (text[:width] + "…") if len(text) > width else text))
+    for env, origin in env_esc:
+        who = env["from"] + ("@%s" % _MAIL_INVISIBLE.sub("", str(origin)) if origin else "")
+        out.append("! %-16s %-14s %s" % (who[:24] if origin else who[:16], env["kind"],
+                                         envelope_body(env, width, origin)))
     for ev in fyi:
         text = (ev.get("last_msg") or "").replace("\n", " ").strip()
         # The sender is named only when stemd attributed it by socket peer;
@@ -413,6 +541,13 @@ def digest(decided, width=76):
                    % (session[:16], "%d event%s" % (len(evs),
                                                     "" if len(evs) == 1 else "s"),
                       ", ".join(states)))
+    for sender, envs in sorted(env_info.items()):
+        items = "; ".join(envelope_item(e) for e in envs)
+        out.append("  %-16s %-14s %s"
+                   % (sender[:16], "%d envelope%s" % (len(envs), "" if len(envs) == 1 else "s"),
+                      (items[:width] + "…") if len(items) > width else items))
+    if env_acks:
+        out.append("  %-16s %d ack%s" % ("(noise)", env_acks, "" if env_acks == 1 else "s"))
     if noise:
         # STATED, NEVER SILENT. A digest that hides its own remainder is
         # indistinguishable from a quiet fleet.

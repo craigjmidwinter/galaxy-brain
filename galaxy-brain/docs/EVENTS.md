@@ -102,7 +102,8 @@ from a hook's except by `source`.**
 
 ### The payload key
 
-Galaxy Brain adds **at most one** payload key per line — `job`, `sess`, `fab` or `env` — plus
+Galaxy Brain adds **at most one** payload key per line — `job`, `sess`, `fab`, `env`, `proj`,
+`lane`, `link`, `key` or `dev` — plus
 `origin`/`origin_offset` when the line has been mirrored (§8). Two payload keys on one line is
 a validation failure.
 
@@ -115,11 +116,19 @@ job/<job_id>                  a job
 fsession/<runner>/<name>      an attachable fabric session
 runner/<name>                 the runner itself
 envelope/<runner>/<name>      an admission-envelope decision about that session (§7a)
+project/<project>             a project (§7b)
+lane/<project>/<name>         a lane of a project (§7b)
+link/<peer>                   the link to a peer node, and joins through it (§7b)
+key/<key_id>                  a deploy key (§7b)
+device/<name>                 an eye device's credential (§7c)
 ```
 
 Constructed by `events.job_subject()`, `events.session_subject()`, `events.runner_subject()`,
-and `events.envelope_event()` for the fourth. `validate()` rejects any `session` that is empty
-or does not start with one of these four prefixes.
+`events.envelope_event()` for the fourth, `events.project_subject()`,
+`events.lane_subject()`, `events.link_subject()` and `events.key_subject()` for the next four,
+and `events.device_subject()` for the last.
+`validate()` rejects any `session` that is empty or does not start with one of these nine
+prefixes.
 
 **A bare tmux name is never used.** The cockpit derives its fleet rows from `C.survey()` over
 tmux, not from the bus. If a Galaxy Brain event carried a bare tmux-looking name, it would be
@@ -375,7 +384,7 @@ sync with `spec.py`.
 | `log` | str | Absolute path to the child's stdout+stderr on the runner, 0600. **Fetchable over `GET /api/jobs/<job_id>/log`** by any holder of the runner's bearer token (CONTRACT §16.20 — the route stays, because a cockpit that cannot show why a job failed is not visualization). **The boundary on that file is the bearer token and the trusted LAN, not its 0600 mode.** See §9. |
 | `worktree` | str | Absolute path, contains the `job_id`. |
 | `assignee` | obj | Echoed from the spec. |
-| `reason` | str | On failure, one of nine: `"nonzero exit"`, `"artifact missing"`, `"timeout"`, `"worktree failed"`, `"checkout mismatch"`, `"prompt unavailable"`, `"spawn failed"`, `"process gone at reconciliation"`, `"cancelled"`. `docs/ERRORS.md` §2.2 gives the cause and the action for each. |
+| `reason` | str | On failure, one of eleven: `"nonzero exit"`, `"artifact missing"`, `"timeout"`, `"worktree failed"`, `"checkout mismatch"`, `"prompt unavailable"`, `"spawn failed"`, `"process gone at reconciliation"`, `"cancelled"`, `"child record unprotected"`, `"child record failed"`. `docs/ERRORS.md` §2.2 gives the cause and the action for each. |
 | `detail` | str | **On every `job-failed`**, and the field that makes `reason` diagnosable: `"exit 3"`, `"exceeded timeout_s=1 after 3s"`, `"exit 0 but out.txt is not on disk"`, `"worktree is at <sha>, spec ref is <sha>"`, or git's own stderr on a worktree failure. Absent on `job-done`. |
 | `evidence` | obj | On a reconciliation failure: `{"pid", "pid_start", "observed_start", "adopted"}` from the poller, or `{"pid", "pid_start", "pid_source", "observed_start"}` from startup reconciliation — `pid_source` says whether the claim or the `.child` sidecar answered. The recorded identity and what was actually observed. This is how a consumer distinguishes "the job failed" from "the daemon lost the job". |
 
@@ -416,6 +425,7 @@ cause. The same keys are in `jobs/<job_id>.done`.
 
 | `reason` | detail key | type | meaning |
 |---|---|---|---|
+| `"disk-floor"` | `retryable` | bool | the runner has less free space than `<state>/disk-floor` asks for ([INSTALL.md](INSTALL.md) §2). Nothing was claimed. The refusal writes a done record, so this runner never runs that job id: post the job again. |
 | `"probe failed"` | `probe` | str | the exact `requires:` command that did not exit 0. Only *which* command failed is ever revealed — all three of a probe's streams go to `/dev/null`, so nothing it printed is captured. |
 | `"missing credential"` | `credential` | str | the credential **name**, never a value. |
 | `"credentials unavailable"` | `detail` | str | `runner.env` exists and could not be read — the wrong mode, or unreadable-but-present. The `CredentialError` text, which names the path and the fix and no contents. |
@@ -424,6 +434,13 @@ cause. The same keys are in `jobs/<job_id>.done`.
 
 `cwd` is `""` and there is **no claim file at all**: a refusal is decided before anything is
 created, which is why `/api/jobs` scans `.done` as well as `.claim`.
+
+**A forgery notice is not a terminal answer.** A runner that refuses a line which failed its signature check
+(`runner.refuse_unverified`) writes no done record and puts at most one `job-refused` per reason per 10 minutes on its
+bus, marked `"recorded": false` with `signature`, `refused_unverified` and `folded`, and an `assignee` trimmed to `name`
+and `fingerprint`. Its `job_id` is whatever the forged line named, so a reader must not take it as that job's end:
+`events.is_terminal_job_event` is False for it, and the conductor's `gb shard` wait also accepts a mirrored answer only
+from the origin the job was dispatched to (`shard.wait`, `origins`).
 
 > A `requires:` entry's text is published on the append-only bus verbatim, while a `needs:`
 > entry's value never is. Do not put a secret in a `requires:` line. See `docs/ERRORS.md` §2.1.
@@ -462,7 +479,8 @@ These make "did the tree actually die, and how" answerable from the bus alone �
 ```python
 ("session-requested", "session-unassigned", "session-refused",
  "session-started", "session-ended",
- "session-attached", "session-detached")
+ "session-attached", "session-detached",
+ "session-end-requested", "session-end-refused")
 ```
 
 **Sessions run exactly the course jobs run, and that is the point of the vocabulary, not a
@@ -504,6 +522,8 @@ encoded in the `session` field. `validate()` requires a `sess` payload.
 | `session-attached` | runner | **an observer started reading.** Nothing more. | `observer`, `mode`, `stream`, `offset` |
 | `session-detached` | runner | an observer stopped reading | `observer`, `mode`, `duration_s`, `offset` |
 | `session-ended` | runner | **a session that ran** went away | `kind`, `reason` |
+| `session-end-requested` | conductor | the operator asked for a running session to be ended. **Intent, not a verdict**, like `job-cancel-requested`; a signed exec kind (`remotesig.EXEC_KINDS`), so a runner acts on it only when the conductor's signature verifies, and the mirror never imports one from a runner's bus | `runner`, `name`, `assignee`, `reason` (a slug), `req_id`, `requested_by`, `signature`, `signed_ts` |
+| `session-end-refused` | runner | the runner will not end it: `rule` is `no-record`, `identity-mismatch`, `kill-failed`, `stale-signature` or `seen-set-full`. An unsigned or forged request gets no line at all (it is only logged and counted). Terminal for that request | `runner`, `name`, `req_id` (echoed; absent if the request had none), `rule` |
 
 Guarantees a consumer can rely on, and they are the job guarantees (§4) reworded:
 
@@ -549,6 +569,8 @@ Field by field, across all seven:
 | `offset` | attached, detached | int | the byte offset the observer started at, and on detach the offset it reached. A consumer can subtract them to see how much of the buffer that observer actually consumed. |
 | `duration_s` | detached | int | seconds the stream was held open. |
 | `reason` | ended | str | why it ended. `create()` closes an abandoned predecessor's books with `"not running when a new session was created under this name"` — the reason states what was **observed**, not a guess about when it stopped. |
+| `req_id` | end-requested, end-refused | str | `r-` + 12 hex. Inside the signed body of the request; the answer echoes it, and a waiter matches on it, never on a timestamp. |
+| `rule` | end-refused | str | why the runner refused: `no-record`, `identity-mismatch`, `kill-failed`, `stale-signature` or `seen-set-full` (a mirror keeps it only when it is one short lowercase token). |
 
 `session-attached`/`session-detached` are emitted by **`api.py` alone** (CONTRACT §16.17): the
 thing an observer opens and closes is the HTTP stream, so that is the only place the lifecycle
@@ -619,6 +641,14 @@ name belongs to a session Galaxy Brain did not create, one is already running, t
 exist) or `"session failed"`. One detail key rides beside it: `probe`, `credential`, `detail` or
 `problems`.
 
+Three more come from the signature and replay checks (galaxybrain/runner.py), each with a `signature` key:
+
+| `signature` | final? | meaning |
+|---|---|---|
+| `"stale-signature"` | final | the conductor signed the request outside the freshness window (15 min past, 2 min ahead); nothing ran; re-request it. Rate-limited per runner to one line per 10 min, carrying `signed_ts`, `refused_stale` and `folded`. |
+| `"seen-set-full"` | **RETRYABLE** (`retryable: true`) | the runner's replay guard holds 4096 requests still inside the window and will not forget one. The request was NOT marked decided, so the same genuine line may still be created once the window drains (a replay or a re-request). A reader must treat it as still pending, never as the request's end (`events.is_final_session_refusal`). The runner also logs an ALARM. |
+| a verify reason (`"unsigned"`, `"bad-signature"`, `"not-the-conductor"`, `"no-pinned-conductor"`, `"no-ssh-keygen"`) | not an answer | a forgery notice (`recorded: false`, `refused_unverified`, `folded`), rate-limited like `job-refused`'s (§5.4). Its `name` is whatever the forged line said, so it is not that session's answer either. |
+
 ```json
 {"ts": 1786997096, "session": "fsession/host-a/orchard", "window": "", "state": "session-refused", "msg": "session orchard refused by host-a: probe failed: command -v stockfish", "cwd": "", "ntype": "", "source": "runner/host-a", "mid": "", "last_msg": "", "sess": {"outcome": "refused", "reason": "probe failed", "kind": "", "probe": "command -v stockfish", "runner": "host-a", "name": "orchard"}}
 ```
@@ -684,8 +714,8 @@ Constructed by `fabric_event(state, runner, payload, msg, source)`, which `setde
 | `peer-token-created` | `gb` | `gb peer-token create` made this machine's secret for a peer (the secret stays in `peer-creds/`) | `fingerprint`, `rotated` |
 | `peer-token-accepted` | `gb` | `gb peer-token accept` recorded a peer's credential hash | `fingerprint`, `role` |
 | `legacy-auth` | runner | the shared token was accepted while `legacy-token-ok` exists. At most once an hour per source. Not emitted for a loopback `/api/health` request, which needs no bearer (counted as `legacy_loopback` in `auth-stats.json` instead) | `source_ip`, `suppressed` |
-| `legacy-auth-refused` | runner | the shared token was presented after the switch-off: a `401`. At most once a minute per source. **An ask trigger** | `source_ip`, `suppressed` |
-| `auth-refused` | runner | a per-node credential that is tombstoned (`revoked`) or whose fingerprint is not admitted (`not-admitted`), or a bearer nobody issued (`unknown`, aggregated per source). At most once a minute per source, reason and name | `source_ip`, `reason`, `name`, `fingerprint`, `suppressed` |
+| `legacy-auth-refused` | runner | the shared token was presented after the switch-off: a `401`. At most once a minute per source. **An ask trigger** | `source_ip`, `suppressed`, and the request fields below |
+| `auth-refused` | runner | a per-node credential that is tombstoned (`revoked`) or whose fingerprint is not admitted (`not-admitted`), or a bearer nobody issued (`unknown`, aggregated per source). At most once a minute per source, reason and name. Both refusals also say WHICH request was refused, so one that arrives through a tunnel (every tunnelled peer is `127.0.0.1`) can be traced: `method`, `path` (no query string; `query` is only whether one was present) and `ua`, each printable ASCII with anything else as `?`, cut at 200 and 120 characters (`path_cut`, `ua_cut`). `path` is only the path component: a scheme and authority (userinfo included) in the request target are dropped, a first segment holding `@` or a backslash reads `?` (also after an empty authority), a `host:port` target reads `<authority>`, and a target that is no valid form reads `?`. Never the bearer or any other header. **Rule for every reader:** `path` and `ua` are the caller's own words; nothing that mints an ask, a pin, a notification or a `msg` from a refusal may copy them, only fixed template text and identifiers. They are not part of the limiter's key, a held line names the latest held request, and they never cross machines (`federation.PAYLOAD_SPECS`) | `source_ip`, `reason`, `name`, `fingerprint`, `suppressed`, `method`, `path`, `query`, `ua`, `path_cut`, `ua_cut` |
 | `address-report-refused` | runner | a per-node caller's address report named another node's fingerprint; the report is ignored. At most once a minute per source and name | `source_ip`, `name`, `fingerprint`, `claimed`, `suppressed` |
 | `legacy-switch` | `gb` | `gb peer-token legacy on/off`, or the one-shot switch-on when a pre-M1 node upgrades | `on`; `forced` on a switch-off made without the sunset evidence; `via: "upgrade"` on the automatic switch-on, `via: "hand"` on `legacy on`; `after_retire: true` on a FORCED re-enable after a switch-off retired the token, **an ask trigger**; `resumed: true` when a start finishes a switch-on a kill interrupted |
 | `legacy-switch-failed` | `gb` | the upgrade's one-shot switch-on could not create `legacy-token-ok`; the marker is dropped so the next start retries (a resumed switch-on keeps it). At most once a day; stderr says it every time. **This node refuses the shared token until it succeeds** | `via`, `error` |
@@ -825,8 +855,8 @@ decision is *about* a session but is not part of its lifecycle, so it rides its 
 session-state fold keyed on `fsession/...` never mistakes an `envelope-refused` for the session
 failing. The requester it concerns is in the payload.
 
-**The payload key is `env`** — one of the four in `events.PAYLOAD_KEYS` (`job`, `sess`, `fab`,
-`env`), and unrelated to environment variables. `requester` is filled in by
+**The payload key is `env`** — one of the nine in `events.PAYLOAD_KEYS` (`job`, `sess`, `fab`,
+`env`, `proj`, `lane`, `link`, `key`, `dev`), and unrelated to environment variables. `requester` is filled in by
 `events.envelope_event` if the caller did not set it.
 
 | `env` field | on | meaning |
@@ -859,10 +889,188 @@ envelope posts as `conductor` directly and no `envelope-*` event is emitted at a
 trust-model note at the top of `galaxybrain/envelope.py` and CONTRACT §4.1. An absence of
 refusals means nothing was refused *through this door*; it does not mean nothing was posted.
 
+---
+
+## 7b. Project, lane, link and key states, and their payloads
+
+**Numbered 7b** for the same reason as §7a: §8 onwards keep their numbers.
+
+Four families frozen together (C-00, C-01a) so that every epic that emits them codes against the
+same names: `events.PROJECT_STATES`, `events.LANE_STATES`, `events.LINK_STATES` and
+`events.KEY_STATES`, all inside `events.ALL_STATES`. Each has its own subject prefix (§2), its own
+constructor and its own payload key:
+
+| family | constructor | subject | payload key | set by the constructor |
+|---|---|---|---|---|
+| project | `project_event(state, project, payload, msg, source)` | `project/<project>` | `proj` | `proj.id` = `project` |
+| lane | `lane_event(state, project, name, payload, msg, source)` | `lane/<project>/<name>` | `lane` | `lane.lane` = `"<project>/<name>"` |
+| link | `link_event(state, peer, payload, msg, source)` | `link/<peer>` | `link` | nothing |
+| key | `key_event(state, key_id, payload, msg, source)` | `key/<key_id>` | `key` | nothing |
+
+`validate()` checks the state, the prefix and that there is at most one payload key; it does not
+require the payload. **The payload keys below are the whole of what may cross machines**
+(`federation.PAYLOAD_SPECS`): the mirror drops every other key in these payloads, and keeps
+`rule`, `step`, `reason` and `class` only as closed codes (one short lowercase token). No line in
+these families carries free text, a secret, pane content or git's stderr.
+
+**Requests carry `req_id`** (`r-` + 12 hex) inside their signed body; every answer echoes it, and
+a waiter matches on `req_id`, never on a timestamp. `project-open-requested` and
+`project-evict-requested` (like `session-end-requested`, §6) are signed exec kinds
+(`remotesig.EXEC_KINDS`, body key `proj`) and are in `federation.EXEC_KINDS_NEVER_MIRRORED`: a
+runner acts on one only when the conductor's signature verifies, and the mirror never imports one
+from a runner's bus. The runner checks that signature itself before it hands the line to the
+optional handler module (`projectops`, `sessionend`), so a handler only ever sees a verified line
+addressed to its runner; a handler that raises decides the line and never stops the runner reading
+the bus. A tick hook acts on an exec kind only through `Runner.verified_exec` or
+`Runner.verified_exec_events`.
+
+### Project states (`proj`)
+
+| state | when | payload carries |
+|---|---|---|
+| `project-registered` | a project was registered on the conductor | `id`, `file_sha256`, `by`, `remote` |
+| `project-state-changed` | a project moved from one state to another | `id`, `from`, `to`, `by`, `clearance_id` (`""` when none was needed) |
+| `project-open-requested` | the conductor asked a node to open a project's working copy (signed, never mirrored) | `id`, `name`, `req_id`, `assignee` (`name`, `fingerprint`), `remote`, `ref`, `branch`, `requested_by` |
+| `project-opened` | the node opened it | `id`, `name`, `req_id` (echoed), `sha`, `created` (true for a new clone), `branch`, `path`, `repo_config` (agent configuration files present in the copy) |
+| `project-open-refused` | the node will not open it | `id`, `name`, `req_id` (echoed), `rule`, `rules` |
+| `project-evict-requested` | the conductor asked a node to evict a working copy (signed, never mirrored) | `id`, `name`, `req_id`, `assignee`, `requested_by`, `dry` (present only when true) |
+| `project-evicted` | the node evicted it | `id`, `name`, `req_id` (echoed), `sha`, `branch`, `freed_bytes` |
+| `project-evict-refused` | the node will not evict it, or answered a dry run | `id`, `name`, `req_id` (echoed), `rule`, `rules`, `dry` (present only when true) |
+
+`req_id` is absent from a refusal of a request that carried no well-formed one. The refusal
+codes are `bad-request`, `busy`, `no-isolation-principal`, `stale-signature`, `seen-set-full`;
+for an open also `exists-dirty`, `clone-failed`, `fetch-failed`, `bad-ref`, `checkout-failed`;
+for an evict also the check codes `not-a-worktree`, `dirty`, `untracked`, `stash`, `unpushed`,
+`no-upstream`, `detached-unreachable`, `session-live`, `git-failed`, `ignored-present`,
+`submodule`, `linked-worktrees`, `origin-untrusted` (which includes an `origin` that is not the
+remote the node recorded when it opened the copy, or no such record). A dry run is always answered with `rule: dry-run`, and `rules`
+holds what the check found (empty when it found nothing).
+
+`proj` keys that may cross: `id`, `name`, `from`, `to`, `by`, `req_id`, `clearance_id`,
+`file_sha256`, `remote`, `sha`, `created`, `path`, `rules`, `freed_bytes`, `branch`, `dry`,
+`repo_config`, and `rule` (a closed code).
+
+### Lane states (`lane`)
+
+| state | when | payload carries |
+|---|---|---|
+| `lane-requested` | a lane was asked for (`gb lane up`) | `lane`, `project`, `name`, `node`, `role`, `push`, `isolation`, `template`, `spec_sha8`, `ttl_until`, `idle_reap_s`, `on_merged`, `worktree_owner`, `by`, `clearance_id` (`""` today), `req_id` |
+| `lane-up` | the lane is running | `lane`, `node`, `session`, `path`, `sha`, `req_id` (that of the run) |
+| `lane-up-failed` | the lane could not be brought up | `lane`, `node`, `step` (`policy`, `open`, `repo-config`, `session`, `clearance`, `key`), `rule`, `req_id` |
+| `lane-hold` | a hold was put on the lane | `lane`, `hold_id` (`h-` + 8 hex), `by`, `reason` (`review`, `protect`, `ask`, `template-revoked`, `operator`, `other`), `until` (epoch seconds, `0` = no expiry) |
+| `lane-unhold` | that hold was lifted | `lane`, `hold_id`, `by` |
+| `lane-down-requested` | `gb lane down` passed its holds and dry check, and is taking the lane down | `lane`, `by`, `reason` (a slug; `override-<pin id>` when a hold was overridden) |
+| `lane-held` | a take-down stopped: a hold, or the node's dry check found the copy unsafe | `lane`, `rule` (`hold:<reason>` or a check code) |
+| `lane-reaped` | the lane was taken down | `lane`, `node`, `freed_bytes`, `evicted` (false when no copy was removed), `req_id` |
+| `lane-down-failed` | taking it down failed | `lane`, `step` (`session-end`, `evict`), `rule`, `req_id` |
+| `lane-observed` | a runner's look at a working copy (`source` `runner/<node>`): on a change, and at least every 900 s | `lane`, `node`, `rules` (evict check codes), `session_live`, `last_commit_ts`, `stream_mtime`, `bytes` |
+| `lane-drift` | `gb lane inventory --emit` saw a new drift class on a lane | `lane`, `class` |
+
+Every kind except `lane-observed` is the conductor's: a mirrored one (it carries `origin`) is ignored by the fold, and a
+`lane-observed` counts only from the lane's own node. The builders are in `galaxybrain/lanes.py`. A record's
+`last_step` (`down-requested`, `session-ended`, `evicted`) is computed by the fold and is on no line. `gb lane` is
+[CLI.md](CLI.md) §16e.
+
+`lane` keys that may cross: `lane`, `project`, `name`, `node`, `role`, `push`, `isolation`,
+`template`, `spec_sha8`, `ttl_until`, `idle_reap_s`, `on_merged`, `worktree_owner`, `by`, `req_id`,
+`clearance_id`, `session`, `path`, `sha`, `hold_id`, `until`, `freed_bytes`, `evicted`, `rules`,
+`session_live`, `last_commit_ts`, `stream_mtime`, `bytes`, `key_state`, and the closed codes `step`,
+`rule`, `reason` and `class`.
+
+### Link states (`link`)
+
+| state | when | payload carries |
+|---|---|---|
+| `link-up` | the link to a peer is up | `peer`, `mode`, `since`, `source_ip` |
+| `link-down` | the link to a peer is down | `peer`, `mode`, `fails`, `since`, `reason` |
+| `link-stale` | the peer has not answered for longer than it should | `peer`, `fails`, `since` |
+| `join-invited` | an invitation to join was issued | `peer`, `name`, `invite`, `by`, `expires_at` |
+| `join-accepted` | a node joined with that invitation | `peer`, `name`, `invite`, `source_ip` |
+| `join-refused` | a join was refused | `peer`, `name`, `invite`, `source_ip`, `reason` |
+
+`link` keys that may cross: `peer`, `mode`, `fails`, `since`, `name`, `invite`, `by`,
+`expires_at`, `source_ip`, and `reason` (a closed code).
+
+`invite` is the invitation's id, never the invitation token or any other secret: mirrors copy it to
+every peer. The id's format belongs to the join design (IN-01, not built today).
+
+### Key states (`key`)
+
+| state | when | payload carries |
+|---|---|---|
+| `key-requested` | a deploy key was asked for | `key_id`, `repo`, `node`, `lane`, `template`, `spec_sha8`, `title`, `write`, `by`, `seq` (0) |
+| `key-added` | the key was added at the forge | `key_id`, `repo`, `node`, `lane`, `template`, `spec_sha8`, `title`, `write`, `by`, `seq`, `fingerprint`, `forge_id` |
+| `key-in-use` | a lane is using the key | as `key-added` |
+| `key-revoke-pending` | the key is due to be revoked | as `key-added` |
+| `key-revoked` | the key was revoked at the forge, or a key that was only requested was cancelled | as `key-added`; a cancelled request has no `fingerprint` or `forge_id` |
+| `key-revoke-failed` | revoking it failed | as `key-added` |
+| `key-orphan` | `gb keys audit` found a `lane:` key at the forge that the ledger does not hold | `key_id`, `repo`, `forge_id`, `by`, and `title` only when it has the lane-title shape |
+
+Every line's `session` is `key/<key_id>`. A ledger key id is `k-` plus 12 hex. `seq` counts the key's transitions from 0;
+the fold ignores a line whose `seq` is not the next one (a replayed line moves nothing) and any line with `origin`.
+An orphan has no ledger key: its id is `o-` plus 12 hex of sha256("<repo>\n<forge_id>"), the same at every audit,
+it carries no `seq`, and the fold ignores it.
+
+`key` keys that may cross: `key_id`, `repo`, `node`, `lane`, `template`, `spec_sha8`, `title`,
+`fingerprint`, `forge_id`, `write`, `by`. A key's private half never appears on the bus. `seq` does not cross.
+
+### Grant clearance (`grant-clearance`)
+
+Written on the local bus by brainstem's `stem-grant check --emit-clearance` (`source` `stem-grant`) and read by
+`galaxybrain/clearance.py`. Its payload is `clearance`: `id` (`c-` plus 12 hex), `capability`, `target`, `actor`,
+`grant_id`, `verified` (`signed` or `attested`) and `expires_at`. It is single use and never mirrored between machines.
+The full row is in [brainstem's schema](../../brainstem/schema/events.md).
+
+---
+
+## 7c. Device states and the `dev` payload
+
+The eye's per-device credentials (`galaxybrain/eyedevices.py`), written by `gb peer-token accept-device`
+and `gb peer-token revoke` with `source` `gb`. Constructor `device_event(state, device, payload, msg,
+source)`, subject `device/<name>`, payload key `dev`, with `dev.device` set to the name.
+
+| state | when | payload carries |
+|---|---|---|
+| `device-accepted` | a new device's digest was recorded, scope `eye-read` | `device`, `scopes`, `expires_at`, `digest_id` |
+| `device-rotated` | `--rotate` replaced a device's digest; the record is `eye-read` only | as `device-accepted`, plus `dropped_eye_act` (true when the old record held `eye-act`) |
+| `device-scope-granted` | `eye-act` was added after an `eye-act` clearance was claimed | as `device-accepted`, plus `scope`, `clearance_id` and `by` (`{uid, pid, ppid}` of the process that ran the command: its own claim, never proof) |
+| `device-revoked` | the device's digest moved to the tombstones | `device`, `scopes`, `digest_id` |
+
+**Identifiers only.** No line carries a token or a digest: `digest_id` is `d-` plus 12 hex of
+sha256(`gb-eye-device-id:` + digest), which names a credential without revealing it. **Every one wakes
+the coordinating agent**: none is in any of brainstem's quiet sets, from the first device on. They are
+local lines and `federation.PAYLOAD_SPECS` names no `dev` payload, so a mirrored copy carries none.
+
+brainstem's stemd does not trust these lines for what the store says: it reads the store itself, reports
+any change it did not see announced as `eye-device-changed` (a line covers a change only when its device
+and kind both match it), removes a revoked device's answer key, and writes `eye-device-store-unavailable`
+when it cannot consult the store, refusing every device-labelled answer key meanwhile (see
+[brainstem's schema](../../brainstem/schema/events.md), "Eye devices"). `eyedevices.store_hash()` is
+how it closes C5's stated limit (an in-place edit of the same size inside one ctime tick).
+
+---
+
 ## 8. Mirroring: `origin`, `origin_offset`, and the identity rule
 
 **A mirrored line is the source line's JSON with exactly two keys added.** Nothing else
-changes — not `ts`, not `source`, not `msg`.
+changes — not `ts`, not `source` — except that only an allow-list of keys crosses
+(`federation.foreign_line`; no pane or dialog text crosses machines). At the top level: the
+base keys, `schema`, and named ids, enums, tokens and numbers (`harness`, `waiting`, `tool`,
+`agent`, `quiet_for`, `actor`, `sender`, `rid`, ...); inside each payload object (`job`, `sess`,
+`fab`, `env`, `liveness`, `place`, `task`, `ask`, `groom`, ...) only its named keys, at every
+depth (`federation.PAYLOAD_SPECS`). Everything else is dropped, a key nobody has named yet
+included: every `reason`, `why`, `detail`, `error`, `text`, `note`, `what`, `evidence`,
+`title`, `next`, `prompt`, `command` and `requires`. Every kept value is bounded: a string
+loses its C0/C1 control and bidi/zero-width characters and is cut to 256 characters, a list keeps
+64 items, a map 32 keys, and the identifier keys (`agent`, `tool`, `waiting`, `harness`, `ntype`,
+`source`, `window`, `mid`, label and selector values) cross only when they match their pattern.
+`last_msg` arrives as `""`; `msg` arrives as `""` too, unless it FULLY matches one of its
+state's templates (`federation.FOREIGN_MSG_TEMPLATES`: the runner's job, session and runner
+lines, the auth notices, a `channel-projection`'s counts and the remote-send lines), written over
+ids, numbers and the closed reason codes of `events.MSG_REASONS`, printable ASCII of at most 300
+characters. A well-formed line is not enough. The remote-send kinds (`send-requested`,
+`send-request-accepted`, `send-request-refused`, `send-request-outcome`) cross on their own
+allow-list (`federation.REMOTE_SEND_KEYS`), their signature byte for byte.
 
 | key | type | meaning |
 |---|---|---|
@@ -976,9 +1184,11 @@ problems. It checks **shape, not truth**: whether a job really ran is the accept
 question.
 
 What it enforces: all ten base keys present; `ts` is an int; `state` is in `ALL_STATES`;
-`session` non-empty and prefixed `job/`, `fsession/`, `runner/` or `envelope/`; **at most one**
-of `job`/`sess`/`fab`/`env`; a job state has a `job` payload with a non-empty `job_id`; a session
-state has `sess`; a fabric state has `fab`. Extra top-level keys are allowed — that is what makes
+`session` non-empty and prefixed `job/`, `fsession/`, `runner/`, `envelope/`, `project/`,
+`lane/`, `link/` or `key/`; **at most one** of `job`/`sess`/`fab`/`env`/`proj`/`lane`/`link`/`key`;
+a job state has a `job` payload with a non-empty `job_id`; a session state has `sess`; a fabric
+state has `fab`; an envelope state has `env`. A project, lane, link or key state is not required
+to carry its payload. Extra top-level keys are allowed — that is what makes
 `origin`/`origin_offset` legal.
 
 Real output:
@@ -992,7 +1202,7 @@ Real output:
  'unknown state: None', 'session must not be empty']
 
 >>> events.validate(events.base("orchard", "job-running", msg="x", source="runner/host-a"))
-["session must be prefixed job/ fsession/ runner/ or envelope/: 'orchard'",
+["session must be prefixed job/ fsession/ runner/ envelope/ project/ lane/ link/ key/ or device/: 'orchard'",
  'job state without a job payload']
 
 >>> ev = events.job_event("job-done", "20260817-142530-9f3ab1", {}, "x", "runner/host-a")
@@ -1002,8 +1212,8 @@ Real output:
 ```
 
 `events.is_fabric_event(ev)` is the cheap filter for a mirror or a UI: `True` iff
-`ev["state"]` is one of the thirty-five Galaxy Brain states (`events.ALL_STATES`: nine job,
-seven session, seventeen fabric, two envelope). A cockpit hook event returns `False`:
+`ev["state"]` is one of the seventy-three Galaxy Brain states (`events.ALL_STATES`: nine job,
+nine session, seventeen fabric, two envelope, eight project, eleven lane, six link, seven key, four device). A cockpit hook event returns `False`:
 
 ```python
 >>> events.is_fabric_event({"state": "prompt-idle"})

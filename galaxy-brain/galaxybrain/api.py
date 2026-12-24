@@ -1,4 +1,4 @@
-"""The runner's inbound HTTP surface — ten routes, all of them GET, and nothing else.
+"""The runner's inbound HTTP surface — eleven routes, all of them GET, and nothing else.
 
 THE INVARIANT THIS FILE EXISTS TO MAKE TESTABLE (CONTRACT §10.1)
 ---------------------------------------------------------------
@@ -82,7 +82,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib import parse as urllib_parse
 
-from . import __version__, jobs_dir
+from . import __version__, jobs_dir, state_home
 from . import agents
 from . import bus
 from . import claim
@@ -93,6 +93,8 @@ from . import jobbodies
 from . import labels as labels_mod
 from . import screen as screen_mod
 from .spec import SHA256_RE
+from . import federation
+from . import remotesig
 from . import transport
 from .ids import now
 
@@ -117,6 +119,82 @@ _EVENT_LAST = {}
 #: the source address, so past this many keys the oldest are dropped (review, SHOULD on 6bf7118).
 _EVENT_LAST_MAX = 1024
 _EVENT_LOCK = threading.Lock()
+
+#: What a refusal event may say about the REQUEST, so a refusal that arrives through a tunnel
+#: (every tunnelled peer is 127.0.0.1) can still be traced to its caller. These are the caller's
+#: own words: printable ASCII only, bounded, anything else replaced by "?". Never the bearer, the
+#: Authorization header, a cookie or any other header, and never the query string (a query can
+#: carry a token): `query` is only whether one was present. A client that writes a secret into
+#: its own User-Agent has published it; that is out of scope.
+REFUSED_PATH_MAX = 200
+REFUSED_UA_MAX = 120
+_REFUSED_METHOD_RE = re.compile(r"[A-Z]{1,16}\Z")
+_REFUSED_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+_REFUSED_AUTHORITY_RE = re.compile(r"[^/]*:[0-9]{1,5}\Z")
+#: What `path` says for a CONNECT-style `host:port` target: the host is never recorded.
+REFUSED_AUTHORITY_FORM = "<authority>"
+
+
+def _refusal_text(value, limit, low):
+    """(`value` as data, whether it was cut). Characters outside `low`..`~` become "?", so a
+    newline, an escape sequence or a non-ASCII byte cannot reach the bus or a terminal."""
+    if not isinstance(value, str):
+        return "", False
+    cut = len(value) > limit
+    return "".join(c if low <= c <= "~" else "?" for c in value[:limit]), cut
+
+
+def _refusal_path(target):
+    """Only the PATH component of a request target that has already lost its query and fragment.
+    `http.server` does not normalise the target, so an absolute-form one (`http://user:pass@host/x`)
+    would otherwise put its userinfo on the bus (review N2 on 429728f3). The scheme and the whole
+    authority are dropped, userinfo included. A target that is none of the four RFC 9112 forms is
+    "?" rather than a guess, and so is a first segment holding an "@": no route has one, and
+    `http.server` collapses a leading `//user:pass@host/x` into exactly that before we see it."""
+    if target in ("", "*"):
+        return target
+    if target.startswith("//"):                          # a network-path reference: //authority/path
+        rest = target[2:]
+        slash = rest.find("/")
+        return _refusal_origin_path(rest[slash:]) if slash >= 0 else "/"
+    if target.startswith("/"):                           # origin-form, the ordinary case
+        return _refusal_origin_path(target)
+    scheme = _REFUSED_SCHEME_RE.match(target)
+    if scheme:                                           # absolute-form: scheme://authority/path
+        rest = target[scheme.end():]
+        slash = rest.find("/")
+        return _refusal_origin_path(rest[slash:]) if slash >= 0 else "/"
+    if _REFUSED_AUTHORITY_RE.match(target):              # authority-form (CONNECT host:port)
+        return REFUSED_AUTHORITY_FORM
+    return "?"
+
+
+def _refusal_origin_path(path):
+    """The first-segment rule, for EVERY branch of `_refusal_path` (review nit 1 on 831bcc78): an
+    empty authority (`http:///user:pass@host/x`, `///user:pass@host/x`) leaves the userinfo as the
+    path's first segment once the authority is dropped. Leading slashes collapse to one, as
+    `http.server` does, then a first segment holding "@" or a backslash reads "?"."""
+    first, sep, rest = path.lstrip("/").partition("/")
+    if "@" in first or "\\" in first:
+        return "/?" + sep + rest
+    return "/" + first + sep + rest
+
+
+def refusal_request_detail(method, raw_path, ua):
+    """The `method`, `path`, `query` and `ua` fields of an auth refusal event. Pure: no header
+    object, so nothing but these three values can leak through it."""
+    raw_path = raw_path if isinstance(raw_path, str) else ""
+    bare, mark, _query = raw_path.partition("?")
+    bare = bare.partition("#")[0]
+    path, path_cut = _refusal_text(_refusal_path(bare), REFUSED_PATH_MAX, "!")
+    agent, ua_cut = _refusal_text(ua, REFUSED_UA_MAX, " ")
+    method = method if isinstance(method, str) and _REFUSED_METHOD_RE.match(method) else "?"
+    out = {"method": method, "path": path, "query": bool(mark), "ua": agent}
+    if path_cut:
+        out["path_cut"] = True
+    if ua_cut:
+        out["ua_cut"] = True
+    return out
 
 
 def limited_event(state, key, interval_s, payload, msg, name, source, now=None):
@@ -242,6 +320,10 @@ ROUTES = (
           "CONDUCTOR ONLY: one job body (a large COMMAND argv moved off the bus, "
           "jobbodies.py), served only to the assignee of a live job whose job-queued line "
           "carries that sha; 404 for everything else. Cap 1 MiB. Never the legacy token."),
+    Route("/api/remote-send-text/<rid>", "remote_send_text",
+          "CONDUCTOR ONLY: the text of one remote-send request (it never travels on a bus), served only to the "
+          "per-node-authenticated runner the request is addressed to, while it is fresh; 404 for everything else. "
+          "Never the legacy token."),
     Route("/api/sessions/<name>/screen", "session_screen",
           "SENSITIVE (reads a pane): the session's rendered VISIBLE screen, no scrollback, "
           "SGR colour only. One request, one capture: not attach. Rate-limited (429 + "
@@ -250,14 +332,15 @@ ROUTES = (
           "INPUT.", legacy=True),
 )
 
-#: The ten paths CONTRACT §10.1 fixes. Kept as data next to the table so
+#: The eleven paths CONTRACT §10.1 fixes. Kept as data next to the table so
 #: `route_table_problems()` can compare the two and notice an addition, a removal, or a
 #: rename — a route that exists but is not in the contract is as much a finding as the
 #: reverse.
 CONTRACT_PATHS = ("/api/health", "/api/bus", "/events", "/api/jobs",
                   "/api/jobs/<job_id>", "/api/jobs/<job_id>/log",
                   "/api/sessions", "/api/sessions/<name>/stream",
-                  "/api/job-bodies/<digest>", "/api/sessions/<name>/screen")
+                  "/api/job-bodies/<digest>", "/api/sessions/<name>/screen",
+                  "/api/remote-send-text/<rid>")
 
 #: The routes that existed before per-node credentials, and so the only ones the shared legacy
 #: token may reach (M-5: "today's full rights on today's routes, no more"). A route outside
@@ -274,7 +357,7 @@ LEGACY_PATHS = CONTRACT_PATHS[:8] + ("/api/sessions/<name>/screen",)
 #: the bus and nothing else — no session streams, no job logs (DESIGN-2026-10-29 §1, Roles).
 #: The job-bodies route is a runner's too — a remote runner fetches the argv of a job assigned
 #: to it from there — and the route itself narrows it further, to the assignee of a live job.
-RUNNER_PATHS = ("/api/health", "/api/bus", "/api/job-bodies/<digest>")
+RUNNER_PATHS = ("/api/health", "/api/bus", "/api/job-bodies/<digest>", "/api/remote-send-text/<rid>")
 
 #: What a caller with NO identity may call, and only from a loopback socket peer: the liveness
 #: probe. Loopback confers no identity (security review P1, 2026-11-27), so this is not "loopback is
@@ -1023,24 +1106,39 @@ class RunnerHandler(BaseHTTPRequestHandler):
         reason = verdict.get("reason")
         if reason == "legacy-off":
             self._limited_event("legacy-auth-refused", source, REFUSED_EVENT_S,
-                                {"source_ip": source},
+                                dict(self._refusal_detail(), source_ip=source),
                                 "refused the shared legacy token from %s: the switch is off"
                                 % source)
         elif reason in ("revoked", "not-admitted"):
             self._limited_event("auth-refused", "%s|%s|%s" % (source, reason, verdict["name"]),
                                 REFUSED_EVENT_S,
-                                {"source_ip": source, "reason": reason,
-                                 "name": verdict.get("name", ""),
-                                 "fingerprint": verdict.get("fingerprint", "")},
+                                dict(self._refusal_detail(), source_ip=source, reason=reason,
+                                     name=verdict.get("name", ""),
+                                     fingerprint=verdict.get("fingerprint", "")),
                                 "refused %s credential for %s from %s"
                                 % (reason, verdict.get("name", "?"), source))
         elif reason == "unknown":
             # S-7: a bearer nobody issued, aggregated to one line per source per minute; the
             # next line carries how many were held back (`suppressed`).
             self._limited_event("auth-refused", "%s|unknown" % source, REFUSED_EVENT_S,
-                                {"source_ip": source, "reason": "unknown"},
+                                dict(self._refusal_detail(), source_ip=source,
+                                     reason="unknown"),
                                 "refused an unrecognised bearer from %s" % source)
         return None
+
+    def _refusal_detail(self):
+        """Which request was refused: method, path without its query, and User-Agent, cleaned
+        by `refusal_request_detail`. THE RULE FOR EVERY READER (review N3 on 429728f3): `path`
+        and `ua` are the caller's own words and stay in this payload. Nothing that mints an ask,
+        a pin, a notification or a `msg` from a refusal may copy them: fixed template text and
+        identifiers (`source_ip`, `reason`, `name`, `fingerprint`, `method`, `query`) only. No
+        such minter exists in this repository today; the `msg` here is the fixed template. The limiter's key does not include these, so varying them
+        cannot multiply events; the `msg` is unchanged (federation's templates), and these keys
+        are not in federation.PAYLOAD_SPECS, so they stay on this node's own bus."""
+        headers = getattr(self, "headers", None)
+        ua = headers.get("User-Agent") if headers is not None else ""
+        return refusal_request_detail(getattr(self, "command", ""), getattr(self, "path", ""),
+                                      ua)
 
     def _limited_event(self, state, key, interval_s, payload, msg):
         """At most one `state` event per `key` per `interval_s`; the next one carries how many
@@ -1172,8 +1270,9 @@ class RunnerHandler(BaseHTTPRequestHandler):
                             {"source_ip": source, "name": caller.get("name", ""),
                              "fingerprint": caller.get("fingerprint", ""),
                              "claimed": claimed},
-                            "refused %s's address report naming another node (%s)"
-                            % (caller.get("name", "?"), claimed))
+                            # `claimed` is the peer's unchecked string: payload only, never the template
+                            "refused %s's address report naming another node's fingerprint"
+                            % caller.get("name", "?"))
         return "ignored: the report names another node's fingerprint"
 
     def _route_health(self, params, query):
@@ -1230,9 +1329,29 @@ class RunnerHandler(BaseHTTPRequestHandler):
         generation = bus.read_generation(mint_if_absent=False)
         if generation:
             headers.append((transport.GENERATION_HEADER, generation))
+        headers.extend(self._remote_send_headers())
         headers.extend(self._identity_headers())
         headers.extend(self._take_report())
         return self._text(raw, 200, headers=headers)
+
+    def _remote_send_headers(self):
+        """The remote-send state on a bus answer. The plain header is a CLAIM ("on"/"off") that a runner lets switch it off
+        and never on (finding F1 on 8f23ba31). The PROOF is added only when: this machine is the conductor, the switch is on,
+        the caller is a per-node peer (never the legacy token) and it sent a well-formed nonce. It is the conductor's signature
+        over that nonce and the kill epoch (`remotesig.sign_statement`), at most one new signature per peer per
+        `remotesig.PROOF_SIGN_MIN_S` (`sign_statement_limited`, N3: one spawn of ssh-keygen each). On the conductor every read
+        here also keeps the kill epoch (`remotesig.observe_kill`)."""
+        if os.path.exists(transport.conductor_path()):
+            return [(transport.REMOTE_SEND_HEADER, "on" if federation.remote_send_on() else "off")]
+        on, epoch = remotesig.observe_kill()
+        out = [(transport.REMOTE_SEND_HEADER, "on" if on else "off")]
+        nonce = str(self.headers.get(transport.REMOTE_SEND_NONCE_HEADER) or "").strip()
+        caller = getattr(self, "_caller", None) or {}
+        if on and remotesig.NONCE_RE.match(nonce) and caller.get("kind") == "peer":
+            proof, _problem = remotesig.sign_statement_limited(caller.get("fingerprint"), nonce, epoch)   # bounded per peer (N3)
+            if proof:
+                out.append((transport.REMOTE_SEND_PROOF_HEADER, proof))
+        return out
 
     def _no_job_body(self):
         """ONE answer for every refusal on the job-bodies route, so it cannot be used to learn
@@ -1290,6 +1409,25 @@ class RunnerHandler(BaseHTTPRequestHandler):
         return self._text(raw, 200, headers=self._identity_headers(),
                           content_type="application/json")
 
+    def _route_remote_send_text(self, params, query):
+        """`GET /api/remote-send-text/<rid>`: the text of one remote-send request, which never travels on a bus (the default-on
+        ruling of 2026-12-08). Every refusal is the same 404, decided before anything is read: a malformed id, this machine
+        not being the conductor, the kill file, a caller that is not a per-node peer (the legacy token and a bare loopback
+        caller never qualify), a record that is missing, stale or unsafe, and a caller whose name is not the request's
+        `to_host`. The text itself is never logged."""
+        rid = params.get("rid") or ""
+        nothing = lambda: self._json({"error": "no such request"}, 404)    # noqa: E731
+        if not remotesig.RID_RE.match(rid) or os.path.exists(transport.conductor_path()) \
+                or not federation.remote_send_on():
+            return nothing()
+        caller = getattr(self, "_caller", None) or {}
+        if caller.get("kind") != "peer" or not caller.get("name"):
+            return nothing()
+        rec = remotesig.read_text(state_home(), rid, time.time())
+        if rec is None or rec.get("to_host") != str(caller.get("name")).strip().lower():
+            return nothing()
+        return self._json({"rid": rid, "text": rec["text"]}, 200, headers=self._identity_headers())
+
     def _route_sse(self, params, query):
         """Live tail. `id:` is the byte offset of the END of the line just sent.
 
@@ -1341,7 +1479,7 @@ class RunnerHandler(BaseHTTPRequestHandler):
                 text, new_offset = bus.read_from(offset)
                 if text:
                     cursor = max(0, new_offset - _byte_len(text))
-                    for raw in text.splitlines(True):
+                    for raw in bus.split_lines(text, True):
                         cursor += _byte_len(raw)
                         line = raw.rstrip("\n")
                         if not line.strip():

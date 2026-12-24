@@ -24,7 +24,7 @@ def claimed_unfinished(name):
                     continue
                 job_id = ev["job"].get("job_id")
                 state = ev.get("state")
-                if state in events.TERMINAL_JOB_STATES:
+                if events.is_terminal_job_event(ev):       # a forgery notice is not an ending (N5)
                     ended.add(job_id)
                 elif state == "job-claimed" and ev.get("source") == "runner/%s" % name:
                     claimed.append(job_id)

@@ -3,6 +3,7 @@
     fold(lines, records, local_host, findings, heard)   pure; updates the three dicts in place
     view(records, heard, now, local_host, include_gone) rows for display, newest class first
     refresh(path=None)                                  the cached fold, read incrementally
+    load_state(path) / advance(state, host)             the same, in parts; advance writes nothing
 
 ATTRIBUTION IS NEVER TAKEN FROM THE PAYLOAD ALONE (RFC 4.1, a security reviewer's condition 3).
 - A line mirrored from a peer (it carries `origin`) counts only for that peer's own host:
@@ -17,8 +18,9 @@ FRESHNESS. `session-state` is emitted on transitions only, so a record's age say
 whether its host is still talking. A host's freshness is the newest line of ANY kind heard from
 it: its mirrored lines for a peer, every line for this host itself, and the adapter's own lines
 (plus `host-unreachable`) for a VM. A record whose host has not been heard for STALE_AFTER
-renders `unknown (stale)`. While a `host-unreachable` episode is open, the host's records
-render `unknown (unreachable)`.
+renders `unknown (stale)`. While a `host-unreachable` or `host-not-read` episode is open, the
+host's records render `unknown (unreachable)`; the adapter's next line for the host (its
+`host-read-again`, or any transition) closes it.
 """
 import json
 import os
@@ -39,6 +41,11 @@ _ORIGIN = re.compile(rb'"origin":\s*"([^"\\]{1,64})"')
 _TS = re.compile(rb'"ts":\s*(\d{1,12})')
 _KEEP = (b'"session-state"', b'"host-unreachable"', b'"adapter:worker-panes"', b'"host-pass"',
          b'"adapter:win-watch"')
+# An adapter line that says its host was NOT read opens the host's `unknown (unreachable)`;
+# any other adapter line naming the host (host-read-again included) closes it. host-not-read
+# is the worker-panes adapter's one line for a VM it could not read (C.QUIET_HOST_READ): it
+# replaced a `session-state ... -> unknown` per pane, so it must not count as hearing the host.
+DOWN_KINDS = ("host-unreachable", "host-not-read")
 
 
 def prefilter(line, keep, heard):
@@ -71,7 +78,7 @@ def fold(lines, records, local_host, findings, heard):
             lv = ev.get("liveness") or {}
             h = lv.get("host") if isinstance(lv, dict) else None
             if isinstance(h, str) and h:
-                if ev.get("state") == "host-unreachable":
+                if ev.get("state") in DOWN_KINDS:
                     heard.setdefault("!down", {})[h] = ts
                 else:
                     heard[h] = max(heard.get(h, 0), ts)
@@ -121,32 +128,56 @@ def view(records, heard, now, local_host, include_gone=False):
     return rows
 
 
-def refresh(path=None, local_host=None):
-    """(records, heard, findings): the cached fold plus the bus bytes appended since."""
+def host_name():
+    """This host's name as a record names it: the short hostname, lower case."""
     import socket
-    local_host = local_host or socket.gethostname().split(".")[0].lower()
+    return socket.gethostname().split(".")[0].lower()
+
+
+def load_state(path=None):
+    """The fold refresh() caches, as {records, heard, findings, tail}, `tail` a C.BusTail at the
+    cached cursor. A missing, unreadable or foreign cache is an empty fold (read from byte 0).
+    Reads only."""
     path = path or os.path.join(C.state_home(), STATE_FILE)
     try:
         with open(path, encoding="utf-8") as f:
             st = json.load(f)
-        if st.get("schema") != SCHEMA:
+        if not isinstance(st, dict) or st.get("schema") != SCHEMA:
             st = {}
     except (OSError, ValueError):
         st = {}
-    records, heard, findings = st.get("records") or {}, st.get("heard") or {}, st.get("findings") or {}
     tail = C.BusTail()
     bt = st.get("tail") or {}
     if bt.get("path"):
         tail.path, tail.ino, tail.offset = bt["path"], bt.get("ino"), int(bt.get("offset") or 0)
         tail.head, tail.tail = bytes.fromhex(bt.get("head") or ""), bt.get("tail") or ""
+    return {"records": st.get("records") or {}, "heard": st.get("heard") or {},
+            "findings": st.get("findings") or {}, "tail": tail}
+
+
+def advance(state, local_host):
+    """Fold the bus bytes appended since `state`'s cursor into `state` (load_state's shape), in
+    place, and return it. Reads the bus and writes nothing: refresh() persists, and a long-lived
+    reader (stemd's /api/sessions-index, eye-contract/1) keeps its own copy in memory instead,
+    so a read never writes the CLI's cache. OSError when the bus cannot be opened."""
+    records, heard, findings = state["records"], state["heard"], state["findings"]
     lines = []
 
     def on_reset():
         records.clear()
         heard.clear()
         findings.clear()
-    tail.read(C.events_path(), lambda line: prefilter(line, lines, heard), on_reset)
+    state["tail"].read(C.events_path(), lambda line: prefilter(line, lines, heard), on_reset)
     fold(lines, records, local_host, findings, heard)
+    return state
+
+
+def refresh(path=None, local_host=None):
+    """(records, heard, findings): the cached fold plus the bus bytes appended since."""
+    local_host = local_host or host_name()
+    path = path or os.path.join(C.state_home(), STATE_FILE)
+    state = advance(load_state(path), local_host)
+    records, heard, findings, tail = state["records"], state["heard"], state["findings"], state["tail"]
     out = {"schema": SCHEMA, "records": records, "heard": heard, "findings": findings,
            "tail": {"path": tail.path, "ino": tail.ino, "offset": tail.offset,
                     "head": (tail.head or b"").hex(), "tail": tail.tail}}
@@ -221,6 +252,18 @@ def selftest():
              source="adapter:worker-panes")], recs, "falcon", finds, heard)
     v = {(r["host"], r["session"]): r["shown"] for r in view(recs, heard, 530, "falcon")}
     check(v[("farm-a", "demo-L3")] == "working", v)
+    # a VM NOT READ: the adapter's one host-not-read opens it and never counts as hearing the
+    # host; its one host-read-again closes it, the record's class unchanged
+    heard_before = heard.get("farm-a")
+    fold([json.dumps({"ts": 525, "state": "host-not-read", "source": "adapter:worker-panes",
+                      "liveness": {"host": "farm-a", "fails": 1, "records": 1}})], recs, "falcon", finds, heard)
+    v = {(r["host"], r["session"]): r["shown"] for r in view(recs, heard, 526, "falcon")}
+    check(v[("farm-a", "demo-L3")] == "unknown (unreachable)" and heard.get("farm-a") == heard_before,
+          (v, heard))
+    fold([json.dumps({"ts": 527, "state": "host-read-again", "source": "adapter:worker-panes",
+                      "liveness": {"host": "farm-a", "fails": 1, "records": 1}})], recs, "falcon", finds, heard)
+    v = {(r["host"], r["session"]): r["shown"] for r in view(recs, heard, 528, "falcon")}
+    check(v[("farm-a", "demo-L3")] == "working" and heard.get("farm-a") == 527, (v, heard))
     # S7: the Windows watcher's fold on fabric is an adapter too; its lines name the runner
     fold([sl(540, "host-a", "loop-a", "dialog", "new", source="adapter:win-watch")],
          recs, "falcon", finds, heard)

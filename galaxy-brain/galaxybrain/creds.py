@@ -401,7 +401,7 @@ def read_runner_env(path=None):
     return out
 
 
-def env_for(needs, base_env=None):
+def env_for(needs, base_env=None, project=None):
     """The whitelist door: a mapping containing ONLY the names in `needs`.
 
     Everything else the runner holds is ABSENT from the result — not empty-stringed, absent —
@@ -413,6 +413,11 @@ def env_for(needs, base_env=None):
     own base environment (typically a filtered `os.environ`) and loses to the provisioned
     file, so what the operator put in `runner.env` is what the job gets. Passing `base_env` does not
     widen the result: the whitelist is applied after the merge, to both sources equally.
+
+    A name neither source holds may come from the file secret store (`secretstore`), but only
+    when the caller passes `project`, the job's project label, and that secret's `.expose` file
+    lists it (review H13). With no label the store is not consulted at all, so a `gb secret put`
+    value never reaches a job just because the job named it.
 
     Raises `MissingCredential(name)` — name only, never a value — which the runner turns into
     `job-refused` **before a worktree exists**, so a missing credential costs nothing
@@ -433,9 +438,16 @@ def env_for(needs, base_env=None):
             raise CredentialError(
                 "invalid credential name {0!r}: needs entries must match "
                 "^[A-Z][A-Z0-9_]*$".format(name))
-        if name not in holdings:
+        if name in holdings:
+            out[name] = holdings[name]
+            continue
+        stored = None
+        if project:
+            from . import secretstore      # here: secretstore imports this module
+            stored = secretstore.value_for(name, project)
+        if stored is None:
             raise MissingCredential(name)
-        out[name] = holdings[name]
+        out[name] = stored
     return out
 
 

@@ -16,7 +16,7 @@ reference under `docs/`; the authoritative contract is `docs/CONTRACT.md`.
 There is **no build and no `pip install`** — it is stdlib-only. Clone and run:
 
 ```sh
-python3 -m unittest discover -s tests -q          # full suite (~2900 tests, about 4 min on 8 cores)
+python3 -m unittest discover -s tests -q          # full suite (~4100 tests, about 4 min on 8 cores)
 ./run-tests.sh -q                                  # the same, plus the tmux leak check (what CI runs)
 ruff check --config ruff.toml .                    # lint (dev-only tool: pip/brew install ruff)
 python3 bin/gbd --selftest                         # daemon self-check (routing/bind guard)
@@ -56,8 +56,9 @@ socket dir leaves a server that nothing can reach except by PID.
   harness's hooks — must call `bus.append`, not append directly.)
 - **Every runner HTTP route is `GET` and non-mutating** (pull model — no inbound request causes
   execution). No new non-GET route; no `GET` that mutates. This covers requests *to* a runner
-  only: a runner does not yet authenticate the server it pulls from, which is the open known
-  issue in [../SECURITY.md](../SECURITY.md).
+  only. What it pulls runs only when its pinned conductor signed it (`remotesig.verify_exec`); the
+  credential it sends before the server is authenticated is the open known issue in
+  [../SECURITY.md](../SECURITY.md).
 - **A job's `requester` is `"conductor"` or a session subject `fsession/<runner>/<name>`, and
   `spec.parse` checking it is a FORMAT gate — not the authorization gate.** Whether a session
   subject may post, bounded to which operator-authored operations and what budget, is the

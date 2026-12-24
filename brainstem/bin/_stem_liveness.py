@@ -43,6 +43,11 @@ KIND_STATE = "session-state"          # a class transition: quiet information
 KIND_STUCK = "session-stuck"          # wakes, except working-stale (owner only)
 KIND_UNOWNED = "session-unowned"      # a live session with no placement: wakes, once
 KIND_UNREACHABLE = "host-unreachable"  # once per episode: wakes
+# A worker VM the adapter could not read: ONE line for the host at the episode's first failed
+# pass (its records go unknown in the adapter's state, with no line each), and ONE when it is
+# read again. Quiet (C.QUIET_HOST_READ); a failure that persists is host-unreachable.
+KIND_NOT_READ = "host-not-read"
+KIND_READ_AGAIN = "host-read-again"
 KIND_PLACED = "session-placed"        # placement: {host, session, logical, project, kind}
 KIND_UNPLACED = "session-unplaced"    # a deliberate stop: {host, session, by} (RFC v1.3)
 # A Windows watcher job gave no usable WATCH for 15 min while its runner answered (RFC S7,

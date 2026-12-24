@@ -1,0 +1,23 @@
+{
+  "route": "GET /api/screen/<x>",
+  "case": "remote",
+  "note": "`<name>@<runner>` (URL-encoded), proxied from that runner's Galaxy Brain. `text` is filtered again here. No html and no cursor on this path.",
+  "request": {"method": "GET", "path": "/api/screen/gamma%40rok"},
+  "status": 200,
+  "exact": ["$.remote", "$.mode", "$.status", "$.cols", "$.height"],
+  "body": {
+    "session": "gamma@rok",
+    "runner": "rok",
+    "remote": true,
+    "name": "gamma",
+    "cols": 120,
+    "rows": 40,
+    "height": 40,
+    "captured_at": 1700000000,
+    "text": "hi",
+    "truncated": false,
+    "bytes": 12,
+    "mode": "read-only",
+    "status": 200
+  }
+}

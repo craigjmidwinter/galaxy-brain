@@ -24,6 +24,10 @@ Scratch only:
   read with the original environment restored (HOME, USERPROFILE, TMUX_TMPDIR, PATH, TMUX...), and the
   run prints the BEFORE count, then only "unchanged" or how many names appeared or vanished, never
   the names, and FAILS if any did.
+- a CRASH is its own verdict: python's real exit code is printed as python_exit=<code> (a native
+  access violation is 0xC0000005, printed signed), and when it is neither 0 nor 1 (unittest's own
+  codes) or unittest printed no "Ran N tests" result, the run prints verdict=CRASHED, the
+  faulthandler dump (-X faulthandler) masked as fault= lines, and exits 4 (DEFERRED is 3).
 Isolation from the live server: the enforcing shim, each test's own -L, GB_TMUX_SOCKET for the code
 under test, and the before/after check.
 A gb command job, one at a time.
@@ -68,6 +72,7 @@ $env:GB_TMUX_SOCKET = $label; $env:FABRIC_TMUX_SOCKET = $label
 foreach ($v in @('TMUX', 'TMUX_PANE', 'STEM_CONTROL_PORT')) { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
 Get-ChildItem Env: | Where-Object { $_.Name -like 'PSMUX_*' } | ForEach-Object { Remove-Item ("Env:" + $_.Name) }
 $deferred = $false
+$crashed = $false
 if ($mux) {
     # an ENFORCING tmux.exe (adds -L unless the caller names a server). Without it nothing enforces the
     # private server, so the suite runs ONLY if the default server holds no session but __warm__ (the
@@ -91,10 +96,12 @@ try {
     "verdict=DEFERRED no enforcing tmux shim and the default server holds live sessions: nothing run"
   } else {
     Push-Location galaxy-brain
-    $o = & $py -m unittest discover -s tests 2>&1 | Out-String
+    # -X faulthandler: a native crash prints which threads were where (to stderr, captured here)
+    $o = & $py -X faulthandler -m unittest discover -s tests 2>&1 | Out-String
     $rc = $LASTEXITCODE
     Pop-Location
     "rc=" + $rc
+    "python_exit=" + $rc
     $lines = $o -split "`r?`n"
     $named = @($lines | Where-Object { $_ -match '^(FAIL|ERROR): ' })
     "failures_named=" + $named.Count
@@ -123,6 +130,19 @@ try {
         }
     }
     "tail=" + ((($lines | Where-Object { $_ -match '^(Ran \d+ tests|OK|FAILED \()' }) | Select-Object -Last 3) -join ' | ')
+    # unittest exits 0 or 1 and prints "Ran N tests"; anything else is python dying under the suite
+    $ran = @($lines | Where-Object { $_ -match '^Ran \d+ tests' }).Count
+    if (($rc -ne 0 -and $rc -ne 1) -or $ran -eq 0) {
+        $crashed = $true
+        "verdict=CRASHED python exit " + $rc + " (unittest exits 0 or 1 and prints Ran N tests)"
+        $faults = @($lines | Where-Object { $_ -match '^(python(\.exe)? : )?(Windows fatal exception|Fatal Python error|Current thread|Thread 0x|Stack \(most|  File |  <no Python frame>)' }) | Select-Object -First 80
+        foreach ($x in $faults) {
+            $v = [string]$x
+            foreach ($r in $real) { $v = $v.Replace([string]$r, '<masked>') }
+            if ($v.Length -gt 300) { $v = $v.Substring(0, 300) }
+            "fault=" + $v
+        }
+    }
   }
 } finally {
     # the PRIVATE server only, while the scratch TMUX_TMPDIR it was started under is still set
@@ -141,3 +161,4 @@ else {
     "verdict=FAIL the default server's session names changed during the run"; exit 1
 }
 if ($deferred) { exit 3 }
+if ($crashed) { exit 4 }

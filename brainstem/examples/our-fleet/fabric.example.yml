@@ -1,0 +1,13 @@
+version: 1
+project: demo-proj
+remote: git@REPLACE:ME.git
+roles:
+  worker:
+    instructions: AGENTS.md
+sessions:
+  - name: demo-build-1
+    kind: lane
+    role: worker
+  - name: demo-review-1
+    kind: lane
+    role: worker

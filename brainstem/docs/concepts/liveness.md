@@ -71,6 +71,20 @@ every overdue flag fire on consecutive passes.
 episode) and `watcher-down`. Everything else on this page, `session-unobservable` included, is quiet information,
 readable on the bus by anyone who asks.
 
+## A host that cannot be read
+
+When the collector cannot read a worker VM, its sessions are not news one by one. The
+collector writes one quiet `host-not-read` line for the host. Each session's record goes
+`unknown` in the collector's own state, and its clocks stop, so the dark time never counts
+toward stuck. When the host is read again, the collector writes one quiet `host-read-again`
+line and each record takes back the class it had. A session whose class really changed
+while the host was dark gets its own `session-state` line, as any change does.
+
+If the failure persists, `host-unreachable` wakes the coordinating agent, once per episode.
+That needs three failed passes in a row, and the collector must have really tried the host on
+at least two of them. A pass on which the poller held off after an ssh failure (its backoff)
+is not a try. One failed ssh is one try, however many passes the backoff covers.
+
 ## Related
 
 - [Ownership and placement](placement.md): who a session belongs to, which decides who is paged.

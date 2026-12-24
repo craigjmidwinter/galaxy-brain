@@ -52,8 +52,8 @@ asset-check job exists).
 
 ## How deploy works
 
-`.github/workflows/pages.yml` runs when dispatched by hand (it ran on every push to `main` that touched `site/**`
-until hosted runners were switched off on 2026-12-01): it uploads
+`.github/workflows/pages.yml` runs on every push to `main` that touches `site/**`, or by hand (the deploy job runs only
+in a public repository or on a manual run): it uploads
 `site/` directly as the GitHub Pages artifact (`actions/upload-pages-artifact@v3`) and deploys it
 (`actions/deploy-pages@v4`). No build step — the artifact is exactly the directory in the repo.
 GitHub Pages must be enabled for this repository once, with the source set to **GitHub Actions**

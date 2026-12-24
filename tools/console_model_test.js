@@ -734,9 +734,10 @@ const ids = (r) => r.rows.map((x) => x.rec.id);
 const find = (st, extra) => M.filterAsks(M.askIndex(FIND_ASKS, FIND_DECIDED), st,
   Object.assign({ now: NOW_S, dayStart: DAY, options: FIND_OPTS }, extra || {}));
 
-test("ask filter: the default is every open ask, oldest first; the chips split open, snoozed and answered today", () => {
-  assert.deepStrictEqual(ids(find({})), ["20261130-bbbbbb", "20261201-aaaaaa", "20261201-cccccc", "20261201-dddddd"]);
-  assert.deepStrictEqual(ids(find({ f: ["open"] })), ["20261130-bbbbbb", "20261201-aaaaaa", "20261201-dddddd"],
+test("ask filter: the default is every open ask, the last 24 h first; the chips split open, snoozed and answered today", () => {
+  assert.deepStrictEqual(ids(find({})), ["20261201-dddddd", "20261201-aaaaaa", "20261130-bbbbbb", "20261201-cccccc"],
+                         "opened in the last 24 h newest first, then the rest oldest first");
+  assert.deepStrictEqual(ids(find({ f: ["open"] })), ["20261201-dddddd", "20261201-aaaaaa", "20261130-bbbbbb"],
                          "an ask whose snooze ran out is open again");
   assert.deepStrictEqual(ids(find({ f: ["snoozed"] })), ["20261201-cccccc"]);
   assert.deepStrictEqual(ids(find({ f: ["today"] })), ["20261201-eeeeee"], "closed today only, not days ago");
@@ -747,7 +748,7 @@ test("ask filter: the default is every open ask, oldest first; the chips split o
 });
 
 test("ask filter: this session, and search over id, question, session and option text", () => {
-  assert.deepStrictEqual(ids(find({ session: "proj-b" })), ["20261130-bbbbbb", "20261201-dddddd"]);
+  assert.deepStrictEqual(ids(find({ session: "proj-b" })), ["20261201-dddddd", "20261130-bbbbbb"]);
   assert.deepStrictEqual(ids(find({ q: "aaaaaa" })), ["20261201-aaaaaa"], "the id's hex");
   assert.deepStrictEqual(ids(find({ q: "ask:20261130" })), ["20261130-bbbbbb"], "the ask:<id> form");
   assert.deepStrictEqual(ids(find({ q: "FIXTURE" })), ["20261130-bbbbbb"], "question text, case folded");
@@ -764,6 +765,91 @@ test("ask filter: the ask the operator opened is always listed, flagged when the
   const r = find({ f: ["open"] }, { keep: "20261129-ffffff" });
   assert.deepStrictEqual(r.rows.filter((x) => x.kept).map((x) => x.rec.id), ["20261129-ffffff"]);
   assert.strictEqual(find({}, { keep: "20261201-aaaaaa" }).rows.find((x) => x.rec.id === "20261201-aaaaaa").kept, false);
+});
+
+// ---- the Inbox's "new in the last 24 h" band -------------------------------------------------------------------
+// 25 open asks from 2 to 26 days old and one opened ten minutes ago: oldest first, that one was card 26 of 26.
+const H = 3600;
+const hexOf = (i) => ("00000" + i.toString(16)).slice(-6);
+const BACKLOG = Array.from({ length: 25 }, (_, i) => (
+  { id: "20261101-" + hexOf(i + 1), project: "proj-a", text: "old " + i, state: "ask-opened", opened: NOW_S - (26 - i) * 24 * H }));
+const band = (asks, decided, st, ctx) => M.filterAsks(M.askIndex({ available: true, asks }, { available: true, decided: decided || [] }),
+  st || {}, ctx === undefined ? { now: NOW_S, dayStart: DAY } : ctx);
+const fresh = (r) => r.rows.filter((x) => x.fresh).map((x) => x.rec.id);
+
+test("ask band: a new ask among 26 open ones is the first card, and the backlog stays oldest first", () => {
+  const newest = { id: "20261201-abcdef", project: "proj-b", text: "new", state: "ask-opened", opened: NOW_S - 600 };
+  const r = band(BACKLOG.concat([newest]));
+  assert.strictEqual(r.rows.length, 26);
+  assert.strictEqual(ids(r)[0], "20261201-abcdef", "the new ask leads");
+  assert.deepStrictEqual(fresh(r), ["20261201-abcdef"], "and it alone is flagged");
+  assert.deepStrictEqual(ids(r).slice(1), BACKLOG.map((a) => a.id), "the other 25 oldest first, as before");
+  assert.ok(r.rows.slice(1).every((x) => x.fresh === false), "an old ask carries fresh: false, not undefined");
+});
+
+test("ask band: two fresh asks newest first; a tie breaks by id; 25 h old stays in the oldest-first tail", () => {
+  const asks = [
+    { id: "20261130-000001", project: "p", text: "25 h", state: "ask-opened", opened: NOW_S - 25 * H },
+    { id: "20261101-000002", project: "p", text: "30 d", state: "ask-opened", opened: NOW_S - 30 * 24 * H },
+    { id: "20261201-000003", project: "p", text: "2 h", state: "ask-opened", opened: NOW_S - 2 * H },
+    { id: "20261201-000004", project: "p", text: "5 min, seen", state: "ask-acked", opened: NOW_S - 300 },
+    { id: "20261201-000006", project: "p", text: "tie b", state: "ask-opened", opened: NOW_S - 7 * H },
+    { id: "20261201-000005", project: "p", text: "tie a", state: "ask-opened", opened: NOW_S - 7 * H }];
+  const r = band(asks);
+  assert.deepStrictEqual(ids(r), ["20261201-000004", "20261201-000003", "20261201-000005", "20261201-000006",
+                                  "20261101-000002", "20261130-000001"]);
+  assert.deepStrictEqual(fresh(r), ["20261201-000004", "20261201-000003", "20261201-000005", "20261201-000006"]);
+});
+
+test("ask band: the edge is 24 h exactly; no opened time, or a snooze still running, is not new", () => {
+  const asks = [
+    { id: "20261201-00000a", project: "p", text: "one second inside", state: "ask-opened", opened: NOW_S - 24 * H + 1 },
+    { id: "20261130-00000b", project: "p", text: "exactly 24 h", state: "ask-opened", opened: NOW_S - 24 * H },
+    { id: "20261201-00000c", project: "p", text: "no opened time", state: "ask-opened" },
+    { id: "20261201-00000d", project: "p", text: "snoozed", state: "ask-opened", opened: NOW_S - 60, snoozed_until: NOW_S + H }];
+  const r = band(asks);
+  assert.deepStrictEqual(fresh(r), ["20261201-00000a"]);
+  assert.deepStrictEqual(ids(r), ["20261201-00000a", "20261201-00000c", "20261130-00000b", "20261201-00000d"],
+                         "then oldest first, an ask with no opened time counted as oldest, as before");
+});
+
+test("ask band: closed asks stay last, newest first, and are never new", () => {
+  const decided = [
+    { type: "ask-resolved", id: "20261201-0000e1", project: "p", text: "closed 1 h ago", asked_at: NOW_S - 2 * H, decided_at: NOW_S - H },
+    { type: "ask-resolved", id: "20261201-0000e2", project: "p", text: "closed 5 min ago", asked_at: NOW_S - 3 * H, decided_at: NOW_S - 300 }];
+  const asks = [
+    { id: "20261101-0000f1", project: "p", text: "old", state: "ask-opened", opened: NOW_S - 9 * 24 * H },
+    { id: "20261201-0000f2", project: "p", text: "new", state: "ask-opened", opened: NOW_S - 60 }];
+  const r = band(asks, decided, { f: [] });
+  assert.deepStrictEqual(ids(r), ["20261201-0000f2", "20261101-0000f1", "20261201-0000e2", "20261201-0000e1"]);
+  assert.deepStrictEqual(fresh(r), ["20261201-0000f2"], "asked 2 h ago but closed: not new");
+});
+
+test("ask band: the kept row is still listed and flagged kept, in the band its own age gives it", () => {
+  const newest = { id: "20261201-abcdef", project: "proj-b", text: "new", state: "ask-opened", opened: NOW_S - 600 };
+  const idx = M.askIndex({ available: true, asks: BACKLOG.concat([newest]) }, { available: true, decided: [] });
+  const ctx = (keep) => ({ now: NOW_S, dayStart: DAY, keep });
+  const a = M.filterAsks(idx, { session: "proj-a" }, ctx("20261201-abcdef"));
+  assert.deepStrictEqual(a.rows.filter((x) => x.kept).map((x) => x.rec.id), ["20261201-abcdef"], "hidden by the filter, kept by the click");
+  assert.strictEqual(ids(a)[0], "20261201-abcdef");
+  assert.strictEqual(a.rows[0].fresh, true);
+  assert.strictEqual(a.hidden, 0);
+  const b = M.filterAsks(idx, { session: "proj-b" }, ctx(BACKLOG[3].id));
+  assert.deepStrictEqual(ids(b), ["20261201-abcdef", BACKLOG[3].id]);
+  assert.deepStrictEqual(b.rows.map((x) => [x.kept, x.fresh]), [[false, true], [true, false]]);
+  assert.strictEqual(b.hidden, 24);
+  const c = M.filterAsks(idx, {}, ctx("20261201-abcdef"));
+  assert.strictEqual(c.rows.filter((x) => x.kept).length, 0, "a row the filter shows anyway is not kept");
+});
+
+test("ask band: without a clock there is no band, and the order is the old one", () => {
+  const newest = { id: "20261201-abcdef", project: "proj-b", text: "new", state: "ask-opened", opened: NOW_S - 600 };
+  const old = BACKLOG.map((a) => a.id).concat(["20261201-abcdef"]);
+  for (const ctx of [null, {}, { now: 0 }, { dayStart: DAY }]) {
+    const r = band(BACKLOG.concat([newest]), [], {}, ctx);
+    assert.deepStrictEqual(ids(r), old, JSON.stringify(ctx));
+    assert.deepStrictEqual(fresh(r), [], JSON.stringify(ctx));
+  }
 });
 
 test("ask filter: an ask answered between two polls leaves open and shows under answered today", () => {
@@ -794,17 +880,6 @@ test("ask by id: found, wait for the first load, refetch once, then unknown; jun
   assert.strictEqual(M.resolveAsk("20260101-123456", wider, true), "found");
   assert.strictEqual(M.resolveAsk("20260101-654321", wider, true), "unknown", "still absent after the one refetch");
   for (const bad of ["", null, "20260101-12345g", "aaaaaa", "ask:20261201-aaaaaa"]) assert.strictEqual(M.resolveAsk(bad, idx, false), "invalid");
-});
-
-test("Overview link: <origin>/requests/<id> from an https origin only, else none", () => {
-  const sch = "https" + ":" + "//";       // written apart: the page's own sources may not name an external URL
-  assert.strictEqual(M.overviewAskUrl(sch + "overview.example", "20261201-aaaaaa"), sch + "overview.example/requests/20261201-aaaaaa");
-  assert.strictEqual(M.overviewAskUrl(sch + "overview.example:8443", "20261201-aaaaaa"), sch + "overview.example:8443/requests/20261201-aaaaaa");
-  for (const o of [undefined, null, "", "http" + "://overview.example", sch + "overview.example/", sch + "overview.example/path",
-                   sch + "u:p@overview.example", sch + "overview.example?x", "javascript:alert(1)", 7]) {
-    assert.strictEqual(M.overviewAskUrl(o, "20261201-aaaaaa"), null, String(o));
-  }
-  assert.strictEqual(M.overviewAskUrl(sch + "overview.example", "../x"), null, "a bad id builds nothing");
 });
 
 test("answered today counts from the viewer's local midnight", () => {

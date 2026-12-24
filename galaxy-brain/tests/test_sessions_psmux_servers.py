@@ -95,14 +95,25 @@ if verb in ("has-session", "list-panes", "set-environment", "kill-session", "pip
         s["env"][rest[-2]] = rest[-1]; save()
     elif verb == "kill-session":
         del srv["sessions"][n]
-        if not srv["sessions"]:
-            del st["servers"][label]                   # psmux/tmux: the last session takes the server
-        save()
+        if not srv["sessions"] and not os.environ.get("FAKE_PSMUX_KEEPS_SERVER"):
+            del st["servers"][label]                   # tmux: the last session takes the server
+        save()                                         # psmux 3.3.8 keeps it (FAKE_PSMUX_KEEPS_SERVER)
     elif verb == "pipe-pane":
         s["pipe"] = rest[-1] if len(rest) > 2 else ""; save()
     elif verb == "capture-pane":
         sys.stdout.write(s["screen"] + "\n")
     sys.exit(0)
+if verb == "list-sessions":
+    if srv is None:
+        sys.stderr.write("no server running\n"); sys.exit(1)
+    for n in sorted(srv["sessions"]):
+        print(n)
+    sys.exit(0)
+if verb == "kill-server":
+    if srv is None:
+        sys.stderr.write("no server running\n"); sys.exit(1)
+    del st["servers"][label]
+    save(); sys.exit(0)
 sys.stderr.write("fake tmux: unsupported verb %r\n" % verb)
 sys.exit(2)
 '''
@@ -248,6 +259,54 @@ class PsmuxServersTests(unittest.TestCase):
                 self.assertRegex(t, r"^=[ab]:[0-9]+$", "a qualified pane target, never a bare id: %r" % argv)
         self.assertEqual(self.servers(), {})
 
+    def test_a_psmux_server_kept_after_its_last_session_is_killed_at_end(self):
+        # psmux 3.3.8 (measured on the Windows gate box): kill-session of the only session leaves the
+        # server and its shells running, list-sessions empty, until kill-server on that -L label
+        self.psmux()
+        os.environ["FAKE_PSMUX_KEEPS_SERVER"] = "1"
+        sessions.create("runner1", "a", self.spec())
+        sessions.create("runner1", "b", self.spec())
+        self.clear_log()
+        sessions.end("a", "test")
+        self.assertEqual(self.servers(), {"gb-b": ["b"]}, "a's own server ended, b's untouched")
+        kills = [c for c in self.calls() if verb_of(c) == "kill-server"]
+        self.assertEqual(kills, [["-L", "gb-a", "kill-server"]])
+        ended = [c for c in self.calls() if verb_of(c) in ("kill-session", "list-sessions", "kill-server")]
+        self.assertEqual([verb_of(c) for c in ended], ["kill-session", "list-sessions", "kill-server"])
+        sessions.end("b", "test")
+        self.assertEqual(self.servers(), {})
+        again = sessions.end("a", "test")
+        self.assertTrue(again["already_ended"])
+
+    def test_a_server_still_holding_a_session_is_not_killed_at_end(self):
+        self.psmux()
+        os.environ["FAKE_PSMUX_KEEPS_SERVER"] = "1"
+        sessions.create("runner1", "a", self.spec())
+        # someone put a second session on a's server by hand: it is not gb's to end
+        with open(self.fake_state, encoding="utf-8") as f:
+            st = json.load(f)
+        st["servers"]["gb-a"]["sessions"]["handmade"] = dict(st["servers"]["gb-a"]["sessions"]["a"])
+        with open(self.fake_state, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        sessions.end("a", "test")
+        self.assertEqual(self.servers(), {"gb-a": ["handmade"]})
+        self.assertEqual([c for c in self.calls() if verb_of(c) == "kill-server"], [])
+
+    def test_tmux_ending_the_server_itself_needs_no_kill_server(self):
+        self.psmux()
+        sessions.create("runner1", "a", self.spec())
+        self.clear_log()
+        sessions.end("a", "test")
+        self.assertEqual(self.servers(), {})
+        self.assertEqual([c for c in self.calls() if verb_of(c) == "kill-server"], [])
+
+    def test_the_environment_server_is_never_killed_at_end(self):
+        self.psmux(False)
+        os.environ["FAKE_PSMUX_KEEPS_SERVER"] = "1"
+        sessions.create("runner1", "a", self.spec())
+        sessions.end("a", "test")
+        self.assertEqual([c for c in self.calls() if verb_of(c) == "kill-server"], [])
+
     def test_the_record_wins_over_a_label_set_after_the_create(self):
         self.psmux()
         sessions.create("runner1", "a", self.spec())
@@ -364,12 +423,6 @@ class PsmuxServersTests(unittest.TestCase):
         pipes = [c for c in self.calls() if verb_of(c) == "pipe-pane"]
         self.assertRegex(pipes[0][pipes[0].index("-t") + 1], r"^%[0-9]+$", "the pane-id target is unchanged")
 
-    def test_the_real_detection_is_the_packages_own(self):
-        with mock.patch.object(sessions.os, "name", "nt"):
-            self.assertTrue(sessions.is_psmux())
-        with mock.patch.object(sessions.os, "name", "posix"):
-            self.assertFalse(sessions.is_psmux())
-
     # ---- labels ------------------------------------------------------------------------
 
     def test_the_label_is_derived_validated_and_a_bad_one_refused(self):
@@ -409,6 +462,75 @@ class PsmuxServersTests(unittest.TestCase):
         self.assertEqual(self.servers(), {"": ["a", "b"]}, "the fault puts both on the default server")
         self.assertNotEqual(misaddressed(self.calls(), {"a": "gb-a", "b": "gb-b"}), [])
         self.assertTrue([c for c in self.calls() if label_of(c) is None])
+
+
+class IsPsmuxDetectionTests(unittest.TestCase):
+    """`is_psmux()` asks `<tmux_path()> -V`; the platform is only the fallback."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="gbdetect-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        sessions._reset_is_psmux()
+        self.addCleanup(sessions._reset_is_psmux)
+        patcher = mock.patch.dict(os.environ, {})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def binary(self, output, code=0):
+        """Point GB_TMUX at a fake named `tmux` that prints `output` and exits `code`."""
+        script = os.path.join(self.root, "v.py")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("import sys\nprint(%r)\nsys.exit(%d)\n" % (output, code))
+        if os.name == "nt":
+            path = os.path.join(self.root, "tmux.cmd")
+            with open(path, "w") as f:
+                f.write('@echo off\r\n"%s" "%s" %%*\r\n' % (sys.executable, script))
+        else:
+            path = os.path.join(self.root, "tmux")
+            with open(path, "w") as f:
+                f.write('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, script))
+            os.chmod(path, 0o700)
+        os.environ["GB_TMUX"] = path
+
+    def detect(self, platform):
+        sessions._reset_is_psmux()
+        with mock.patch.object(sessions.os, "name", platform):
+            return sessions.is_psmux()
+
+    def test_a_binary_saying_psmux_is_psmux_on_every_os(self):
+        for output in ("psmux 3.3.8", "PSMux 3.3.8"):
+            self.binary(output)
+            self.assertTrue(self.detect("posix"))
+            self.assertTrue(self.detect("nt"))
+
+    def test_a_binary_saying_tmux_is_not_psmux_on_every_os(self):
+        self.binary("tmux 3.4")
+        self.assertFalse(self.detect("posix"))
+        self.assertFalse(self.detect("nt"))
+
+    def test_a_failing_binary_falls_back_to_the_platform(self):
+        self.binary("psmux 3.3.8", code=1)
+        self.assertFalse(self.detect("posix"))
+        self.assertTrue(self.detect("nt"))
+
+    def test_no_binary_or_no_answer_falls_back_to_the_platform(self):
+        self.binary("tmux 3.4")
+        for failure in (OSError("cannot run"), sessions.subprocess.TimeoutExpired("tmux", 2)):
+            with mock.patch.object(sessions.subprocess, "run", side_effect=failure):
+                self.assertFalse(self.detect("posix"))
+                self.assertTrue(self.detect("nt"))
+        os.environ["GB_TMUX"] = os.path.join(self.root, "absent")
+        self.assertFalse(self.detect("posix"))
+        self.assertTrue(self.detect("nt"))
+
+    def test_the_binary_is_asked_once_per_process(self):
+        self.binary("psmux 3.3.8")
+        with mock.patch.object(sessions.subprocess, "run", wraps=sessions.subprocess.run) as run:
+            self.assertTrue(sessions.is_psmux())
+            self.assertTrue(sessions.is_psmux())
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args[0][0][1:], ["-V"])
+        self.assertEqual(run.call_args[1]["timeout"], 2)
 
 
 if __name__ == "__main__":

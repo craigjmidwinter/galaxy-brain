@@ -1,0 +1,51 @@
+{
+  "route": "GET /api/federation",
+  "case": "ok",
+  "note": "One reachable runner with one live session, and one runner whose bearer is withheld (listed, never connected to). The selftest's other runners fail in their own ways and show as unreachable rows like the second one.",
+  "request": {"method": "GET", "path": "/api/federation"},
+  "status": 200,
+  "body": {
+    "at": 1700000000,
+    "self": "host-a",
+    "runners": [
+      {
+        "runner": "rok",
+        "host": "127.0.0.1",
+        "os": "linux",
+        "reachable": true,
+        "error": "",
+        "bearer": "lan-http",
+        "addr": "127.0.0.1",
+        "sessions": [
+          {
+            "session": "gamma",
+            "runner": "rok",
+            "live": true,
+            "harness": "claude",
+            "cwd": "/work/gamma",
+            "kind": "agent",
+            "created": 1700000000,
+            "brief": "claude",
+            "state": "",
+            "by": "",
+            "ts": 0,
+            "msg": "",
+            "last_msg": "",
+            "recent": [],
+            "source": "gbd+bus"
+          }
+        ]
+      },
+      {
+        "runner": "rwith",
+        "host": "127.0.0.1",
+        "os": "linux",
+        "reachable": false,
+        "error": "bearer not granted",
+        "bearer": "withheld",
+        "addr": "",
+        "sessions": []
+      }
+    ]
+  }
+}

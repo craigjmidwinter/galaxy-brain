@@ -41,13 +41,15 @@ def test_pin(seed):
 
 
 def test_signed_fields(seed, item, *, answered_at, seq, choice=None, decision=None,
-                       text=None, for_=FOR, resolver=RESOLVER):
+                       text=None, dismiss=False, for_=FOR, resolver=RESOLVER):
     """The N5 fields Overview adds to a respond body (server/requests.js
-    sendBody), signed with `seed` over the public feed item `item`."""
+    sendBody), signed with `seed` over the public feed item `item`.
+    `dismiss=True` signs the card's reserved "Dismiss / not needed"."""
     kid = sorted(test_pin(seed))[0]
     h = A.ask_sha256(item)
     obj = A.answer_object(kid, item, ask_hash=h, answered_at=answered_at, seq=seq,
-                          for_=for_, resolver=resolver, choice=choice, decision=decision, text=text)
+                          for_=for_, resolver=resolver, choice=choice, decision=decision, text=text,
+                          dismiss=dismiss)
     out = {"attest": {"alg": "ed25519", "kid": kid, "sig": A._b64url(test_sign(seed, A.message(obj)))},
            "answered_at": answered_at, "seq": seq, "ask_sha256": h, "class": obj["class"]}
     if choice is not None:

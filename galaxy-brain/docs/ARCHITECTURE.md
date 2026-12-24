@@ -67,7 +67,7 @@ flowchart LR
         rd -->|"job-claimed, job-running, job-done"| rbus
       end
 
-      win["Windows runner, LAN — jobs, and sessions through psmux. Scheduled Task supervision (install-windows-stack.ps1; install-service.ps1 for gbd alone). Experimental: the repository's docs/WINDOWS.md."]
+      win["Windows runner, LAN — jobs, and sessions through psmux. Scheduled Task supervision (install-windows-stack.ps1). Experimental: the repository's docs/WINDOWS.md."]
     end
 
     pub["public internet / any globally-routable address"]
@@ -458,7 +458,7 @@ flowchart TD
     stamped -->|"yes"| skipm["skipped_mirrored. Loop prevention lives in mirrored_line, which REFUSES to stamp a stamped line. Feed this module its own output and it produces nothing"]
     stamped -->|"no"| dup{"origin_offset STRICTLY GREATER than last_mirrored_offset?"}
     dup -->|"no"| skipd["skipped_duplicate. Dedup is ONE INTEGER COMPARE — no in-memory set to bound, no tail-scan on startup"]
-    dup -->|"yes"| app{"bus.append the verbatim line plus exactly two keys"}
+    dup -->|"yes"| app{"bus.append the line (allow-listed keys only, prose left behind) plus exactly two keys"}
     app -->|"False, full disk"| stop["stop the batch AT this line and record a cursor that RESUMES HERE. Advancing past an event we failed to write is the one thing worse"]
     app -->|"True"| ok["mirrored += 1, last_mirrored_offset = this origin_offset"]
     ok --> cur["AFTER the appends: one atomic temp+rename cursor carrying offset, last_mirrored_offset and origin_size TOGETHER"]

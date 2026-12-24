@@ -265,7 +265,7 @@ class SlotCommandTest(unittest.TestCase):
         # applies — between two DIFFERENT tmux servers, sharing neither prefix nor client.
         slot = {"kind": "session", "target": "probe", "node": "host-e"}
         argv = ws.slot_command(slot, local_node="laptop", host="10.0.0.1")
-        self.assertEqual(argv, ["ssh"] + ws.SSH_KEEPALIVE + ["-t", "10.0.0.1", ws.REMOTE_TMUX_PATH + " tmux attach -t '=probe'"])
+        self.assertEqual(argv, ["ssh"] + ws.SSH_KEEPALIVE + ["-t", "--", "10.0.0.1", ws.REMOTE_TMUX_PATH + " tmux attach -t '=probe'"])
         self.assertFalse(ws.is_local_session_slot(slot, "laptop"))
 
     def test_a_remote_slot_carries_its_socket(self):
@@ -273,7 +273,7 @@ class SlotCommandTest(unittest.TestCase):
                                 "node": "host-e"}, local_node="laptop", host="h")
         self.assertEqual(argv[-1], ws.REMOTE_TMUX_PATH + " tmux -L fabric attach -t '=cc-pilot'")
 
-    def test_a_remote_target_is_QUOTED_for_the_far_shell(self):
+    def test_a_remote_target_that_is_not_a_plain_name_is_REFUSED(self):
         """`ssh` hands its command to a shell ON THE FAR HOST — so this is the one place in eye
         where a name becomes shell syntax.
 
@@ -281,16 +281,14 @@ class SlotCommandTest(unittest.TestCase):
         easy to miss: the remote path joins its argv into a STRING because ssh's interface is a
         string. A session called `x;curl …|sh` then runs on the far host the moment somebody
         points a panel at it. Session names are not a trust boundary — they come off the fabric,
-        from whoever created the session — so the name is quoted rather than trusted.
+        from whoever created the session. This once QUOTED such a name; quoting does not hold
+        from a Windows eye or to a cmd.exe far end, so the name is refused and nothing is built
+        (`tests/test_remote_names.py` has the table).
         """
-        argv = ws.slot_command({"kind": "session", "target": "x; touch /tmp/pwned",
-                                "node": "host-e"}, local_node="laptop", host="h")
-        # The metacharacter is still THERE — inside quotes, so the far shell passes it to tmux
-        # as part of a session name instead of reading it as a second command.
-        self.assertEqual(argv[-1], ws.REMOTE_TMUX_PATH + " tmux attach -t '=x; touch /tmp/pwned'")
-        argv = ws.slot_command({"kind": "session", "target": "probe", "socket": "s; id",
-                                "node": "host-e"}, local_node="laptop", host="h")
-        self.assertEqual(argv[-1], ws.REMOTE_TMUX_PATH + " tmux -L 's; id' attach -t '=probe'")
+        self.assertIsNone(ws.slot_command({"kind": "session", "target": "x; touch /tmp/pwned",
+                                           "node": "host-e"}, local_node="laptop", host="h"))
+        self.assertIsNone(ws.slot_command({"kind": "session", "target": "probe", "socket": "s; id",
+                                           "node": "host-e"}, local_node="laptop", host="h"))
 
     def test_a_command_slot_runs_its_argv_verbatim(self):
         # fab does not know what a note is. It knows a slot hosts a command.
@@ -1140,7 +1138,7 @@ class DrivingTmuxTest(unittest.TestCase):
         self.assertIsNone(ws.local_attach_argv({"target": ""}))
         cmd = {"kind": ws.SLOT_COMMAND, "command": ["stem-board-tui"], "node": "falcon"}
         self.assertEqual(ws.slot_command(cmd, "host-b", host="h"),
-                         ["ssh"] + ws.SSH_KEEPALIVE + ["-t", "h", "stem-board-tui"])
+                         ["ssh"] + ws.SSH_KEEPALIVE + ["-t", "--", "h", "stem-board-tui"])
         self.assertIsNone(ws.slot_command(cmd, "host-b", host=""))
         self.assertEqual(ws.slot_command(cmd, "falcon"), ["stem-board-tui"])
         self.assertEqual(ws.slot_command(dict(cmd, node=""), "host-b"), ["stem-board-tui"])
@@ -1539,7 +1537,7 @@ class PickListTest(unittest.TestCase):
                 "socket": row["socket"]}
         self.assertFalse(ws.is_local_session_slot(slot, "laptop"))
         self.assertEqual(ws.slot_command(slot, local_node="laptop", host="10.0.0.9"),
-                         ["ssh"] + ws.SSH_KEEPALIVE + ["-t", "10.0.0.9", ws.REMOTE_TMUX_PATH + " tmux attach -t '=pilot-probe'"])
+                         ["ssh"] + ws.SSH_KEEPALIVE + ["-t", "--", "10.0.0.9", ws.REMOTE_TMUX_PATH + " tmux attach -t '=pilot-probe'"])
 
     def test_picking_a_local_row_stays_on_the_join_pane_path(self):
         row = self._by_name(self._merged())["orchard"]
@@ -2218,12 +2216,12 @@ class RemoteTmuxPathTest(unittest.TestCase):
     """A Mac's non-interactive ssh PATH has no Homebrew, so `tmux` was not found there."""
 
     def test_the_remote_attach_extends_path_after_the_hosts_own(self):
-        argv = ws.slot_command({"kind": ws.SLOT_SESSION, "target": "pac-dashboard",
+        argv = ws.slot_command({"kind": ws.SLOT_SESSION, "target": "demo-frontend",
                                 "node": "laptop"}, "host-b", host="alice@192.0.2.11")
         self.assertEqual(argv[0], "ssh")
-        self.assertEqual(argv[-3:-1], ["-t", "alice@192.0.2.11"])
+        self.assertEqual(argv[-4:-1], ["-t", "--", "alice@192.0.2.11"])
         self.assertTrue(argv[-1].startswith("PATH=$PATH:/opt/homebrew/bin"))
-        self.assertTrue(argv[-1].endswith("tmux attach -t '=pac-dashboard'"))
+        self.assertTrue(argv[-1].endswith("tmux attach -t '=demo-frontend'"))
 
     def test_no_double_quote_reaches_powershell(self):
         """PowerShell 5.1 does not escape an embedded `"` in a native argument."""
@@ -2234,7 +2232,7 @@ class RemoteQuoteTest(unittest.TestCase):
     """zsh expands a leading `=` as a command lookup; the target must reach tmux as written."""
 
     def test_an_equals_word_is_quoted_for_zsh(self):
-        self.assertEqual(ws._remote_quote("=pac-dashboard"), "'=pac-dashboard'")
+        self.assertEqual(ws._remote_quote("=demo-frontend"), "'=demo-frontend'")
 
     def test_ordinary_words_are_left_as_shlex_leaves_them(self):
         self.assertEqual(ws._remote_quote("attach"), "attach")

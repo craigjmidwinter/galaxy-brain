@@ -37,10 +37,10 @@ These surfaces are covered by the rules below. Anything not listed is internal.
 
 Some stemd routes act as the operator or can expose secrets. They are **documented, so that nobody has to discover
 them, but they are internal and unstable**: this policy makes no promise about them, and they may change or disappear
-in any release. They are listed in the "Control and sensitive routes" section of
-[`brainstem/SECURITY.md`](brainstem/SECURITY.md), linked from the stemd API reference, and never in the stable
-reference itself. Each entry there states the route's power, its token and scope, and whether it is reachable locally
-or over the LAN:
+in any release. They are listed in the "Unstable HTTP routes" section of
+[`brainstem/SECURITY.md`](brainstem/SECURITY.md#unstable-http-routes), linked from the stemd API reference, and never
+in the stable reference itself. That section states what each route can do, which routes are loopback-only, and the
+credential the rest need off loopback:
 
 | route | power |
 |---|---|
@@ -49,6 +49,7 @@ or over the LAN:
 | `/api/transcript` | a session's transcript |
 | `/api/unlock` | needs the LAN token |
 | `/api/secret-inventory` | secret names only; there is no read path for values |
+| `/api/sessions-index`, `/api/focus` | read only: every session stemd knows, with its records, and where the operator last pointed the mirror |
 
 The release conditions on these routes (a local-only default bind, scoped tokens refused on type, pane and unlock, and
 no route that returns a secret value) are security requirements, tracked in `brainstem/SECURITY.md`, not stability
@@ -91,11 +92,11 @@ A public item is removed or changed incompatibly only when all of these hold:
     `cc-flag.sh`), never in a constructor, and a number the writer already set is kept. `stem-grant` writes its
     own lines unchanged. Readers use `galaxybrain.events.schema_of` or `_stem.event_schema`, where missing means
     1. A federation mirror copies a peer's line verbatim and does not stamp it.
-  - **Enforced by:** the CI job `suite` (`.github/workflows/ci.yml:58`, every cell) runs
+  - **Enforced by:** the CI job `suite` (`.github/workflows/ci.yml:75`, every cell) runs
     `galaxy-brain/tests/test_event_schema.py`, which fails when a galaxybrain writer omits the key
     (`test_append_stamps_every_line`, `test_no_writer_in_the_package_skips_the_marker`, lines 97 and 152) and when a
     generic reader refuses a number above 1 (`test_generic_readers_accept_a_number_above_one`, line 125). The same job
-    runs brainstem's `run-tests.sh` (`.github/workflows/ci.yml:61`), whose `stem-hook --selftest` checks every
+    runs brainstem's `run-tests.sh` (`.github/workflows/ci.yml:78`), whose `stem-hook --selftest` checks every
     brainstem writer and scans `bin/` for an unstamped one (`brainstem/bin/stem-hook`; the assertion is "the scan must catch an unstamped writer").
 - **Additive changes keep the number:** a new state, a new optional payload field, or a new payload key (one payload
   key per line still applies). This is the "additive only" rule `brainstem/schema/events.md` already states.
@@ -121,11 +122,12 @@ These may change in any release, without notice:
 
 ## How this is checked
 
-**Enforced by** the CI job `surface` (`.github/workflows/ci.yml:201-215`): its fault test, `check` and `compare`.
+**Enforced by** the CI job `surface` (`.github/workflows/ci.yml:310-326`): its fault test, `check` and `compare`.
 `tools/stability.py` generates a surface file from the code (argparse trees, `MANIFEST.json` entry points, event
 states and keys, the gbd and stemd route tables, input-document versions), fails CI on an uncommitted diff, and
 compares it with the last tag: a removed or changed item needs an earlier `Deprecated` entry and a higher MINOR, an
-added item needs an `Added` line, and a PATCH with any surface change fails.
+added item needs an `Added` line, and a PATCH with any surface change fails. A flag or argument that only accepts more (new choices, or a
+flag that became repeatable) counts as added.
 
 - **What ships now:** `tools/stability.py generate` writes [`docs/SURFACE.json`](docs/SURFACE.json) from the
   code. It covers:

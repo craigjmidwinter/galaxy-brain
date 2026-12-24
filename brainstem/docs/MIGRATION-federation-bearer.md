@@ -37,6 +37,16 @@ and Administrators (an unknown SID included); other accounts may read it.
 line for the conductor whose `host=` equals the `host` in `conductor.json`. If that line is missing, B stays
 local-only and logs `fed-bearer-withheld` with reason `not-listed`. The fix is to add the line.
 
+## Pausing a peer
+
+To stop this node connecting to a peer without deleting its line, add `,paused=<why>` (for example
+`,paused=until-fix`) to its labels. A paused line is withheld with reason `paused` and never connected to, even
+if it also carries `bearer=`; an empty `paused=` is no pause. Its 6-hourly `fed-bearer-withheld` line is quiet
+for the Conductor (`runner-paused`).
+
+A pause is outbound only: it does not stop the peer calling this node with a credential it already holds. To cut
+a peer off, also revoke its credential. To resume, remove the `paused=` label.
+
 ## Peers on your own tailnet
 
 If two machines are nodes of a Tailscale or Headscale tailnet **that you control**, the peer line can carry

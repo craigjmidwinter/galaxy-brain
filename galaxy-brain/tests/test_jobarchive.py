@@ -9,12 +9,17 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
-from galaxybrain import api, jobarchive, jobs_dir
+from galaxybrain import api, jobarchive, jobs_dir, proc, worktree
 from tests.test_api import ApiTestCase, raw_request
+
+#: The real probe, captured before any test stubs it (the Windows-liveness tests drive it).
+REAL_PID_EXISTS = jobarchive._pid_exists
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GB = os.path.join(os.path.dirname(HERE), "bin", "gb")
@@ -32,6 +37,10 @@ UNCLAIMED = "20231114-000400-5bec00"
 def write(path, obj):
     with open(path, "w", encoding="utf-8") as f:
         f.write((json.dumps(obj) if not isinstance(obj, str) else obj) + "\n")
+
+
+#: The argv prefix of the unattended removal.
+REMOVE = list(worktree.PINNED) + ["worktree", "remove"]
 
 
 class Archive(ApiTestCase):
@@ -177,6 +186,97 @@ class Archive(ApiTestCase):
         report = jobarchive.archive(7 * 86400, when=NOW)
         self.assertEqual([DONE_OLD], report["worktree_left"])
         self.assertTrue(os.path.isdir(wt))
+
+    # ----- Windows liveness (fix/runner-orphan-after-spawn): proc.pid_start decides -----
+
+    def windows(self, starts, unknown=()):
+        """Windows, with the REAL `_pid_exists` and a fake `proc.pid_state`: a pid in `starts` is
+        ALIVE with that start, one in `unknown` could not be checked (a timeout), any other GONE."""
+        olds = (jobarchive._is_windows, jobarchive._state_of, jobarchive._pid_exists)
+        jobarchive._is_windows = lambda: True
+
+        def state(pid):
+            if pid in unknown:
+                return proc.PID_UNKNOWN, ""
+            if pid in starts:
+                return proc.PID_ALIVE, starts[pid]
+            return proc.PID_GONE, ""
+        jobarchive._state_of = state
+        jobarchive._pid_exists = REAL_PID_EXISTS
+        self.addCleanup(lambda: (setattr(jobarchive, "_is_windows", olds[0]),
+                                 setattr(jobarchive, "_state_of", olds[1]),
+                                 setattr(jobarchive, "_pid_exists", olds[2])))
+
+    def test_windows_a_timeout_keeps_the_worktree(self):
+        """A PowerShell/WMI timeout or error is UNKNOWN, never gone: the worktree stays."""
+        wt = self.wt(DONE_OLD)
+        self.windows({}, unknown={7})
+        report = jobarchive.archive(7 * 86400, when=NOW)
+        self.assertEqual([DONE_OLD], report["worktree_left"], report)
+        self.assertIn("could not be checked", report["worktree_left_reasons"][0]["reason"])
+        self.assertTrue(os.path.isdir(wt))
+
+    def test_windows_a_timeout_with_no_recorded_start_also_keeps_it(self):
+        wt = self.wt(DONE_OLD)
+        write(os.path.join(self.live, DONE_OLD + ".child"), {"pid": 7})
+        self.windows({}, unknown={7})
+        self.assertEqual([DONE_OLD], jobarchive.archive(7 * 86400, when=NOW)["worktree_left"])
+        self.assertTrue(os.path.isdir(wt))
+
+    def test_windows_a_dead_child_lets_the_worktree_go(self):
+        wt = self.wt(DONE_OLD)
+        self.windows({})                                   # kernel32: no such process
+        report = jobarchive.archive(7 * 86400, when=NOW)
+        self.assertEqual([DONE_OLD], report["worktree_removed"], report)
+        self.assertFalse(os.path.exists(wt))
+
+    def test_windows_a_live_child_with_its_start_time_is_kept(self):
+        wt = self.wt(DONE_OLD)
+        self.windows({7: "1"})
+        report = jobarchive.archive(7 * 86400, when=NOW)
+        self.assertEqual([DONE_OLD], report["worktree_left"])
+        self.assertIn("still running", report["worktree_left_reasons"][0]["reason"])
+        self.assertTrue(os.path.isdir(wt))
+
+    def test_windows_a_reused_pid_with_another_start_time_lets_it_go(self):
+        wt = self.wt(DONE_OLD)
+        self.windows({7: "99"})
+        report = jobarchive.archive(7 * 86400, when=NOW)
+        self.assertEqual([DONE_OLD], report["worktree_removed"], report)
+        self.assertFalse(os.path.exists(wt))
+
+    def test_windows_no_recorded_start_and_a_gone_pid_lets_it_go(self):
+        wt = self.wt(DONE_OLD)
+        write(os.path.join(self.live, DONE_OLD + ".child"), {"pid": 7})
+        self.windows({})
+        self.assertEqual([DONE_OLD], jobarchive.archive(7 * 86400, when=NOW)["worktree_removed"])
+        self.assertFalse(os.path.exists(wt))
+
+    def test_windows_no_recorded_start_and_a_visible_pid_is_kept(self):
+        wt = self.wt(DONE_OLD)
+        write(os.path.join(self.live, DONE_OLD + ".child"), {"pid": 7})
+        self.windows({7: "5"})
+        report = jobarchive.archive(7 * 86400, when=NOW)
+        self.assertEqual([DONE_OLD], report["worktree_left"])
+        self.assertTrue(os.path.isdir(wt))
+
+    @unittest.skipIf(os.name == "nt", "the POSIX probe")
+    def test_posix_a_really_exited_child_is_gone(self):
+        """The POSIX path, unchanged, against a real exited (and reaped) process."""
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait()
+        wt = self.wt(DONE_OLD)
+        write(os.path.join(self.live, DONE_OLD + ".child"), {"pid": child.pid, "pid_start": "1"})
+        olds = (jobarchive._start_of, jobarchive._pid_exists)
+        jobarchive._start_of = proc.pid_start
+        jobarchive._pid_exists = REAL_PID_EXISTS
+        self.addCleanup(lambda: (setattr(jobarchive, "_start_of", olds[0]),
+                                 setattr(jobarchive, "_pid_exists", olds[1])))
+        self.assertFalse(jobarchive._is_windows())
+        self.assertFalse(jobarchive._pid_exists(child.pid))
+        report = jobarchive.archive(7 * 86400, when=NOW)
+        self.assertEqual([DONE_OLD], report["worktree_removed"], report)
+        self.assertFalse(os.path.exists(wt))
 
     def sessions(self, *recs):
         old = jobarchive._sessions
@@ -449,6 +549,300 @@ class Archive(ApiTestCase):
         bad = subprocess.run([sys.executable, GB, "jobs", "archive", "--older-than", "soon"],
                              env=env, capture_output=True, text=True)
         self.assertEqual(2, bad.returncode)
+
+
+
+class SafeArchive(ApiTestCase):
+    """`archive(safe_worktrees=True)`, the mode the daemon's daily housekeeping uses (LN-14).
+
+    Real git repos and real worktrees. Never forced: a clean worktree goes with a plain
+    `git worktree remove`, and a locked, dirty (tracked change, untracked or ignored file) or
+    uncheckable one keeps the whole job, records and worktree, reported with its code.
+    """
+
+    JOB = DONE_OLD
+
+    def setUp(self):
+        super().setUp()
+        if shutil.which("git") is None:
+            self.skipTest("git is not installed")
+        self.live = jobs_dir()
+        os.makedirs(self.live, exist_ok=True)
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(home)
+        self.env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"),
+                        GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+        env = mock.patch.dict(os.environ, {"HOME": home, "XDG_CONFIG_HOME": self.env["XDG_CONFIG_HOME"],
+                                           "GIT_CONFIG_NOSYSTEM": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(self.repo)
+        self.git(self.repo, "init", "-q")
+        with open(os.path.join(self.repo, ".gitignore"), "w") as f:
+            f.write("*.ignored\n")
+        with open(os.path.join(self.repo, "one.txt"), "w") as f:
+            f.write("one\n")
+        self.git(self.repo, "add", ".gitignore", "one.txt")
+        self.git(self.repo, "commit", "-q", "-m", "first")
+        sha = self.git(self.repo, "rev-parse", "HEAD")
+        self.wt = os.path.join(self.live, self.JOB)
+        worktree.create(self.repo, sha, self.wt)
+        for name, obj in ((".claim", {"job_id": self.JOB, "pid": None}),
+                          (".spec", {"job_id": self.JOB, "repo": self.repo}),
+                          (".log", "log"),
+                          (".done", {"job_id": self.JOB, "outcome": "done", "ended_at": OLD})):
+            write(os.path.join(self.live, self.JOB + name), obj)
+        for attr, value in (("_sessions", lambda: []),
+                            ("_teardown", self._no_teardown)):
+            self.addCleanup(setattr, jobarchive, attr, getattr(jobarchive, attr))
+            setattr(jobarchive, attr, value)
+        # Every git argv the worktree module runs, recorded on the way through.
+        self.argvs = []
+        real = worktree._git
+        self.addCleanup(setattr, worktree, "_git", real)
+
+        def recording(args, *a, **kw):
+            self.argvs.append(list(args))
+            return real(args, *a, **kw)
+        worktree._git = recording
+
+    def _no_teardown(self, repo, path):
+        raise AssertionError("the forcing teardown ran in safe mode: %s" % path)
+
+    def git(self, cwd, *args):
+        proc = subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "user.name=Example",
+             "-c", "user.email=test@example.com", "-c", "init.defaultBranch=main", "-C", cwd]
+            + list(args), env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(0, proc.returncode, proc.stderr.decode("utf-8", "replace"))
+        return proc.stdout.decode("utf-8", "replace").strip()
+
+    def records(self, directory):
+        try:
+            return sorted(n for n in os.listdir(directory) if n.startswith(self.JOB + "."))
+        except OSError:
+            return []
+
+    def put(self, name, text="x\n"):
+        with open(os.path.join(self.wt, name), "w") as f:
+            f.write(text)
+
+    def run_safe(self, **kw):
+        return jobarchive.archive(7 * 86400, when=NOW, safe_worktrees=True, **kw)
+
+    def assert_held(self, report, code):
+        self.assertEqual([self.JOB], [h["job_id"] for h in report["held"]])
+        self.assertEqual(code, report["held"][0]["code"])
+        self.assertIn(code, worktree.BLOCK_CODES)
+        self.assertEqual([], report["archived"])
+        self.assertEqual([], report["worktree_removed"])
+        self.assertTrue(os.path.isdir(self.wt))
+        self.assertEqual(4, len(self.records(self.live)), "the job's records stay live")
+        self.assertEqual([], self.records(jobarchive.archive_dir()))
+        self.assertFalse([a for a in self.argvs if a[:len(REMOVE)] == REMOVE])
+
+    def assert_never_forced(self):
+        for argv in self.argvs:
+            self.assertNotIn("--force", argv)
+            self.assertNotIn("-f", argv)
+            self.assertNotIn("prune", argv)
+
+    def test_a_clean_worktree_is_removed_with_a_plain_remove(self):
+        report = self.run_safe()
+        self.assertEqual([self.JOB], report["archived"])
+        self.assertEqual([self.JOB], report["worktree_removed"])
+        self.assertEqual([], report["held"])
+        self.assertFalse(os.path.exists(self.wt))
+        self.assertIn(REMOVE + [self.wt], self.argvs)
+        for argv in self.argvs:
+            self.assertEqual(list(worktree.PINNED), argv[:len(worktree.PINNED)])
+        self.assert_never_forced()
+        self.assertEqual(4, len(self.records(jobarchive.archive_dir())))
+        self.assertNotIn(self.wt, self.git(self.repo, "worktree", "list"))
+
+    def test_a_tracked_change_holds_the_job(self):
+        self.put("one.txt", "changed\n")
+        self.assert_held(self.run_safe(), "dirty")
+        self.assert_never_forced()
+
+    def test_an_untracked_file_holds_the_job(self):
+        self.put("new.txt")
+        self.assert_held(self.run_safe(), "dirty")
+
+    def test_an_ignored_file_holds_the_job(self):
+        # A plain `git worktree remove` would delete it, so it counts as dirty.
+        self.put("build.ignored")
+        self.assert_held(self.run_safe(), "dirty")
+        self.assertTrue(os.path.exists(os.path.join(self.wt, "build.ignored")))
+
+    def test_a_locked_worktree_holds_the_job(self):
+        self.git(self.repo, "worktree", "lock", "--reason", "an operator is looking", self.wt)
+        self.assert_held(self.run_safe(), "locked")
+        self.assert_never_forced()
+
+    def test_a_git_that_fails_holds_the_job_unchecked(self):
+        worktree._git = lambda args, *a, **kw: (self.argvs.append(list(args)) or (128, "", "fatal: broken"))
+        self.assert_held(self.run_safe(), "unchecked")
+
+    def test_a_git_that_times_out_holds_the_job_unchecked(self):
+        worktree._git = lambda args, *a, **kw: (self.argvs.append(list(args)) or (124, "", "git did not finish"))
+        self.assert_held(self.run_safe(), "unchecked")
+
+    def test_a_missing_repo_holds_the_job_unchecked(self):
+        write(os.path.join(self.live, self.JOB + ".spec"),
+              {"job_id": self.JOB, "repo": os.path.join(self.tmp, "gone")})
+        self.assert_held(self.run_safe(), "unchecked")
+
+    def test_a_dry_run_reports_the_hold_too(self):
+        self.put("new.txt")
+        report = self.run_safe(dry_run=True)
+        self.assertEqual("dirty", report["held"][0]["code"])
+        self.assertEqual([], report["would_archive"])
+
+    def hidden_edit(self, flag):
+        """A tracked edit `git status` cannot see; a plain remove would delete it."""
+        self.git(self.wt, "update-index", flag, "one.txt")
+        self.put("one.txt", "the only copy of this edit\n")
+        self.assertEqual("", self.git(self.wt, "status", "--porcelain", "--ignored", "--untracked-files=all"))
+
+    def test_an_assume_unchanged_edit_holds_the_job_and_survives(self):
+        self.hidden_edit("--assume-unchanged")
+        self.assert_held(self.run_safe(), "dirty")
+        with open(os.path.join(self.wt, "one.txt")) as f:
+            self.assertEqual("the only copy of this edit\n", f.read())
+        self.assert_never_forced()
+
+    def test_a_skip_worktree_edit_holds_the_job(self):
+        self.hidden_edit("--skip-worktree")
+        self.assert_held(self.run_safe(), "dirty")
+        with open(os.path.join(self.wt, "one.txt")) as f:
+            self.assertEqual("the only copy of this edit\n", f.read())
+
+    def test_an_ls_files_failure_holds_the_job_unchecked(self):
+        real = worktree._git
+
+        def fake(args, *a, **kw):
+            self.argvs.append(list(args))
+            return (128, "", "fatal: broken") if args[len(worktree.PINNED)] == "ls-files" else real(args, *a, **kw)
+        worktree._git = fake
+        self.assert_held(self.run_safe(), "unchecked")
+
+    def test_a_change_after_the_first_check_is_caught_by_the_second_and_nothing_is_removed(self):
+        # Records move between the checks; something writes into the worktree there.
+        old = jobarchive._blocker
+        self.addCleanup(setattr, jobarchive, "_blocker", old)
+        calls = []
+
+        def clean_then_late_write(repo, path):
+            calls.append(path)
+            answer = old(repo, path)
+            if len(calls) == 1:
+                self.put("late.ignored")      # ignored: a plain remove would delete it without asking
+            return answer
+        jobarchive._blocker = clean_then_late_write
+        report = self.run_safe()
+        self.assertEqual(2, len(calls), "checked before the move and again before the removal")
+        self.assertEqual([self.JOB], report["archived"])
+        self.assertEqual([], report["worktree_removed"])
+        self.assertEqual([{"job_id": self.JOB, "code": jobarchive.REMOVE_CHANGED, "path": self.wt,
+                           "reason": report["worktree_failed"][0]["reason"]}], report["worktree_failed"])
+        self.assertTrue(report["worktree_failed"][0]["reason"].startswith("dirty: "))
+        self.assertTrue(os.path.exists(os.path.join(self.wt, "late.ignored")))
+        self.assertFalse([a for a in self.argvs if a[:len(REMOVE)] == REMOVE], "no removal attempted")
+        self.assertEqual(4, len(self.records(jobarchive.archive_dir())))
+        self.assert_never_forced()
+
+    def test_a_second_check_that_raises_or_answers_oddly_removes_nothing(self):
+        # `_remove_worktree_plain` is the step after the move: its own check is the second one.
+        old = jobarchive._blocker
+        self.addCleanup(setattr, jobarchive, "_blocker", old)
+
+        def raising(repo, path):
+            raise RuntimeError("boom")
+        for blocker in (raising, lambda repo, path: ("weird", "?")):
+            jobarchive._blocker = blocker
+            report = {"worktree_failed": [], "worktree_removed": []}
+            jobarchive._remove_worktree_plain(self.JOB, self.wt, self.repo, report)
+            self.assertEqual([], report["worktree_removed"])
+            self.assertEqual(jobarchive.REMOVE_CHANGED, report["worktree_failed"][0]["code"])
+            self.assertTrue(report["worktree_failed"][0]["reason"].startswith("unchecked: "))
+            self.assertTrue(os.path.isdir(self.wt))
+        self.assertFalse([a for a in self.argvs if a[:len(REMOVE)] == REMOVE])
+
+    def test_a_remove_git_refuses_leaves_the_directory_and_is_reported(self):
+        # Both checks passed, then a change appeared before the removal: git refuses, and that is final.
+        old = jobarchive._blocker
+        self.addCleanup(setattr, jobarchive, "_blocker", old)
+        calls = []
+
+        def check_then_dirty(repo, path):
+            calls.append(path)
+            answer = old(repo, path)
+            if len(calls) == 2:
+                self.put("late.txt")
+            return answer
+        jobarchive._blocker = check_then_dirty
+        report = self.run_safe()
+        self.assertEqual(self.wt, report["worktree_failed"][0]["path"])
+        self.assertEqual([self.JOB], report["archived"])
+        self.assertEqual([], report["worktree_removed"])
+        self.assertEqual([self.JOB], [f["job_id"] for f in report["worktree_failed"]])
+        self.assertEqual(jobarchive.REMOVE_REFUSED, report["worktree_failed"][0]["code"])
+        self.assertTrue(os.path.exists(os.path.join(self.wt, "late.txt")))
+        self.assertEqual(1, len([a for a in self.argvs if a[:len(REMOVE)] == REMOVE]),
+                         "one plain attempt, never retried")
+        self.assert_never_forced()
+
+    def test_the_operator_mode_is_unchanged_and_still_uses_teardown(self):
+        calls = []
+        jobarchive._teardown = lambda repo, path: calls.append((repo, path))
+        self.put("new.txt")
+        report = jobarchive.archive(7 * 86400, when=NOW)
+        self.assertEqual([(self.repo, self.wt)], calls)
+        self.assertEqual([], report["held"])
+        self.assertEqual([self.JOB], report["archived"])
+
+
+def _code_without_docstring(fn):
+    """The source of `fn` less its docstring, cut by position: from Python 3.13 on `__doc__` is dedented,
+    so removing its text from the source finds nothing."""
+    import ast
+    import inspect
+    src = inspect.getsource(fn)
+    first = ast.parse(src).body[0].body[0]
+    lines = src.splitlines(True)
+    if isinstance(first, ast.Expr) and isinstance(getattr(first.value, "value", None), str):
+        del lines[first.lineno - 1:first.end_lineno]
+    return "".join(lines)
+
+
+class SafePathHasNoForce(unittest.TestCase):
+    """The unattended path's code (docstrings aside) names no force flag, no rmtree, no prune."""
+
+    def test_no_force_in_the_unattended_path(self):
+        import inspect
+        from galaxybrain import housekeeping
+        sources = [inspect.getsource(housekeeping)]
+        for fn in (worktree.removal_blocker, worktree.remove_plain, jobarchive._remove_worktree_plain,
+                   jobarchive._check):
+            sources.append(_code_without_docstring(fn))
+        for text in sources:
+            for word in ("--force", "rmtree", "teardown(", '"prune"', '"-f"'):
+                self.assertNotIn(word, text)
+
+    def test_archive_safe_branch_only_reaches_the_plain_removal(self):
+        # The body of `archive` itself: forcing words nowhere, and the branch `safe_worktrees`
+        # takes for the removal calls only `_remove_worktree_plain`.
+        body = _code_without_docstring(jobarchive.archive)
+        for word in ("--force", "rmtree", "teardown(", '"prune"', '"-f"'):
+            self.assertNotIn(word, body)
+        head, sep, rest = body.partition("                if safe_worktrees:\n")
+        self.assertTrue(sep, "the removal branch is where this test expects it")
+        safe, sep, _unsafe = rest.partition("                else:\n")
+        self.assertTrue(sep)
+        self.assertEqual(["_remove_worktree_plain(job_id, wt, repo, report)"],
+                         [line.strip() for line in safe.splitlines() if line.strip()])
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ import shutil
 import socket
 import sys
 import tempfile
+import threading
 import unittest
 
 from galaxybrain import (addresses, api, bus, federation, redirect_state, restore_env,
@@ -34,6 +35,10 @@ FP_STRANGER = "SHA256:EXAMPLEcxampleEXAMPLEexampleEXAMPLEexample0"
 
 OLD = "192.0.2.14"     # host-b on Wi-Fi
 DOCK = "203.0.113.200"    # the dock's lease: the Mac's yesterday, host-b's today
+
+
+#: The conductor the address tests serve as: peer records pin it and the server states it.
+CONDUCTOR_FP = "SHA256:" + "c" * 43
 
 
 class StateCase(unittest.TestCase):
@@ -53,15 +58,24 @@ class StateCase(unittest.TestCase):
         os.chmod(token, 0o600)
         open(os.path.join(self.tmp, "legacy-token-ok"), "w").close()   # shared-token world (R1)
         self.servers = []
+        self._threads_before = set(threading.enumerate())
         self.addCleanup(self._stop_servers)
 
     def _stop_servers(self):
-        for httpd in self.servers:
+        # Stop every server AND wait for the handler threads it started (daemon threads, which
+        # `server_close` does not join), as test_api's servers do: a handler still running after
+        # this test's state dir is gone and its environment restored must not overlap the next
+        # test (the w1 gate's native crash ran this class's test, then test_api.AuthGuard).
+        for httpd, ctx in self.servers:
+            ctx.stop.set()
             try:
                 httpd.shutdown()
                 httpd.server_close()
             except Exception:
                 pass
+        for t in set(threading.enumerate()) - self._threads_before:
+            if t is not threading.current_thread():
+                t.join(5)
 
     def bus_events(self, state=None):
         out = []
@@ -76,11 +90,13 @@ class StateCase(unittest.TestCase):
             pass
         return out
 
-    def serve(self, name="conductor", fingerprint=""):
+    def serve(self, name="conductor", fingerprint=None):
+        # a server states who it is by default (the fingerprint check fails closed); "" means a server that says nothing
+        fingerprint = CONDUCTOR_FP if fingerprint is None else fingerprint
         ctx = api.Context(name=name, fingerprint=fingerprint, bind="127.0.0.1", port=0,
                           source="runner/%s" % name)
         httpd, _thread = api.serve(ctx, bind="127.0.0.1", port=0)
-        self.servers.append(httpd)
+        self.servers.append((httpd, ctx))
         return httpd.server_address[1]
 
     def report(self, fp, addrs, name=""):
@@ -158,7 +174,7 @@ class TheDockSwap(StateCase):
         listing = {"addrs": [OLD]}
         runner = runner_mod.Runner(
             name="host-b", identity={"fingerprint": FP_HOSTB},
-            conductor={"name": "conductor", "host": "127.0.0.1", "port": port},
+            conductor={"name": "conductor", "host": "127.0.0.1", "port": port, "fingerprint": CONDUCTOR_FP},
             local_addresses=lambda: list(listing["addrs"]))
         runner.refresh_addresses(force=True)
         runner.fetch(0)
@@ -198,7 +214,7 @@ class TheDockSwap(StateCase):
 
     def test_a_bad_report_never_costs_the_runner_its_bus_read(self):
         port = self.serve()
-        peer = {"name": "conductor", "host": "127.0.0.1", "port": port,
+        peer = {"name": "conductor", "host": "127.0.0.1", "port": port, "fingerprint": CONDUCTOR_FP,
                 "_report": "{not json"}
         text, _offset = transport.fetch_since(peer, 0)
         self.assertEqual("", text)
@@ -250,10 +266,13 @@ class OneDockTwoMachines(StateCase):
         right = dict(laptop, fingerprint=FP_HOSTB)
         self.assertTrue(transport.fetch_bytes_since(right, 0).stated)
 
-    def test_a_peer_older_than_the_header_is_believed(self):
+    def test_a_peer_that_does_not_say_who_it_is_is_refused(self):
+        """It used to be believed (a peer older than the header). FIX-SCOPE-gb-federation-auth item 4: the check fails closed,
+        because anything answering at a peer's address can also say nothing."""
         port = self.serve(name="old", fingerprint="")
         peer = {"name": "old", "host": "127.0.0.1", "port": port, "fingerprint": FP_LAPTOP}
-        self.assertTrue(transport.fetch_bytes_since(peer, 0).stated)
+        with self.assertRaises(transport.WrongPeer):
+            transport.fetch_bytes_since(peer, 0)
 
 
 class Failover(StateCase):

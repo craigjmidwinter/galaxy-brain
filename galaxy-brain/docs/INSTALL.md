@@ -24,11 +24,15 @@ address it has declared in a `trusted-networks` file; peers reach each other dir
 LAN, gated by a per-node bearer credential (`gb peer-token create`/`accept`; the older shared token only while the
 legacy switch is on); the bind guard refuses any globally-routable or
 unspecified address unconditionally, with no override flag. The installer sets up no tailnet,
-no VPN, and no SSH tunnel or rendezvous host. Roaming in from outside the
+no VPN and no rendezvous host, and it starts no link. Roaming in from outside the
 LAN is **your own WireGuard** into it — Galaxy Brain neither installs nor manages that; reach
-the LAN however you already do. **Known issue, under repair ([SECURITY.md](../../SECURITY.md)):** a machine sends its credential before checking who answered at a peer's address, and a runner runs the jobs that whatever server it pulls from hands it. Until the fix ships, keep to one machine, or carry federation over SSH tunnels (or WireGuard, or Tailscale), and do not treat the LAN as a security boundary. Two earlier transport designs — a Tailscale/tailnet model and
+the LAN however you already do.
+
+**Links between machines.** Use `gb link` with an ssh tunnel today: `gb link add PEER --mode ssh-tunnel` declares it (with `--ssh` and `--forward`), then `keygen`, `trust-host`, `up` and `status`; point each peer's address at the loopback end. Install the printed `authorized_keys` line in a dedicated tunnel account on the far machine, or set `AllowStreamLocalForwarding no` for that account in its sshd (a `Match User` block): no key option stops unix-socket forwarding. A WireGuard or Tailscale link you set up yourself also works. Pinned TLS is designed (`galaxy-brain/docs/notes/DESIGN-link-auth-2026-12-22.md`) and not built. Plain HTTP over the LAN is not recommended. **Known issue, under repair ([SECURITY.md](../../SECURITY.md)):** a machine sends its credential before it has authenticated who answered at a peer's address, so do not treat the LAN as a security boundary.
+
+Two earlier transport designs — a Tailscale/tailnet model and
 an SSH-reverse-tunnel-to-host-a model — were considered and superseded before this ruling;
-they are not current and nothing below describes them as instructions. History, if you want
+they are not current (a `gb link` tunnel is not the second one: there is no rendezvous host) and nothing below describes them as instructions. History, if you want
 it: `docs/CONTRACT.md` §16.1-OLD and §16.1-SSH.
 
 **State of the world.** The installer, the service definitions and `gb preflight` exist and
@@ -93,6 +97,12 @@ $GB_STATE (default ~/.fabric, mode 0700 — the directory name predates the rena
                                only while legacy-token-ok exists, deleted when the
                                per-node migration finishes (auto-join R1)
   legacy-token-ok              present = the shared token is still honoured, in and out
+  projects/<id>/{fabric.yml,record.json}
+                               CONDUCTOR, written by `gb project register` (0600): the pinned copy of a
+                               project file and the record holding its sha256 (CLI.md §16b)
+  projects-work/<project>/<name>
+                               RUNNER: a project's working copy, a git clone made by `gb project open`;
+                               remove it with `gb project evict`, which refuses while work is unsaved
   cloud.json                   the OFF-by-default switch AND the whole configuration of `gb cloud` (a regular file you own, not group- or other-writable; every field required, no credential in it): see docs/CLOUD.md
   cloud-ledger.json            what `gb cloud` created and spent (0600, written by `gb cloud`)
   cloud-joins.json             0600, one record per `gb cloud create --join` machine (name, fingerprint, tunnel): what `destroy`/`reap`/`kill` revoke first; dropped only when revoked
@@ -113,6 +123,16 @@ $GB_STATE (default ~/.fabric, mode 0700 — the directory name predates the rena
   peer-tokens                  0600, per-node INBOUND credentials: one sha256 hash per peer,
                                with its role (runner|conductor). Hashes only, never a secret
   peer-tokens.revoked          0600, tombstones of revoked/replaced hashes (refused as reuse)
+  eye-devices                  0600 JSON lines, one per eye device: its name, the sha256 of its
+                               token (a digest only, never a secret), scopes and expiry.
+                               Written only by `gb peer-token accept-device` / `revoke`, by
+                               atomic rename; refused whole if group/other bits or another owner
+  eye-devices.tombstones       0600 JSON lines, digests of revoked or rotated devices; a digest
+                               here is refused even if put back in eye-devices
+  eye-devices.lock             the lock every change to the device store holds (empty, 0600).
+                               Safe to delete when no `gb peer-token` is running
+  eye-last-seen.json           0600, when each eye device was last accepted (at most once a
+                               minute per device); no digests
   peer-creds/                  0600 files, the secret THIS machine presents to each peer,
                                named SHA256-<url-safe fingerprint>. Born here, never sent
   auth-stats.json              per-peer last per-node success + legacy hits (the switch-off)
@@ -120,10 +140,58 @@ $GB_STATE (default ~/.fabric, mode 0700 — the directory name predates the rena
   admitted-peers               "<fingerprint> <name>" per line — operator-edited (C-6)
   runners                      "<fingerprint> <name> <k=v,k=v>" — operator-verified (D-20)
   runner.env                   0600, KEY=value, third-party tokens (C-5)
+  lane-policy.json             lane placement policy (conductor only, operator-written, 0600; absent =
+                               `gb lane up` refuses). Example: examples/lane-policy.example.json
+  lane-facts.json              0600, this runner's last lane observations and where its current pass
+                               over the working copies stands. Safe to delete: every lane reports again
+  lane-drift.json              (conductor) the drift `gb lane inventory --emit` last saw, so each (lane,
+                               class) is put on the bus once until it clears
+  disk-floor                   bytes (operator-written); below this much free space on this volume the runner
+                               refuses new jobs, reason disk-floor. Absent = no floor
+  jobs-keep-days               NOT READ. Job archiving is the gbd start flag --jobs-keep-days N (CLI.md
+                               §17): not under the state home and not in any file gb reads. The daemon's
+                               argv is set by the operator's service unit, and a change there takes
+                               effect only when gbd restarts. A file left here is ignored
+  jobs-archive-last            when the runner last archived jobs (epoch seconds); it can only delay
+                               the next daily run, never start one
+  secrets/                     0700, `gb secret`: one secret per 0600 file, <name>.expose beside it (the projects
+                               that may receive it) and .receipts.log (puts and removals, never values)
+  clearances/                  one empty 0600 file per grant clearance a consumer has claimed (single use)
+  secret-known                 operator-written, optional: `<glob>  # reason` lines `gb secret drift` accepts
+  secret-mirror.json           0600, operator-written, optional: where `gb secret mirror` sends ciphertext.
+                               Absent = the mirror is off
+  keyadmin-door.json           optional {"argv": [...]}: replaces the command `gb keys` runs for the key-admin door
   runner-name                  this host's PINNED canonical name (see "Runner identity" below)
-  remote-send-intake           present = this RUNNER copies remote-send lines addressed to it off the conductor's
-                               bus onto its own (galaxybrain/runner.py). OPT-IN, absent by default; brainstem's
-                               docs/REMOTE-SEND.md says what it does and why it stays off for now
+  remote-send-off              present = remote send is OFF on this machine (anything at that name). On the
+                               CONDUCTOR it is the fleet kill switch. It wins over remote-send-intake
+                               (brainstem's docs/REMOTE-SEND.md)
+  remote-send-intake           operator-created on a RUNNER: present (a regular file, not a symlink) = this runner
+                               takes in remote-send requests its pinned conductor signed, over its per-node link.
+                               Absent by default, so nothing is taken in. The runner's brainstem must also list
+                               the conductor in send-hosts before anything is typed. (Read only while
+                               REMOTE_SEND_DEFAULT_ON is False, as in this build; a default-on build, which waits
+                               on the operator, ignores it). Supported only with conductor.json pointing at
+                               the loopback end of an ssh tunnel: `gb preflight` fails remote-send when it is on
+                               over a LAN link
+  remote-send-fleet-off        machine-written on a RUNNER: the conductor's last bus answer did not say remote
+                               send is on (its kill switch), or said it without the conductor's signed proof.
+                               Removed only on that proof. Safe to delete; it comes back if it still applies
+  remote-send-kill-epoch       machine-written, one number: the last second the conductor's kill was on (the
+                               conductor writes its own; a runner copies the value from the conductor's signed
+                               proof). A request signed at or before it is never taken in or typed
+  remote-send-intake-seen      machine-written on a RUNNER, 0600: the request ids its intake has decided (taken
+                               in, or stopped by a switch), newest 20000. Deleting it lets a stopped request
+                               younger than 300 s be read again: leave it
+  remote-send-texts/           0700: the text of each remote-send request, one owner-only file per request id,
+                               kept only while the request is fresh (it never travels on a bus)
+  exec-seen                    0600, machine-written: "<sha256 of a signed payload> <signed ts>" per line, the signed
+                               session requests this runner already decided (the replay guard; entries older than
+                               the 15-minute freshness window drop out; an entry still inside it is never dropped:
+                               at 4096 live entries a new session request is refused, `seen-set-full`). Every write
+                               holds exec-seen.lock (no content). Safe to delete only with gbd stopped
+  signature-refusals           0600, machine-written JSON: when each (kind, reason) of refused line last went to the
+                               bus and the running total then, so a gbd restart does not re-arm the one-line-per-10-min
+                               limit on refusals of unverified (and stale session) lines. Safe to delete
   runner-addresses.json        CONDUCTOR ONLY: where each runner says it is, keyed by
                                fingerprint — reported addresses, the source address, and the
                                one that last answered. Machine-written overlay on the runners
@@ -140,6 +208,8 @@ $GB_STATE (default ~/.fabric, mode 0700 — the directory name predates the rena
                                Pruned 7 days after every referencing job ends; never hand-edit
                                — a changed body is refused by the runner (galaxybrain/jobbodies.py)
   federation/, peers/          byte-offset cursors
+  links/                       `gb link`: one <peer>.json declaration, key, pid, log and backoff per link, the
+                               pinned known_hosts, and watch.json (`gb link watch`'s state)
   observed.json                the census of plain-tmux agent sessions this node did NOT
                                create. Overwritten each poll, never appended — pure poll
                                state, not a record (galaxybrain/observed.py)
@@ -171,6 +241,8 @@ $GB_STATE (default ~/.fabric, mode 0700 — the directory name predates the rena
                                file is in use, and created on READS as well as writes — so it
                                appears next to `~/.cockpit/events.jsonl` on a conductor, not
                                only here. Gitignored; safe to delete when nothing is running.
+  events.jsonl.keys.lock       `gb keys`: the deploy-key ledger's cross-process lock, beside whichever bus file is
+                               in use (<bus>.keys.lock). Safe to delete when no `gb keys` is running
   fabricd.log (darwin/linux),  the DAEMON's log (a job's output is jobs/<job_id>.log); see the
   gbd.log (Windows)            note just below on why the filename differs by platform
 
@@ -362,8 +434,8 @@ peer above. §9.1 keeps the dated troubleshooting from when it was the target, c
 macOS, and the guide correctly called their Windows runtime unproven. That is no longer the
 current state: the installers and supervisor have now run repeatedly on `host-b`, including
 task re-registration, daemon adoption/replacement, ACL hardening, and parse/ASCII guards for
-every shipped PowerShell script. The older `install-service.ps1` remains available for a
-gbd-only deployment; `install-windows-stack.ps1` is the full interactive stack path.
+every shipped PowerShell script. The older gbd-only `install-service.ps1` is retired (only its
+`-Uninstall` still does anything); `install-windows-stack.ps1` is the supervision installer.
 
 **Current evidence (2026-09-13).** OPEN-QUESTIONS #9 is resolved on `host-b` without
 WSL. psmux is the Windows session substrate and tmux remains the Unix substrate. The full
@@ -375,14 +447,32 @@ What is different there, and what it costs:
 - **Sessions use psmux.** Create/list/stream/end use the same tmux identity and ownership
   checks as Unix. Mind's Eye can therefore use the same session, pane, popup, and Hop model.
   Brainstem is the sole guarded input owner; Galaxy Brain's runner API stays GET-only.
-- **One Scheduled Task supervises the native stack.** `install-windows-stack.ps1` registers a
-  limited interactive-user task with an at-logon trigger and five-minute watchdog. Its
-  single-instance supervisor adopts live `gbd`/Brainstem children and preserves a live
+- **One Scheduled Task starts the native stack; a supervisor process keeps it running.**
+  `install-windows-stack.ps1` registers a limited interactive-user task with an at-logon trigger and
+  five-minute watchdog. The task's action (`wscript`) starts the supervisor and exits at once, so the
+  task does not track it: `Stop-ScheduledTask` does not stop the supervisor, and recovery comes from
+  the watchdog plus the supervisor's mutex (`-Uninstall` and a reinstall stop it by its command line).
+  The single-instance supervisor adopts live `gbd`/Brainstem children and preserves a live
   conductor instead of duplicating it. An SCM service is still deliberately avoided because
   the mux and agent sessions belong to the interactive desktop.
-- **The firewall rule is explicit and LAN-scoped.** When the installer is elevated, it owns
+- **The task's gbd binds loopback unless you ask for the LAN.** The supervisor's `-Bind`
+  defaults to `127.0.0.1` (peers reach it through an ssh tunnel); pass
+  `install-windows-stack.ps1 -Bind lan` for a runner that peers reach directly on the LAN. On a
+  loopback bind the supervisor holds `trusted-networks` to `127.0.0.1/32` alone on every start,
+  removing any other entry (it names each in `.fabric\stack-supervisor.log`) and ignoring
+  `-TrustedNetwork`, which then reaches only the firewall rule.
+- **So does its stemd.** On a loopback bind the supervisor starts stemd with `--loopback-only`, which
+  keeps it on `127.0.0.1` even when a `lan-token` exists (the token is left as it is); with `-Bind lan`
+  stemd follows its token as before. A running stemd that listens off loopback is not adopted on a
+  loopback bind: the log says so, nothing is stopped and nothing is started in its place.
+- **A second copy never starts a second daemon.** If the supervisor runs twice for one user and
+  one state (a stray manual start, an old task, a copy in another logon session), each of gbd,
+  stemd and the optional tunnel is run by whichever copy holds that component's lock (a lock
+  file in `.fabric\stack-locks` and a `Global\` mutex); the other copy adopts or leaves it, and
+  nothing is ever stopped. An optional ssh tunnel is read only from `.fabric\gb-tunnel.args`.
+- **The firewall rule is explicit and LAN-scoped.** With `-Elevated -Bind lan`, the installer owns
   one rule for the selected Python executable, TCP 7431/8787, and `192.168.0.0/16` by default.
-  A non-elevated run prints that it did not change the firewall. It never rewrites an unrelated
+  A run without `-Elevated` prints `NEEDS-ELEVATION firewall`. It never rewrites an unrelated
   broad “Allow Python” rule.
 - **Shims, not symlinks.** Creating a symlink on Windows needs Developer Mode or an elevated
   shell, so `install.ps1` writes `gbd.cmd` / `gb.cmd` shims that set `PYTHONPATH` explicitly.
@@ -395,7 +485,7 @@ What is different there, and what it costs:
 
 ```
 powershell -ExecutionPolicy Bypass -File install\install.ps1
-powershell -ExecutionPolicy Bypass -File install\install-windows-stack.ps1
+powershell -ExecutionPolicy Bypass -File install\install-windows-stack.ps1 -Elevated   # as administrator
 
 # removes the task and its stack-specific firewall rule; sessions and state remain:
 powershell -ExecutionPolicy Bypass -File install\install-windows-stack.ps1 -Uninstall
@@ -718,7 +808,9 @@ itself.
 
 **How the conductor learns to reach a runner** — host, port, fingerprint — is the runner's
 line in the conductor's `runners` file (`host=` or `url=`, optional `port=`, default 8787;
-CONTRACT §16.4, §16.31). **What it presents** is a per-node credential: each machine makes its
+CONTRACT §16.4, §16.31). Those labels are for the API only: `fab` and `eye` attach over ssh to the
+line's `ssh=<alias or user@host>` label, or to the runner's name when there is none, and refuse a
+loopback target. **What it presents** is a per-node credential: each machine makes its
 own secret for each peer with `gb peer-token create --for <peer>`, which prints a
 `gb peer-token accept …` line carrying only its hash, and the peer runs that line. The secret
 never leaves the machine that made it (`peer-creds/`), and it is a bearer, not mutual

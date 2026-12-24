@@ -16,9 +16,9 @@ only the last thing that was written down.**
 | reading | value |
 |---|---|
 | live tmux sessions | **11** |
-| **real projects** | **9** — `agent-fabric cc-cockpit orchard user-site getvect job-search willow-toolbox pod-studio wayfinder` (11 minus `conductor` = the director, minus `the operator` = a scratch shell). *The draft said 10; that was an arithmetic error the review caught.* |
+| **real projects** | **9** — `agent-fabric cc-cockpit orchard user-site getvect job-search willow-toolbox audio-studio wayfinder` (11 minus `conductor` = the director, minus `the operator` = a scratch shell). *The draft said 10; that was an arithmetic error the review caught.* |
 | briefs | all 9 projects have `briefs/<name>.md` |
-| plans | 7 `*.yml`; `job-search` and `pod-studio` are brief-only |
+| plans | 7 `*.yml`; `job-search` and `audio-studio` are brief-only |
 | ledger | `~/.cockpit/ledger.md`, 216 lines |
 | launchd today | **`com.the operator.cockpitd` loaded and running** (pid 69178) — a precedent and a coexistence to manage |
 

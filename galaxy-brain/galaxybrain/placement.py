@@ -154,7 +154,7 @@ def validate_assignee(spec, inventory):
     return problems
 
 
-def unassigned_event(spec, reason):
+def unassigned_event(spec, reason, msg_reason=None):
     """The `job-unassigned` bus event. D-20: recorded, never silently dropped.
 
     Built through `events.job_event` so it is indistinguishable in shape from every other job
@@ -173,7 +173,7 @@ def unassigned_event(spec, reason):
     spec = _as_spec(spec)
     reason_line = _one_line(reason)
     selectors = spec.selectors if isinstance(spec.selectors, dict) else {}
-    rendered = labels_mod.format_labels(selectors) or "(none)"
+    rendered = labels_mod.format_labels_for_msg(selectors) or "(none)"
     payload = {
         "job_id": spec.job_id,
         "reason": reason_line,
@@ -187,7 +187,10 @@ def unassigned_event(spec, reason):
         # difference between "nobody matches" and "the one you named does not" is the first
         # thing a human wants to know.
         payload["assignee"] = dict(spec.assignee)
-    msg = "job unassigned: %s [selectors %s]" % (reason_line, rendered)
+    # `msg_reason`: the reason as the msg may carry it (a template over ids and codes: msg crosses
+    # machines, federation.foreign_line) when `reason` quotes text that must not (an auth gate's)
+    msg = "job unassigned: %s [selectors %s]" % (
+        reason_line if msg_reason is None else _one_line(msg_reason), rendered)
     return events.job_event("job-unassigned", spec.job_id, payload, msg, SOURCE, cwd="")
 
 

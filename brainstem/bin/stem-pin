@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """stem-pin — install a brainstem pin on this host, smoke it, and revert it by itself.
 
-  stem-pin plan    --onto <live-pin-sha> <commit>... [--new-link NAME]...
+  stem-pin plan    --onto <live-pin-sha> <commit>... [--new-link NAME]... [--selftests-verified-at RECORD]
   stem-pin install --onto <live-pin-sha> <commit>... [--new-link NAME]... [--no-record]
+                   [--selftests-verified-at RECORD]
   stem-pin revert  [--stamp YYYYmmddHHMM] [--reason manual|suite-regression|smoke] [--no-record]
   stem-pin status
   stem-pin --selftest
@@ -38,9 +39,26 @@ recipe to be a program. This is that program.
             entry point for the 24-hour suite check, which is not built here.
   status    where each of the nine links points, and the last stem-pin lines.
 
+SELFTESTS VERIFIED ELSEWHERE. `--selftests-verified-at RECORD` (a path to a runner's JSON
+evidence record, or a bare run id, read as $STEM_PIN_RUNS_DIR/<id>.json, default
+~/shared-agent-docs/bosun/testbox-runs/<id>.json) lets install skip the changed tools' local
+selftests and run only the smoke, when ALL of these hold: the record is a regular file (not a
+symlink), owned by this user and not group- or other-writable (the runner writes it 0600 or
+0640; a 0660 record, or a group-write ACL, falls back); looked up by run id, the runs dir is
+this user's, not a symlink, not group- or other-writable (0700 or 0750), and the record's
+run_id is the id asked for; its `tree` is the built pin's `<commit>:bin`, or its
+`brainstem_tree` is the pin's root tree `<commit>^{tree}`, or its `blobs` is the pin's whole
+bin/ map (every file under bin/ listed with the pin's blob, and no file the pin lacks); `selftests[<tool>].rc` is 0 for every
+changed tool; and `finished_at` (UTC) is at most 24 h old. Then install prints one line,
+`selftests verified at <run_id> (<runner> <host>, <n> tools, tree <8hex>); local: smoke only`
+(the tree is the built pin's bin/), and puts it in INSTALLED-<pin>.md. Anything short of that
+says why on stderr in one line and runs the local selftests exactly as without the flag. `plan`
+with the flag prints the per-file match table (names and blobs only) and the verdict.
+
 THE BUS. Each outcome is one line, every field an id, a sha, a stamp or an
 enum: `pin-installed` {pin, from, build, commits, links, new_links,
-backup_stamp, smoke}, `pin-reverted` {pin, to, reason, backup_stamp, links,
+backup_stamp, smoke} (with the flag also selftests=verified|local and
+selftests_run=<run id> or selftests_fallback=<reason>), `pin-reverted` {pin, to, reason, backup_stamp, links,
 smoke}, `pin-install-refused` {reason}. A failed smoke therefore lands TWO
 lines: pin-installed with smoke=failed (the links did move) and then
 pin-reverted (they moved back).
@@ -73,6 +91,17 @@ PROG = "stem-pin"
 WINDOWS_REFUSAL = ("stem-pin: not supported on Windows: it pins a systemd --user stemd; on Windows "
                    "stemd runs under the stack supervisor (install-windows-stack.ps1)")
 
+#: The top-level help's epilog (so docs/CLI.md carries it): the evidence record and its trust bar.
+EPILOG = ("--selftests-verified-at RECORD (plan, install): a runner's JSON evidence record "
+          "(run_id, runner, host, finished_at, selftests {tool: {rc}}, blobs {name under bin/: "
+          "blob sha}, tree, brainstem_tree), as a path or a run id under $STEM_PIN_RUNS_DIR (that "
+          "dir must be this user's, not a symlink, 0700 or 0750, and the record's run_id must be "
+          "the id asked for). When the record is this user's regular file, not group- or "
+          "other-writable (the runner writes it 0600 or 0640), at most 24 h old, content-matched "
+          "to the built pin (its tree, or blobs for EVERY file under bin/, nothing missing and "
+          "nothing extra), and rc 0 for every changed tool, install skips the local selftests and "
+          "runs only the smoke; otherwise it says why and runs them as usual.")
+
 
 def main(argv=None):
     if os.name == "nt":                         # finding 9: a named refusal, not an import crash
@@ -80,7 +109,8 @@ def main(argv=None):
         return 2
     ap = argparse.ArgumentParser(
         prog=PROG,
-        description="install a brainstem pin with a smoke check and an automatic revert")
+        description="install a brainstem pin with a smoke check and an automatic revert",
+        epilog=EPILOG)
     ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--repo", default=None,
                     help="the brainstem repo the pins are worktrees of "
@@ -99,6 +129,11 @@ def main(argv=None):
         sp.add_argument("commits", nargs="+", help="commits to cherry-pick, in order")
         sp.add_argument("--new-link", action="append", default=[], metavar="NAME",
                         help="also link bin/NAME (a tool not in the nine); only when named")
+        sp.add_argument("--selftests-verified-at", default=None, metavar="RECORD",
+                        help="a runner's evidence record (a path, or a run id read as "
+                             "$STEM_PIN_RUNS_DIR/<id>.json) proving the changed tools passed on "
+                             "these exact blobs: install then runs only the smoke; plan prints "
+                             "the per-file match table")
         if name == "install":
             sp.add_argument("--no-record", action="store_true",
                             help="do not write INSTALLED-<pin>.md")
@@ -122,10 +157,10 @@ def main(argv=None):
         print(P.status_text(env))
         return 0
     if a.cmd == "plan":
-        return P.plan_cli(env, a.onto, a.commits, a.new_link)
+        return P.plan_cli(env, a.onto, a.commits, a.new_link, a.selftests_verified_at)
     env.write_record = not a.no_record
     if a.cmd == "install":
-        return P.install(env, a.onto, a.commits, a.new_link)
+        return P.install(env, a.onto, a.commits, a.new_link, a.selftests_verified_at)
     return P.revert(env, stamp=a.stamp, reason=a.reason)
 
 
@@ -420,6 +455,7 @@ def _selftest_world(w, caught):
     assert ev["commits"] == [w.C1, w.C3] and ev["links"] == list(P.LINKS), ev
     assert ev["new_links"] == [] and ev["smoke"] == P.SMOKE_OK, ev
     assert ev["build"] == plan.build, "the install builds exactly what the plan showed"
+    assert not [k for k in ev if k.startswith("selftests")], "no --selftests-verified-at: the line is as before"
     pin1 = os.path.join(w.pins, ev["pin"])
     head = _sh(["git", "-C", pin1, "rev-parse", "HEAD"])
     assert ev["pin"] == P.PIN_PREFIX + head[:7]
@@ -631,9 +667,250 @@ def _selftest_world(w, caught):
     assert P.selftest_regressions(env, xn, xo, ["stem-new"]) == ["stem-new"], \
         "a new tool has no baseline: its failure counts"
 
+    _selftest_verified(w, caught, env, old, re)
+
     # every line this run wrote passes the field rule
     for e in caught:
         _assert_fields(e, re)
+
+
+def _utc(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def _write_record(path, rec, mode=0o600):
+    if os.path.lexists(path):
+        os.unlink(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(rec, fh)
+    os.chmod(path, mode)
+    return path
+
+
+def _selftest_verified(w, caught, env, old, re):
+    """9. --selftests-verified-at: a runner's record that the changed tools passed on THESE
+    bytes replaces the local selftests (smoke only); anything short of it falls back to them."""
+    import _stem_winacl as WACL
+    assert w.targets() == old
+    env.selftest = w.selftest_hook
+    runs = os.path.join(w.home, "runs")
+    os.makedirs(runs)
+    os.chmod(runs, 0o700)                    # a runs dir a bare run id is read from must be trusted
+    env.runs_dir = runs
+    commits, tools = [w.C1, w.C3], ["stemd", "stem-sweep"]
+    planned = P.make_plan(env, w.P, commits, [])
+    assert planned.reason is None and planned.changed == tools, (planned.reason, planned.changed)
+    pin_blobs = P._bin_blobs(w.repo, planned.final_tree)
+    assert "stemd" in pin_blobs and "_stem.py" in pin_blobs, sorted(pin_blobs)
+    bin_tree = _sh(["git", "-C", w.repo, "rev-parse", planned.final_tree + ":bin"])
+
+    def record(name, mode=0o600, file=None, **change):
+        rec = {"run_id": name, "runner": "testbox-run", "runner_version": "abc123",
+               "host": "i-0abc", "finished_at": _utc(w.clock[0] - 3600), "sha": "0" * 40,
+               "tree": "1" * 40, "brainstem_tree": "2" * 40, "blobs": dict(pin_blobs),
+               "selftests": {t: {"rc": 0, "seconds": 1} for t in tools}}
+        for k, val in change.items():
+            if val is None:
+                rec.pop(k, None)
+            else:
+                rec[k] = val
+        return _write_record(os.path.join(runs, (file or name) + ".json"), rec, mode)
+
+    def verdict(arg):
+        return P.verify_record(env, arg, planned.onto, planned.final_tree, planned.changed)
+
+    def verified_install(arg):
+        said, errs = [], []
+        env.out, env.err = said.append, errs.append
+        n0, r0, k = len(w.selftests_run), w.restarts, len(caught)
+        w.tick()
+        try:
+            rc = P.install(env, w.P, commits, [], verified_at=arg)
+        finally:
+            env.out, env.err = (lambda s: None), (lambda s: None)
+        assert rc == P.EXIT_OK and len(caught) == k + 1, (rc, errs, caught[k:])
+        ev = caught[-1]
+        assert ev["state"] == P.EV_INSTALLED and ev["smoke"] == P.SMOKE_OK, ev
+        assert w.restarts == r0 + 1, "the smoke ran"
+        _assert_fields(ev, re)
+        ran = w.selftests_run[n0:]
+        assert P.revert(env) == P.EXIT_OK and w.targets() == old
+        return ev, said, errs, ran
+
+    def fallback(arg, code, needle):
+        ev, said, errs, ran = verified_install(arg)
+        assert sorted(os.path.basename(p) for p in ran) == ["stem-sweep", "stemd"], (code, ran)
+        assert ev["selftests"] == P.SELFTESTS_LOCAL and ev["selftests_fallback"] == code, ev
+        assert "selftests_run" not in ev, ev
+        assert not [s for s in said if s.startswith("selftests verified")], said
+        assert len(errs) == 1, errs
+        assert errs[0].startswith("stem-pin: selftests record not used (%s: " % code), errs
+        assert needle in errs[0] and errs[0].endswith("running the local selftests"), errs
+        assert runs not in errs[0] and w.home not in errs[0], "the reason names no path"
+
+    # resolution: a path, or a bare run id under the runs dir
+    assert P.resolve_record(env, "a/b") == ("a/b", None)
+    assert P.resolve_record(env, "x.json") == ("x.json", None)
+    assert P.resolve_record(env, "run-ok") == (os.path.join(runs, "run-ok.json"), None)
+    assert P.resolve_record(env, "bad id!")[1][0] == P.V_INVALID
+
+    # a record matching every changed tool: no local selftest, the smoke, one line, the record
+    ok = record("run-ok")
+    v = verdict(ok)
+    assert v.ok and v.matched_by == "blobs", (v.code, v.detail)
+    assert {r[0] for r in v.rows} == set(pin_blobs) and "stem-ask" in pin_blobs, \
+        "the WHOLE bin/ map, unchanged libraries and tools included (review M1)"
+    recdir = os.path.join(w.tmp, "verified-records")
+    os.makedirs(recdir)
+    keep_dir = env.records_dir
+    env.records_dir, env.write_record = recdir, True
+    try:
+        ev, said, errs, ran = verified_install(ok)
+    finally:
+        env.records_dir, env.write_record = keep_dir, False
+    want = ("selftests verified at run-ok (testbox-run i-0abc, 2 tools, tree %s); local: smoke only"
+            % bin_tree[:8])
+    assert ran == [], ("a verified record: the selftest runner was not called", ran)
+    assert [s for s in said if s.startswith("selftests verified")] == [want], said
+    assert not errs, errs
+    assert ev["selftests"] == P.SELFTESTS_VERIFIED and ev["selftests_run"] == "run-ok", ev
+    assert "selftests_fallback" not in ev, ev
+    with open(os.path.join(recdir, "INSTALLED-%s.md" % ev["pin"]), encoding="utf-8") as fh:
+        text = fh.read()
+    assert want in text and "Content-matched by the record's blobs" in text, text
+    # the same record by its run id
+    ev, said, errs, ran = verified_install("run-ok")
+    assert ran == [] and ev["selftests_run"] == "run-ok" and not errs, (ran, errs)
+
+    # the whole-tree matches stand in for the blobs: bin/'s tree, or the root tree
+    v = verdict(record("run-tree", blobs={}, tree=bin_tree))
+    assert v.ok and v.matched_by == "tree", (v.code, v.detail)
+    v = verdict(record("run-root", blobs={}, tree=None, brainstem_tree=planned.final_tree))
+    assert v.ok and v.matched_by == "brainstem_tree", (v.code, v.detail)
+    v = verdict(record("run-pfx", blobs={"bin/" + k: b for k, b in pin_blobs.items()}))
+    assert v.ok, ("bin/<name> keys are names under bin/", v.code, v.detail)
+
+    # each check that does not hold falls back to the local selftests, and says why
+    fallback(record("run-diff", blobs=dict(pin_blobs, stemd="0" * 40)), P.V_BLOB_MISMATCH, "stemd")
+    v = verdict(record("run-helper", blobs=dict(pin_blobs, **{"_stem.py": "3" * 40})))
+    assert v.code == P.V_BLOB_MISMATCH and "_stem.py" in v.detail, (v.code, v.detail)
+    fallback(record("run-miss", blobs={k: b for k, b in pin_blobs.items() if k != "stem-sweep"}),
+             P.V_BLOB_MISSING, "stem-sweep")
+    # M1: an UNCHANGED library or tool the record leaves out is missing too, and a record file the
+    # pin does not have is a mismatch; the complete map (run-ok above) is the one that passes
+    fallback(record("run-nolib", blobs={k: b for k, b in pin_blobs.items() if k != "_stem.py"}),
+             P.V_BLOB_MISSING, "_stem.py")
+    v = verdict(record("run-notool", blobs={k: b for k, b in pin_blobs.items() if k != "stem-ask"}))
+    assert v.code == P.V_BLOB_MISSING and "stem-ask" in v.detail, (v.code, v.detail)
+    v = verdict(record("run-extra", blobs=dict(pin_blobs, **{"_stem_other.py": "4" * 40})))
+    assert v.code == P.V_BLOB_MISMATCH and "not in the pin" in v.detail, (v.code, v.detail)
+    # N1: a record looked up by run id must be that run; a typed path is the file alone
+    alias = record("run-ok", file="run-alias")
+    v = verdict("run-alias")
+    assert v.code == P.V_INVALID and "run id asked for" in v.detail, (v.code, v.detail)
+    assert verdict(alias).ok, "a path the operator typed is not bound to its file name"
+    # N1: the runs dir a bare run id is read from is trusted, or nothing is read from it
+    os.chmod(runs, 0o770)
+    try:
+        v = verdict("run-ok")
+        assert v.code == P.V_UNTRUSTED and "runs dir" in v.detail, (v.code, v.detail)
+        assert verdict(ok).ok, "the dir check is for run ids; a typed path is checked as the file"
+        fallback("run-ok", P.V_UNTRUSTED, "runs dir")
+    finally:
+        os.chmod(runs, 0o700)
+    os.chmod(runs, 0o702)
+    try:
+        assert verdict("run-ok").code == P.V_UNTRUSTED, "other-writable"
+    finally:
+        os.chmod(runs, 0o700)
+    runs_link = os.path.join(w.home, "runs-link")
+    os.symlink(runs, runs_link)
+    env.runs_dir = runs_link
+    try:
+        v = verdict("run-ok")
+        assert v.code == P.V_UNTRUSTED and "symlink" in v.detail, (v.code, v.detail)
+    finally:
+        env.runs_dir = runs
+    a_file = os.path.join(w.home, "runs-file")
+    _write_record(a_file, {})
+    env.runs_dir = a_file
+    try:
+        assert verdict("run-ok").code == P.V_UNTRUSTED, "a runs dir that is a file"
+    finally:
+        env.runs_dir = runs
+    assert verdict("run-ok").ok
+    # N2: a deeply nested record (RecursionError in the parser) is record-invalid, and install
+    # still falls back, cleans up and writes its line
+    nested = os.path.join(runs, "run-nested.json")
+    _write_record(nested, {})
+    with open(nested, "w", encoding="utf-8") as fh:
+        fh.write("[" * 200000 + "]" * 200000)
+    v = verdict(nested)
+    assert v.code == P.V_INVALID, (v.code, v.detail)
+    wt = w.worktrees()
+    fallback(nested, P.V_INVALID, "not parseable JSON")
+    assert w.worktrees() == wt + 1, "the install's own new pin, nothing left half-built"
+
+    fallback(record("run-rc", selftests={"stemd": {"rc": 0}, "stem-sweep": {"rc": 1}}),
+             P.V_SELFTEST_FAILED, "stem-sweep rc 1")
+    v = verdict(record("run-norc", selftests={"stemd": {"rc": 0}}))
+    assert v.code == P.V_SELFTEST_MISSING and "stem-sweep" in v.detail, (v.code, v.detail)
+    fallback(record("run-old", finished_at=_utc(w.clock[0] - 25 * 3600)), P.V_STALE, "24 h")
+    v = verdict(record("run-future", finished_at=_utc(w.clock[0] + 3600)))
+    assert v.code == P.V_STALE, (v.code, v.detail)
+    fallback(record("run-gw", mode=0o620), P.V_UNTRUSTED, "0600 or 0640")
+    for mode in (0o660, 0o602):
+        v = verdict(record("run-w%o" % mode, mode=mode))
+        assert v.code == P.V_UNTRUSTED, (mode, v.code, v.detail)
+    assert verdict(record("run-640", mode=0o640)).ok, "0640 is trusted"
+    link = os.path.join(runs, "run-link.json")
+    os.symlink(ok, link)
+    fallback(link, P.V_SYMLINK, "symlink")
+
+    class Foreign(object):
+        st_mode = 0o100600
+        st_uid = (WACL.uid() or 0) + 1
+    assert P.record_trust_problem(Foreign(), ok) == "owned by another user"
+    real_tp = P.record_trust_problem
+    P.record_trust_problem = lambda st, path: real_tp(Foreign(), path)
+    try:
+        v = verdict(ok)
+        assert v.code == P.V_UNTRUSTED and "another user" in v.detail, (v.code, v.detail)
+    finally:
+        P.record_trust_problem = real_tp
+    assert verdict("no-such-run").code == P.V_UNREADABLE
+    assert verdict(os.path.join(runs, "subdir-missing", "x.json")).code == P.V_UNREADABLE
+    os.makedirs(os.path.join(runs, "adir.json"))
+    assert verdict(os.path.join(runs, "adir.json")).code == P.V_NOT_REGULAR
+    bad = os.path.join(runs, "run-junk.json")
+    _write_record(bad, {})
+    with open(bad, "w", encoding="utf-8") as fh:
+        fh.write("not json")
+    assert verdict(bad).code == P.V_INVALID
+    assert verdict(record("run-badid", run_id="has space")).code == P.V_INVALID
+    assert verdict(record("run-badblob", blobs={"stemd": "nothex"})).code == P.V_INVALID
+    for code in P.VERIFY_FALLBACKS:
+        assert re.fullmatch(r"[a-z-]{1,64}", code), code
+
+    # plan with the flag prints the match table and the verdict, and changes nothing
+    wt, k, n0 = w.worktrees(), len(caught), len(w.selftests_run)
+    said = []
+    env.out = said.append
+    try:
+        assert P.plan_cli(env, w.P, commits, [], verified_at=ok) == 0
+        good = "\n".join(said)
+        del said[:]
+        assert P.plan_cli(env, w.P, commits, [], verified_at=os.path.join(runs, "run-diff.json")) == 0
+        diff = "\n".join(said)
+    finally:
+        env.out = lambda s: None
+    assert "match    stemd" in good and "verified  install would skip" in good, good
+    assert "DIFF     stemd" in diff and "NOT VERIFIED  blob-mismatch" in diff, diff
+    assert runs not in good + diff, "names and blobs only"
+    assert w.worktrees() == wt and len(caught) == k and len(w.selftests_run) == n0
+    assert w.targets() == old
 
 
 def _assert_fields(ev, re):
@@ -694,8 +971,34 @@ def _selftest_cli(w):
     assert len(_bus_tail(w)) == n + 4, "install, daemon-start, daemon-start, revert"
     r = run("revert", "--no-record", "--reason", "suite-regression")
     assert r.returncode == 2, "nothing left to revert"
+    # --selftests-verified-at through the real CLI: a bare run id, read from the default runs dir
+    # under the (scratch) home; the record matches the planned pin, so only the smoke runs
+    env.pop("STEM_PIN_RUNS_DIR", None)
+    env["GIT_COMMITTER_DATE"] = "2026-11-27T16:30:00Z"
+    planned = P.make_plan(w.env(), w.P, [w.C1], [])
+    assert planned.reason is None and planned.changed == ["stemd"], (planned.reason, planned.changed)
+    _write_record(os.path.join(w.home, P.RUNS_DIR_DEFAULT, "cli-run.json"), {
+        "run_id": "cli-run", "runner": "fleet-node", "host": "node-a",
+        "finished_at": _utc(time.time() - 60), "blobs": P._bin_blobs(w.repo, planned.final_tree),
+        "selftests": {"stemd": {"rc": 0, "seconds": 1}}})
+    os.chmod(os.path.join(w.home, P.RUNS_DIR_DEFAULT), 0o700)
+    r = run("plan", "--onto", w.P, w.C1, "--selftests-verified-at", "cli-run")
+    assert r.returncode == 0 and "verified  install would skip" in r.stdout, r.stdout + r.stderr
+    r = run("install", "--no-record", "--selftests-verified-at", "cli-run", "--onto", w.P, w.C1)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "selftests verified at cli-run (fleet-node node-a, 1 tools, tree " in r.stdout, r.stdout
+    assert "record not used" not in r.stderr, r.stderr
+    inst = _bus_tail(w, P.EV_INSTALLED)[-1]
+    assert inst["selftests"] == "verified" and inst["selftests_run"] == "cli-run", inst
+    assert inst["smoke"] == P.SMOKE_OK and w.on_pin(os.path.join(w.pins, inst["pin"]))
+    r = run("revert", "--no-record")
+    assert r.returncode == 0 and w.targets() == old, r.stdout + r.stderr
     r = run("--help")
-    assert r.returncode == 0 and "--selftest" not in r.stdout
+    import re
+    # the hidden --selftest flag is not shown (--selftests-verified-at, in the epilog, is a different flag)
+    assert r.returncode == 0 and not re.search(r"--selftest(?![s-])", r.stdout), r.stdout
+    flat = "".join(r.stdout.split())         # argparse may wrap at a hyphen
+    assert "--selftests-verified-at" in flat and "0600or0640" in flat, r.stdout
 
 
 if __name__ == "__main__":

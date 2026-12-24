@@ -6,35 +6,149 @@ Each layer's history before the merge stays in its own changelog:
 `galaxy-brain/CHANGELOG.md`, `brainstem/CHANGELOG.md` and
 `minds-eye/CHANGELOG.md`.
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-24)
+
+Work since 0.1.0: jobs that a runner checks before it runs them, lanes and projects declared in files, a ledger for keys
+and secrets, declared links between machines, and an operator's card that can be dismissed with a signature. **Most of it
+is off until you configure it**, and each entry says so. Names in parentheses are branches or items in the maintainers'
+private history.
+
+### Upgrading from 0.1.0
+
+- **Upgrade every machine together.** Runners now refuse unsigned job lines, so a 0.2.0 runner takes no work from a 0.1.0
+  conductor. A 0.1.0 runner still runs what it is handed without checking. Different MINOR versions do not federate.
+- **`fab` and `eye` need an ssh name for each remote node.** They no longer ssh to a runner's API address. Add an
+  `ssh=<alias or user@host>` label to its `runners` line, or an ssh alias under the node's name.
+- **More routine events are quiet**, so an orchestrator on the default filter wakes less often.
+- **On Python 3.8**, brainstem needs `tzdata` and `backports.zoneinfo` for reset times that name a zone
+  (`brainstem/docs/INSTALL.md`, "Python 3.8").
 
 ### Added
 
-- **`stem-place --exempt`, `--list-exempt` and `--unexempt`.** These shipped in 0.1.0's code but were not recorded
-  in its docs or in `docs/SURFACE.json`; this section and the regenerated surface file record them.
+**Operator surface**
+- **Dismiss on every card.** Each question ends with a reserved "Dismiss / not needed", signed like any answer
+  (`stem-answer-sign <id> --dismiss`). It is never read as a yes. An unsigned dismissal is advisory: the card stays open.
+- **[`brainstem/docs/OPERATOR-SURFACE.md`](brainstem/docs/OPERATOR-SURFACE.md)** describes what any board or viewer must do
+  to show questions and return signed answers, and a test runs the loop with no outside surface.
+- **stemd's eye door, off by default.** `stemd --eye-door` (`--eye-door-port`, default 7441) adds a second listener on
+  `127.0.0.1` with an allowlist of read routes and no streams. Refusals are coalesced into `eye-door-refused`, and a lost
+  bind is `eye-door-down`. `health` reports `eye_door`.
+- **Signed writes through that door, off until you name the protected sessions** (`$STEM_EYE_PROTECTED_SESSIONS`). A device
+  key can answer a question or queue a send; every write carries its own signature
+  ([`brainstem/docs/EYE-WRITES.md`](brainstem/docs/EYE-WRITES.md)). Events: `eye-act`, `eye-act-refused`,
+  `eye-protected-list`, `answer-rate-exceeded`.
+- **Device credentials for a viewer.** `gb peer-token accept-device DEVICE digest` with `--scope` and `--rotate`, and
+  `gb peer-token revoke` takes a device. Events, with the payload key `dev`: `device-accepted`, `device-rotated`,
+  `device-scope-granted`, `device-revoked`, `eye-auth-refused`, `eye-device-changed`, `eye-device-first-use` and
+  `eye-device-store-unavailable`.
+- **`stem-keys`** (`brainstem/bin/stem-keys`) enrols or removes a device's answer key by hand, and writes
+  `answer-key-changed` or `answer-key-removed`.
+- **Two read-only stemd routes, published and not stable:** `/api/sessions-index` (every session stemd knows, with its
+  records) and `/api/focus` (where the operator last pointed the mirror).
+
+**Messages and status**
+- **`stem-send --kind`: one structured message envelope**, with `--re`, `--sha`, `--sha-of` (resolved in `--repo`),
+  `--verdict`, `--evidence`, `--ask-ids`, `--doing`, `--next` and `--blocked`.
+- **Remote send, off by default.** The conductor can queue a message for a session on a paired runner. The text travels on
+  its own route (`/api/remote-send-text/<rid>` on gbd) and never on the bus. `stem-status --remote-send` says whether this
+  machine takes them.
+- **Per-lane context rotation**, off unless a lane is named.
+- **A worker VM that cannot be read is one event**, `host-not-read` then `host-read-again`, in place of one per pane.
+- `board-feed-dropped` counts what a board feed left out for privacy.
+
+**Lanes, `push: none` only**
+- **`gb lane up|down|hold|unhold|holds|list|show|inventory|import-protect|record`** for sessions of `kind: lane` in
+  `.fabric.yml`, placed by the operator's `lane-policy.json`. `down` has no force flag: it stops on a hold or an unsafe copy.
+- **`stem-lane report` and `stem-lane inventory`** (`brainstem/bin/stem-lane`; `--fab`, `--json`, `--placed-dir`,
+  `--protect`) list idle lanes and disagreements. They close nothing. `fab lanes` shows what runners observe.
+- **`gb session end --node`** asks another node to end a session, with a signed request. A runner can refuse new jobs below
+  a disk floor (`disk-floor`) and archive old ones daily (`gbd --jobs-keep-days`).
+- Events, on subjects under `lane/`: `lane-observed`, `lane-requested`, `lane-up`, `lane-up-failed`, `lane-hold`,
+  `lane-held`, `lane-unhold`, `lane-drift`, `lane-reap-candidate`, `lane-reaped`, `lane-down-requested`, `lane-down-failed`,
+  `session-end-requested`, `session-end-refused`.
+
+**Projects**
+- **A registry and lifecycle on the conductor.** `gb project register|list|show|state|open|evict|evictable`. A copy is
+  evicted only when the safety checks find nothing that would be lost, and there is no force option. No project is
+  registered until you register one. `fab projects` has more columns, and `stem-project` gains `export`.
+- Events, on subjects under `project/`: `project-registered`, `project-state-changed`, `project-open-requested`,
+  `project-opened`, `project-open-refused`, `project-evict-requested`, `project-evicted`, `project-evict-refused`.
+
+**Keys, secrets and grants, each off until its own setup step**
+- **`gb secret put|list|rm|expose|drift|mirror`** keeps private files written from stdin only. There is no `get`, and jobs
+  do not receive stored secrets yet.
+- **`gb keys`** requests, adds, revokes, audits and lists deploy keys against a ledger on the bus, and compares GitHub
+  rulesets with the ones you want (it applies nothing). See [`docs/KEYS.md`](docs/KEYS.md). Events, on subjects under
+  `key/`: `key-requested`, `key-added`, `key-in-use`, `key-revoked`, `key-revoke-pending`, `key-revoke-failed`, `key-orphan`.
+- **`stem-grant check`** tests an actor, a capability and a target against the signed grants (`--at`, `--json`). `--emit-clearance` writes
+  a single-use `grant-clearance` that lasts at most an hour (`--ttl`).
+
+**Links between machines, off until configured**
+- **`gb link`** declares a link to a peer and runs an ssh tunnel for it, with its own key and pinned `known_hosts`.
+  `gb link watch` emits `link-down`, `link-stale` and `link-up`, on subjects under `link/`. These are hints about liveness,
+  not proof of who answers.
+- **`stem-door`** (`brainstem/bin/stem-door`) is a forced ssh command that offers another node four verbs and never a shell.
+  `stem-door-call` (`brainstem/bin/stem-door-call`) is its client. See [`brainstem/docs/DOOR.md`](brainstem/docs/DOOR.md).
+- **`stem-hook --check`** reports missing Claude Code hooks; `--emit` puts `hooks-absent` or `hooks-present` on the bus.
+  `--settings` can be repeated.
+
+**Hosts**
+- **A Docker lane provider for `gb cloud`, off by default.** Command lanes only, and not yet proven on a real host.
+- **`stemd --loopback-only`** keeps stemd on `127.0.0.1` even when a LAN token exists.
+- **`stem-pin --selftests-verified-at`** (`plan` and `install`) accepts a named, already verified selftest run.
+- `stem-place --exempt`, `--list-exempt` and `--unexempt` shipped in 0.1.0 and were not recorded; now they are.
+
+**How the new `gb` verbs work.** `gb project`, `lane`, `link`, `keys`, `secret`, `invite` and `join` each pass the rest of
+their words to their own module.
+
+**Reserved names for work that is not built.** `gb invite` and `gb join` say so and exit 2. Nothing emits
+`join-invited`, `join-accepted`, `join-refused`, `tell-requested`, `tell-relayed`, `tell-refused` or
+`lane-grant-instantiated` yet.
 
 ### Changed
 
-- **On Python 3.8, brainstem needs `tzdata` and `backports.zoneinfo` for zone-named reset times.** The standard
-  library's `zoneinfo` is 3.9+, so on 3.8 that one feature is not standard library only; without them the reset time
-  reads as unstated (`brainstem/docs/INSTALL.md`, "Python 3.8").
-- **CI runs on every push to `main` and every pull request on the public repository.** Every GitHub-hosted job is
-  gated to a public repository or a manual run (`workflow_dispatch`), and `tools/workflow_gate_test.py` holds the
-  gate on every job.
-- **Fixes from the public repository's first CI run:** the tests' fake agent works where `sleep` is a coreutils
-  multicall binary; ruff cleanups; the Python 3.8 container cell (`safe.directory`, `tzdata`,
-  `backports.zoneinfo`, brainstem run as an unprivileged user).
-- **`stem-pin plan` and `install` work with git 2.38 and 2.39** (Debian 12 ships 2.39). The dry-run pick used a
-  `git merge-tree` flag that exists only from git 2.40, and the older git's refusal was reported as "does not apply
-  cleanly". A `merge-tree` failure that is not a conflict is now refused as `git-error`.
-- **brainstem's `pid_alive` answers False for a zombie on Linux.** An exited process that nothing has reaped is no
-  longer "running": in a container whose PID 1 is not an init, an orphan stays a zombie until the container stops.
-  Only a process with one thread left counts: one whose first thread has exited while others still run shows the
-  same state Z, and it answers True. A zombie reaped between the signal and the read answers False (it could
-  answer True, once in a few hundred times). Without `/proc` (macOS) the answer is unchanged.
-- **Stale docs corrected:** `docs/SECURITY-MODEL.md` on `create --join` (on main, off unless enabled, held for
-  security review); the galaxy-brain README's status (v0.1.0 released, the current CI cells); STABILITY.md's
-  status line, which named the first public release as v0.2.0 (it was v0.1.0).
+- **A running `gbd` re-reads its pairing files before each pass**, so most pairing changes need no restart. A mirror that
+  had no usable peer at start still does, and so do changed runner labels.
+- **stemd holds one lock per state home**, so two can never run on the same state.
+- **stemd polls less when idle.**
+- **The cockpit names no outside board.** Question cards there are read-only, and its Inbox leads with the last 24 hours.
+- **A dialog that is still open after a stemd restart keeps its question** in place of getting a second one.
+- **`stem-sweep` no longer judges another node's disk pin against the local disk.**
+- **CI runs on every push to `main` and every pull request on the public repository.** Every hosted job is gated, and
+  `tools/workflow_gate_test.py` holds the gate.
+
+### Fixed
+
+- `stem-pin plan` and `install` work with git 2.38 and 2.39.
+- On Linux, brainstem no longer counts a zombie process as running.
+- A job left behind when `gbd` died just after starting it is found and settled.
+- The board feed no longer drops lanes whose names end in a short number.
+
+### Security
+
+- **A runner verifies who sent a job.** The conductor signs job dispatches, cancels and session requests. A runner checks
+  the signature against the conductor key it pinned before it runs anything, and refuses an unsigned line, another signer
+  or a stale one. In 0.1.0, a server that answered at the conductor's address could hand a runner jobs.
+- **A reply with no peer fingerprint, or the wrong one, is refused.**
+- **Mirrored bus lines carry only an allowlist of keys**, and no agent's prose crosses machines on the bus.
+- **An authentication refusal records the method, path and client, and never the credential.**
+- **`fab` and `eye` never use a runner's API address as an ssh target.** Behind a tunnel that address is this machine, so
+  they could open a local session under a remote one's name.
+- **`fab` and `eye` refuse a remote session name that is not a plain name**, and print none that a terminal would act on.
+- **Still open: a machine sends its credential before it has authenticated the server.** Pinned TLS is designed and not
+  built. Carry links over an ssh tunnel ([SECURITY.md](SECURITY.md)).
+
+### Windows
+
+Windows stays experimental.
+- The stack supervisor opens no console window, will not start a second stack, and binds to loopback unless told `-Bind lan`.
+- `install-windows-stack.ps1 -Elevated` does the administrator steps in one pass. `-LogonType S4U` suits a box run over ssh.
+- brainstem's `install.ps1` installs the Claude Code hooks; `-NoHooks` leaves `settings.json` alone.
+- `stem-send`, `stem-stop` and stemd refuse to type into a psmux session that is attached or cannot be checked, unless
+  `psmux-attached-ok` is in the state home.
+- Projects work on a Windows node, and `fab` without curses says how to install it.
+- **Measured on one Windows Server 2022 box (2026-12-22):** results matched the previous main, and that is not all green.
+  34 of 79 brainstem suites fail there, and galaxy-brain's suite crashes in the PowerShell ACL helper.
 
 ## 0.1.0 (2026-12-07)
 

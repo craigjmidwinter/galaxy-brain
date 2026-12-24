@@ -55,6 +55,26 @@ counts only if the old pin passes the same selftest, so the gate is "no new fail
 moves the links, restarts the daemon and smokes it. **Any smoke failure reverts at once**, restarts
 and smokes the reverted state.
 
+The selftests can run on another host instead. `install --selftests-verified-at RECORD` takes a
+runner's JSON evidence record, as a path or as a run id under `$STEM_PIN_RUNS_DIR`. The record
+holds `run_id`, `runner`, `host`, `finished_at`, `selftests` (`{tool: {rc}}`), `blobs`
+(`{name under bin/: blob sha}`), `tree` and `brainstem_tree`. If it proves the changed tools
+passed on the same bytes, install skips the local selftests and runs only the smoke. Every check
+must hold:
+
+- the record is a regular file, never a symlink, owned by this user and not group- or
+  other-writable, so the runner writes it 0600 or 0640;
+- looked up by run id, the runs directory passes the same test (this user's, not a symlink, 0700
+  or 0750), and the record's `run_id` is the id asked for;
+- it is at most 24 hours old;
+- its `tree` is the pin's `bin/` tree, or its `brainstem_tree` is the pin's root tree, or its
+  `blobs` is the pin's whole `bin/` map: every file under `bin/` listed with the pin's blob,
+  unchanged libraries and tools included, and no file the pin lacks;
+- every changed tool has rc 0 in it.
+
+If any check fails, or the record cannot be parsed, install says why in one line and runs the
+local selftests as before. `plan` with the same flag prints the match table file by file.
+
 Every outcome is one bus line made of ids, shas and enums: `pin-installed`, `pin-reverted`,
 `pin-install-refused`. A failed smoke therefore leaves two lines: the install (the links did move)
 and the revert (they moved back).

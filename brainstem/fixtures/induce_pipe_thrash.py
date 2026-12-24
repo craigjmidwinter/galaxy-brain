@@ -9,7 +9,7 @@ found on the live fleet rather than here:
 
   * v1 asked only "is the log older than the activity clock by more than the
     grace". A pane that produced 25 hours ago over a log 29 hours cold has a
-    3.8-hour gap and is simply idle — pod-studio, total-connect-client and five
+    3.8-hour gap and is simply idle — audio-studio, total-connect-client and five
     others repaired on EVERY cycle, indefinitely, because re-attaching cannot
     change a condition about bytes that are already gone.
   * v2 rate-limited the retry on elapsed time, which bounds the rate of a busy
@@ -115,10 +115,10 @@ def run(wid, activity_age, log_age, cycles=CYCLES, start=NOW,
 
 
 # --- 1. THE IDLE CASE, exactly as it appeared on the fleet ------------------
-# pod-studio: last produced 25h ago, log 29h cold. Both ancient; the gap is
+# audio-studio: last produced 25h ago, log 29h cold. Both ancient; the gap is
 # 3.8h. This is the input that fired on every cycle.
 got = run("@6", activity_age=91_800.0, log_age=105_400.0)
-print("IDLE (pod-studio's real clocks, %d cycles): %d repairs" % (CYCLES, len(got)))
+print("IDLE (audio-studio's real clocks, %d cycles): %d repairs" % (CYCLES, len(got)))
 assert got == [], (
     "an idle pane was repaired %d times — this is the cry-wolf loop, and every "
     "one of those is a false alarm on the conductor's signal channel" % len(got))

@@ -131,7 +131,8 @@ there is no record**, because on a runner that is a machine that will pull nothi
 
 ### 0.3 `--json`
 
-Every subcommand except `admit` and `remove` accepts `--json`. It prints exactly one JSON
+Every subcommand except `admit`, `remove`, `project register`, `project state` and the
+verbs of §16c accepts `--json`. It prints exactly one JSON
 object, keys sorted, `ensure_ascii=False`, newline-terminated, on stdout — so nothing has to
 be scraped out of the human rendering, and the two cannot drift because they come from one
 result dict.
@@ -168,6 +169,7 @@ This table listed five variables until 2026-08-25 while the code read nineteen �
 | `GB_SESSION_BACKEND` / `FABRIC_SESSION_BACKEND` | sessions, preflight | Explicit session substrate. `tmux` is the default on every platform: native tmux on Unix and psmux on Windows. `wezterm` remains an opt-in compatibility backend only. |
 | `GB_WEZTERM` / `FABRIC_WEZTERM` | the `wezterm` backend | Absolute path to the `wezterm` binary, for the same reason `GB_TMUX` exists: a supervised daemon inherits a minimal PATH, and "wezterm is somewhere else" otherwise fails looking exactly like "wezterm is not installed". Only consulted when the session backend is `wezterm`, which is opt-in. |
 | `CC_COCKPIT_STATE` | bus resolution | A cockpit state directory. Consulted **only** when the state home is the default — see below. |
+| `USER`, then `USERNAME` (one spelling each) | `gb project register`, `gb project state` | The default for `--by`, the name recorded as who did it (`unknown` when neither is set). Every character outside `A-Za-z0-9._@:-` becomes `-`, and it is cut at 64. Set by the operating system; normally do not set it yourself. |
 | `CLAUDE_CONFIG_DIR` | the credentials lookup | Where `.credentials.json` is looked for, after the explicit variable above. |
 | `GBJOB_KEEP` | `tools/sessions_win_job.py` | `1` keeps the job's scratch directory (and prints its path) instead of deleting it, so a failed run can be read afterwards. A test job's variable, not a runtime setting. |
 | `GBJOB_TMP` | `tools/sessions_win_job.py` | The parent directory for that job's scratch directory (default `/tmp`, or `C:\Windows\Temp` on Windows). Keep it short and local. A test job's variable, not a runtime setting. |
@@ -232,14 +234,14 @@ in two cases the refusal is the *absence* of code rather than a check.
 ```
 $ python3 bin/gb --help
 usage: gb [-h] [--version]
-          {preflight,agents,post,shard,up,cloud,down,submit,cancel,jobs,job,logs,runners,peers,admit,remove,revoke,peer-token,conductor,identity,token,sessions,session,attach,selftest}
+          {preflight,agents,post,shard,up,cloud,project,lane,link,keys,secret,invite,join,down,submit,cancel,jobs,job,logs,runners,peers,admit,remove,revoke,peer-token,conductor,identity,token,sessions,session,attach,selftest}
           ...
 
 Control Galaxy Brain from this machine. Posting and cancelling jobs are local
 acts only: neither is ever exposed on the network.
 
 positional arguments:
-  {preflight,agents,post,shard,up,cloud,down,submit,cancel,jobs,job,logs,runners,peers,admit,remove,revoke,peer-token,conductor,identity,token,sessions,session,attach,selftest}
+  {preflight,agents,post,shard,up,cloud,project,lane,link,keys,secret,invite,join,down,submit,cancel,jobs,job,logs,runners,peers,admit,remove,revoke,peer-token,conductor,identity,token,sessions,session,attach,selftest}
     preflight           check this machine and name what is missing
     agents              list registered agent kinds and local probe results
     post                post a job request; placement chooses the runner
@@ -249,6 +251,13 @@ positional arguments:
     cloud               cloud runners: price, create, list, images, build-
                         image, destroy, reap, kill (default OFF: needs
                         <state>/cloud.json)
+    project             projects across machines
+    lane                lanes
+    link                links between machines
+    keys                access keys
+    secret              secrets
+    invite              invite a machine to join
+    join                join with an invitation
     down                end a project's sessions on THIS machine (.fabric.yml)
     submit              submit an operator-authored operation as a session
                         (admission envelope, OQ4)
@@ -279,7 +288,7 @@ options:
   --version             show program's version number and exit
 ```
 
-Twenty-five subcommands. `token` (§13a) is the command that revokes API access, named here
+Thirty-two subcommands. `token` (§13a) is the command that revokes API access, named here
 because someone containing an exposure is the likeliest person to be reading this page in a
 hurry. A subcommand is required —
 there is no default action.
@@ -294,12 +303,12 @@ Usage errors exit `2` and name the missing argument:
 ```
 $ python3 bin/gb
 usage: gb [-h] [--version]
-          {preflight,agents,post,shard,up,cloud,down,submit,cancel,jobs,job,logs,runners,peers,admit,remove,revoke,peer-token,conductor,identity,token,sessions,session,attach,selftest}
+          {preflight,agents,post,shard,up,cloud,project,lane,link,keys,secret,invite,join,down,submit,cancel,jobs,job,logs,runners,peers,admit,remove,revoke,peer-token,conductor,identity,token,sessions,session,attach,selftest}
           ...
 gb: error: the following arguments are required: command
 ```
 
-(`gb nosuchcommand` prints the same usage, then `gb: error: argument command: invalid choice: 'nosuchcommand' (choose from …)` naming all twenty-five, and exits `2`.)
+(`gb nosuchcommand` prints the same usage, then `gb: error: argument command: invalid choice: 'nosuchcommand' (choose from …)` naming all thirty-two, and exits `2`.)
 
 ---
 
@@ -2335,12 +2344,30 @@ Read from `galaxybrain/projectfile.py`; an unknown key at any level is refused b
 | top | `version` | yes | must be `1` |
 | top | `project` | yes | a slug (letters, digits, `-`, `_`); labels the sessions, which is how `gb down` finds them |
 | top | `sessions`, `jobs` | no | lists of mappings, below |
+| top | `remote` | for a lane | a git URL (`git@host:path`, `ssh://` or `https://`), at most 300 characters; `ssh://` and `https://` are printable ASCII with no `?` or `#` |
+| top | `runbook` | no | a relative path inside the repo |
+| top | `roles` | no | a mapping of role name to a role mapping, below |
+| top | `lifecycle` | no | `states`: custom state name to the four booleans `places`, `reaps_idle`, `evicts`, `quiet`, all required; `active`, `dormant` and `archived` are built in |
 | session | `name` | yes | a slug; the tmux session's name |
-| session | `kind` | no | `pinned` (default) or `job` |
-| session | `command` | no | an argv list, never a shell string |
-| session | `cwd` | no | a directory that exists on the runner |
+| session | `kind` | no | `pinned` (default), `job` or `lane`; `gb up` skips a lane |
+| session | `command` | no | an argv list, never a shell string; refused on a lane |
+| session | `cwd` | no | a directory that exists on the runner; refused on a lane |
 | session | `select`, `labels` | no | mappings of `k: v` strings: placement selectors, extra labels |
 | session | `requires`, `needs` | no | lists of strings: host-prerequisite probes; credential **names** (never values) |
+| session | `role` | on a lane | the name of a declared role |
+| session | `lane` | no | on a lane only: a mapping, below. A lane's `<project>--<name>` is at most 64 characters and its name has no `--` |
+| role | `instructions` | yes | a relative path inside the repo |
+| role | `harness` | no | `claude` (default) or `codex` |
+| role | `model` | no | letters, digits, `.`, `_`, `:`, `-`, at most 64 characters |
+| role | `worker_class` | no | a lowercase slug; default `agent` |
+| role | `priority` | no | `commercial` or `internal` (default) |
+| lane | `push` | no | `none` (default) or `branch`; `branch` needs `template` and `isolation` `uid` or `docker` |
+| lane | `template` | with `push: branch` | a lowercase slug; refused otherwise |
+| lane | `ref` | no | default `HEAD` |
+| lane | `worktree_owner` | no | `self` (default) or another lane session in the same file |
+| lane | `ttl`, `idle_reap` | no | a request only: 1 to 9999 followed by `h` or `d` |
+| lane | `on_merged` | no | `reap` or `keep` (default) |
+| lane | `isolation` | no | `none` (default), `uid` or `docker` |
 | job | `artifact` | yes | the relative path the job must produce |
 | job | `command` **or** `prompt` | one of them | an argv list, or a prompt string; not both |
 | job | `name` | no | a label |
@@ -2349,6 +2376,10 @@ Read from `galaxybrain/projectfile.py`; an unknown key at any level is refused b
 | job | `timeout` | no | seconds, 1 to 86400; default 3600 |
 | job | `select`, `labels`, `requires`, `needs` | no | as for sessions |
 | job | `agent` | no | belongs on a `prompt` job only |
+
+A role or a lane may not carry `branches`, `budget`, `may_run`, `permission_mode`, `worker`, `host`, `node`, `key` or
+`deploy_key`: those are authority and come from a grant or the operator's policy. A lane example is
+[examples/fabric-lanes.yml](../examples/fabric-lanes.yml).
 
 Every `gb up` posts each job again under a new job id; sessions fold, because the runner refuses a name that is
 already live.
@@ -2367,10 +2398,9 @@ options:
   --dry-run          list the sessions that would be ended; end nothing
 ```
 
-**"On this machine" is the whole caveat.** There is no remote end, for the same reason `gb
-attach` prints an ssh line instead of running it (CONTRACT §7): ending someone else's session
-would be this machine reaching into another one. `--project` lets you run it where no project
-file exists.
+**"On this machine" is the whole caveat.** `gb down` has no remote form: it ends only the sessions
+this machine holds. `--project` lets you run it where no project file exists. To ask another node to
+end one session, use `gb session end NAME --node NODE` below.
 
 ### `gb cloud` — cloud runners (DEFAULT OFF)
 
@@ -2453,8 +2483,8 @@ positional arguments:
   {request,end}
     request      ask for a session; placement chooses the runner, which
                  creates it on its next tail
-    end          end a session ON THIS MACHINE (there is no remote end: see
-                 the command's help)
+    end          end a session on this machine, or with --node request its end
+                 on another (a signed session-end-requested)
 ```
 
 ```
@@ -2494,44 +2524,368 @@ Three of those flags carry rules worth stating outright:
 
 ```
 $ gb session end --help
-usage: gb session end [-h] [--reason REASON] [--json] name
+usage: gb session end [-h] [--node NODE] [--reason REASON] [--json] name
+
+positional arguments:
+  name
+
+options:
+  -h, --help       show this help message and exit
+  --node NODE      the inventory node to ask (signed request; its gbd
+                   decides). Omit to end locally
+  --reason REASON  with --node: a slug, default 'requested'
+  --json
 ```
 
-`end` acts on this machine only, as `down` does and for the same reason.
+**Without `--node`**, `end` acts on this machine only, as `down` does.
+
+**With `--node NODE`** it ends nothing itself. It appends one `session-end-requested`, signed by the
+conductor and addressed to that inventory node, prints `requested end of <name> on <node>` and
+returns without waiting. That node's `gbd` verifies the signature and freshness and then applies
+`end`'s own identity checks: it answers with `session-ended`, or with `session-end-refused` and a
+`rule` ([EVENTS.md](EVENTS.md) §6). An unsigned request gets no answer. Exit `0` requested; `2`
+refused here with nothing appended (`bad-reason`, `unknown-node`, `unsigned`, `not-recorded`).
+
+## 16b. `gb project` — the project registry, lifecycle state and working copies
+
+A registration is a pinned copy of a project file (`.fabric.yml`, `.yaml` or `.json`; example:
+[`examples/fabric-lanes.yml`](../examples/fabric-lanes.yml)) under `$GB_STATE/projects/<id>/`,
+with the file's sha256 in `record.json`. Everything downstream reads the pinned copy, so an edited
+file takes effect at the next `register`. `register` and a state change work on the conductor
+only. The events are in [EVENTS.md](EVENTS.md).
+
+| command | what it does |
+|---|---|
+| `gb project register [-f FILE] [--by WHO] [--ack-repo-config NAMES]` | Validate and pin a project file (default: the first of `.fabric.yml`, `.fabric.yaml`, `.fabric.json` here). `NAMES` is a comma-separated list of repo-level agent configuration you have read and accept: `.codex`, `.claude`, `AGENTS.md`, `.mcp.json`. |
+| `gb project list [--json]` | Every registered project with its state, since when, lane count and remote. A lane count of `?` means the pinned copy does not verify. |
+| `gb project show ID [--json]` | One project's record, state, roles, lanes and any problems with the pinned copy. |
+| `gb project state ID [NEW] [--reason TEXT] [--by WHO]` | Without `NEW`, print the state and its four effects (`places`, `reaps_idle`, `evicts`, `quiet`). With `NEW`, change it. `--reason` never goes on the bus. |
+| `gb project open ID --node NODE [--ref REF] [--wait SECS] [--json]` | Ask the runner `NODE` to clone or update the project's working copy, `$GB_STATE/projects-work/<id>/_main` on that runner, at `REF` (default `HEAD`), and wait up to `SECS` (default 120) for its answer. Refused here when the project's state does not place work. |
+| `gb project evict ID --node NODE [--name NAME] [--wait SECS] [--json]` | Ask the runner to delete a working copy (`NAME`, default `_main`). |
+| `gb project evictable [--days N] [--json]` | Read-only: copies idle for more than `N` days (default 7) whose last observation found nothing unsaved. A copy never observed is listed as `safety: unknown` and not counted. It reads at most the last 8 MiB of the bus. |
+
+**States.** `active` (the default) places work. `dormant` places none, reaps idle sessions and is
+quiet. `archived` is as `dormant` and also has `evicts` set. A project file may declare further
+states under `lifecycle`. Moving from a state that does not place work to one that does needs a
+`project-wake` clearance: without one the command prints the `stem-grant check` command to run and
+exits `2`.
+
+**`open` and `evict`** send a request signed by the conductor, and only the runner acts on it. It
+computes the path from the two slugs, so a request cannot name a path. `evict` has no force flag:
+the runner keeps the copy and answers with rule codes when it finds uncommitted or untracked files,
+a stash, unpushed commits, a branch with no `origin` upstream, a live session, an `origin` that
+is not the remote the copy was opened from, or anything it could not check.
+
+**Exit codes.** `0` done. `1` the runner refused (`open`, `evict`; the codes are printed on
+stderr). `2` a usage error, or a refusal on this machine so that nothing was changed or requested.
+`3` requested, but no answer within `--wait`: the request may still be acted on.
+
+Values taken from a project file or from a runner's answer are printed only when they look like a
+slug or a path, and as `...` otherwise. `register` and `state` have no `--json`.
+
+---
+
+## 16c. The pass-through verbs — `gb lane`, `link`, `keys`, `secret`, `invite`, `join`
+
+Each of these verbs hands everything after it, flags and `--help` included, to a module of its own.
+`gb` parses none of it, so the flags and exit codes are the module's.
+
+| verb | module | what the module receives |
+|---|---|---|
+| `gb project` | `galaxybrain.projectcli` | the arguments after the verb |
+| `gb lane` | `galaxybrain.lanecli` | the arguments after the verb |
+| `gb link` | `galaxybrain.linkcli` | the arguments after the verb |
+| `gb keys` | `galaxybrain.keyscli` | the arguments after the verb |
+| `gb secret` | `galaxybrain.secretcli` | the arguments after the verb |
+| `gb invite` | `galaxybrain.joincli` | `invite`, then the arguments after the verb |
+| `gb join` | `galaxybrain.joincli` | `join`, then the arguments after the verb |
+
+When the module is absent from this install, the verb prints `gb <verb>: not built in this version`
+and exits `2`:
+
+```
+$ python3 bin/gb lane ls
+gb lane: not built in this version
+```
+
+### `gb link`
+
+In this version only `gb link` has its module; the other six verbs print `gb <verb>: not built in this version`
+and exit `2`.
+
+`gb link` declares how this machine reaches a peer (`<state>/links/<peer>.json`):
+
+```
+gb link add PEER --mode direct|tls|ssh-tunnel|remote-tunnel [--ssh user@host[:port]] [--forward L:LPORT:THOST:TPORT]... [--probe-port N]
+gb link keygen PEER                    make the tunnel's own key; print the far side's authorized_keys line
+                                       (install it in a dedicated tunnel account, or set AllowStreamLocalForwarding no)
+gb link trust-host PEER --line "..."   pin one known_hosts line (never scanned)
+gb link list [--json]
+gb link show PEER
+gb link up PEER                        start the ssh tunnel, detached
+gb link down PEER
+gb link rm PEER                        delete the declaration and its key (refused while up)
+gb link status [--json]                probe every link once
+gb link watch [--interval 60] [--once] emit link events and keep this side's tunnels alive
+```
+
+A `--forward` direction is `L` or `R`; listen addresses are always `127.0.0.1`. `tls-init`, `pin` and `unpin` are designed
+and not built: each exits `2`. Exit codes are `0` done and `2` refused; `status` exits `1` when a probed link is not up.
+
+`keygen` and `up` refuse (exit `2`, nothing written or started) while this node honours the `loopback-trusted` file: every
+loopback caller is then treated as trusted, so a tunnel's loopback listener would hand that trust to whoever is at the far
+end. `watch` does not restart a tunnel then either. A `loopback-trusted` that is present but refused (symlink, owner, mode)
+is not honoured and does not block. A tunnel already running when the file appears is stopped by the next `watch` pass
+(`link-down`, reason `loopback-trusted`; if it cannot be stopped cleanly it is left alone, reason
+`loopback-trusted-stop-failed`, and `watch --once` exits `2`), `status` reads it `refused (loopback-trusted)` until then,
+and nothing here can check the far node's file.
+
+The `status` probe proves that a gbd answered, not which one. It sends no credential. `http: yes` needs a `200` with a JSON
+content type and a body of at most 64 KiB that is an object with exactly `ok`, `version`, `methods` and `routes`, the
+anonymous `/api/health` shape, which anything can imitate. The whole HTTP exchange (connect, request, status line, headers,
+body) has 5 seconds, however slowly the answer drips; headers over 16 KiB or a chunked answer are not healthy. `identity` is `unverified` for such an answer (it carries no
+identity). If a response does carry `X-Fabric-Fingerprint` and `runners` or `admitted-peers` records a fingerprint under
+the peer's name, it reads `match` (still only the responder's claim) or `mismatch`, which fails the probe. `n/a` means no
+HTTP answer was examined. A far node that honours `loopback-trusted` answers with the full health payload, so its link
+reads `stale`.
+
+---
+
+## 16d. Keys and secrets — `gb keys`, `gb secret`
+
+Two operator doors, built by the keys-access epic. What each key is, who holds it, how it is rotated and what is only
+planned: [KEYS.md](../../docs/KEYS.md). Numbered 16d so §17–§19 keep their numbers. Their exit codes are their own,
+not §0.2's, and `--json` exists only where a verb's flags list it. The help blocks are real output from a scratch
+state home.
+
+### `gb keys` — deploy keys: the ledger and the key-admin door
+
+```
+$ gb keys --help
+usage: gb keys [-h]
+               {request,add,in-use,revoke,retry-revokes,audit,list,ruleset-plan,ruleset-check,inventory}
+               ...
+
+Deploy keys: the ledger and the key-admin door.
+
+positional arguments:
+  {request,add,in-use,revoke,retry-revokes,audit,list,ruleset-plan,ruleset-check,inventory}
+    request             record a key request
+    add                 put a requested key on the forge
+    in-use              mark an added key in use
+    revoke              remove keys from the forge
+    retry-revokes       revoke every revoke-failed key again
+    audit               compare the forge with the ledger
+    list                keys in the ledger
+    ruleset-plan        print the rulesets a repo needs; applies nothing
+    ruleset-check       verify a repo's rulesets and Actions settings
+    inventory           this node's keys and credentials, names only
+
+options:
+  -h, --help            show this help message and exit
+```
+
+| verb | arguments | what it does |
+|---|---|---|
+| `request` | `--repo OWNER/REPO` `--lane PROJECT/NAME` `--node NODE` `--template T` `--spec-sha8 HEX8`, all required; `--write` | record a key request; prints the key id and the title. Ledger only |
+| `add` | `KEY_ID` `--pubkey-file F` | put a `requested` key on the forge through the door (the public key goes on stdin). A private key file is refused |
+| `in-use` | `KEY_ID` | mark an `added` key in use |
+| `revoke` | exactly one of `KEY_ID`, `--lane PROJECT/NAME`, `--template T` | remove keys from the forge. A key that is only `requested` is cancelled in the ledger; `--template` also prints the lanes affected |
+| `retry-revokes` | none | try every `revoke-failed` key again |
+| `audit` | `--repo OWNER/REPO` (repeatable, also audit this repo) | compare the forge with the ledger: `orphan` (a `lane:` key the ledger does not hold), `missing`, `foreign` |
+| `list` | `--json` `--all` | keys in the ledger; `--all` includes revoked ones |
+| `ruleset-plan` | `OWNER/REPO` | print the rulesets the repo needs and the `gh api` command for each. Applies nothing |
+| `ruleset-check` | `OWNER/REPO` `--from-files RULESETS.json ACTIONS.json` | verify rulesets and Actions settings, through the door or from two files. Prints `S2 PASS OWNER/REPO` or the problems |
+| `inventory` | `--json` | this node's keys and credentials as `KIND NAME DETAIL` rows, names and hashes only |
+
+Exit codes: `0` done; `1` refused, failed, found an orphan or a missing key, S2 not passed or not verified, stopped by the
+door's rate limit, or (`inventory`) a source could not be read; `2` bad usage, a bad door or input file, or no door.
+
+**The door is not built yet.** It runs as `sudo -n -u gb-keyadmin /usr/local/lib/gb/gb-keyadmin-door VERB ...`;
+`<state>/keyadmin-door.json` (`{"argv": [...]}`) replaces that prefix. Without it `add`, `audit`, a `revoke` of a key
+that is on the forge, and `ruleset-check` without `--from-files` exit `2` naming operator action KA-A1.
+
+**Will not do:** print a private key or a token, put key text or forge error text on the bus, or apply a ruleset.
+
+### `gb secret` — private secret files
+
+```
+$ gb secret --help
+usage: gb secret [-h] {put,list,rm,expose,drift,mirror} ...
+
+Store secrets as private files.
+
+positional arguments:
+  {put,list,rm,expose,drift,mirror}
+    put                 store a value read from stdin (no echo on a terminal)
+    list                names, sizes, hashes; no values
+    rm                  delete a secret
+    expose              set which projects' jobs may receive a secret
+                        (replaces the list)
+    drift               find credential files that are neither stored nor
+                        known
+    mirror              send age-encrypted copies to a configured sink
+                        (optional)
+
+options:
+  -h, --help            show this help message and exit
+```
+
+| verb | arguments | what it does |
+|---|---|---|
+| `put` | `name` `--replace` | store a value read from stdin (no echo on a terminal) as `<state>/secrets/<name>`, at most 65536 bytes |
+| `list` | `--json` | name, size, short hash, which projects it is exposed to. No values |
+| `rm` | `name` | delete the file. Revoke the secret at its issuer as well |
+| `expose` | `name`, then one of `--project P` (repeatable), `--all`, `--none` | set which projects' jobs may receive it; replaces the list. Recorded only today: jobs carry no project label, so none receives a stored secret |
+| `drift` | `--json` `--home DIR` | find credential-shaped files that are neither stored nor known |
+| `mirror` | `--apply` `--only NAME` (repeatable) | send age-encrypted copies to the sink in `<state>/secret-mirror.json`. Off without that file; a dry run without `--apply` |
+
+A name matches `^[a-z0-9][a-z0-9._-]{0,63}$` and does not end `.expose`.
+
+Exit codes for `put`, `list`, `rm`, `expose`: `0` done, `1` the store is unsafe or unreadable, `2` bad usage, name or
+size, `3` the secret exists (`put` without `--replace`), `4` unknown secret.
+
+```
+$ gb secret drift --help
+usage: gb secret drift [-h] [--json] [--home DIR]
+
+Scan this node for credential-shaped files (names and hashes; never content).
+ok-store: equals a stored secret. ok-known: gb's own key material, or a glob in
+<GB_STATE>/secret-known (one `<glob>  # reason` per line). drift: anything else.
+Files over 70000 bytes are skipped; symlinks are not followed.
+
+exit status: 0 no drift, 1 drift, 2 scan error
+
+Another node: run the same verb there as a command job,
+  gb post --select node=<n> --repo REPO --ref SHA --artifact drift.txt \
+      -- sh -c 'gb secret drift > drift.txt'
+
+options:
+  -h, --help  show this help message and exit
+  --json
+  --home DIR  scan this home directory (default: yours)
+```
+
+```
+$ gb secret mirror --help
+usage: gb secret mirror [-h] [--apply] [--only NAME]
+
+Copy stored secrets, age-encrypted, to the sink named in <GB_STATE>/secret-mirror.json.
+Without that file nothing happens. The default is a dry run: it prints the plan, sends
+nothing and does not run `command`, but it does run `list_command` to ask what the sink has.
+
+config (mode 0600): {"adapter": "exec", "recipient": "age1...", "command": [argv],
+                     "list_command": [argv] or null, "exclude": [globs]}
+
+exit status: 0 done, 1 a failure, 2 not configured or bad config, 6 no `age` binary
+
+options:
+  -h, --help   show this help message and exit
+  --apply      send (default: dry run)
+  --only NAME  repeatable
+```
+
+**Will not do:** print a value (there is no `get`), take a value from argv, or echo a rejected argument.
+
+## 16e. `gb lane` — lane sessions: up, down, holds, inventory
+
+A lane is a `.fabric.yml` session with `kind: lane` (§16a lists its fields), named `<project>/<name>`;
+its gb session is `<project>--<name>`. `gb lane up` opens a working copy on a node and starts the
+session there, from the pinned copy of the project file (§16b). Where it runs is decided by the
+operator's `<GB_STATE>/lane-policy.json` on the conductor (mode 0600, owned by you; example:
+[`examples/lane-policy.example.json`](../examples/lane-policy.example.json)): a role's
+`worker_class` selects nodes by label, with floors, lane caps, closed windows and a reserve.
+
+**What is built.** Only lanes with `push: none` and `isolation: none` start; anything else is refused
+as `not-built`. A lane does not push: its work is handed back as the runbook says, and no verb
+collects it. `gb lane down` is the only take-down path this adds: it has no force flag, and a hold
+or a copy that evict calls unsafe stops it. Nothing closes a lane because it is idle. Idle reaping is
+report-only: brainstem's `stem-lane report` lists candidates.
+
+**Folder trust.** A new directory raises the harness's folder-trust dialog. `up` does not clear it:
+the session reads `dialog` until a person, or the conductor under its own rule, accepts it. Expect
+this once per new lane.
+
+| command | what it does |
+|---|---|
+| `gb lane up PROJECT/LANE [--node NODE] [--task RELPATH] [--by WHO] [--dry-run] [--wait SECS] [--json]` | Place the lane, open its copy on branch `lane/<name>/work`, start the session. `--node` places only there; `--task` names a file in the repo in the first prompt; `--wait` is per answer (default 180); `--dry-run` prints the plan and appends nothing. A lane whose `worktree_owner` is another lane runs in that lane's copy. `--resume` is not built. |
+| `gb lane down PROJECT/LANE [--by WHO] [--reason SLUG] [--override-hold HOLD_ID] [--pin PIN_ID] [--wait SECS] [--json]` | Check holds, dry-run the evict, end the session, evict the copy. One live hold can be passed with `--override-hold` together with `--pin` (the alert pin the owner was shown, `YYYYMMDD-` plus 6 hex). A lane that does not own its copy is ended and not evicted. Run again, it resumes a take-down that stopped part-way. |
+| `gb lane hold LANE --by WHO --reason REASON [--until YYYY-MM-DD]` | Keep a live or `failed:<step>` lane from being taken down. `REASON` is `review`, `protect`, `ask`, `template-revoked`, `operator` or `other`; `--until` holds through the end of that UTC day. Prints `[hold:h-xxxxxxxx]`. |
+| `gb lane unhold LANE HOLD_ID --by WHO` | Release one live hold. |
+| `gb lane holds [--json]` | Every live hold, soonest expiry first. |
+| `gb lane list [--json] [--all]` | Live lanes (`requested`, `seeding`, `running`, `reaping`); `--all` includes the rest. |
+| `gb lane show LANE [--json]` | One lane's record, holds and last observation. |
+| `gb lane inventory [--json] [--all] [--emit]` | Lanes with their drift: `running-no-session`, `unobserved`, `undeclared`, `project-not-placing`, `ttl-expired`, `copy-no-lane`, `key-no-lane`, `lane-no-key`. `--emit` appends one `lane-drift` per new (lane, class). |
+| `gb lane import-protect FILE --by WHO [--dry-run]` | Turn each `[machine:]session [until YYYY-MM-DD]` line that matches a live lane into a `protect` hold; others are printed as `unmatched:` or `expired:`. |
+| `gb lane record PROJECT/LANE` | Print a plain-text placement record, with the take-down command, to stdout. |
+
+`up`, `down`, `hold`, `unhold`, `import-protect` (also with `--dry-run`) and `inventory --emit` run on
+the conductor only. The rest read this machine's bus.
+
+**States.** `requested`, `seeding`, `running`, `reaping`, `reaped`, and `failed:<step>`. A take-down
+that is stopped by a hold or the dry check leaves the lane `running` with the rule recorded.
+
+**`up` refusals** (exit `2`, nothing appended): `unknown-project`, `unknown-lane`, `pinned-file`,
+`project-state` (the project's state places no work), `already`, `not-built`, `owner-not-running`,
+`owner-node`, `bad-task`. A failure after that appends `lane-up-failed` with a step (`policy`,
+`open`, `repo-config`, `session`) and a rule, and exits `1`. Every repo-level agent configuration in
+the opened copy must have been accepted with `gb project register --ack-repo-config`, else the step
+`repo-config` fails. A copy that this run created is evicted again on such a failure, if evict allows.
+
+**`down` refusals** (exit `2`): `unknown-lane`, `state` (only `running`, `reaping` or `failed:<step>`
+is accepted), `team-live` (a live or `failed:<step>` lane uses this lane's copy). An open ask does **not** stop `down`;
+only holds and the evict checks do.
+
+| exit | meaning |
+|---|---|
+| `0` | done (`down`: reaped) |
+| `1` | a step of `up` failed; `down` was held or failed; the bus could not be read or written. `up --dry-run` uses it for a plan that would fail |
+| `2` | a usage error or a refusal; `inventory` could not read its inputs |
+
+A node also observes its lane copies (`lane-observed`), and can be given a disk floor (`disk-floor`;
+[INSTALL.md](INSTALL.md) §2) and daily job archiving (`gbd --jobs-keep-days N`, §17). `fab lanes` (§17a) shows the
+table. The events and their payloads are in [EVENTS.md](EVENTS.md) §7b.
+
+---
 
 ## 17. `gbd` — the runner daemon
 
 ```
 $ python3 bin/gbd --help
 usage: gbd [-h] [--bind BIND] [--port PORT] [--name NAME] [--selftest]
-           [--once] [--foreground] [--no-http] [--no-mirror] [--version]
+           [--once] [--foreground] [--no-http] [--no-mirror]
+           [--jobs-keep-days N] [--version]
 
 Galaxy Brain's runner daemon: pulls jobs, serves a GET-only surface.
 
 options:
-  -h, --help    show this help message and exit
-  --bind BIND   address to serve on (loopback or a declared trusted network
-                only; no override exists for a public address), or `lan` for
-                loopback plus every trusted LAN address, re-bound as they
-                change. Default: 127.0.0.1.
-  --port PORT   port to serve on (default 8787; 0 asks the kernel)
-  --name NAME   this runner's name. Default: the name the authoritative
-                `runners` inventory gives this fingerprint (D-20).
-  --selftest    run the fast assertions, including the live route-method
-                enumeration, then exit
-  --once        reconcile, tail once, decide, exit
-  --foreground  stay in the foreground (this daemon never detaches anyway)
-  --no-http     do not serve the HTTP surface (tailing and jobs only)
-  --no-mirror   do not mirror any peer's bus, even on the conductor (§16.28).
-                For diagnosis: the mirror only ever runs on a machine with no
-                conductor.json, and this turns that machine into an observer
-                of its own bus alone.
-  --version     show program's version number and exit
+  -h, --help          show this help message and exit
+  --bind BIND         address to serve on (loopback or a declared trusted
+                      network only; no override exists for a public address),
+                      or `lan` for loopback plus every trusted LAN address,
+                      re-bound as they change. Default: 127.0.0.1.
+  --port PORT         port to serve on (default 8787; 0 asks the kernel)
+  --name NAME         this runner's name. Default: the name the authoritative
+                      `runners` inventory gives this fingerprint (D-20).
+  --selftest          run the fast assertions, including the live route-method
+                      enumeration, then exit
+  --once              reconcile, tail once, decide, exit
+  --foreground        stay in the foreground (this daemon never detaches
+                      anyway)
+  --no-http           do not serve the HTTP surface (tailing and jobs only)
+  --no-mirror         do not mirror any peer's bus, even on the conductor
+                      (§16.28). For diagnosis: the mirror only ever runs on a
+                      machine with no conductor.json, and this turns that
+                      machine into an observer of its own bus alone.
+  --jobs-keep-days N  once a day, archive jobs finished more than N days ago
+                      (N >= 1), never forcing a worktree: a locked or dirty
+                      one keeps its job. Default: off.
+  --version           show program's version number and exit
 $ python3 bin/gbd --version
 gbd 0.1.0
 ```
 
-Nine flags, each present for a measured reason rather than for symmetry.
+Ten flags, each present for a measured reason rather than for symmetry.
 
 | flag | type | default | meaning |
 |---|---|---|---|
@@ -2543,6 +2897,7 @@ Nine flags, each present for a measured reason rather than for symmetry.
 | `--foreground` | boolean | off | Accepted and honoured, and it is what happens anyway: this daemon never forks or detaches. |
 | `--no-http` | boolean | off | Do not serve the HTTP surface. Tailing and jobs only; binds nothing. |
 | `--no-mirror` | boolean | off | Do not mirror any peer's bus, even on the conductor (§16.28). The mirror only ever runs on a machine with no `conductor.json`; this makes that machine an observer of its own bus alone. For diagnosis. |
+| `--jobs-keep-days` | int `N` >= 1 | off | Once a day, archive jobs finished more than `N` days ago (LN-14; `jobarchive.archive(safe_worktrees=True)`). Never forces a worktree: one that is locked, dirty (any change, untracked or ignored file) or cannot be checked keeps its whole job, records and worktree, and is logged with its code (`locked`, `dirty`, `unchecked`); dirty includes a tracked file flagged assume-unchanged or skip-worktree, and a sparse checkout. The check runs again right before the removal: a blocker then leaves the directory (`changed`), and so does a plain `git worktree remove` that git still refuses (`remove_refused`); the log line names the job id and the worktree path. A flag and not a file: the switch is not under the state home and not in any file gb reads; the daemon's argv is set by the operator's service unit, and a change there takes effect only when gbd restarts. A `jobs-keep-days` file under the state home is ignored. `0` or anything not a whole number exits `2`. |
 | `--version` | — | — | Print `gbd <version>` and exit `0`. |
 
 **Exit codes.** `0` on a clean run or a passing `--selftest`; `1` on a failing `--selftest`;
@@ -2672,6 +3027,7 @@ resources:
   peers     (pe)   fingerprint, name, admitted
   projects  (ps)   project, sessions, running, runners, age -- a project's live footprint,
                    folded from the sessions `gb up` labelled `project=<name>`
+  lanes     (la)   lane, project, state, node, role, push, holds, ttl, drift, age
 
 workspace:
   work             build (or re-enter) the persistent multi-panel workspace
@@ -2688,6 +3044,10 @@ flags:
 **Bare `fab` (or `fab top`) launches the live screen**; `fab <resource>` launches it on that
 resource; `--once`/`--json` print a table instead and exit. `--once`/`--json` with no resource
 is refused rather than guessed at — there is no table to print without one.
+
+`fab lanes` (`fab la`) has one row per lane of `gb lane inventory` (§16e), reaped and failed lanes
+included. In `--json` each of its rows also carries `record`, the whole inventory row. If the lanes
+cannot be read, the table is empty.
 
 ### `fab work` — the workspace
 
@@ -2774,6 +3134,13 @@ absence of data is information, and inventing an error for it would be worse.
 | `post` | `-- ARGV` (a command job) | `--repo`\* `--ref`\* `--artifact`\* `--prompt` `--prompt-file` `--agent` `--select` `--requires` `--needs` `--timeout` `--json` |
 | `up` | — | `--file` `--only` `--select` `--repo-local` `--dry-run` `--json` |
 | `cloud` | `VERB …` (price, create, list, images, build-image, destroy, reap, kill, reset; its own flags, CLOUD.md) | — |
+| `project` | `…` (passed to `galaxybrain.projectcli`, §16b) | — |
+| `lane` | `…` (passed to `galaxybrain.lanecli`, §16c) | — |
+| `link` | `…` (passed to `galaxybrain.linkcli`, §16c) | — |
+| `keys` | `…` (passed to `galaxybrain.keyscli`, §16c; verbs in §16d) | — |
+| `secret` | `…` (passed to `galaxybrain.secretcli`, §16c; verbs in §16d) | — |
+| `invite` | `…` (passed to `galaxybrain.joincli`, §16c) | — |
+| `join` | `…` (passed to `galaxybrain.joincli`, §16c) | — |
 | `down` | — | `--file` `--project` `--dry-run` `--json` |
 | `submit` | `operation` | `--as` `--json` |
 | `cancel` | `job_id` | `--reason` `--json` |
@@ -2796,8 +3163,11 @@ absence of data is information, and inventing an error for it would be worse.
 | `identity` | — | `--json` `--rotate` `--confirm` |
 | `token` | — | `--json` `--rotate` `--confirm` |
 | `sessions` | — | `--json` |
+| `keys` | `VERB …` (§16d; its own flags) | — |
+| `secret` | `VERB …` (§16d; its own flags) | — |
 | `session request` | `name` `-- ARGV` | `--select` `--label` `--needs` `--requires` `--kind` `--cwd` `--json` |
-| `session end` | `name` | `--reason` `--json` |
+| `session end` | `name` | `--node` `--reason` `--json` |
+| `lane` | `VERB …` (§16e; its own flags) | — |
 | `attach` | `runner` `name` | `--json` |
 | `selftest` | — | `--json` |
 | `gbd` | — | `--bind` `--port` `--name` `--selftest` `--once` `--foreground` `--no-http` `--no-mirror` `--version` |

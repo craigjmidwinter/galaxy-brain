@@ -72,8 +72,8 @@ galaxybrain/          the library: spec, placement, claim, worktree, runner, api
                        sessions, creds, preflight, envelope, federation, dispatch, agents,
                        submit, fabup, labels, json_or_yaml, yamlsubset, observed, projectfile,
                        ids, bus, events, addresses, jobarchive, jobbodies, proc, screen,
-                       wezterm, winacl, cloud/ (the cloud provider layer) and tui/ (the fab
-                       TUI's implementation)
+                       wezterm, winacl, projects, projectcli, projectops, evict, rehydrate,
+                       cloud/ (the cloud provider layer) and tui/ (the fab TUI's implementation)
 bin/gb                conductor-side CLI — local acts only; posting and cancelling a job are
                        never network-exposed (CONTRACT §10.2)
 bin/gbd               the runner daemon — claims jobs, runs them in worktrees, serves the

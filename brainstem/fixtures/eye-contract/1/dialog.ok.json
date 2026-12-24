@@ -1,0 +1,14 @@
+{
+  "route": "GET /api/dialog/<x>",
+  "case": "ok",
+  "note": "The footer's class and, when it is a dialog, its question and options. `ask` and `options` are the session's own text: untrusted.",
+  "request": {"method": "GET", "path": "/api/dialog/alpha"},
+  "status": 200,
+  "body": {
+    "session": "alpha",
+    "state": "prompt-idle",
+    "ask": "",
+    "options": [],
+    "keys": ["Enter"]
+  }
+}

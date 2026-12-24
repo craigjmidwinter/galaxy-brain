@@ -106,6 +106,7 @@ options:
 stem-answer-sign: the operator's LOCAL KEY HOLDER for answering an ask. Never a browser.
 
     stem-answer-sign <ask id> <choice index | approve|deny|grant | answer text...>
+    stem-answer-sign <ask id> --dismiss   the reserved "Dismiss / not needed": a signed no
     stem-answer-sign --check          what is configured, with reason words only
     stem-answer-sign --selftest
 
@@ -170,8 +171,9 @@ options:
   -h, --help            show this help message and exit
   --list                show the inbox
   --show ID             print one ask, in any state (read-only)
-  --verify ID           exit 0 only if the operator's signed board answer to
-                        ID verifies (N5)
+  --verify ID           exit 0 if the operator's signed board answer to ID
+                        verifies (N5), 3 if it verifies as a dismissal (not
+                        needed: a no), 1 otherwise
   --ack ID              mark seen, not yet answered
   --resolve ID          close it
   --audit TEXT          report whether this turn needed an ask it does not
@@ -308,6 +310,89 @@ options:
   --selftest
 ```
 
+## `stem-door`
+
+```
+stem-door — the restricted ssh verb door: a node's panes, read and typed into, over one ssh key that is never a shell.
+
+  stem-door serve CALLER CLASS FROM                 the forced command (reads $SSH_ORIGINAL_COMMAND)
+  stem-door --print-key-line CALLER CLASS PUBKEYFILE FROM   the authorized_keys line that installs it
+
+Installed by one authorized_keys line per caller key:
+
+  restrict,from="CIDR[,CIDR...]",command="/usr/bin/python3 -I <abs dir>/stem-door serve CALLER CLASS CIDR[,CIDR...]" <pubkey>
+
+FROM is the caller's source addresses: 1..16 comma-separated IPv4/IPv6 addresses or networks, no
+host names, no catch-alls (an IPv4 prefix under /8 or an IPv6 prefix under /16 is refused).
+PUBKEYFILE holds exactly one public key. The forced command carries the same normalized FROM, and
+`serve` checks the client address (SSH_CONNECTION) against it too: a line without it (the old
+`serve CALLER CLASS`) is refused, exit 3, for every call; re-print it with --print-key-line.
+
+CLASS is `read` or `exec`; CALLER matches ^[a-z0-9][a-z0-9-]{0,31}$. The ssh command string the
+caller sends is the verb and its arguments, split on single spaces and percent-decoded; stdin is
+the payload. No shell is ever invoked; every child is an argv list.
+
+Verbs (a closed table):
+  sessions              JSON list of {"name", "attached", "windows"}           read or exec
+  pane SESSION [N]      last N rows (default 40, at most 200) of the active pane  read or exec
+  panes                 one worker-panes v0 JSON object per pane, then {"complete": true}
+  type SESSION          stdin (<= 16384 bytes, UTF-8) typed through local stem-send   exec only
+                        (one line: no control, format, private-use or unassigned characters)
+
+Config, under $CC_COCKPIT_STATE, each a regular file owned by this user with no group or other
+bits (else the door is off and every call exits 3):
+  door-callers.json   {"programs": {"tmux": ABS, "stem-send": ABS},
+                       CALLER: {"verbs": [...], "sessions": [fnmatch globs]}, ...}
+  door-protected      optional; one session name per line: never typed into
+
+Rate limits per caller (door-rate.json): read verbs 30/min and 1800/h, exec verbs 10/min and 100/h,
+refused calls (exit 2, 3 or 7) 60/min and 600/h. `type` waits at most 10 s for all of stdin.
+Children (tmux, ps, stem-send as `python3 -I`) get a minimal environment (docs/DOOR.md).
+Every call appends one line (over the refusal limit: one a minute) to door.log: time, caller, class, verb, session, exit code, and for
+`type` the sha256 and byte length of the text. Never the text, never pane content.
+
+Exit codes: 0 done · 1 failed (tmux, or stem-send exited other than 0/2) · 2 bad request (no
+command, bad argument, payload too big or not text) · 3 refused (door off, unknown caller, verb
+or session not allowed, protected session) · 5 stem-send refused: the pane shows a dialog ·
+7 rate limit.
+
+docs/DOOR.md is the full contract.
+```
+
+## `stem-door-call`
+
+```
+stem-door-call — the client for the ssh verb door (stem-door), and the pane poller on top of it.
+
+  stem-door-call HOST VERB [ARG...]     one door call; stdin is the text for `type`
+  stem-door-call --poll HOST [HOST...]  `panes` on each host, as one worker-panes v0 stream
+  stem-door-call                        --poll every host in doors.json (what stem-sweep runs,
+                                        when $STEM_WORKER_PANES names an installed copy)
+
+Targets: <CC_COCKPIT_STATE>/doors.json, a regular file of this user with mode 0600:
+  {HOST: {"ssh_host": H, "user": U, "port": 22, "key": ABS, "known_hosts": ABS}, ...}
+HOST is [a-z0-9][a-z0-9-]{0,39}; "port" is optional.
+
+ssh runs with no config file, the one key, no agent, strict host key checking, and the request as
+one argument: the verb, then each argument percent-encoded. No shell is ever invoked here.
+
+Before a `type` the client reads all of stdin and refuses (exit 2, no ssh at all) a text the door
+would refuse for its characters: not UTF-8, over 16384 bytes, or carrying a control, format,
+private-use, unassigned or line-separator character (docs/DOOR.md). Then it reads the session's pane and sends nothing if it shows a dialog
+(exit 5); if the pane cannot be read, nothing is sent either. The door's own gate is still the guard.
+
+An ssh exit status of 255 writes <CC_COCKPIT_STATE>/door-backoff/HOST; while that file is younger
+than 900 s every call for the host exits 8 without running ssh. Nothing is retried.
+
+Exit codes: the door's (0 done, 1 failed, 2 bad request, 3 refused, 5 dialog, 7 rate limit; see
+docs/DOOR.md), and 8 backoff, 255 ssh failed. 2 and 3 also cover the client's own refusals (a bad
+argument; doors.json missing, not 0600 or malformed). --poll exits 0 whenever it could read
+doors.json: a host's failure is in the stream.
+
+--poll needs only this file, so a copy of it runs on its own; `type` also needs the brainstem
+checkout beside it (the pane classifier).
+```
+
 ## `stem-events`
 
 ```
@@ -352,17 +437,18 @@ options:
 
 ```
 usage: stem-grant [-h] [--bus BUS | --file FILE]
-                  {fold,list,validate,record,revoke} ...
+                  {fold,list,validate,record,revoke,check} ...
 
 stem-grant — the RFC-S3 grant fold over this machine's bus, and the bus transport for grant events.
 
 positional arguments:
-  {fold,list,validate,record,revoke}
+  {fold,list,validate,record,revoke,check}
     fold                the folded view as JSON (what fleet-grant check reads)
     list                live and blocked grants
     validate            refusal reason per refused line
     record              append one grant-recorded event to this machine's bus
     revoke              append one grant-revoked event to this machine's bus
+    check               does a live grant cover ACTOR, CAPABILITY, TARGET
 
 options:
   -h, --help            show this help message and exit
@@ -380,6 +466,10 @@ options:
                     [--conditions TEXT] [--enforced-at WHERE] [--requires TEXT ...]
                     [--expires-at ISO] [--record PATH] [--recorded-by WHO]
   stem-grant revoke GRANT_ID --by WHO --reason TEXT
+  stem-grant check ACTOR CAPABILITY [TARGET] [--at ISO] [--json]
+                   [--emit-clearance] [--ttl SECS]
+                                            does a live grant cover this? SIGNED|ATTESTED <id>
+                                            [ADVISORY], or NONE; TARGET defaults to '*'
 
 Reads this machine's bus ($CC_COCKPIT_STATE/events.jsonl), judging only lines
 that carry a "grant- or "ruling- marker; a marker line that does not parse is
@@ -407,10 +497,22 @@ this bus verifies with Overview's answer signature and its typed text is the
 grant's words, and no earlier grant already cites that card; otherwise
 "attested". A RECORD IS NOT A GRANT: nothing here
 mints a key or opens a path, and a grant with no enforced_at is advisory.
-Matching an actor, capability and target is fleet-grant check's, not this
-tool's.
+Matching is `check`; a record is still not a grant, and an ADVISORY verdict
+has no enforcement point.
 
-Exit: 0 ok, 1 validate found refused lines not voided, 2 refused or unreadable.
+`check` counts only a live grant (not revoked, not expired, not BLOCKED)
+whose principal, capability and a target match. Several match: signed over
+attested, then non-advisory, then the newest. `--emit-clearance` (exit 0
+only; this machine's own bus only, so refused with --bus or --file; not
+with --at) appends ONE grant-clearance line that expires in --ttl seconds
+(default 900, 60..3600) and prints `clearance <id> expires <iso>`. TARGET
+must then be a concrete name ([A-Za-z0-9._/@-], at most 128). An ATTESTED
+grant clears only project-wake; anything else needs SIGNED, else
+`clearance refused: <capability> needs a signed grant`, exit 1, nothing
+written.
+
+Exit: 0 ok (check: signed or attested), 1 validate found refused lines not
+voided (check: none, or a clearance refused), 2 refused or unreadable.
 ```
 
 ## `stem-home`
@@ -431,8 +533,8 @@ options:
 ## `stem-hook`
 
 ```
-usage: stem-hook [-h] [--install] [--python PYTHON] [--settings SETTINGS]
-                 [--tmux TMUX]
+usage: stem-hook [-h] [--install] [--python PYTHON] [--check] [--emit]
+                 [--settings SETTINGS] [--tmux TMUX]
                  [{working,done,notify,clear,delegate}] [msg]
 
 Claude Code lifecycle hook in Python (cc-flag.sh for hosts that cannot run
@@ -447,7 +549,15 @@ options:
   -h, --help            show this help message and exit
   --install             merge this hook into a Claude Code settings file
   --python PYTHON       interpreter written into the installed command
-  --settings SETTINGS   settings file for --install
+  --check               are these hooks in the settings file? (exit 0 yes, 1
+                        no, 2 the file does not parse). Only entries written
+                        by --install count: do not run it on a node wired by
+                        install.sh (cc-flag.sh), where every hook reads as
+                        missing
+  --emit                with --check: put hooks-absent / hooks-present on the
+                        bus
+  --settings SETTINGS   settings file for --install or --check (--check takes
+                        it more than once)
   --tmux TMUX           tmux or psmux binary (default: $COCKPIT_TMUX, then
                         tmux)
 ```
@@ -497,6 +607,61 @@ options:
   --manager [REPO]  deliver the manager charter into ONE project repo
                     (default: the current directory). Never a sweep
   --dry-run
+```
+
+## `stem-keys`
+
+```
+stem-keys: enrol an eye device's key, or remove answer keys by label, by hand.
+
+    stem-keys add-device LABEL PUB CREDENTIAL_ID   enrol one device's WebAuthn ES256 key
+    stem-keys remove LABEL      remove every entry whose "label" is LABEL
+    stem-keys --selftest
+
+add-device writes one entry {alg: es256, status: active, pub, credential_id, rp_id, label: LABEL,
+assurance: click} to answer-keys.json. PUB is the base64url (no padding) of the device's
+65-byte uncompressed P-256 public key and CREDENTIAL_ID the base64url of its WebAuthn
+credential id; rp_id is the eye's fixed relying party id. It refuses a key not on the curve,
+a kid already listed, and a LABEL that already has a key (one key per device: remove it first).
+The kid is the first 16 hex of sha256 over the 65 key bytes. Each enrolment writes one waking
+`answer-key-changed` line ({change: added, label, kids, alg, assurance, via: "stem-keys"}): the
+kid and the label only, never the key. Only the eye door's signed writes verify against such a
+key, and only while LABEL is an eye device holding eye-act. Exit: 0 enrolled, 2 usage or
+refused (nothing written).
+
+answer-keys.json ($CC_COCKPIT_STATE) lists the keys that may answer an ask. Brainstem owns that
+file: `gb peer-token revoke` never writes it. When an eye device is revoked, rotated, or loses
+eye-act, stemd removes the entries labelled with the device's name by itself and writes a waking
+`answer-key-removed` line. This is the manual path for the same removal: when stemd is not
+running, or for a label that is not a device's.
+
+The file is re-read, checked (a regular file, owner-only, at most its size limit, valid JSON) and
+rewritten atomically, owner-only, with only the matching entries gone; every other entry and
+field is kept (the file is written back as indented JSON). Nothing is written when no entry
+matches. Each removal
+writes one waking `answer-key-removed` line ({label, kids, via: "stem-keys"}) to the bus: key ids
+and the label only, never a key.
+
+A LABEL is 3 to 32 of a-z, 0-9 and "-".
+
+Exit: 0 removed, 1 no entry carries that label (or there is no file), 2 usage, or the file is
+unsafe or malformed (nothing written).
+```
+
+## `stem-lane`
+
+```
+usage: stem-lane [-h] {report,inventory} ...
+
+report on lanes; closes nothing
+
+positional arguments:
+  {report,inventory}
+    report            which lanes are reap candidates
+    inventory         lanes joined with placements (read-only)
+
+options:
+  -h, --help          show this help message and exit
 ```
 
 ## `stem-memory`
@@ -712,6 +877,17 @@ options:
   --records-dir RECORDS_DIR
                         where INSTALLED-<pin>.md records go (default
                         $STEM_PIN_RECORDS, else the pins dir)
+
+--selftests-verified-at RECORD (plan, install): a runner's JSON evidence
+record (run_id, runner, host, finished_at, selftests {tool: {rc}}, blobs {name
+under bin/: blob sha}, tree, brainstem_tree), as a path or a run id under
+$STEM_PIN_RUNS_DIR (that dir must be this user's, not a symlink, 0700 or 0750,
+and the record's run_id must be the id asked for). When the record is this
+user's regular file, not group- or other-writable (the runner writes it 0600 or
+0640), at most 24 h old, content-matched to the built pin (its tree, or blobs
+for EVERY file under bin/, nothing missing and nothing extra), and rc 0 for
+every changed tool, install skips the local selftests and runs only the smoke;
+otherwise it says why and runs them as usual.
 ```
 
 ## `stem-place`
@@ -754,12 +930,12 @@ options:
 usage: stem-project [-h] [--reason REASON] [--dry-run] [--json] [--infra]
                     [--origin {cli,wire}] [--action-ts ACTION_TS]
                     [--action-id ACTION_ID]
-                    {list,snooze,wake} [project]
+                    {list,snooze,wake,export} [project]
 
 snooze or wake a whole project
 
 positional arguments:
-  {list,snooze,wake}
+  {list,snooze,wake,export}
   project
 
 options:
@@ -887,47 +1063,76 @@ options:
 ```
 usage: stem-send [-h] [--force] [--clear-first] [--no-daemon]
                  [--send-gap SEND_GAP] [--wait] [--wait-secs SECS] [--fyi]
-                 [--host HOST]
+                 [--host HOST] [--kind {relay,verdict,handoff,status,ack}]
+                 [--re RE] [--sha-of REF] [--sha SHA] [--repo PATH]
+                 [--verdict VERDICT] [--doing DOING] [--next NEXT]
+                 [--blocked BLOCKED] [--ask-ids IDS] [--evidence FILE]
                  [session] ...
 
 guarded send into an agent pane
 
 positional arguments:
-  session              tmux session name
-  text                 the instruction
+  session               tmux session name
+  text                  the instruction
 
 options:
-  -h, --help           show this help message and exit
-  --force              send even if a dialog is on screen (humans only)
-  --clear-first        /clear, wait for a fresh prompt, then send
-  --no-daemon          type directly instead of enqueueing with stemd — the
-                       way to reach a session the queue is holding (a manager
-                       waiting on background agents can stay `working` for
-                       hours). Still refuses a dialog, a shell, and a composer
-                       that already holds a typed line; it skips only the
-                       WAIT, not the safety checks. What it gives up is the
-                       daemon's bookkeeping — bus records, send spacing, per-
-                       session ordering and the echo-race re-capture
-  --send-gap SEND_GAP  minimum seconds since the last write to this pane
-                       (default 4.5; back-to-back writes jam the TUI)
-  --wait               block until the bus says this message was sent (exit 0
-                       sent, 2 refused/lost/superseded, 3 still queued).
-                       Without it the queued path exits 3 immediately: taken
-                       by the daemon, not yet delivered. A sent with verified:
-                       false prints NOT CONFIRMED; verified: true means the
-                       text was seen to leave the composer, not that a turn
-                       ran
-  --wait-secs SECS     how long --wait waits (default 60)
-  --fyi                to the conductor only: RECORD a report that asks
-                       nothing of it on the bus instead of typing it. It reads
-                       it at its next drain and no turn is spent. Never for a
-                       question, a request, anything that gates someone else's
-                       step, a security relay, a PASS or FAIL, or anything
-                       operator-facing: send those plainly
-  --host HOST          a session on ANOTHER machine: record a request that
-                       machine's stemd decides (its guard, its allow file);
-                       nothing is typed from here. With --wait, exits 0 only
-                       when it says sent
+  -h, --help            show this help message and exit
+  --force               send even if a dialog is on screen (humans only)
+  --clear-first         /clear, wait for a fresh prompt, then send
+  --no-daemon           type directly instead of enqueueing with stemd — the
+                        way to reach a session the queue is holding (a manager
+                        waiting on background agents can stay `working` for
+                        hours). Still refuses a dialog, a shell, and a
+                        composer that already holds a typed line; it skips
+                        only the WAIT, not the safety checks. What it gives up
+                        is the daemon's bookkeeping — bus records, send
+                        spacing, per-session ordering and the echo-race re-
+                        capture
+  --send-gap SEND_GAP   minimum seconds since the last write to this pane
+                        (default 4.5; back-to-back writes jam the TUI)
+  --wait                block until the bus says this message was sent (exit 0
+                        sent, 2 refused/lost/superseded, 3 still queued).
+                        Without it the queued path exits 3 immediately: taken
+                        by the daemon, not yet delivered. A sent with
+                        verified: false prints NOT CONFIRMED; verified: true
+                        means the text was seen to leave the composer, not
+                        that a turn ran
+  --wait-secs SECS      how long --wait waits (default 60)
+  --fyi                 to the conductor only: RECORD a report that asks
+                        nothing of it on the bus instead of typing it. It
+                        reads it at its next drain and no turn is spent. Never
+                        for a question, a request, anything that gates someone
+                        else's step, a security relay, a PASS or FAIL, or
+                        anything operator-facing: send those plainly
+  --host HOST           a session on ANOTHER machine: record a request that
+                        machine's stemd decides (its guard, its allow file);
+                        nothing is typed from here. With --wait, exits 0 only
+                        when it says sent
+
+envelope:
+  one ENV1 envelope instead of free text (relay, verdict, handoff, status,
+  ack between lanes): at most 400 characters, refused rather than trimmed.
+  `from` is filled by stemd from the sender's pane and cannot be typed;
+  content goes by --evidence path
+
+  --kind {relay,verdict,handoff,status,ack}
+                        the envelope's kind
+  --re RE               what it is about: a bundle, ask, ticket or file name
+                        (at most 60 characters)
+  --sha-of REF          the commit, resolved from REF in --repo (a verdict
+                        needs this or --sha)
+  --sha SHA             a typed commit sha: refused unless it resolves in
+                        --repo
+  --repo PATH           the repository --sha-of and --sha resolve in
+  --verdict VERDICT     verdict only: PASS, PASS-WITH-NITS, PASS-WITH-FIXES,
+                        HOLD or FAIL, with an optional (private), (public) or
+                        (merge); PASS-WITH-FIXES needs one
+  --doing DOING         what the sender is doing now, in one clause
+  --next NEXT           the next action, and whose (required for a handoff)
+  --blocked BLOCKED     what this waits on: a card, a ruling or a lane
+  --ask-ids IDS         stem-ask ids, comma-separated
+  --evidence FILE       the evidence file; the tool hashes it (required for a
+                        verdict and a handoff)
 ```
 
 ## `stem-sessions`
@@ -985,7 +1190,7 @@ schema/envelope.schema.json are read by no code.
 
 ```
 usage: stem-status [-h] [-n LINES] [--why] [--no-probe] [--no-daemon] [--work]
-                   [--all]
+                   [--all] [--remote-send]
 
 ground-truth view of every session (`stem-status set --help`: set a project's
 Overview status)
@@ -1001,6 +1206,8 @@ options:
   --work                add the WORK axis from each repo's katra (open tasks,
                         drafts, last reconcile claim, commit gate)
   --all                 include sessions of snoozed projects, marked
+  --remote-send         whether this machine takes remote sends (stem-send
+                        --host), why, and from whom; then exit
 ```
 
 ## `stem-steward`
@@ -1189,7 +1396,8 @@ options:
 ```
 usage: stemd [-h] [--once] [--cancel MID [MID ...]] [--held] [--status]
              [--no-nudge] [--no-watch] [--grant-lan] [--revoke-lan]
-             [--lan-token] [--revoke-sessions] [--tls-csr DNSNAME]
+             [--lan-token] [--loopback-only] [--eye-door]
+             [--eye-door-port PORT] [--revoke-sessions] [--tls-csr DNSNAME]
              [--mint-narrow-token NAME] [--rig] [--rig-speed RIG_SPEED]
              [--rig-fixtures RIG_FIXTURES] [--selftest-scenes]
 
@@ -1212,6 +1420,13 @@ options:
                         the daemon serves 0.0.0.0, guarded by it
   --revoke-lan          delete it; the next start is 127.0.0.1 again
   --lan-token           print the current token, or say there is none
+  --loopback-only       serve 127.0.0.1 only even when a LAN token exists (the
+                        token is left untouched); it can never widen the bind
+  --eye-door            also serve the eye door on 127.0.0.1 (an allowlist of
+                        GET routes, and the signed write routes while
+                        STEM_EYE_PROTECTED_SESSIONS names a session; every
+                        other request is refused and logged to the bus)
+  --eye-door-port PORT  the eye door's port (default 7441; 0 turns it off)
   --revoke-sessions     end every browser session: delete the session file and
                         clear the running daemon's memory (says so if it
                         cannot)

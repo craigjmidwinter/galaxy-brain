@@ -28,6 +28,8 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false   # no step fetches or pushes: the job token is not left in .git/config
 
       # Turning Pages on is the owner's publication decision, not a CI concern. In a fork or a
       # copy where Pages is off, the deploy step would fail with `HttpError: Not Found`, and a

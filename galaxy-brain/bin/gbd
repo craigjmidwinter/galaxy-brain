@@ -94,8 +94,20 @@ def build_parser():
                              "For diagnosis: the mirror only ever runs on a machine with no "
                              "conductor.json, and this turns that machine into an observer "
                              "of its own bus alone.")
+    parser.add_argument("--jobs-keep-days", type=_keep_days, default=None, metavar="N",
+                        help="once a day, archive jobs finished more than N days ago (N >= 1), "
+                             "never forcing a worktree: a locked or dirty one keeps its job. "
+                             "Default: off.")
     parser.add_argument("--version", action="version", version="gbd " + __version__)
     return parser
+
+
+def _keep_days(text):
+    """`--jobs-keep-days`: a whole number >= 1, else a usage error (exit 2)."""
+    text = str(text).strip()
+    if not text.isdigit() or not text.isascii() or int(text) < 1 or len(text) > 6:
+        raise argparse.ArgumentTypeError("must be a whole number of days, 1 or more (got %r)" % text)
+    return int(text)
 
 
 # ----- selftest --------------------------------------------------------------
@@ -440,7 +452,8 @@ def main(argv=None):
             sys.stderr.write("fabricd: %s\n" % exc)
             return 2
 
-    daemon = runner_mod.Runner(name=args.name, bind=bind, port=args.port)
+    daemon = runner_mod.Runner(name=args.name, bind=bind, port=args.port,
+                               jobs_keep_days=args.jobs_keep_days)
 
     # Decided BEFORE anything runs, so the startup line says which machine this is even when
     # the answer is "a runner, mirroring nothing". `--no-mirror` empties the peer list and

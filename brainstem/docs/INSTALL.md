@@ -121,6 +121,13 @@ repository's root `install.sh` runs for this layer. Measured in a scratch `$HOME
 `./install.sh --uninstall` reverses it from the ledger: it removes the files the install created (`cc-flag.sh`, `cc-sessions.sh`, `~/.tmux.conf`), restores the rc file from its backup, removes the command links, and
 disables and removes the three units. It **leaves** `~/.claude/settings.json` when the install created it (it says to review it), it does **not** stop a running `stemd` (it prints the command), and it does not touch the state home.
 
+On a node whose hooks were installed with `stem-hook --install`, run `stem-hook --check --emit` from a
+five-minute timer. It notices a settings file that has lost the hooks `stem-hook --install` writes, and
+says so on the bus.
+
+**Nodes wired by `install.sh` (through `cc-flag.sh`) must not run it** until `--check` recognises those
+entries: today it reports every hook missing there and raises a false `hooks-absent`.
+
 ## Uninstall
 
 See `install.sh` above for what `--uninstall` removes and restores. It does **not** remove the state home: the bus

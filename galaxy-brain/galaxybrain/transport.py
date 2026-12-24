@@ -167,6 +167,15 @@ REPORT_HEADER = "X-Fabric-Runner-Report"
 
 #: The conductor's one-line verdict on a report (`recorded`, `unchanged`, `ignored: why`).
 REPORT_RESULT_HEADER = "X-Fabric-Report"
+#: The conductor's remote-send state on every `/api/bus` answer: "on", or "off" while its kill file is there (the default-on
+#: ruling of 2026-12-08). A runner records it, so its target refuses while the fleet is switched off.
+REMOTE_SEND_HEADER = "X-GB-Remote-Send"
+#: THE PROOF (finding F1 on 8f23ba31). REMOTE_SEND_HEADER is a claim anything at the conductor's address can make, so it can
+#: only switch a runner OFF. To be switched on a runner sends a fresh nonce in REMOTE_SEND_NONCE_HEADER, and the conductor
+#: answers in REMOTE_SEND_PROOF_HEADER with a statement signed by its identity over that nonce (`remotesig.sign_statement`).
+REMOTE_SEND_NONCE_HEADER = "X-GB-Remote-Send-Nonce"
+REMOTE_SEND_PROOF_HEADER = "X-GB-Remote-Send-Proof"
+REMOTE_TEXT_ROUTE = "/api/remote-send-text/"
 
 
 class TransportError(Exception):
@@ -200,22 +209,24 @@ class WrongPeer(Unreachable):
 
 
 def check_fingerprint(resp, peer, url):
-    """Raise `WrongPeer` when the response names a fingerprint other than the peer's.
+    """Raise `WrongPeer` unless the response names exactly the peer's pinned fingerprint.
 
-    Silent when either side says nothing: a peer record with no fingerprint has no
-    expectation, and a peer older than FINGERPRINT_HEADER makes no statement.
+    FAILS CLOSED (FIX-SCOPE-gb-federation-auth item 4): a response that names no fingerprint is refused, not accepted (it
+    used to pass, so anything answering at a peer's address was taken for it), and so is a peer record with no pinned
+    fingerprint to compare against. The header is a claim, not a proof; the proof is the server check before any credential.
     """
     want = str((peer or {}).get("fingerprint") or "").strip()
     if not want:
-        return
+        raise WrongPeer("%s: this machine pins no fingerprint for that peer, so nothing it answers is taken "
+                        "(re-admit it with its fingerprint; not a job failure)" % url)
     try:
         got = resp.headers.get(FINGERPRINT_HEADER)
     except AttributeError:
-        return
+        got = None
     got = str(got or "").strip()
-    if got and got != want:
+    if got != want:
         raise WrongPeer("%s answered as %s, not %s: that address now belongs to another "
-                        "machine (not a job failure)" % (url, got, want))
+                        "machine, or it is not saying who it is (not a job failure)" % (url, got or "nothing", want))
 
 
 def trusted_networks_path():
@@ -2443,6 +2454,9 @@ def fetch_since(peer, offset, timeout_s=30):
         # the peer record, in and out (`_report` / `_report_result`), because §16.9 froze this
         # function's signature and return shape: other code is built against both.
         req.add_header(REPORT_HEADER, report)
+    nonce = peer.get("_remote_send_nonce") if isinstance(peer, dict) else None
+    if nonce:
+        req.add_header(REMOTE_SEND_NONCE_HEADER, str(nonce))    # the runner's challenge: "prove remote send is on"
 
     try:
         resp = _open_no_redirect(req, timeout_s)
@@ -2455,6 +2469,7 @@ def fetch_since(peer, offset, timeout_s=30):
     try:
         check_fingerprint(resp, peer, url)
         _note_report_result(peer, resp)
+        _note_remote_send(peer, resp)
     except WrongPeer:
         resp.close()
         raise
@@ -2604,6 +2619,55 @@ def fetch_job_body(peer, digest, max_bytes, timeout_s=30):
             resp.close()
         except OSError:
             pass
+
+
+def _note_remote_send(peer, resp):
+    """Hand the conductor's remote-send state, and whether it named its fingerprint at all, back through the peer record (the
+    same pattern as `_report_result`): `peer["_remote_send"]` ("on"/"off"/"" when unsaid), `peer["_fingerprint_stated"]`, and
+    `peer["_remote_send_proof"]`, the signed answer to the nonce this fetch sent ("" when there is none)."""
+    if not isinstance(peer, dict):
+        return
+    try:
+        state = resp.headers.get(REMOTE_SEND_HEADER)
+        stated = resp.headers.get(FINGERPRINT_HEADER)
+        proof = resp.headers.get(REMOTE_SEND_PROOF_HEADER)
+    except AttributeError:
+        return
+    peer["_remote_send"] = str(state or "").strip().lower()[:8]
+    peer["_fingerprint_stated"] = bool(str(stated or "").strip())
+    peer["_remote_send_proof"] = str(proof or "").strip()[:8193]     # unverified here: the runner checks it against its nonce
+
+
+def fetch_remote_text(peer, rid, timeout_s=10):
+    """The text of remote-send request `rid` from the conductor `peer`, or raise. Per-node credential ONLY (the legacy token
+    is never sent here), and the answer must NAME the pinned fingerprint: a peer that says nothing about who it is gets
+    nothing back (condition 2's "a missing fingerprint must refuse rather than pass")."""
+    want = str((peer or {}).get("fingerprint") or "").strip()
+    token = read_peer_cred(want) if want else ""
+    if not want or not token:
+        raise Unauthorized("no per-node credential for the conductor: remote-send text is never fetched with the legacy token")
+    url = "%s%s%s" % (peer_url(peer), REMOTE_TEXT_ROUTE, urllib_parse.quote(rid, safe=""))
+    req = urllib_request.Request(url, method="GET")
+    req.add_header("Authorization", "Bearer %s" % token)
+    try:
+        resp = _open_no_redirect(req, timeout_s)
+    except urllib_error.HTTPError as exc:
+        raise _http_error(exc, url)
+    except (urllib_error.URLError, socket.timeout, OSError) as exc:
+        raise Unreachable("cannot reach %s: %s" % (url, exc))
+    try:
+        check_fingerprint(resp, peer, url)       # the one check, fail-closed: no header or another fingerprint takes nothing
+        raw = resp.read(70000)
+    finally:
+        resp.close()
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Unreachable("the conductor's answer for %s was not JSON" % rid)
+    text = body.get("text") if isinstance(body, dict) and body.get("rid") == rid else None
+    if not isinstance(text, str):
+        raise Unreachable("the conductor's answer for %s carried no text" % rid)
+    return text
 
 
 def _note_report_result(peer, resp):

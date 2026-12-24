@@ -53,7 +53,7 @@ import tempfile
 import time
 import unittest
 
-from galaxybrain import bus, dispatch, events, ids, proc, runner as runner_mod, sessions
+from galaxybrain import bus, dispatch, events, ids, proc, remotesig, runner as runner_mod, sessions, transport
 
 try:
     from tests import _tmux_private
@@ -172,7 +172,9 @@ class _SessionCase(unittest.TestCase):
         kwargs.setdefault("identity", {"fingerprint": FP})
         kwargs.setdefault("name", RUNNER)
         kwargs.setdefault("bind", "127.0.0.1")
-        kwargs.setdefault("conductor", {"name": "conductor"})
+        # the conductor it obeys is pinned: this state's own gb identity, which signs every request dispatch writes
+        if "conductor" not in kwargs:                    # lazily: making the identity writes the state dir
+            kwargs["conductor"] = {"name": "conductor", "fingerprint": transport.ensure_identity()["fingerprint"]}
         kwargs.setdefault("fetch", lambda offset: bus.read_from(offset))
         daemon = runner_mod.Runner(**kwargs)
         self.addCleanup(daemon.stop.set)
@@ -197,6 +199,7 @@ class _SessionCase(unittest.TestCase):
         ev = events.session_event(events.SESSION_REQUEST_STATE, assignee.get("name") or RUNNER,
                                   name, payload, "session %s requested" % name, "conductor")
         self.assertEqual([], events.validate(ev))
+        self.assertEqual("", remotesig.sign_exec(ev))     # signed as the conductor signs: the point is the runner's own checks
         self.assertTrue(bus.append(ev))
         return ev
 
@@ -697,6 +700,10 @@ class TestRunnerRefusesBeforeCreating(_SessionCase):
             self.assertFalse(state.startswith("job-"), state)
 
 
+#: A pinned conductor that costs no identity on disk: these tests check that a read creates nothing.
+PINNED_ONLY = {"name": "conductor", "fingerprint": "SHA256:" + "x" * 43}
+
+
 class TestReadsStillCreateNothing(_SessionCase):
     """CONTRACT §16.27, which was fixed an hour before this was written. Do not reintroduce it.
 
@@ -717,13 +724,13 @@ class TestReadsStillCreateNothing(_SessionCase):
                          "directory is the defect, not the fix" % (why, self.fresh))
 
     def test_the_replay_guard_creates_nothing(self):
-        daemon = self.make_runner()
+        daemon = self.make_runner(conductor=PINNED_ONLY)
         self.assertFalse(daemon.session_already_created("fabtest-nothing",
                                                         {"kind": "pinned"}))
         self.assert_absent("session_already_created")
 
     def test_discovering_and_trimming_sessions_creates_nothing(self):
-        daemon = self.make_runner()
+        daemon = self.make_runner(conductor=PINNED_ONLY)
         self.assertEqual([], daemon.discover_sessions())
         self.assertEqual([], daemon.trim_sessions())
         self.assert_absent("discover_sessions/trim_sessions")
@@ -735,7 +742,7 @@ class TestReadsStillCreateNothing(_SessionCase):
         self.assert_absent("sessions.end on an unknown name")
 
     def test_a_tick_with_an_empty_bus_creates_nothing(self):
-        daemon = self.make_runner(fetch=lambda offset: ("", 0))
+        daemon = self.make_runner(fetch=lambda offset: ("", 0), conductor=PINNED_ONLY)
         daemon.tick()
         self.assert_absent("Runner.tick on an empty bus")
 

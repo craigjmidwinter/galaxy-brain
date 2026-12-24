@@ -18,8 +18,10 @@ session dead: one that died without a `session-ended` stays `believed` until a
 reconcile fails to find it, and then it is `unconfirmed-gone`, not deleted.
 JSON shape (sessions-index/1): {schema, at, reconciled_at, self,
 sessions: [{id, name, runner, state, live, ts, kind, project, source}],
-snoozed: [names of sessions in snoozed projects]}. `snoozed` is what eye pick
-hides by default; nothing here hides a row itself.
+snoozed: [names of sessions in snoozed projects], focus: {session, ts, source} | null}.
+`snoozed` is what eye pick hides by default; nothing here hides a row itself. `focus` is
+the newest `focus` line on this machine's bus (stem-focus, cockpit-focus), an added key.
+stemd serves this same document, plus `records`, as GET /api/sessions-index.
 See _stem_sessions.py.
 
 --records is the fleet RFC's session record (4.1, step S2): `session-state` lines from every
@@ -68,8 +70,7 @@ def _ago(ts, now):
 def _local_panes():
     """{session name: pane class} for this machine's tmux sessions; {} when it cannot be read."""
     try:
-        return {r["session"]: r["pane"] for r in C.survey(probe=False)
-                if r.get("pane") and r["pane"] != "-"}
+        return S.survey_panes(C.survey(probe=False))
     except Exception:  # noqa: BLE001 - enrichment: tmux absent or silent narrows the answer
         return {}
 
@@ -227,6 +228,10 @@ def _selftest_bearer_b(tmp, now):
         FB._write_runners_fixture(rpath, ["fp1 falcon host=127.0.0.1"])
         assert sync() is False and seen["accepts"] == 0
         assert reasons()[-1] == ("falcon", "not-granted")
+        # paused (`paused=<why>`), even over a bearer= grant: refused as `paused`, no connection
+        FB._write_runners_fixture(rpath, ["fp1 falcon host=127.0.0.1,paused=until-fix,bearer=lan-http"])
+        assert sync() is False and seen["accepts"] == 0
+        assert reasons()[-1] == ("falcon", "paused") and S.conductor_state() == "withheld:paused"
         # the downgrade: the bearer arrives over cleartext, the bus folds, health says so
         FB._write_runners_fixture(rpath, ["fp1 falcon host=127.0.0.1,bearer=lan-http"])
         idx = S.empty()
@@ -525,15 +530,15 @@ def _selftest():
             return {r["id"]: r for r in S.rows(index, now=now + 100, **kw)}
 
         # 1) STARTED / ENDED.
-        write([_ev(now, "session-started", "host-a", "tv-debloat", origin="host-a",
+        write([_ev(now, "session-started", "host-a", "media-tool", origin="host-a",
                    labels={"project": "tv"}),
                _ev(now + 1, "session-started", "laptop", "calsync", origin="laptop"),
                _ev(now + 2, "session-ended", "laptop", "calsync", origin="laptop"),
                "not json", '{"state": "working"}'], "w")
         i = S.refresh(idx, events=ev)
         v = view(i)
-        assert set(v) == {"host-a/tv-debloat"}, v
-        assert v["host-a/tv-debloat"]["live"] == "believed" and v["host-a/tv-debloat"]["project"] == "tv"
+        assert set(v) == {"host-a/media-tool"}, v
+        assert v["host-a/media-tool"]["live"] == "believed" and v["host-a/media-tool"]["project"] == "tv"
         assert "laptop/calsync" in view(i, include_ended=True)
         assert view(i, include_ended=True)["laptop/calsync"]["live"] == "ended"
         # 2) INCREMENTAL: only the appended bytes are folded; a restart after end revives it.
@@ -556,11 +561,11 @@ def _selftest():
         #     map given for THIS machine's sessions; a remote runner's row, and a call with no
         #     map, carry "" (never absent, never an error).
         v2 = view(i)
-        here_id = [k for k in v2 if k.endswith("/tv-debloat")][0]
+        here_id = [k for k in v2 if k.endswith("/media-tool")][0]
         there_id = [k for k in v2 if k.endswith("/calsync")][0]
         here, there = here_id.split("/")[0], there_id.split("/")[0]
         i["self"] = here
-        d = S.document(i, now=now + 100, panes={"tv-debloat": "prompt-idle", "calsync": "working"})
+        d = S.document(i, now=now + 100, panes={"media-tool": "prompt-idle", "calsync": "working"})
         by = {r["id"]: r for r in d["sessions"]}
         assert by[here_id]["pane"] == "prompt-idle", by
         assert by[there_id]["pane"] == "", "another runner's session is not read here: %r" % by
@@ -638,8 +643,8 @@ def _selftest():
         assert S.document(i2, home=nohome)["snoozed"] == ["pac"], S.document(i2, home=nohome)
         os.makedirs(os.path.join(tmp, "briefs"), exist_ok=True)
         with open(os.path.join(tmp, "briefs", "conductor-holds.yml"), "w") as f:
-            f.write("projects:\n  pac:\n    owner: pac\n    members: [pac, pac-dashboard]\n")
-        assert S.snoozed_names(i2, home=tmp) == ["pac", "pac-dashboard"], \
+            f.write("projects:\n  pac:\n    owner: pac\n    members: [pac, pac-frontend]\n")
+        assert S.snoozed_names(i2, home=tmp) == ["pac", "pac-frontend"], \
             S.snoozed_names(i2, home=tmp)
         assert S.document(S.empty(), home=nohome)["snoozed"] == []
 
@@ -648,15 +653,15 @@ def _selftest():
         i = S.load(idx)
         S.reconcile(i, {"host-a": None, "laptop": ["calsync"]}, now + 50)
         v = view(i)
-        assert v["host-a/tv-debloat"]["live"] == "believed", "unreachable runner must not demote"
+        assert v["host-a/media-tool"]["live"] == "believed", "unreachable runner must not demote"
         assert v["laptop/calsync"]["live"] == "confirmed"
         assert "laptop/late" not in v and view(i, include_gone=True)["laptop/late"]["live"] == "unconfirmed-gone"
         # 5) RECONCILE ADDS A SESSION THE BUS NEVER SAW (started while we were offline),
         #    and a fresh session-started resets confirmed -> believed.
-        S.reconcile(i, {"host-a": ["tv-debloat", "new-one"]}, now + 60)
+        S.reconcile(i, {"host-a": ["media-tool", "new-one"]}, now + 60)
         assert view(i)["host-a/new-one"]["live"] == "confirmed"
-        S.fold_lines(i, [_ev(now + 70, "session-started", "host-a", "tv-debloat")])
-        assert view(i)["host-a/tv-debloat"]["live"] == "believed"
+        S.fold_lines(i, [_ev(now + 70, "session-started", "host-a", "media-tool")])
+        assert view(i)["host-a/media-tool"]["live"] == "believed"
         # 6) PLAIN TMUX ACTIVITY: seen on the bus by origin, kept a day, never reconciled away.
         S.fold_lines(i, [json.dumps({"ts": now, "session": "plainbox", "state": "idle",
                                      "origin": "host-a"}),
@@ -863,21 +868,21 @@ def _selftest():
 
         old = ("\n".join(_ev(now - 5000 + k, "session-started", "host-a", "old%d" % k)
                          for k in range(40)) + "\n").encode()
-        recent = ("\n".join([_ev(now, "session-started", "host-a", "tv-debloat", origin="host-a"),
+        recent = ("\n".join([_ev(now, "session-started", "host-a", "media-tool", origin="host-a"),
                              _ev(now + 1, "session-started", "laptop", "calsync", origin="laptop")])
                   + "\n").encode()
         cond = Conductor(old + recent)
         idx2 = S.empty()
         assert S.sync_remote(idx2, r, tail=len(recent) + 50, get=cond, now=now)
-        assert "host-a/tv-debloat" in view(idx2) and "host-a/old0" not in view(idx2), \
+        assert "host-a/media-tool" in view(idx2) and "host-a/old0" not in view(idx2), \
             "a cold start must read the tail, never the whole bus"
         assert idx2["remote_offset"] == len(old + recent) and cond.calls[0].endswith("/api/health")
         # incremental: only the new bytes are asked for, from the stored cursor
-        cond.data += (_ev(now + 9, "session-ended", "host-a", "tv-debloat") + "\n").encode()
+        cond.data += (_ev(now + 9, "session-ended", "host-a", "media-tool") + "\n").encode()
         cond.calls.clear()
         assert S.sync_remote(idx2, r, tail=10 ** 6, get=cond, now=now + 10)
         assert cond.calls[1].endswith("from=%d" % len(old + recent)), cond.calls
-        assert "host-a/tv-debloat" not in view(idx2)
+        assert "host-a/media-tool" not in view(idx2)
         # a half-written last line waits for the next sync
         cond.data += _ev(now + 11, "session-started", "host-a", "half").encode()[:25]
         assert S.sync_remote(idx2, r, tail=10 ** 6, get=cond, now=now + 11)
@@ -912,6 +917,11 @@ def _selftest():
         # 14) HOP-REMOTE: the adapters' panes (fleet-worker VMs, a Windows runner's psmux).
         _selftest_observed(tmp, now)
 
+        # 15) THE FOCUS FOLD (SC-05): its cases, and its place in refresh() and document().
+        S.selftest_focus()
+        assert S.survey_panes([{"session": "a", "pane": "working"}, {"session": "b", "pane": "-"},
+                               {"session": "c", "pane": ""}, {"pane": "idle"}]) == {"a": "working"}
+
         # THE SESSION RECORD (--records, fleet RFC S2): the pure folds, then the
         # cached refresh end to end against a scratch bus, read incrementally.
         import _stem_records as R
@@ -942,6 +952,18 @@ def _selftest():
             assert recs["hostA/one/%1@1"]["state"] == "dialog", recs
             st = json.load(open(os.path.join(rhome, R.STATE_FILE)))
             assert st["tail"]["offset"] == os.path.getsize(os.path.join(rhome, "events.jsonl"))
+            # load_state + advance: the same fold in memory, and nothing written (stemd's
+            # /api/sessions-index keeps its records this way: a read never writes, SC-05)
+            cache = os.path.join(rhome, R.STATE_FILE)
+            mem, was = R.load_state(), os.stat(cache).st_mtime_ns
+            assert mem["records"]["hostA/one/%1@1"]["state"] == "dialog", mem["records"]
+            with open(os.path.join(rhome, "events.jsonl"), "a", encoding="utf-8", newline="") as f:
+                f.write(rline(13, "hostA", "one", "idle"))
+            R.advance(mem, "hostA")
+            assert mem["records"]["hostA/one/%1@1"]["state"] == "idle", mem["records"]
+            assert os.stat(cache).st_mtime_ns == was and \
+                json.load(open(cache))["records"]["hostA/one/%1@1"]["state"] == "dialog", \
+                "advance must write nothing"
         finally:
             if old_state is None:
                 os.environ.pop("CC_COCKPIT_STATE", None)

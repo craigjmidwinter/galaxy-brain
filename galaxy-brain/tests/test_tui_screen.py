@@ -1170,7 +1170,7 @@ class AttachArgvTest(unittest.TestCase):
         # `ssh -t` forces a TTY, without which tmux refuses to attach at all.
         argv = screen.attach_argv("host-e", "probe", "", "laptop", host="10.0.0.1",
                                   tmux_env=self.DEFAULT_TMUX)
-        self.assertEqual(argv, ["ssh", "-t", "10.0.0.1", "tmux attach -t =probe"])
+        self.assertEqual(argv, ["ssh", "-t", "--", "10.0.0.1", "tmux attach -t '=probe'"])
 
     def test_remote_without_an_address_refuses(self):
         # An Enter that does nothing is bad; an Enter that opens the WRONG machine is worse.

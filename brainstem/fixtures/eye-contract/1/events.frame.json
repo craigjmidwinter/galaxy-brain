@@ -1,0 +1,13 @@
+{
+  "route": "GET /events",
+  "case": "frame",
+  "note": "Server-Sent Events. `: open` first; each bus line is one frame whose `id` is the byte offset just after it, so Last-Event-ID resumes exactly. `data` is the bus line as written (schema/events.md): untrusted text, and a client ignores states it does not know.",
+  "request": {"method": "GET", "path": "/events", "headers": {"Last-Event-ID": "0"}},
+  "status": 200,
+  "stream": [
+    {"comment": "open"},
+    {"id": 120,
+     "data": {"ts": 1700000000, "session": "alpha", "window": "", "state": "ask-opened", "msg": "ship the parser?",
+              "source": "stem-ask", "ask": {"id": "20261201-a1b2c3", "project": "alpha"}}}
+  ]
+}

@@ -219,7 +219,8 @@ this machine. This machine stores only its `sha256:` in `peer-tokens` and accept
 line's fingerprint is also in `admitted-peers` — both files read on every request, so `gb revoke`
 bites on the next one. The credential's role decides the routes: `conductor` reaches all of them;
 `runner` reaches `/api/health`, `/api/bus` and `/api/job-bodies/<digest>` and gets `403` elsewhere. A revoked or un-admitted
-credential (or a bearer nobody issued) leaves a rate-limited `auth-refused` event; a per-node success is counted in
+credential (or a bearer nobody issued) leaves a rate-limited `auth-refused` event, which names the refused request's
+method, path (no query string) and User-Agent, never the bearer; a per-node success is counted in
 `auth-stats.json`.
 
 **The shared token below is the legacy path.** It is honoured only while
@@ -1016,6 +1017,32 @@ conductor. A remote runner fetches it here.
 
 ---
 
+### `GET /api/remote-send-text/<rid>` — conductor only
+
+Added 2026-12-08 (the remote-send default-on ruling: a request's text never travels on a bus). The conductor's stemd keeps
+the text of each `stem-send --host` request owner-only in `<GB_STATE>/remote-send-texts/<rid>.json` and puts only its
+sha256 on the signed `send-requested` line; the runner the request names fetches the text here, checks the sha, and keeps
+it the same way for its own stemd (`galaxybrain/remotesig.py`, brainstem's docs/REMOTE-SEND.md).
+
+- **Who gets it:** only a per-node-authenticated peer whose admitted name is the request's `to_host`, while the record is
+  fresh (600 s) and owner-only, and while the conductor's `remote-send-off` kill file is absent.
+- **Everything else is the same `404 {"error": "no such request"}`:** another peer, a stale, missing or unsafe record, a
+  request id that is not 12 to 32 lowercase hex, the kill file, or a machine that is not the conductor.
+- **Never the legacy shared token** (`401`), and never a bare loopback caller. A `runner` role credential may call it.
+- **Body:** `{"rid", "text"}`, with `X-Fabric-Fingerprint`. The runner refuses an answer that does not name the
+  conductor's pinned fingerprint (`transport.fetch_remote_text`), so a machine that merely answers at the conductor's
+  address gets nothing typed.
+- `/api/bus` answers also carry `X-GB-Remote-Send: on|off` (the kill switch). It is a claim: a runner lets it switch
+  remote send **off** and never on.
+- **The proof.** A runner that needs to know remote send is on sends `X-GB-Remote-Send-Nonce: <32 lowercase hex>` on its
+  `/api/bus` read. The conductor, while its switch is on, answers a per-node peer (never the legacy token, never on a
+  runner) with `X-GB-Remote-Send-Proof`: base64url JSON `{v, state: "on", nonce, ts, epoch, signer, sig, sig_pub}`, an SSH
+  signature by its identity key in namespace `gb-remote-send-state@v1` over the canonical JSON of the first six fields.
+  `epoch` is the last second its kill switch was on. A runner clears its `remote-send-fleet-off` mark only on a proof for
+  the nonce of that very read, signed by the conductor it pinned.
+
+---
+
 ## 9. Sessions
 
 ### `GET /api/sessions`
@@ -1346,7 +1373,7 @@ HTTP/1.1 200
 | `400` | `<job_id>` is not a safe job id. Refused, never sanitized. On `/api/jobs`: `limit` is not a positive integer (`{"error": "limit must be a positive integer", "limit": …, "max": 1000}`) or `before` is not a safe job id (`{"error": "before is not a job id", "before": …}`). |
 | `401` | Any caller with no token or the wrong token — a bare loopback caller included on every route but `/api/health` (loopback confers no identity, §3). `WWW-Authenticate: Bearer`. Identical body for every case. |
 | `404` | Unknown path, unknown job, unknown session, or a job with no log file. The unknown-path body lists the route table. **Since 2026-08-25 it is answered AFTER auth** — an unauthenticated non-loopback caller gets `401`, not this. (It used to be answered before auth, recorded here as deliberate on the grounds that it "leaks only what `/api/health` publishes anyway". That reasoning does not hold: `/api/health` needs a token from a non-loopback caller, so it publishes nothing to the peer in question. The disclosure was still small — the routes are in this file, in a public repo — but a daemon should not answer a question before asking who is calling, and whatever is added to this body next need not be public. Token-bearing callers are unaffected and still get this; since 2026-11-27 a bare loopback caller is anonymous and gets `401` too, §3.) `{"error": "no such route", "path": "/api/nope", "routes": ["/api/health", "/api/bus", "/events", "/api/jobs", "/api/jobs/<job_id>", "/api/jobs/<job_id>/log", "/api/sessions", "/api/sessions/<name>/stream", "/api/job-bodies/<digest>", "/api/sessions/<name>/screen"]}` (measured 2026-12-01). The other three are `{"error": "no such job", "job_id": …}`, `{"error": "no such session", "name": …}` and `{"error": "no log for this job", "job_id": …}`. |
-| `403` | A **runner-role** per-node credential calling anything but `/api/health`, `/api/bus` or `/api/job-bodies/<digest>` (auto-join R1). `{"error": "a runner credential may not call this route", "route": …, "allowed": [...]}`. Answered after auth and after the route lookup, so an unknown path is still `404`. |
+| `403` | A **runner-role** per-node credential calling anything but `/api/health`, `/api/bus`, `/api/job-bodies/<digest>` or `/api/remote-send-text/<rid>` (auto-join R1). `{"error": "a runner credential may not call this route", "route": …, "allowed": [...]}`. Answered after auth and after the route lookup, so an unknown path is still `404`. |
 | `405` | **Any method other than GET, on any path, known or not.** `Allow: GET`. Decided before auth and before any state read; no handler runs. |
 | `500` | A handler raised. Body is the exception **type** only — never a message, which could quote a path or a credential line. |
 | `409` | `/api/sessions/<name>/screen` only: the session has no live pane (`code: "no-pane"`). |
@@ -1369,7 +1396,7 @@ POST /api/jobs/<id>/cancel     appends job-cancel-requested. Returns 202, not 20
 ```
 
 **Neither route exists. There is no HTTP server on the conductor side of this repo at all.**
-Nothing in `galaxybrain/` serves a POST anywhere, and `api.py`'s table is the runner's ten
+Nothing in `galaxybrain/` serves a POST anywhere, and `api.py`'s table is the runner's eleven
 GETs — the same table `/api/health` publishes. A UI must not be written against §10.2 as if it
 were live.
 

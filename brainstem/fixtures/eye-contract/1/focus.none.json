@@ -1,0 +1,10 @@
+{
+  "route": "GET /api/focus",
+  "case": "none",
+  "note": "No focus line has been folded: an empty session and a null ts, never a guess.",
+  "given": "no-focus",
+  "request": {"method": "GET", "path": "/api/focus"},
+  "status": 200,
+  "exact": ["$.session", "$.source"],
+  "body": {"session": "", "ts": null, "source": ""}
+}

@@ -1031,6 +1031,12 @@
    ],
    "subcommands": {}
   },
+  "brainstem/bin/stem-door": {
+   "argparse": false
+  },
+  "brainstem/bin/stem-door-call": {
+   "argparse": false
+  },
   "brainstem/bin/stem-events": {
    "options": [
     {
@@ -1149,6 +1155,60 @@
    ],
    "positionals": [],
    "subcommands": {
+    "check": {
+     "options": [
+      {
+       "action": "StoreAction",
+       "flags": [
+        "--at"
+       ],
+       "nargs": null,
+       "required": false
+      },
+      {
+       "action": "StoreTrueAction",
+       "flags": [
+        "--emit-clearance"
+       ],
+       "nargs": 0,
+       "required": false
+      },
+      {
+       "action": "StoreTrueAction",
+       "flags": [
+        "--json"
+       ],
+       "nargs": 0,
+       "required": false
+      },
+      {
+       "action": "StoreAction",
+       "flags": [
+        "--ttl"
+       ],
+       "nargs": null,
+       "required": false
+      }
+     ],
+     "positionals": [
+      {
+       "action": "StoreAction",
+       "name": "actor",
+       "nargs": null
+      },
+      {
+       "action": "StoreAction",
+       "name": "capability",
+       "nargs": null
+      },
+      {
+       "action": "StoreAction",
+       "name": "target",
+       "nargs": "?"
+      }
+     ],
+     "subcommands": {}
+    },
     "fold": {
      "options": [
       {
@@ -1406,6 +1466,22 @@
     {
      "action": "StoreTrueAction",
      "flags": [
+      "--check"
+     ],
+     "nargs": 0,
+     "required": false
+    },
+    {
+     "action": "StoreTrueAction",
+     "flags": [
+      "--emit"
+     ],
+     "nargs": 0,
+     "required": false
+    },
+    {
+     "action": "StoreTrueAction",
+     "flags": [
       "--install"
      ],
      "nargs": 0,
@@ -1420,7 +1496,7 @@
      "required": false
     },
     {
-     "action": "StoreAction",
+     "action": "AppendAction",
      "flags": [
       "--settings"
      ],
@@ -1564,6 +1640,83 @@
    ],
    "positionals": [],
    "subcommands": {}
+  },
+  "brainstem/bin/stem-keys": {
+   "argparse": false
+  },
+  "brainstem/bin/stem-lane": {
+   "options": [],
+   "positionals": [],
+   "subcommands": {
+    "inventory": {
+     "options": [
+      {
+       "action": "StoreAction",
+       "flags": [
+        "--fab"
+       ],
+       "nargs": null,
+       "required": false
+      },
+      {
+       "action": "StoreTrueAction",
+       "flags": [
+        "--json"
+       ],
+       "nargs": 0,
+       "required": false
+      },
+      {
+       "action": "StoreAction",
+       "flags": [
+        "--placed-dir"
+       ],
+       "nargs": null,
+       "required": false
+      },
+      {
+       "action": "StoreAction",
+       "flags": [
+        "--protect"
+       ],
+       "nargs": null,
+       "required": false
+      }
+     ],
+     "positionals": [],
+     "subcommands": {}
+    },
+    "report": {
+     "options": [
+      {
+       "action": "StoreTrueAction",
+       "flags": [
+        "--emit"
+       ],
+       "nargs": 0,
+       "required": false
+      },
+      {
+       "action": "StoreAction",
+       "flags": [
+        "--fab"
+       ],
+       "nargs": null,
+       "required": false
+      },
+      {
+       "action": "StoreTrueAction",
+       "flags": [
+        "--json"
+       ],
+       "nargs": 0,
+       "required": false
+      }
+     ],
+     "positionals": [],
+     "subcommands": {}
+    }
+   }
   },
   "brainstem/bin/stem-memory": {
    "options": [
@@ -2027,6 +2180,14 @@
        ],
        "nargs": null,
        "required": true
+      },
+      {
+       "action": "StoreAction",
+       "flags": [
+        "--selftests-verified-at"
+       ],
+       "nargs": null,
+       "required": false
       }
      ],
      "positionals": [
@@ -2055,6 +2216,14 @@
        ],
        "nargs": null,
        "required": true
+      },
+      {
+       "action": "StoreAction",
+       "flags": [
+        "--selftests-verified-at"
+       ],
+       "nargs": null,
+       "required": false
       }
      ],
      "positionals": [
@@ -2286,6 +2455,7 @@
     {
      "action": "StoreAction",
      "choices": [
+      "export",
       "list",
       "snooze",
       "wake"
@@ -2850,11 +3020,43 @@
   "brainstem/bin/stem-send": {
    "options": [
     {
+     "action": "StoreAction",
+     "flags": [
+      "--ask-ids"
+     ],
+     "nargs": null,
+     "required": false
+    },
+    {
+     "action": "StoreAction",
+     "flags": [
+      "--blocked"
+     ],
+     "nargs": null,
+     "required": false
+    },
+    {
      "action": "StoreTrueAction",
      "flags": [
       "--clear-first"
      ],
      "nargs": 0,
+     "required": false
+    },
+    {
+     "action": "StoreAction",
+     "flags": [
+      "--doing"
+     ],
+     "nargs": null,
+     "required": false
+    },
+    {
+     "action": "StoreAction",
+     "flags": [
+      "--evidence"
+     ],
+     "nargs": null,
      "required": false
     },
     {
@@ -2882,6 +3084,29 @@
      "required": false
     },
     {
+     "action": "StoreAction",
+     "choices": [
+      "ack",
+      "handoff",
+      "relay",
+      "status",
+      "verdict"
+     ],
+     "flags": [
+      "--kind"
+     ],
+     "nargs": null,
+     "required": false
+    },
+    {
+     "action": "StoreAction",
+     "flags": [
+      "--next"
+     ],
+     "nargs": null,
+     "required": false
+    },
+    {
      "action": "StoreFalseAction",
      "flags": [
       "--no-daemon"
@@ -2892,7 +3117,47 @@
     {
      "action": "StoreAction",
      "flags": [
+      "--re"
+     ],
+     "nargs": null,
+     "required": false
+    },
+    {
+     "action": "StoreAction",
+     "flags": [
+      "--repo"
+     ],
+     "nargs": null,
+     "required": false
+    },
+    {
+     "action": "StoreAction",
+     "flags": [
       "--send-gap"
+     ],
+     "nargs": null,
+     "required": false
+    },
+    {
+     "action": "StoreAction",
+     "flags": [
+      "--sha"
+     ],
+     "nargs": null,
+     "required": false
+    },
+    {
+     "action": "StoreAction",
+     "flags": [
+      "--sha-of"
+     ],
+     "nargs": null,
+     "required": false
+    },
+    {
+     "action": "StoreAction",
+     "flags": [
+      "--verdict"
      ],
      "nargs": null,
      "required": false
@@ -3092,6 +3357,14 @@
      "action": "StoreFalseAction",
      "flags": [
       "--no-probe"
+     ],
+     "nargs": 0,
+     "required": false
+    },
+    {
+     "action": "StoreTrueAction",
+     "flags": [
+      "--remote-send"
      ],
      "nargs": 0,
      "required": false
@@ -3689,6 +3962,22 @@
     {
      "action": "StoreTrueAction",
      "flags": [
+      "--eye-door"
+     ],
+     "nargs": 0,
+     "required": false
+    },
+    {
+     "action": "StoreAction",
+     "flags": [
+      "--eye-door-port"
+     ],
+     "nargs": null,
+     "required": false
+    },
+    {
+     "action": "StoreTrueAction",
+     "flags": [
       "--grant-lan"
      ],
      "nargs": 0,
@@ -3706,6 +3995,14 @@
      "action": "StoreTrueAction",
      "flags": [
       "--lan-token"
+     ],
+     "nargs": 0,
+     "required": false
+    },
+    {
+     "action": "StoreTrueAction",
+     "flags": [
+      "--loopback-only"
      ],
      "nargs": 0,
      "required": false
@@ -4086,6 +4383,17 @@
      "positionals": [],
      "subcommands": {}
     },
+    "invite": {
+     "options": [],
+     "positionals": [
+      {
+       "action": "StoreAction",
+       "name": "rest",
+       "nargs": "..."
+      }
+     ],
+     "subcommands": {}
+    },
     "job": {
      "options": [
       {
@@ -4195,6 +4503,50 @@
       }
      }
     },
+    "join": {
+     "options": [],
+     "positionals": [
+      {
+       "action": "StoreAction",
+       "name": "rest",
+       "nargs": "..."
+      }
+     ],
+     "subcommands": {}
+    },
+    "keys": {
+     "options": [],
+     "positionals": [
+      {
+       "action": "StoreAction",
+       "name": "rest",
+       "nargs": "..."
+      }
+     ],
+     "subcommands": {}
+    },
+    "lane": {
+     "options": [],
+     "positionals": [
+      {
+       "action": "StoreAction",
+       "name": "rest",
+       "nargs": "..."
+      }
+     ],
+     "subcommands": {}
+    },
+    "link": {
+     "options": [],
+     "positionals": [
+      {
+       "action": "StoreAction",
+       "name": "rest",
+       "nargs": "..."
+      }
+     ],
+     "subcommands": {}
+    },
     "logs": {
      "options": [
       {
@@ -4251,6 +4603,43 @@
         {
          "action": "StoreAction",
          "name": "hash",
+         "nargs": null
+        }
+       ],
+       "subcommands": {}
+      },
+      "accept-device": {
+       "options": [
+        {
+         "action": "StoreTrueAction",
+         "flags": [
+          "--rotate"
+         ],
+         "nargs": 0,
+         "required": false
+        },
+        {
+         "action": "StoreAction",
+         "choices": [
+          "eye-act",
+          "eye-read"
+         ],
+         "flags": [
+          "--scope"
+         ],
+         "nargs": null,
+         "required": true
+        }
+       ],
+       "positionals": [
+        {
+         "action": "StoreAction",
+         "name": "name",
+         "nargs": null
+        },
+        {
+         "action": "StoreAction",
+         "name": "digest",
          "nargs": null
         }
        ],
@@ -4327,6 +4716,17 @@
         }
        ],
        "positionals": [],
+       "subcommands": {}
+      },
+      "revoke": {
+       "options": [],
+       "positionals": [
+        {
+         "action": "StoreAction",
+         "name": "device",
+         "nargs": null
+        }
+       ],
        "subcommands": {}
       }
      }
@@ -4467,6 +4867,17 @@
      "positionals": [],
      "subcommands": {}
     },
+    "project": {
+     "options": [],
+     "positionals": [
+      {
+       "action": "StoreAction",
+       "name": "rest",
+       "nargs": "..."
+      }
+     ],
+     "subcommands": {}
+    },
     "remove": {
      "options": [],
      "positionals": [
@@ -4503,6 +4914,17 @@
      "positionals": [],
      "subcommands": {}
     },
+    "secret": {
+     "options": [],
+     "positionals": [
+      {
+       "action": "StoreAction",
+       "name": "rest",
+       "nargs": "..."
+      }
+     ],
+     "subcommands": {}
+    },
     "selftest": {
      "options": [
       {
@@ -4529,6 +4951,14 @@
           "--json"
          ],
          "nargs": 0,
+         "required": false
+        },
+        {
+         "action": "StoreAction",
+         "flags": [
+          "--node"
+         ],
+         "nargs": null,
          "required": false
         },
         {
@@ -5161,6 +5591,14 @@
     {
      "action": "StoreAction",
      "flags": [
+      "--jobs-keep-days"
+     ],
+     "nargs": null,
+     "required": false
+    },
+    {
+     "action": "StoreAction",
+     "flags": [
       "--name"
      ],
      "nargs": null,
@@ -5254,6 +5692,8 @@
    "brainstem/bin/stem-board-tui",
    "brainstem/bin/stem-claim",
    "brainstem/bin/stem-codex-hook",
+   "brainstem/bin/stem-door",
+   "brainstem/bin/stem-door-call",
    "brainstem/bin/stem-events",
    "brainstem/bin/stem-focus",
    "brainstem/bin/stem-grant",
@@ -5261,6 +5701,8 @@
    "brainstem/bin/stem-hook",
    "brainstem/bin/stem-import",
    "brainstem/bin/stem-install",
+   "brainstem/bin/stem-keys",
+   "brainstem/bin/stem-lane",
    "brainstem/bin/stem-memory",
    "brainstem/bin/stem-metrics",
    "brainstem/bin/stem-mirror",
@@ -5317,6 +5759,9 @@
    "last_msg"
   ],
   "brainstem_kinds": [
+   "answer-key-changed",
+   "answer-key-removed",
+   "answer-rate-exceeded",
    "ask-acked",
    "ask-aging",
    "ask-audit-fail",
@@ -5325,6 +5770,7 @@
    "ask-stale",
    "ask-woke",
    "board-answer",
+   "board-feed-dropped",
    "board-feed-refused",
    "bus-rewritten",
    "bus-split",
@@ -5336,14 +5782,30 @@
    "dead",
    "delegate",
    "done",
+   "eye-act",
+   "eye-act-refused",
+   "eye-auth-refused",
+   "eye-device-changed",
+   "eye-device-first-use",
+   "eye-device-store-unavailable",
+   "eye-door-down",
+   "eye-door-refused",
+   "eye-protected-list",
    "focus",
+   "grant-clearance",
    "grant-recorded",
    "grant-revoked",
    "groom-memory-lost",
+   "hooks-absent",
+   "hooks-present",
+   "host-not-read",
+   "host-read-again",
    "host-unreachable",
    "idle",
    "import-applied",
    "keyboard",
+   "lane-grant-instantiated",
+   "lane-reap-candidate",
    "lane-waiting-unwatched",
    "lease-overdue",
    "lease-released",
@@ -5412,6 +5874,9 @@
    "task-opened",
    "task-rejected",
    "task-unblocked",
+   "tell-refused",
+   "tell-relayed",
+   "tell-requested",
    "tls-expiring",
    "upload",
    "watcher-down",
@@ -5422,6 +5887,10 @@
   "galaxy_brain_states": [
    "address-report-refused",
    "auth-refused",
+   "device-accepted",
+   "device-revoked",
+   "device-rotated",
+   "device-scope-granted",
    "envelope-admitted",
    "envelope-refused",
    "federation-reset",
@@ -5434,22 +5903,56 @@
    "job-refused",
    "job-running",
    "job-unassigned",
+   "join-accepted",
+   "join-invited",
+   "join-refused",
+   "key-added",
+   "key-in-use",
+   "key-orphan",
+   "key-requested",
+   "key-revoke-failed",
+   "key-revoke-pending",
+   "key-revoked",
+   "lane-down-failed",
+   "lane-down-requested",
+   "lane-drift",
+   "lane-held",
+   "lane-hold",
+   "lane-observed",
+   "lane-reaped",
+   "lane-requested",
+   "lane-unhold",
+   "lane-up",
+   "lane-up-failed",
    "legacy-auth",
    "legacy-auth-refused",
    "legacy-switch",
    "legacy-switch-failed",
+   "link-down",
+   "link-stale",
+   "link-up",
    "loopback-trust-ignored",
    "loopback-trusted",
    "peer-admitted",
    "peer-revoked",
    "peer-token-accepted",
    "peer-token-created",
+   "project-evict-refused",
+   "project-evict-requested",
+   "project-evicted",
+   "project-open-refused",
+   "project-open-requested",
+   "project-opened",
+   "project-registered",
+   "project-state-changed",
    "runner-address-changed",
    "runner-health",
    "runner-offline",
    "runner-online",
    "session-attached",
    "session-detached",
+   "session-end-refused",
+   "session-end-requested",
    "session-ended",
    "session-refused",
    "session-requested",
@@ -5460,7 +5963,12 @@
    "job",
    "sess",
    "fab",
-   "env"
+   "env",
+   "proj",
+   "lane",
+   "link",
+   "key",
+   "dev"
   ],
   "schema_not_1": {
    "grant-recorded": 2,
@@ -5471,6 +5979,10 @@
    "envelope/",
    "fsession/",
    "job/",
+   "key/",
+   "lane/",
+   "link/",
+   "project/",
    "runner/"
   ]
  },
@@ -5504,6 +6016,10 @@
    {
     "method": "GET",
     "path": "/api/jobs/<job_id>/log"
+   },
+   {
+    "method": "GET",
+    "path": "/api/remote-send-text/<rid>"
    },
    {
     "method": "GET",
@@ -5557,6 +6073,11 @@
    },
    {
     "method": "GET",
+    "path": "/api/focus",
+    "unstable": true
+   },
+   {
+    "method": "GET",
     "path": "/api/health"
    },
    {
@@ -5591,6 +6112,11 @@
    {
     "method": "GET",
     "path": "/api/secret-inventory",
+    "unstable": true
+   },
+   {
+    "method": "GET",
+    "path": "/api/sessions-index",
     "unstable": true
    },
    {

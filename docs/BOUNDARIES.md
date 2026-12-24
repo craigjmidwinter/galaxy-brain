@@ -66,8 +66,10 @@ command, `fab <resource> --json`. Brainstem writes events through Galaxy
 Brain's bus module, which owns its event constructors and append
 implementation, so there is one append path and not two. To learn whether it
 is running on the conductor machine, Brainstem may ask Galaxy Brain's federation
-module, so the two layers never disagree about which machine this is. Neither
-layer takes over the other's state machine.
+module, so the two layers never disagree about which machine this is. To
+check an eye device's credential, Brainstem may ask Galaxy Brain's device
+verifier, which owns the device store; Brainstem reads that store and never
+writes it. Neither layer takes over the other's state machine.
 
 The edges the gate currently allows, each with the phrase above it quotes, are
 listed in `tools/boundaries.json`. Anything not listed there is forbidden by

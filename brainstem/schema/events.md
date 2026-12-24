@@ -93,15 +93,16 @@ permanent).
 
 | state | payload | means |
 |---|---|---|
-| `project-snoozed` | `project: {id, by, origin, reason, wire_action, sessions[], open_asks[], stale_at_snooze[]}` | the project is snoozed. The newest of this and `project-woken` per project is its state (`_stem_project.fold_projects`). Ids only, no ask text |
+| `project-snoozed` | `project: {id, by, origin, reason, wire_action, sessions[], open_asks[], stale_at_snooze[]}` | the project is snoozed. The newest of this and `project-woken` per project is its state (`_stem_project.fold_projects`, which also folds galaxy-brain's `project-state-changed`: a quiet lifecycle state reads as snoozed). Ids only, no ask text |
 | `project-woken` | `project: {id, by, origin, trigger, wire_action, slept, resurface[{kind, id, project, opened_at, age_s, why}]}` | woken. `resurface` is what went stale while it slept (`why`: `stale-at-snooze`, `aged-while-asleep`, or a sweep rule) |
 | `project-lifecycle-refused` | `project: {id, origin, reason, wire_action}` | a snooze or wake was refused (exit 2). It is logged, because a refusal from the overview must leave a record too |
 
-stemd's board feed writes one (docs/BOARD-FEED.md), source `board-feed`:
+stemd's board feed writes two (docs/BOARD-FEED.md), source `board-feed`:
 
 | state | payload | means |
 |---|---|---|
 | `board-feed-refused` | `board_feed: {result, since, hours, status, rules}` | the Conductor's board has not published for `alert_after_hours` (default 6), and again once a day while it stays down. `rules` are rule@field names, never text. Escalates |
+| `board-feed-dropped` | `board_feed: {session_dropped, runners}` | sessions were left off the board because a name or host tripped a privacy rule; one line when the per-runner counts appear or change, at most one an hour. `runners` maps runner to count (a runner whose own name trips a rule is `an unnamed runner`); never a session name. Quiet information from source `board-feed` (`board-feed-dropped` in `--why`); `board-feed-refused` still wakes |
 
 ## The human-key channel
 
@@ -129,9 +130,9 @@ is the one thing a log of ACTIONS exists to stop anyone doing. Both carry
 |---|---|---|
 | `ask-opened` | `ask` | something needs the operator's hands. Carries the quoted question |
 | `ask-acked` | `ask` | seen, not answered |
-| `ask-resolved` | `ask` | answered. **Absorbing** — an ask never reopens |
+| `ask-resolved` | `ask` | answered. **Absorbing** — an ask never reopens. A signed answer adds `resolver`, `attest`, `answered_at`, `seq`, `ask_sha256`, `class`, `outcome` and one of `choice` + `option_key`, `verb` or `answer_text`. **A dismissal** (the card's reserved "Dismiss / not needed") has `outcome: "dismissed"`, `why: "dismissed"`, `verdict: "no"` and `text: "dismissed (not needed)"`, and none of `choice`, `option_key`, `verb` or `answer_text`: a no, never a yes. Only its signature makes it the operator's (`stem-ask --verify`). One with no `attest` is advisory: it closes nothing, and the ask stays open, labelled `dismissal: "unverified"`; see [INTERACTION-REQUESTS.md](../docs/INTERACTION-REQUESTS.md) |
 | `ask-audit-fail` | — | a turn surfaced an ask without minting one |
-| `ask-stale` | `groom` | the condition an open ask quotes is measurably gone. **A flag, never a resolution** |
+| `ask-stale` | `groom` | the condition an open ask quotes is measurably gone. Also from `stemd`: a newer dialog replaced the one a dialog-held ask was for. **A flag, never a resolution** |
 | `ask-aging` | `groom` | one line per day an open ask survives past the first |
 | `pin-stale` | `groom` | the same for a board pin, plus the disk claim it can measure |
 | `groom-memory-lost` | `groom_memory` | the sweep found `groom.json` present but unreadable, so every once-per-flag mark and session sighting is gone. Fixed template: the path and the exception class, never file or ask text. That pass runs session-gone without the seen gate. A missing file is a first run and says nothing. Wakes the Director |
@@ -298,10 +299,11 @@ Identity is the `origin` the mirror stamped, never a claimed host in the body; a
 
 | state | payload | means |
 |---|---|---|
-| `send-requested` | `rid`, `to_host`, `session`, `last_msg` (the text), `sender` (a claim), `origin` (by the mirror) | the request. Written by the sender's `stem-send --host` |
+| `send-requested` | `rid`, `to_host`, `session`, `text_sha256`, `text_bytes`, `sender` (a claim), `sig`, `sig_pub`, `signer`, `origin` (by the mirror) | the request. Written by the sender's `stem-send --host`. **The text is not on it** (`last_msg` is empty): it is kept owner-only in the sender's galaxy-brain state under `remote-send-texts/<rid>.json`, served by the conductor's `GET /api/remote-send-text/<rid>` only to the per-node-authenticated runner the request names, and kept the same way on that runner until its stemd types it. Signed (`sig`, an SSH signature in namespace `gb-remote-send@v1` over the request id, host, session, time, `text_sha256` and `signer`) with galaxy-brain's Ed25519 identity, whose public line is `sig_pub` and whose fingerprint is `signer`. A runner and a target accept it only when that key's fingerprint and `signer` are both the conductor they pinned |
 | `send-request-accepted` | `rid`, `to_host` (the requester), `from_host` (the target), `mid` | the target's door queued it; `mid` is the queued message, whose `sent` or `send-refused` is the outcome. The target's answers are ADDRESSED to the requester (`to_host`) and carry no `origin` of their own: the carrier stamps it |
-| `send-request-outcome` | `rid`, `to_host` (the requester), `from_host`, `mid`, `outcome`, `msg`, `verified` | the queue's first terminal verdict (`sent`, `send-refused`, `send-lost`, `send-superseded`, `send-unsubmitted`) on the accepted message, written once by the target so it can travel back (the queue's own line carries no address). Held in memory: a target that restarts between accepting and the verdict never writes it, and the sender's `--wait` ends unconfirmed |
-| `send-request-refused` | `rid`, `to_host` (the requester), `from_host` (the target), `msg` | refused, with the target's reason: not allowed, no origin, expired, over the byte limit, or the door's own (a dialog, no such session). Nothing was typed |
+| `send-request-outcome` | `rid`, `to_host` (the requester), `from_host`, `mid`, `outcome`, `msg`, `verified` | the queue's first terminal verdict (`sent`, `send-refused`, `send-lost`, `send-superseded`, `send-unsubmitted`) on the accepted message, written once by the target so it can travel back (the queue's own line carries no address). `msg` names only the request id and that verdict: the queue's own words stay on the target. Held in memory: a target that restarts between accepting and the verdict never writes it, and the sender's `--wait` ends unconfirmed |
+| `send-request-refused` | `rid`, `to_host` (the requester), `from_host` (the target), `reason`, `msg` | refused. `reason` is a fixed code, never text read off the target's screen: `malformed-request`, `malformed-session`, `no-text`, `leading-command-char`, `too-long`, `not-carried`, `host-not-allowed`, `session-not-allowed`, `protected-session`, `protected-list-unreadable`, `expired`, `future-dated`, `unsigned`, `bad-signature`, `not-the-conductor`, `no-pinned-conductor`, `no-ssh-keygen`, `switched-off`, `stopped-by-kill`, `text-unavailable`, `text-mismatch`, or the door's `no-such-session`, `ambiguous-target`, `door-refused`; `msg` repeats it. Nothing was typed |
+| `send-lost` | `rid`, `to_host`, `session` (the target session), `sender`, `msg` (source remote-send; no message id) | the SENDER's stemd declares one of its own requests lost when nothing has answered it after 10 min (LOST_AFTER_S): the target never took it in (its intake off, a host name it does not answer to, its stemd down). Written once; an alert is queued to the sender's session. Wakes the Conductor like any send-lost. The write queue's own send-lost (above) carries a message id instead |
 
 ## Board
 
@@ -309,6 +311,19 @@ Identity is the `origin` the mirror stamped, never a claimed host in the body; a
 |---|---|---|
 | `ask-woke` | `ask: {id}`, `mid` | stemd queued the resolution of that ask to the session (`session`) that registered a wait on it with `stem-wait`; one per (ask, session), so a restart never wakes twice |
 | `steward-note` | `note: {project, steward, take?, recommendation?}` | a project owner's note for the Conductor board, written by `stem-note`. The feed keeps the newest per project and filters it like a title. The `steward` field is self-asserted, and the recommendation is text only |
+
+## The read-only eye door
+
+Written by `stemd` only when it was started with `--eye-door` (see
+[SECURITY.md](../SECURITY.md#the-read-only-eye-door)). Both kinds wake, but for one
+`eye-door-refused` case: a GET refused for reason `route` on a shape the eye viewer polls
+(INTERIM, until the SC-05 routes are on the pin or the eye stops polling unserved routes: exactly `/api/sessions-index` and `/api/focus`, each its own route shape; any other `/api/` miss is the `/api/*` bucket and always wakes) wakes once an hour per shape, and that shape's later lines inside the hour carry `repeat: true` and are quiet
+(`eye-door-route-repeat` in `--why`) unless a line counts more than 120 refusals.
+
+| state | payload | means |
+|---|---|---|
+| `eye-door-refused` | `door` `{method, route, reason, count, keys?, repeat?}`; `session` empty, `source` `stemd` | the read-only eye door on `127.0.0.1` refused `count` requests (404, or 503 for `busy`; nothing served). `method` is one of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `CONNECT`, `TRACE`, else `other`. `route` is a route **shape**, never the request's own text: one of stemd's routes with `<x>` for the variable segment (`/api/send`, `/api/pane/<x>`, `/api/screen/<x>/stream`), one of the exact polled paths (`/api/sessions-index`, `/api/focus`; interim), else `/`, `/api/*`, `/*`, or `*` (not a path, or not parsed). `reason` is `method` (not GET, or a method http.server does not know; a POST while the signed writes are closed), `route` (a GET off the allowlist; while the signed writes are open, a POST off the three write routes or carrying a query), `segment` (a GET on an allowed shape whose variable segment is refused: `..`, `%00`, `%25`, an encoded slash, non-ASCII), `body` (a GET carrying a body), `peer` (not loopback), `host` (a Host that is not this machine's; checked before the route, so any path with a foreign Host is `host`), `origin` (an Origin header, or Sec-Fetch-Site cross-site or same-site), `malformed` (a request http.server rejected: bad syntax, over-long, too many headers), `deadline` (the request head did not arrive within its 20 s deadline and the connection was closed), `busy` (every connection slot taken) or `overflow`. No header, query value or body is on it. Coalesced: the first refusal for a new (method, route, reason) always writes; repeats are counted for a minute and written by the next refusal for that key or by the flush, oldest held key first either way, at most 12 a minute; past that, a minute writes ONE `overflow` line (`method` `other`, `route` `*`) whose `count` is the refusals held and `keys` how many keys hold them. `repeat` (always `true` when present) is set by stemd only on a GET `route` line whose route is exactly `/api/sessions-index` or `/api/focus` (interim), whose `count` is at most 120, and whose shape already had an unmarked, waking line in the last hour (rolling; a restart forgets it): that line alone is quiet, and only from source `stemd` with no `origin`, session empty, a polled shape, a `count` of 1 to 120 and no `keys`. The first line per shape per hour, a line over 120, every other shape (stemd's own read and write routes, `/api/*`, `/`, `/*`, `*`), every other method or reason (`host`, `segment` and `deadline` included), and the `overflow` line are never marked and wake |
+| `eye-door-down` | `door` `{port, error}`; `session` empty, `source` `stemd` | the eye door could not bind `127.0.0.1:<port>` (`error` is the errno's name, e.g. `EADDRINUSE`). stemd runs on without the door and retries every minute; one line per outage. Wakes |
 
 ## TLS
 
@@ -328,7 +343,9 @@ never free text; a placement line carries `place`.
 | `session-stuck` | `liveness` | a placed session is stuck by the one rule: a dialog past 15 min, a `loop` idle past 15 min, a `loop` dead or gone past 5 min, or working with no new output for 60 min (`working-stale`, owner only). Repeats at 30 min, 2 h and 8 h after the previous flag, then stops. Wakes, except `working-stale` |
 | `session-unowned` | `liveness` | a live session with no placement. Wakes, once, except about a viewer (marked, or `eye`/`perch` by name) or a session on the receiving machine's `stem-place --exempt` list (a host it does not serve): those are drain noise `unowned-exempt` |
 | `session-unobservable` | `liveness` | a placed `loop` has been attached by a person, so unreadable, for an hour. Quiet, to the owner only |
-| `host-unreachable` | `liveness` | a host's sessions could not be surveyed. Once per episode; wakes |
+| `host-not-read` | `liveness` `{host, source, observed_at, fails, tries, records}` | the worker-panes adapter could not read a worker VM. ONE line for the host at the episode's first failed pass, in place of a `session-state ... -> unknown` per pane: its `records` pane records go unknown in the adapter's state, clocks frozen. Quiet, only from source `adapter:worker-panes` with no `origin` and a `liveness` naming the host with `fails` at least 1 (`host-not-read` in `--why`); any other copy wakes |
+| `host-read-again` | `liveness` `{host, source, observed_at, fails, tries, age_s, records}` | the same VM read again: ONE line that closes a `host-not-read` episode. The `records` it froze take back their last class in the adapter's state with no line each; a pane whose class changed while the host was dark gets its own `session-state`. Quiet on the same terms (`host-read-again` in `--why`) |
+| `host-unreachable` | `liveness` | a host's sessions could not be surveyed. Once per episode; wakes. For a worker VM: after 3 failed passes in a row, at least 2 of them real tries (`tries`); a pass the poller marked `backoff` (it did not try the host) is not a try |
 | `watcher-down` | `liveness` | a Windows watcher gave no usable report for 15 min while its runner answered. Once per episode; wakes |
 | `session-placed` | `place` `{host, session, logical, project, kind}` | who a session belongs to and which stuck rule applies (`kind`: `loop`, `interactive`, `job`, `personal`). Written by `stem-place`, a host's stemd, or the seeders. **Advisory routing, never authority:** it decides who is paged and grants nothing. The fold refuses, and counts, a malformed name, an unknown writer, a line for a host the writer does not serve, and `personal` off the operator's list |
 | `session-unplaced` | `place` `{host, session, by}` | a deliberate stop: no placement, so no page |
@@ -378,3 +395,54 @@ the base keys as the grant lines are.
 | `pin-installed` | `pin, from, build, commits, links, new_links, backup_stamp, smoke` | the live links moved to a new pin. `smoke` says whether the smoke after the restart passed |
 | `pin-reverted` | `pin, to, reason, backup_stamp, links, smoke` | the links moved back (`reason`: `manual`, `suite-regression` or `smoke`). A failed smoke leaves `pin-installed` then `pin-reverted` |
 | `pin-install-refused` | `reason` | nothing moved |
+
+## Fabric operations (2026-12-22)
+
+The kinds Brainstem authors for fabric operations. Every other lane, project, key, link and session kind of the
+same change is documented in [`galaxy-brain/docs/EVENTS.md`](../../galaxy-brain/docs/EVENTS.md).
+
+"Quiet" means the line does not buy the coordinating agent a turn by itself (`_stem.QUIET_FABRIC_OPS`), unless
+its prose reads as a question. "Wakes" means it does.
+
+Key lines (`key-*`, payloads in `galaxy-brain/docs/EVENTS.md`) have their own rule (security review ruling L2 (2026-12-22);
+`_stem.QUIET_KEY_LEDGER`). `key-added` and `key-revoked` are quiet ONLY when `source` is exactly `gb-keys` (the
+keys-access ledger) and the line has no `origin` key: a mirrored line carries its peer's node name there, and the
+key's presence at all, even empty, wakes. Every other `key-*` line wakes, including `key-requested`, `key-in-use`,
+`key-revoke-pending`, `key-revoke-failed` and `key-orphan`.
+
+| state | payload | quiet or wakes | means |
+|---|---|---|---|
+| `grant-clearance` | `clearance` `{id, capability, target, actor, grant_id, verified, expires_at}` | quiet | `stem-grant check --emit-clearance` cleared one actor for one capability and target until `expires_at`. `verified` is `signed` or `attested`. Never mirrored between machines |
+| `lane-reap-candidate` | `lanereap` `{lane, node, idle_s, ttl_expired}` | wakes | a lane is a candidate for reaping: idle past its `idle_reap` window (a TTL past its end alone is flagged in `ttl_expired`, never a candidate) |
+| `lane-grant-instantiated` | `lanegrant` `{lane, template, template_sha8, spec_sha8, grant_id, actor}` | quiet | a lane grant template was instantiated as a grant for one lane |
+| `hooks-absent` | `hooks` `{missing, settings_index}` | wakes | expected hooks are missing |
+| `hooks-present` | `hooks` `{missing, settings_index}` | quiet | the expected hooks are there |
+| `tell-requested` | `tell` `{tid, from, to, bytes, sha256, grant_id, outcome, reason}` | quiet | a tell was asked for. The line carries the size and hash of the text, never the text |
+| `tell-relayed` | `tell` | quiet | the tell was relayed |
+| `tell-refused` | `tell`, with a closed-set `reason` | wakes | the tell was refused |
+
+## Eye devices (eye plan SC-03)
+
+The kinds Brainstem authors for the eye's device credentials. The device store (`eye-devices`, `eye-devices.tombstones`)
+is Galaxy Brain's and only `gb peer-token accept-device` and `gb peer-token revoke` write it; their own lines,
+`device-accepted`, `device-rotated`, `device-scope-granted` and `device-revoked`, are documented in
+[`galaxy-brain/docs/EVENTS.md`](../../galaxy-brain/docs/EVENTS.md) (section 7c). `answer-keys.json` is Brainstem's:
+`gb` never writes it.
+
+Every kind here **wakes**: none is in any `_stem` quiet set, and `stem-keys --selftest` asserts it for these six and
+for the four `device-*` kinds; `stemd --selftest-part eye-write` asserts it for the four eye-write kinds below. Each carries identifiers only: a device name, a digest id (`d-` and 12 hex, never the
+digest), a key id, a label or a closed code. `session` is empty and `source` is `stemd`, except `answer-key-removed`
+written by `stem-keys`, whose `via` says so.
+
+| state | payload | means |
+|---|---|---|
+| `eye-device-changed` | `eyedev` `{device, change, via: "file"}` | stemd saw the device store change and no local `device-*` line (one with no `origin`) announced that change within 10 s: a hand edit, or a writer other than the CLI. A line covers a change only when its device AND its kind (`device-accepted` added, `device-rotated` rotated, `device-scope-granted` scope-added, `device-revoked` removed) both match it; any other change is reported. Any local line counts, because it wakes by itself: covering a change never makes it silent. `change` is `added`, `rotated`, `scope-added`, `scope-removed`, `removed`, `expiry-changed`, or `hash` (`device` empty: the store's bytes moved with no device change, found by the 5-minute hash below). Found by stat key (inode, size, mtime, ctime, mode, owner) and against the last view kept in `<state>/eye-devices.seen.json`, so a change made while stemd was down is reported when it starts. **Stated limit:** an edit in place (no rename) of exactly the same size inside one coarse ctime tick leaves the stat key equal; every 5 minutes stemd hashes the whole store (sha256 over both files), and a hash that moved while the stat key did not is re-read and reported, so such an edit is seen within 5 minutes rather than a second |
+| `eye-device-store-unavailable` | `eyedev` `{device: "", reason}` | the device store cannot be consulted, so every answer key whose label names a device is refused at verify time (fail closed; unlabelled keys are unaffected). `reason` is a closed `<file>: <code>` (the store is untrusted: a symlink, group or other bits, another owner, too large, unreadable) or `import` (Galaxy Brain cannot be imported here; written only while answer-keys.json holds a device-labelled key, since nothing else depends on it). Once per state change: a new reason writes again, and the store coming back resets it |
+| `answer-key-removed` | `answer_key` `{label, kids, via}` | the answer-keys.json entries whose `label` is a device's name were removed, atomically, by Brainstem as the file's owner. `via` is `stemd` (the device was revoked, rotated or lost eye-act in the store: never on a bus line alone) or `stem-keys` (by hand). Until it is removed such a key already reads as revoked when an answer is verified |
+| `eye-device-first-use` | `eyedev` `{device, digest_id}` | the first request the eye door accepted for this digest. Once per digest, remembered across restarts |
+| `answer-key-changed` | `answer_key` `{change: "added", label, kids, alg: "es256", assurance: "click", via: "stem-keys"}` | one eye device's WebAuthn ES256 key was enrolled in answer-keys.json by hand (`stem-keys add-device`). The kid and the label only, never the key. Removal is `answer-key-removed` |
+| `eye-act` | `eye` `{door, device, verb, protected, attached, session?, host?, mid?, request?, via?}` | the eye door accepted a signed write: `verb` is `answer`, `send` or `unlock`; `via` (`presence` or `window`) on a send; `mid` the queued send's id; `request` the answered ask. Never the text. Never quiet (`EYE_ACT_QUIET_ALLOWED` is False). See [docs/EYE-WRITES.md](../docs/EYE-WRITES.md) |
+| `eye-act-refused` | `eye` `{device, verb, code, reason?, door, count, keys?, lost?}` | the eye door refused a signed write. `code` and `reason` are closed sets ([docs/EYE-WRITES.md](../docs/EYE-WRITES.md)); this line, not the HTTP answer, carries the cause of a refusal made before the signature verified (that answer is always `422 bad_attest`). `device` is empty unless the claimed name is well formed. At most one per device per minute and ten a minute in all; `count` is the refusals for that device since its last line (repeats are held and counted, written by its next line or the flush after its minute; due devices are written oldest first-held first, ties by arrival, never by name). Past ten lines a minute, ONE line a minute with `code` `overflow`, `verb` `other`, `device` empty, `count` the refusals held, `keys` the devices holding them and `lost` the refusals past the held-device bound |
+| `answer-rate-exceeded` | `eye` `{kid, device, verb, door, limit, scope}` | `scope` `verified`: one eye key's VERIFIED signatures passed `limit` (12) in a minute; every one past it is refused 429; one line per key per minute. `scope` `failures` (`kid` and `device` empty): failed verifications across every key passed `limit` (30) in a minute; further failures are refused 429; one line a minute. A failure never counts against a key |
+| `eye-protected-list` | `eye` `{change, count?, reason?}` | the personal-sessions list the eye's protected set reads changed: `change` is `changed` or `absent` (with `count`, the number of names it now holds: never a name), or `unreadable` (with a closed `reason`: `unstattable`, `untrusted`, `empty`, `not-json`, `no-sessions-list`). While it is unreadable every session is protected: an eye send needs a fresh presence assertion. The first read writes a line only when it is unreadable |
+| `eye-auth-refused` | `eyedev` `{device, reason, door}` | the eye door refused a bearer of the known format. `reason` is `unknown`, `revoked`, `expired`, `wrong-device` or `store-unsafe`; `device` is the name the bearer claims. At most one per device per minute and ten a minute in all. A bearer not of the known format writes nothing |

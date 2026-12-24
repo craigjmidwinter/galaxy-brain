@@ -59,6 +59,7 @@ resources:
   peers     (pe)   fingerprint, name, admitted
   projects  (ps)   project, sessions, running, runners, age -- a project's live footprint,
                    folded from the sessions `gb up` labelled `project=<name>`
+  lanes     (la)   lane, project, state, node, role, push, holds, ttl, drift, age
 
 workspace:
   work             build (or re-enter) the persistent multi-panel workspace
@@ -141,23 +142,27 @@ def _format_line(columns, cells, widths):
 def render_json(resource, rows, snoozed=None):
     """The rows as JSON — the machine-readable twin of the table, the shape the TUI and any
     downstream tool consume. Each row carries its id, status, freshness epoch, and cells (in
-    column order), plus the resource's column list so a consumer needs no second lookup.
+    column order), plus the resource's column list so a consumer needs no second lookup. A lanes
+    row also carries `record`, the whole inventory row.
 
     `snoozed`, when given, is the session names of snoozed projects (brainstem's project
     snooze), as a top-level list. The jump list hides any session by these names, whether or not
     it is one of these rows, since most of a host's sessions are plain tmux, not gb sessions."""
+    items = []
+    for row in rows:
+        item = {
+            "id": row.id,
+            "status": row.status,
+            "fresh_ts": row.fresh_ts,
+            "cells": {col: row.cells.get(col, "") for col in resource.columns},
+        }
+        if isinstance(row, model.LaneRow):
+            item["record"] = row.record
+        items.append(item)
     payload = {
         "resource": resource.name,
         "columns": list(resource.columns),
-        "rows": [
-            {
-                "id": row.id,
-                "status": row.status,
-                "fresh_ts": row.fresh_ts,
-                "cells": {col: row.cells.get(col, "") for col in resource.columns},
-            }
-            for row in rows
-        ],
+        "rows": items,
     }
     if snoozed is not None:
         payload["snoozed"] = sorted(snoozed)

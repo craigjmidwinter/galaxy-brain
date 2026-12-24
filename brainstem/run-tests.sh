@@ -644,6 +644,23 @@ if [ -f tools/api_md_stemd_test.py ]; then
     fi
 fi
 
+# D-10, THE NO-SURFACE TEST: with nothing configured for any operator surface, the whole loop works end to end on a
+# throwaway loopback stemd in scratch state: mint an ask, answer it with stem-answer-sign and a test key, stem-ask
+# --verify exits 0, the asker is woken (its wake is queued to its pane), and one stem-sweep pass writes no finding.
+# Its last line is `PASS surface-free 5/5`. Runs under both transports, as this whole file does.
+if [ -f tools/surface_free_test.py ]; then
+    out=$(python3 tools/surface_free_test.py 2>&1)
+    if [ $? -eq 0 ]; then
+        pass=$((pass + 1))
+        [ "$quiet" -eq 1 ] || printf '%-20s %s\n' "surface-free" "$(printf '%s' "$out" | tail -1)"
+    else
+        fail=$((fail + 1))
+        failed="$failed surface-free"
+        printf '%-20s FAILED\n' "surface-free"
+        printf '%s\n' "$out" | sed 's/^/    /'
+    fi
+fi
+
 if [ -f fixtures/capture.py ]; then
     out=$(python3 fixtures/capture.py --selftest 2>&1)
     if [ $? -eq 0 ]; then

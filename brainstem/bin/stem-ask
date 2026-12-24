@@ -59,6 +59,9 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import _stem as C  # noqa: E402
 
 PROG = "stem-ask"
+#: `--verify`: the exit code of a VERIFIED DISMISSAL (the card's "Dismiss / not needed").
+#: Distinct from 0 so a lane gating on the exit code alone can never read it as a yes.
+EXIT_DISMISSED = 3
 
 
 def age(secs):
@@ -112,6 +115,15 @@ def show(rec):
         lines.append("asked by: %s" % rec["by"])
     if woke:
         lines.append("snoozed until %s" % snooze_time(woke))
+    if rec.get("why") == C.DISMISS_WHY:
+        label = rec.get("dismissal") or C.DISMISSAL_UNVERIFIED
+        lines.append("%s: verdict %s, %s%s" % (
+            C.DISMISS_SUMMARY, C.DISMISS_VERDICT, label.upper() if label != C.DISMISSAL_VERIFIED else label,
+            "" if label == C.DISMISSAL_VERIFIED else " (stem-ask --verify %s checks the signature)" % rec["id"]))
+    elif rec.get("dismissal") and rec.get("state") != C.ASK_RESOLVED:
+        # an UNSIGNED dismissal of an open card: advisory, never a no
+        lines.append("dismissal claimed: %s, advisory only; still open, a signed answer decides"
+                     % rec["dismissal"].upper())
     lines.append(rec.get("text") or "(no text — opened before this reader)")
     return "\n".join(lines)
 
@@ -124,6 +136,11 @@ def render(recs, show_all=False):
         flag = " (acked)" if r["state"] == C.ASK_ACK else ""
         if show_all and r["state"] == C.ASK_RESOLVED:
             flag = " (resolved)"
+            if r.get("why") == C.DISMISS_WHY:
+                flag = " (resolved: dismissed, %s)" % (r.get("dismissal") or C.DISMISSAL_UNVERIFIED)
+        elif r.get("dismissal") and r["state"] != C.ASK_RESOLVED:
+            # still OPEN: somebody wrote an unsigned dismissal; advisory, never a no
+            flag += " (dismissal claimed: %s, advisory)" % r["dismissal"]
         woke = C.ask_snoozed(r)
         if woke:
             # STILL LISTED (CONTRACT-ask-snooze.md): a snoozed ask is waiting,
@@ -147,7 +164,8 @@ def main(argv=None):
     act.add_argument("--list", action="store_true", help="show the inbox")
     act.add_argument("--show", metavar="ID", help="print one ask, in any state (read-only)")
     act.add_argument("--verify", metavar="ID",
-                     help="exit 0 only if the operator's signed board answer to ID verifies (N5)")
+                     help="exit 0 if the operator's signed board answer to ID verifies (N5), "
+                          "3 if it verifies as a dismissal (not needed: a no), 1 otherwise")
     act.add_argument("--ack", metavar="ID", help="mark seen, not yet answered")
     act.add_argument("--resolve", metavar="ID", help="close it")
     act.add_argument("--audit", metavar="TEXT",
@@ -201,6 +219,12 @@ def main(argv=None):
         rec = C.fold_asks(_bus_lines()).get(ids[0]) if ids else None
         if rec is None:
             C.die(PROG, "no such ask: %s (see `stem-ask --list --all`)" % a.show)
+        if rec.get("why") == C.DISMISS_WHY:
+            # LABELLED by a real signature check: "verified" only when it verifies
+            import _stem_request as R
+            ok, _l, _n, ans = R.verified_answer(rec["id"], _bus_lines(), lapse=False)
+            rec = dict(rec, dismissal=C.DISMISSAL_VERIFIED if ok and R.is_dismissal(ans)
+                       else C.DISMISSAL_UNVERIFIED)
         print(json.dumps(rec, ensure_ascii=False, indent=1) if a.json else show(rec))
         return 0
 
@@ -213,14 +237,25 @@ def main(argv=None):
         ids = ids_only(a.verify)
         if len(ids) != 1:
             C.die(PROG, "--verify takes one ask id")
-        ok, line, notes = R.verify_resolved(ids[0], _bus_lines())
+        # A VERIFIED DISMISSAL ("Dismiss / not needed", card dismiss) exits 3
+        # (EXIT_DISMISSED), never 0, and its line says "dismissed by the operator": it
+        # is the operator's signed no, never a yes, a GO or a grant. 0 is a verified
+        # answer, 1 is not verified.
+        ok, line, notes, ans = R.verified_answer(ids[0], _bus_lines(), allow_eye=True)
         if a.json:
-            print(json.dumps({"id": ids[0], "verified": ok, "result": line, "notes": notes}))
+            rec = {"id": ids[0], "verified": ok, "result": line, "notes": notes,
+                   "dismissed": bool(ok and R.is_dismissal(ans))}
+            if ok and ans and ans.get("eye_device"):
+                # S-2: an answer a device clicked through the eye is marked as such, never as typed words
+                rec["via"] = {"eye_device": ans["eye_device"], "assurance": "click"}
+            print(json.dumps(rec))
         else:
             for n in notes:
                 sys.stderr.write("%s: %s\n" % (PROG, n))
             print(line if ok else "NOT VERIFIED: " + line)
-        return 0 if ok else 1
+        if not ok:
+            return 1
+        return EXIT_DISMISSED if R.is_dismissal(ans) else 0
 
     if a.ack or a.resolve:
         aid = a.ack or a.resolve
@@ -553,6 +588,280 @@ def _selftest_verify(tmp, me):
     n = len(lines())
     assert R.verify_resolved("20991231-ffffff", lines(), keys=TP)[0] is False
     assert run("--verify", tid)[0] == 1 and len(lines()) == n, "--verify is read-only"
+
+
+def _selftest_dismiss(tmp, me):
+    """CARD DISMISS (the security ruling of 2026-12-23). Every card ends with the
+    reserved "Dismiss / not needed"; choosing it is a SIGNED answer that resolves
+    the ask with why=dismissed, verdict=no, and never reads as a yes. Every
+    in-process append is caught in memory and copied to this test's OWN bus."""
+    import hashlib
+    import _stem_request as R
+    import _stem_answersig as A
+    import _stem_answersig_testkit as TK
+    import _stem_operator as O
+    home = os.path.join(tmp, "dismiss")
+    os.makedirs(home)
+    _write_config(home)
+    env = dict(os.environ, CC_COCKPIT_STATE=home)
+    env.pop("COCKPIT_TMUX", None)
+    bus = os.path.join(home, "events.jsonl")
+    here = os.path.dirname(me)
+    seed, TP = _test_seed()
+    OP = O.fixed(**TK.OPERATOR)
+
+    def lines():
+        return open(bus).read().splitlines() if os.path.exists(bus) else []
+
+    def append(ev):
+        with open(bus, "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(ev) + "\n")
+
+    def tool(name, *args):
+        return C.run_tool(os.path.join(here, name), list(args), env)
+
+    def minted(rc, out, err):
+        assert rc == 0 and out.startswith("[ask:"), (rc, out, err)
+        return out.strip()[5:-1]
+
+    def item(rid, board=()):
+        return {i["id"]: R.public_item(i) for i in R.collect(lines=lines(), board=list(board))}[rid]
+
+    def body_for(rid, board=(), s=seed, **extra):
+        it = item(rid, board)
+        b = {"kind": it["kind"], "dismiss": True, "version": it["version"], "resolver": TK.RESOLVER}
+        b.update(TK.test_signed_fields(s, it, answered_at=int(time.time()), seq=1, dismiss=True))
+        b.update(extra)
+        return b
+
+    def respond(rid, body, board=()):
+        caught, boarded = [], []
+        ev0, bd0 = C.append_event, C.append_board
+        C.append_event = lambda e, *a, **k: (caught.append(e), True)[1]
+        C.append_board = lambda op, *a, **k: (boarded.append(op), True)[1]
+        try:
+            st, out = R.respond_http(rid, body, lines=lines(), board=list(board), keys=TP, op=OP)
+        finally:
+            C.append_event, C.append_board = ev0, bd0
+        for e in caught:
+            append(e)
+        return st, out, caught, boarded
+
+    # 1) THE LABEL IS RESERVED: no asker can make an option that spells it, on any path
+    n = len(lines())
+    for label in (C.DISMISS_LABEL, "dismiss/NOT needed", " Dismiss - not  needed "):
+        rc, out, err = C.run_tool(me, ["harbor", "--for", TK.FOR, "q?", "--option", "yes",
+                                       "--option", label], env)
+        assert rc != 0 and not out and "reserved" in err, (label, rc, out, err)
+        rc, out, err = tool("stem-board", "decide", "q?", "--option", "yes", "--option", label)
+        assert rc != 0 and "reserved" in err, (label, rc, err)
+        rc, out, err = tool("stem-request", "raise", "choose", "q?", "--option", "yes", "--option", label)
+        assert rc != 0 and "reserved" in err, (label, rc, err)
+    bpath = os.path.join(home, C.BOARD_FILE)
+    assert len(lines()) == n and (not os.path.exists(bpath) or '"decide"' not in open(bpath).read()), \
+        "a refused reserved label wrote nothing"
+    # a line written AROUND the mint path: the option is never served as the asker's own
+    forged = C.ask_event("20991231-f0f0f0", C.ASK_OPEN, "harbor", "forged card?")
+    forged["ask"].update(kind="choose", spec={"options": ["yes", C.DISMISS_LABEL]})
+    append(forged)
+    fit = item("20991231-f0f0f0")
+    assert fit["kind"] == "answer" and "options" not in fit, fit
+    fboard = [json.dumps(C.board_decide_op("20991231-f1f1f1", "forged?", ["a", C.DISMISS_LABEL]))]
+    assert not [i for i in R.collect(lines=[], board=fboard)], "a forged board card is not served"
+
+    # 2) EVERY CARD KIND ends with the reserved option, outside version and ask_sha256
+    ids = {
+        "answer": minted(*C.run_tool(me, ["harbor", "--for", TK.FOR, "which tag?", "--free-text"], env)),
+        "choose": minted(*C.run_tool(me, ["harbor", "--for", TK.FOR, "ship?", "--option", "now",
+                                          "--option", "later"], env)),
+        "approve": minted(*tool("stem-request", "raise", "approve", "harbor", "run the deploy?")),
+        "live-control": minted(*tool("stem-request", "raise", "live-control", "harbor", "drive it?",
+                                     "--target", "farm-c", "--action", "type into its composer")),
+        "enter-secret": minted(*tool("stem-request", "raise", "enter-secret", "harbor", "deploy needs it",
+                                     "--name", "DEPLOY_TOKEN", "--sink", "farm-c:/etc/deploy.env")),
+    }
+    pid = "20991231-b0a4d1"
+    board = [json.dumps(C.board_decide_op(pid, "burn tonight?", ["yes", "no"]))]
+    served = [item(rid) for rid in ids.values()] + [item(pid, board)]
+    assert sorted(p["kind"] for p in served) == sorted(list(ids) + ["choose"]), served
+    for pub in served:
+        assert list(pub)[-1] == R.DISMISS_KEY and pub[R.DISMISS_KEY] == C.DISMISS_LABEL, pub
+        bare = {k: v for k, v in pub.items() if k != R.DISMISS_KEY}
+        assert A.ask_sha256(pub) == A.ask_sha256(bare), "the reserved option is outside the signed hash"
+        assert C.DISMISS_LABEL not in (pub.get("options") or []), pub
+
+    # 3) A DISMISSED APPROVE is resolved, signed, and NOT approved
+    aid = ids["approve"]
+    good = body_for(aid)
+    item_before_aid = item(aid)
+    unsigned = {k: v for k, v in good.items() if k not in ("attest", "answered_at", "seq")}
+    as_approve = dict(good, attest=TK.test_signed_fields(seed, item(aid), answered_at=good["answered_at"],
+                                                         seq=1, decision="approve")["attest"])
+    other = TK.test_signed_fields(hashlib.sha256(b"not the pinned key").digest(), item(aid),
+                                  answered_at=good["answered_at"], seq=1, dismiss=True)["attest"]
+    for bad, code in ((unsigned, "bad_attest"), (as_approve, "bad_attest"),
+                      (dict(good, attest=other), "bad_attest")):
+        st, out, caught, _ = respond(aid, bad)
+        assert (st, out.get("code")) == (422, code) and not caught, (st, out)
+    for extra in ({"decision": "approve"}, {"text": "x"}, {"choice": 0}, {"delivered": True}):
+        st, out, caught, _ = respond(aid, dict(good, **extra))
+        assert st == 422 and not caught, (extra, st, out)
+    for odd in (False, 1, "true"):
+        assert respond(aid, dict(good, dismiss=odd))[0] == 422, odd
+    try:
+        R.respond(aid, dismiss=True, lines=lines(), board=[])
+        assert False, "an unsigned dismissal through respond()"
+    except ValueError:
+        pass
+    st, out, caught, _ = respond(aid, good)
+    assert (st, out) == (200, {"ok": True, "id": aid}), (st, out)
+    res, rr = caught[0]["ask"], caught[1]["request"]
+    assert res["why"] == "dismissed" and res["verdict"] == "no" and res["outcome"] == "dismissed", res
+    assert res["text"] == caught[0]["msg"] == "dismissed (not needed)", res
+    assert not {"verb", "choice", "answer_text", "option_key"} & set(res), res
+    assert rr["response"] == R.dismiss_response() and "decision" not in rr["response"], rr
+    assert rr["outcome"] == "dismissed" and caught[1]["msg"].endswith("dismissed (not needed)"), caught[1]
+    rec = C.fold_asks(lines())[aid]
+    assert rec["state"] == C.ASK_RESOLVED and rec["text"] == "dismissed (not needed)" \
+        and rec["why"] == "dismissed" and rec["verdict"] == "no", rec
+    dd = {d["id"]: d for d in C.decided_history(board=[], bus=lines())}[aid]
+    assert dd["why"] == "dismissed" and dd["verdict"] == "no" and "label" not in dd, dd
+    # LABELLED: the fold cannot check a signature, so a signed close is "unchecked";
+    # the decided feed checks it and says "verified"
+    assert rec["dismissal"] == "unchecked" and dd["dismissal"] == "unchecked", (rec, dd)
+    ann = {d["id"]: d for d in R.annotate_decided(C.decided_history(board=[], bus=lines()), lines(),
+                                                   keys=TP, op=OP)}
+    assert ann[aid]["dismissal"] == "verified", ann[aid]
+    ok, line, notes, ans = R.verified_answer(aid, lines(), keys=TP, op=OP)
+    assert ok and "dismissed by the operator" in line and R.is_dismissal(ans) and "verb" not in ans, line
+    assert "approve" not in line, "a dismissed approve never reads as approved"
+    # a replay is idempotent; an approve after the dismissal is a different answer
+    assert respond(aid, good)[:2] == (200, {"ok": True, "id": aid, "replay": True})
+    appr = {"kind": "approve", "decision": "approve", "version": good["version"], "resolver": TK.RESOLVER}
+    assert respond(aid, appr)[1].get("code") == "different_answer"
+
+    # 4) --verify prints the dismissed line and exits as a verified (signed) record
+    _write_config(home, TP)
+    rc, out, err = C.run_tool(me, ["--verify", aid], env)
+    assert rc == 3 and "dismissed by the operator" in out and not out.startswith("NOT"), (rc, out, err)
+    rc, out, err = C.run_tool(me, ["--verify", aid, "--json"], env)
+    assert rc == 3 and json.loads(out)["dismissed"] is True, out
+    # A SIGNED DISMISSAL IS FINAL: the operator's own signed approve written after it
+    # is never taken (the route already answers it different_answer, above)
+    late = C.ask_event(aid, C.ASK_RESOLVED, "harbor", "approve")
+    late["ask"].update(TK.test_signed_fields(seed, item_before_aid, answered_at=int(time.time()), seq=2,
+                                             decision="approve"),
+                       resolver=TK.RESOLVER, outcome="answered", verb="approve")
+    append(late)
+    ok, line, notes, ans = R.verified_answer(aid, lines(), keys=TP, op=OP)
+    assert ok and R.is_dismissal(ans) and notes == ["ignored 1 later answer line(s)"], (line, notes)
+    rc, out, err = C.run_tool(me, ["--verify", aid], env)
+    assert rc == 3 and "dismissed by the operator" in out, (rc, out)
+
+    # AN UNVERIFIED DISMISSAL IS ADVISORY (the security re-read of the follow-ups). An
+    # UNSIGNED one: --verify exits 1, the card stays OPEN and answerable, labelled
+    # unverified, and nothing the operator signs over changes
+    lid = ids["live-control"]
+    lit = item(lid)
+    fake = C.ask_event(lid, C.ASK_RESOLVED, "harbor", "dismissed (not needed)")
+    fake["ask"].update(resolver=TK.RESOLVER, outcome="dismissed", why="dismissed", verdict="no")
+    assert not R.verify_resolved(lid, lines() + [json.dumps(fake)], keys=TP, op=OP)[0], "unsigned"
+    append(fake)
+    rc, out, err = C.run_tool(me, ["--verify", lid], env)
+    assert rc == 1 and out.startswith("NOT VERIFIED") and "advisory only" in out, (rc, out)
+    rc, out, err = C.run_tool(me, ["--verify", lid, "--json"], env)
+    assert rc == 1 and json.loads(out)["dismissed"] is False, out
+    rec = C.fold_asks(lines())[lid]
+    assert rec["state"] == C.ASK_OPEN and rec["dismissal"] == "unverified", rec
+    assert "why" not in rec and "verdict" not in rec and rec["text"] == lit["text"], rec
+    lit2 = item(lid)
+    assert lit2["dismissal"] == "unverified" and list(lit2)[-1] == R.DISMISS_KEY, lit2
+    assert lit2["version"] == lit["version"] and A.ask_sha256(lit2) == A.ask_sha256(lit), \
+        "the label is outside the version and the signed subset"
+    assert lid not in {d["id"] for d in C.decided_history(board=[], bus=lines())}, "not decided"
+    rc, out, err = C.run_tool(me, ["--show", lid], env)
+    assert rc == 0 and "open" in out and "dismissal claimed: UNVERIFIED, advisory only" in out, (rc, out)
+    rc, out, err = C.run_tool(me, ["--show", lid, "--json"], env)
+    assert rc == 0 and json.loads(out)["dismissal"] == "unverified", out
+    rc, out, err = C.run_tool(me, ["--list"], env)
+    assert lid in out and "(dismissal claimed: unverified, advisory)" in out, out
+    # ... then the operator's SIGNED grant through the route: taken, verified, exit 0
+    yes = {"kind": "live-control", "decision": "grant", "version": lit2["version"],
+           "resolver": TK.RESOLVER}
+    yes.update(TK.test_signed_fields(seed, lit2, answered_at=int(time.time()), seq=1, decision="grant"))
+    st, out, caught, _ = respond(lid, yes)
+    assert (st, out) == (200, {"ok": True, "id": lid}), (st, out)
+    ok, line, notes, ans = R.verified_answer(lid, lines(), keys=TP, op=OP)
+    assert ok and ans.get("verb") == "grant" and not R.is_dismissal(ans), line
+    assert notes == ["ignored 1 earlier answer line(s) that do not verify"], notes
+    rc, out, err = C.run_tool(me, ["--verify", lid], env)
+    assert rc == 0 and " verified: " in out and "dismissed" not in out, (rc, out)
+    rec = C.fold_asks(lines())[lid]
+    assert rec["state"] == C.ASK_RESOLVED and "dismissal" not in rec and "why" not in rec, rec
+
+    # an UNSIGNED dismissal, then the operator's SIGNED dismissal: dismissed, exit 3
+    cid = ids["choose"]
+    cfake = C.ask_event(cid, C.ASK_RESOLVED, "harbor", "dismissed (not needed)")
+    cfake["ask"].update(resolver=TK.RESOLVER, outcome="dismissed")
+    append(cfake)
+    assert C.fold_asks(lines())[cid]["state"] != C.ASK_RESOLVED, "advisory: still open"
+    st, out, caught, _ = respond(cid, body_for(cid))
+    assert (st, out) == (200, {"ok": True, "id": cid}), (st, out)
+    rc, out, err = C.run_tool(me, ["--verify", cid], env)
+    assert rc == 3 and "dismissed by the operator" in out, (rc, out)
+    rec = C.fold_asks(lines())[cid]
+    assert rec["state"] == C.ASK_RESOLVED and rec["why"] == "dismissed" and rec["dismissal"] == "unchecked"
+
+    # a FORGED SIGNATURE (the pinned kid, a signature that does not verify) behaves as
+    # unsigned for every check: --verify 1, labelled unverified, and the operator's later
+    # signed answer is the one taken
+    fid = ids["answer"]
+    fit2 = item(fid)
+    forged_sig = C.ask_event(fid, C.ASK_RESOLVED, "harbor", "dismissed (not needed)")
+    fs = TK.test_signed_fields(seed, fit2, answered_at=int(time.time()), seq=1, dismiss=True)
+    fs["attest"]["sig"] = TK.test_signed_fields(hashlib.sha256(b"not the pinned key").digest(), fit2,
+                                                answered_at=fs["answered_at"], seq=1,
+                                                dismiss=True)["attest"]["sig"]
+    forged_sig["ask"].update(fs, resolver=TK.RESOLVER, outcome="dismissed", why="dismissed", verdict="no")
+    append(forged_sig)
+    rc, out, err = C.run_tool(me, ["--verify", fid], env)
+    assert rc == 1 and "advisory only" in out, (rc, out)
+    ann = {d["id"]: d for d in R.annotate_decided(C.decided_history(board=[], bus=lines()), lines(),
+                                                   keys=TP, op=OP)}
+    assert ann[fid]["dismissal"] == "unverified" and ann[aid]["dismissal"] == "verified", ann
+    rc, out, err = C.run_tool(me, ["--show", fid, "--json"], env)
+    assert rc == 0 and json.loads(out)["dismissal"] == "unverified", out
+    rc, out, err = C.run_tool(me, ["--show", aid], env)
+    assert rc == 0 and "verdict no, verified" in out and "UNVERIFIED" not in out, (rc, out)
+    rc, out, err = C.run_tool(me, ["--list", "--all"], env)
+    assert "(resolved: dismissed, unchecked)" in out, out
+    words = C.ask_event(fid, C.ASK_RESOLVED, "harbor", "v2")
+    words["ask"].update(TK.test_signed_fields(seed, fit2, answered_at=int(time.time()), seq=1, text="v2"),
+                        resolver=TK.RESOLVER, outcome="answered", answer_text="v2")
+    append(words)
+    rc, out, err = C.run_tool(me, ["--verify", fid], env)
+    assert rc == 0 and "text" in out, (rc, out)
+    ann = {d["id"]: d for d in R.annotate_decided(C.decided_history(board=[], bus=lines()), lines(),
+                                                   keys=TP, op=OP)}
+    assert "why" not in ann[fid] and "verdict" not in ann[fid], "superseded: not shown as a no"
+    os.unlink(os.path.join(home, "answer-keys.json"))
+
+    # 5) A SECRET ask may be dismissed (signed, no value), never answered here
+    sid = ids["enter-secret"]
+    sgood = body_for(sid)
+    assert respond(sid, dict(sgood, text="hunter2-NOPE"))[0] == 422
+    assert respond(sid, dict(sgood, delivered=True))[0] == 422
+    sb = {k: v for k, v in sgood.items() if k != "dismiss"}
+    assert respond(sid, dict(sb, text="hunter2-NOPE"))[0] == 422, "never answered over the route"
+    st, out, caught, _ = respond(sid, sgood)
+    assert st == 200 and caught[1]["request"]["response"] == R.dismiss_response(), (st, out, caught)
+    assert "hunter2-NOPE" not in open(bus).read() and "delivered" not in json.dumps(caught)
+
+    # 6) a BOARD-store decision: the pin is taken down with no choice; never a board-answer
+    st, out, caught, boarded = respond(pid, body_for(pid, board), board=board)
+    assert st == 200 and [b["op"] for b in boarded] == [C.BOARD_DISMISS], (st, out, boarded)
+    assert [e["state"] for e in caught] == [R.RESPONDED], caught
+    assert caught[0]["request"]["response"] == R.dismiss_response(), caught
 
 
 def _selftest_cards(tmp, me):
@@ -1073,6 +1382,7 @@ def _selftest():
         try:
             _selftest_cards(tmp, me)
             _selftest_verify(tmp, me)
+            _selftest_dismiss(tmp, me)
         finally:
             O.OVERRIDE_OPERATOR = None
     finally:

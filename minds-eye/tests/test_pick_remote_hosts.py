@@ -203,7 +203,10 @@ class RelayJumpTest(_FleetCase):
                               "socket %r" % name)
 
     def test_no_relay_argv_carries_a_double_quote_or_a_trailing_backslash(self):
-        for name in ["brainstem-ci", "weather-channel", "a=b", "%1", "x.y,z+@-", "-r", "=x"]:
+        # The wider set the relay once took is refused now: one rule for every remote command.
+        for name in ["a=b", "%1", "x.y,z+@-", "-r", "=x", "a/b", "a.b"]:
+            self.assertIsNone(ws.relay_attach_argv("you@10.0.0.1", _relay("farm-a"), name), name)
+        for name in ["brainstem-ci", "weather-channel", "A_9", "x@y+z-"]:
             for socket in ("", "sk.1"):
                 argv = ws.relay_attach_argv("you@10.0.0.1", _relay("farm-a"), name, socket)
                 self.assertIsNotNone(argv, name)
@@ -430,14 +433,14 @@ class RelayThroughRealShellsTest(unittest.TestCase):
                          ["attach", "-r", "-t", "=weather-channel"])
 
     def test_every_allowed_character_reaches_tmux_whole(self):
-        for name in ["a=b", "%1", "x.y,z+@-", "-r", "=x", "a/b", "A_9"]:
+        for name in ["weather-channel", "A_9", "x@y+z-", "w-1"]:
             self.assertEqual(self._run(name), ["attach", "-r", "-t", "=" + name], name)
 
     def test_a_socket_is_passed_whole(self):
         self.assertEqual(self._run("w", socket="sk.1"), ["-L", "sk.1", "attach", "-r", "-t", "=w"])
 
     def test_a_typing_jump_reaches_tmux_as_a_plain_attach_to_exactly_the_name(self):
-        for name in ["weather-channel", "-r", "=x", "%1"]:
+        for name in ["weather-channel", "A_9", "x@y+z-"]:
             self.assertEqual(self._run(name, typing=True), ["attach", "-t", "=" + name], name)
         self.assertEqual(self._run("w", socket="sk.1", typing=True), ["-L", "sk.1", "attach", "-t", "=w"])
 

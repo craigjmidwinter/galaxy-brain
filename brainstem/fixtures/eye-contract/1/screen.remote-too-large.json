@@ -1,0 +1,9 @@
+{
+  "route": "GET /api/screen/<x>",
+  "case": "remote-too-large",
+  "request": {"method": "GET", "path": "/api/screen/gamma%40rbig"},
+  "status": 502,
+  "exact": ["$.code"],
+  "body": {"session": "gamma@rbig", "runner": "rbig", "remote": true, "status": 502,
+           "code": "too-large", "error": "the runner's words, filtered"}
+}

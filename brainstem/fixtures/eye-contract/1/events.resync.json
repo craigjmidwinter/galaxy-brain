@@ -1,0 +1,12 @@
+{
+  "route": "GET /events",
+  "case": "resync",
+  "note": "A Last-Event-ID past the end of the bus (or over 1 MiB behind) restarts near the end and says so first: `event: resync` with data {asked, from}. A client over 4 MiB behind is disconnected and reconnects with its last id.",
+  "request": {"method": "GET", "path": "/events", "headers": {"Last-Event-ID": "999999999999"}},
+  "status": 200,
+  "stream": [
+    {"comment": "open"},
+    {"event": "resync", "data": {"asked": 999999999999, "from": 0}},
+    {"id": 120, "data": {"ts": 1700000000, "session": "alpha", "state": "ask-opened"}}
+  ]
+}

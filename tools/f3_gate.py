@@ -62,7 +62,7 @@ SHOW = 40
 # handle has its own id for the publication-shape item). Deliberately NOT here: generic RFC1918
 # addresses and the bare word "fabric", which are example ranges and a product word.
 READABLE = (
-    ("domain", re.compile(r"midwinter\.dev", re.I)),
+    ("domain", re.compile(r"midwinter\.dev|walnut\.blue", re.I)),
     ("handle", re.compile(r"craigj?midwinter", re.I)),
     ("home", re.compile(r"(?:/Users|/home)/(?!(?:runner|you)(?![A-Za-z0-9._-]))[a-z][A-Za-z0-9._-]*"
                         r"|[A-Za-z]:\\{1,2}Users\\{1,2}(?!(?:runner|Public|Default|you|<[^>]*>)(?![A-Za-z0-9._~-]))"
@@ -110,6 +110,29 @@ DIGESTS = {
         # carries, matched as a whole word wherever it appears
         "a920828e988a11e122ff65a78ae24d9c5565283d44c851130111cde32a35ae50",
     )),
+    # The fleet's private (not open source) project names, as whole tokens. Ruled by Bosun 2026-12-22
+    # (RULING-gb-private-names-and-sigdomain): an example handoff block published one. Not here: a
+    # project name that is also the tree's stock example word (until a rename sweep retires it) and
+    # midwinter.io, which is this project's own public site. A hyphenated name
+    # matches only whole, never by its parts, so a generic part ("dashboard") is not a finding. A public
+    # project's name is never added here.
+    "project": frozenset((
+        "0ca95ecd01f8f3c387c1528e3285665a5406a15b8fe0b4058b4549077a8e2f5f",
+        "1e751767ae7ab6a20dc26c87d66b1ef580a050062ee9debacb4bfcaec6569bb4",
+        "25854cc4191c9bdce2bf5ab8dad47f3b82f316eac5e8a6962234ad4f760908c7",
+        "2acf43053a9ae40d1977a4beb6ef4a3328740cecb04e04af9eff6f0b1a8fc491",
+        "32419b2de267cff49eb97c22ebb92cfb26b070245558cc2b015f3d2852f1f2fe",
+        "55b7ef43eceaeed04a9c98fb363a3651e554cdd73f7604266f1a5634e4e1f1d3",
+        "6e3685a600e623758a83d019a8bd6f6a4411a7eed68b6d6c5ebe74bbb003a2b4",
+        "71f3626973b859a6366da6afecf8f4709fd429c961b716d775699cefcc4e4a01",
+        "74fdf68d9cf46c8abd35d839c72ab690aa1ab5018587108625f6c58be83b01a1",
+        "aa04f73fbbe0f4a2c1c14e3af306d1a77a42b6f8a6350a865b48548ac06e5a68",
+        "bd27e3780e59e9c96b0fc41c97b4cb614db6d204cd8534bff0ee9ca5818c75d0",
+        "c92f8531c5fb900d55460381b45e406781079c42daf617bf08e8bfd7acdff02f",
+        "d275864c547033f3b46e63e8b399588428c246912bf5f855440057c904d024e2",
+        "ea22f667240a880b9d3125b37624c54c35878af4a6382eee5b0fa6e2e7c8fb01",
+        "f8357c2b4175d65e77bd4622d8b069fd4d9596829e32d0eee943476a06481a85",
+    )),
 }
 COPYRIGHT = re.compile(r"copyright|\(c\)|©|spdx-", re.I)
 # A Windows default hostname is a generic shape, not a term, so it stays a readable pattern.
@@ -118,7 +141,7 @@ IPV4 = re.compile(r"(?<![0-9.])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?![0-9]|\.[0-9])")
 WORD = re.compile(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")
 B64 = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43}(?![A-Za-z0-9+/])")
 IDS = ("domain", "handle", "home", "fleet-ip", "fleet-host", "fingerprint", "fleet-role", "steward",
-       "person")
+       "person", "project")
 _HCACHE = {}
 
 
@@ -234,6 +257,8 @@ SWEPT_CODE = (
     "tools/timed_a3b.sh",
     # slice 22 (first part): check_i1_systemd.sh, whose one remaining line was an echo naming a reviewer
     "tools/check_i1_systemd.sh",
+    # slice 23: stem-codex-hook, whose list of people a lane waits on is now config (waiting-people)
+    "brainstem/bin/stem-codex-hook",
 )
 #: SOURCE FILES WHOSE COMMENTS ARE SWEPT but which still name a fleet role in a docstring or a string (the next kind
 #: of slice: a docstring can feed `--help` and CLI.md, a string can be data). Only their COMMENT lines are read for
@@ -368,6 +393,9 @@ def _find(line, digests=DIGESTS, docs=False):
             tok = m.group(0)
             if _h(tok) in person or ("-" in tok and any(_h(p) in person for p in tok.split("-"))):
                 out.append(("person", tok))
+    project = digests.get("project", frozenset())
+    if project:
+        out += [("project", m.group(0)) for m in WORD.finditer(line) if _h(m.group(0)) in project]
     for m in WORD.finditer(line):
         tok = m.group(0)
         if _h(tok) in digests["fleet-host"] or ("-" in tok and any(
@@ -416,14 +444,19 @@ def read_allow(root):
         if not str(e.get("reason", "")).strip():
             raise ValueError("%s entry %d (%s): no reason; every exemption says why" % (ALLOW, n, e["glob"]))
         ids = e.get("ids")
-        if ids is not None and (not isinstance(ids, list) or any(i not in IDS for i in ids)):
+        if ids is None:
+            # An entry with no ids once meant "every id", so a class added later was exempt under every old glob
+            # before anyone looked (the project class, 2026-12-23). Every entry now names the ids it exempts.
+            raise ValueError("%s entry %d (%s): no ids; name the pattern ids it exempts (a new class is never "
+                             "exempt by default)" % (ALLOW, n, e["glob"]))
+        if not isinstance(ids, list) or not ids or any(i not in IDS for i in ids):
             raise ValueError("%s entry %d (%s): ids must be a list of %s" % (ALLOW, n, e["glob"], ", ".join(IDS)))
         out.append({"glob": e["glob"], "reason": e["reason"], "ids": ids})
     return out
 
 
 def exempt(path, pid, allow):
-    return any(glob_match(path, e["glob"]) and (e["ids"] is None or pid in e["ids"]) for e in allow)
+    return any(glob_match(path, e["glob"]) and pid in e["ids"] for e in allow)
 
 
 def line_digest(line):
@@ -648,6 +681,7 @@ TEST_DIGESTS = {
     "fleet-ip": frozenset([hashlib.sha256(b"10.9.8.7").hexdigest()]),
     "fleet-host": frozenset([hashlib.sha256(b"hostzed").hexdigest()]),
     "fingerprint": frozenset([hashlib.sha256(TEST_FP.encode()).hexdigest()]),
+    "project": frozenset([hashlib.sha256(b"zedproj").hexdigest(), hashlib.sha256(b"zed-app").hexdigest()]),
 }
 PLANTS = {
     "domain": "see https://cockpit." + "midwinter" + ".dev/",
@@ -656,9 +690,11 @@ PLANTS = {
     "fleet-ip": "ssh you@10.9.8.7",
     "fleet-host": "on HostZed tonight",
     "fingerprint": "SHA256:" + TEST_FP,
+    "project": "the Zed-App lane",
 }
 NEAR_MISSES = ("/home/runner/work is CI", "/home/you/demo and /Users/you/x are the neutral placeholder", "10.9.8.70 and 110.9.8.7 and 10.9.8.7.1", "the fabric is up",
-               "example.com", "hostzeds", "/Users/Runner", "SHA256:" + TEST_FP + "x")
+               "example.com", "hostzeds", "/Users/Runner", "SHA256:" + TEST_FP + "x",
+               "zed-app-x and x-zed-app and zed and app", "zedprojects")
 
 
 def selftest():
@@ -667,6 +703,10 @@ def selftest():
     for pid, text in PLANTS.items():
         got = [i for i, _t in find(text, T)]
         assert got == [pid], (pid, got)
+    # the 2026-12-22 ratchet: the two further domains are the domain id; a project name is caught whole and alone
+    assert [i for i, _t in find("dns for " + "walnut" + ".blue", T)] == ["domain"]
+    assert find("the site at https://example." + "midwinter" + ".io/", T) == [], "the project's own site is public"
+    assert [i for i, _t in find("zedproj: ZEDPROJ, Zedproj", T)] == ["project"] * 3
     for text in NEAR_MISSES:
         assert find(text, T) == [], (text, find(text, T))
     assert [i for i, _t in find("on hostzed-job and DESKTOP-AB12CD", T)] == ["fleet-host", "fleet-host"]
@@ -820,7 +860,15 @@ def selftest():
         put(ALLOW, json.dumps({"allow": [{"glob": "**/history/**", "reason": "dated", "ids": ["domain"]}]}))
         assert run() == 1, lines
         put(ALLOW, json.dumps({"allow": [{"glob": "**/history/**", "reason": "dated history"}]}))
+        assert run() == 1 and any("no ids" in l for l in lines), lines
+        put(ALLOW, json.dumps({"allow": [{"glob": "**/history/**", "reason": "dated history", "ids": ["fleet-host"]}]}))
         assert run() == 0, lines
+        # a class the entry does not name is never exempt under it: every id but project, and a project plant fails
+        put("a/history/old.md", PLANTS["project"] + "\n")
+        put(ALLOW, json.dumps({"allow": [{"glob": "**/history/**", "reason": "dated history",
+                                          "ids": [i for i in IDS if i != "project"]}]}))
+        assert run() == 1 and any(":1:project" in l for l in lines), lines
+        put("a/history/old.md", "ok\n")
         # known debt in the baseline passes; one more fails; one fewer fails with "lower the baseline"
         put("deploy/x.md", PLANTS["fleet-ip"] + "\n" + PLANTS["fleet-ip"] + "\n")
         write_baseline(d, {"deploy/x.md": {"fleet-ip": 2}})

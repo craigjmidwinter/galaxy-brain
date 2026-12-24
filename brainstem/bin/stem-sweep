@@ -215,10 +215,21 @@ def groom(rows, now, dry=False, usage=None, capture=None):
         ev = C.groom_memory_lost_event(lost, now)
         if dry or C.append_event(ev):
             announced.append(ev)
+    # THE DISK RULE IS LOCAL: a pin naming another node is about its disk, not
+    # ours. The other nodes are the session index's runners.
+    import socket
+    import _stem_sessions as S
+    local_names = (socket.gethostname().split(".")[0], "localhost")
+    index = S.load()
+    mine = (index.get("self"), S.self_name())
+    fleet_hosts = {r.get("runner") for r in index["sessions"].values()
+                   if r.get("runner") and r.get("runner") not in mine}
     events = C.groom_findings(asks, pins, fleet, panes, state, now,
                               source="sweep", dry=dry, usage=usage,
                               snoozed=P.quieter(fleet_names=fleet),
-                              memory_lost=bool(lost))
+                              memory_lost=bool(lost),
+                              local_names=local_names,
+                              fleet_hosts=fleet_hosts)
     if not dry:
         C.save_groom_state(state)
     return announced + events
@@ -485,7 +496,9 @@ def gate_runs_step(dry=False, path=None, fleet_bus=None, live_bus=None):
 
 
 WORKER_PANES = _cfg_path("STEM_WORKER_PANES")               # the worker-panes poller (a program)
-WORKER_PANES_TIMEOUT = 25
+# Above the poller's own per-host cap (stem-door-call POLL_TIMEOUT 30 s, plus 2 s to collect
+# what arrived): the hosts are polled at once, so this bounds the slowest one (2026-12-23).
+WORKER_PANES_TIMEOUT = 45
 WORKER_PANES_STATE = "worker-panes.json"
 # the review's placement record, read ONLY to seed `session-placed` once per
 # session (the fleet RFC's S1 condition: placement comes from the bus fold,
@@ -2031,6 +2044,32 @@ def _selftest():
         assert [e for e in groom_pass([], G0, usage=lambda p: U(2))
                 if e["groom"]["id"] == p_cpu] == [], "not a disk claim"
 
+        # G7b) THE DISK RULE IS LOCAL. The other nodes are the session index's
+        #      runners; a pin naming one is about a disk this code cannot see.
+        import _stem_sessions as S
+        index = S.empty()
+        for node in ("host-b", "Sweep-Selftest-Host", "localhost"):
+            index["sessions"][node + "/s"] = S._row(node, "s")
+        S.save(index)
+
+        def flagged(text, pct):
+            C.save_groom_state({})
+            iid = pin(text, G0 - GRACE - 60)
+            return [e["groom"]["rule"]
+                    for e in groom_pass([], G0, usage=lambda p: U(pct))
+                    if e["groom"]["id"] == iid]
+
+        for pct in (2, 99):
+            assert flagged("alert: host-b disk at 91%", pct) == []
+            assert flagged("alert: disk at 91% on HOST-B.", pct) == []
+        assert flagged("alert: disk at 91%", 63) == ["disk-ok"]
+        assert flagged("alert: sweep-selftest-host disk at 91%", 63) == ["disk-ok"]
+        assert flagged("alert: localhost disk at 91%", 63) == ["disk-ok"]
+        # whole words only: a node's name inside another word is not that node
+        assert flagged("alert: host-bs disk at 91%", 63) == ["disk-ok"]
+        assert flagged("alert: old-host-b disk at 91%", 63) == ["disk-ok"]
+        os.unlink(S.index_path())
+
         # G8) A PIN ABOUT A SESSION'S DIALOG, checked the same way an ask is —
         #     the session comes out of the pin's text, since a pin has no owner.
         C.save_groom_state({})
@@ -2671,12 +2710,16 @@ def _selftest():
             r = worker_panes_step(W0 + 1500, path=bad, fleet_bus=fleet, live_bus=fleet)
             assert r == (True, "FAILED: the poller exited 3 with 3 bytes") and open(wstate, encoding="utf-8").read() == saved, r
             ran()
-            WORKER_PANES_TIMEOUT = 1
+            real_wpt, WORKER_PANES_TIMEOUT = WORKER_PANES_TIMEOUT, 1
             t0 = time.time()
             r = worker_panes_step(W0 + 1500, path=fake("worker-panes-hung", "sleep 5"),
                                   fleet_bus=fleet, live_bus=fleet)
             assert r == (True, "FAILED: timed out after 1s") and time.time() - t0 < 4, r
-            WORKER_PANES_TIMEOUT = 25
+            WORKER_PANES_TIMEOUT = real_wpt
+            # the poller's own per-host cap (stem-door-call POLL_TIMEOUT, 30 s, plus 2 s to collect
+            # what arrived) fits inside the sweep's cap on the whole poller, or a slow host's
+            # partial read is thrown away with every other host's
+            assert WORKER_PANES_TIMEOUT >= 30 + 2 + 5, WORKER_PANES_TIMEOUT
             ran()
             WORKER_SESSIONS = real_ws
         else:

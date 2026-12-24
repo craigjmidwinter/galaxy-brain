@@ -46,6 +46,10 @@ from galaxybrain import bus, events, federation, labels, transport
 
 # ----- the origin: a stand-in for wave 2's GET /api/bus ---------------------
 
+#: The test origin's pinned identity: peer records carry it, and the handler states it (the fingerprint check fails closed).
+ORIGIN_FP = "SHA256:" + "O" * 43
+
+
 class _OriginHandler(BaseHTTPRequestHandler):
     """A compliant `/api/bus`: bearer-checked, GET-only, byte-offset addressed.
 
@@ -60,6 +64,7 @@ class _OriginHandler(BaseHTTPRequestHandler):
     token = ""
     stated_offset = None          # None -> state the true served offset
     send_header_at_all = True     # False -> a non-compliant server that omits §16.3's header
+    fingerprint = ""              # what it says it is (X-Fabric-Fingerprint); set to ORIGIN_FP in setUp
 
     def log_message(self, fmt, *args):
         pass
@@ -85,6 +90,8 @@ class _OriginHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
         self.send_header("Content-Length", str(len(chunk)))
+        if _OriginHandler.fingerprint:
+            self.send_header(transport.FINGERPRINT_HEADER, _OriginHandler.fingerprint)
         if _OriginHandler.send_header_at_all:
             stated = _OriginHandler.stated_offset
             self.send_header(transport.OFFSET_HEADER,
@@ -98,6 +105,9 @@ def runner_line(name, msg, ts=1786979563):
     ev = events.fabric_event("runner-health", name, {"jobs_running": 1}, msg,
                              "runner/%s" % name)
     ev["ts"] = ts
+    # `msg` here is often free text, which the mirror does not carry (federation.foreign_line:
+    # only a msg matching its state's template crosses), so the label rides `cwd` too
+    ev["cwd"] = msg
     return ev
 
 
@@ -132,6 +142,7 @@ class _MirrorCase(unittest.TestCase):
         _OriginHandler.body = b""
         _OriginHandler.stated_offset = None
         _OriginHandler.send_header_at_all = True
+        _OriginHandler.fingerprint = ORIGIN_FP
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _OriginHandler)
         # A short poll interval only so `shutdown()` returns promptly: the default 0.5s per
@@ -141,7 +152,7 @@ class _MirrorCase(unittest.TestCase):
         self.thread.daemon = True
         self.thread.start()
         self.peer = {"name": self.peer_name, "host": "127.0.0.1",
-                     "port": self.server.server_address[1]}
+                     "port": self.server.server_address[1], "fingerprint": ORIGIN_FP}
 
     def tearDown(self):
         self.server.shutdown()
@@ -219,7 +230,7 @@ class _MirrorCase(unittest.TestCase):
 class TestMirroredLine(_MirrorCase):
 
     def test_two_keys_added_and_nothing_else_changed(self):
-        source = runner_line("host-a", "hello")
+        source = runner_line("host-a", "runner host-a healthy: 1 job(s) running")
         line = federation.mirrored_line(source, "host-a", 2635)
         self.assertEqual("host-a", line["origin"])
         self.assertEqual(2635, line["origin_offset"])
@@ -296,7 +307,8 @@ class TestFullMirror(_MirrorCase):
             stripped = dict(ev)
             stripped.pop("origin")
             stripped.pop("origin_offset")
-            self.assertEqual(source, stripped, "a mirror is verbatim")
+            # verbatim, but for a free-text msg (not its state's template), which stays home
+            self.assertEqual(dict(source, msg=""), stripped, "a mirror is verbatim")
         self.assertEqual({(("host-a"), o): 1 for o in offsets}, self.identity_counts())
 
     def test_local_offset_is_not_identity(self):
@@ -650,7 +662,7 @@ class TestTornTrailingLine(_MirrorCase):
         self.assertEqual(1, second.mirrored)
         mirrored = self.local_events()[-1]
         self.assertEqual(len(whole.encode("utf-8")), mirrored["origin_offset"])
-        self.assertEqual("torn-then-finished", mirrored["msg"])
+        self.assertEqual("torn-then-finished", mirrored["cwd"])
         self.assertEqual({("host-a", 0): 1,
                           ("host-a", len(whole.encode("utf-8"))): 1},
                          self.identity_counts())
@@ -1482,6 +1494,492 @@ class OriginNameIsCheckedBeforeStampingTest(unittest.TestCase):
         parsed = federation.mirrored_line(self._line(), "host-a", 42)
         self.assertEqual("host-a", parsed["origin"])
         self.assertEqual(42, parsed["origin_offset"])
+
+
+# ----- prose stays on the machine that wrote it -----------------------------
+
+PROSE = "PROSE-THAT-MUST-NOT-CROSS"
+
+
+def hook_line(state, **extra):
+    """A cockpit hook's line as the hook writes it: prose in last_msg, msg and (delegate) what."""
+    ev = {"ts": 1786979563, "session": "lane", "window": "@3", "state": state,
+          "msg": PROSE + " msg", "cwd": "/w/lane", "ntype": "", "source": "hook", "mid": "",
+          "last_msg": PROSE + " last_msg", "schema": 1}
+    ev.update(extra)
+    return ev
+
+
+class TestMirrorLeavesProseBehind(_MirrorCase):
+    """The remote-send default-on ruling, section 4: no pane text crosses machines, and
+    last_msg does not cross on the bus. Stripped at mirror import, and only there."""
+
+    def test_foreign_line_with_last_msg_what_and_msg_arrives_without_them(self):
+        source = hook_line("delegate", tool="Agent", agent="Explore", what=PROSE + " what")
+        self.set_origin([source])
+        result = federation.mirror_once(self.peer)
+        self.assertEqual(1, result.mirrored)
+        raw = self.local_raw()
+        self.assertEqual(1, len(raw))
+        self.assertNotIn(PROSE, raw[0])
+        got = self.local_events()[0]
+        self.assertEqual("", got["last_msg"])
+        self.assertEqual("", got["msg"])
+        self.assertNotIn("what", got)
+        # everything that is not prose crosses unchanged
+        for key in ("ts", "session", "window", "state", "cwd", "ntype", "source", "mid",
+                    "tool", "agent", "schema"):
+            self.assertEqual(source[key], got[key], key)
+        self.assertEqual(("host-a", 0), (got["origin"], got["origin_offset"]))
+
+    def test_local_origin_line_is_untouched(self):
+        local = hook_line("done", what=PROSE + " what")
+        self.assertTrue(bus.append(dict(local), stamp=False))
+        source = hook_line("done")
+        self.set_origin([source])
+        federation.mirror_once(self.peer)
+        evs = self.local_events()
+        self.assertEqual(2, len(evs))
+        self.assertEqual(local, evs[0], "a line this machine wrote is never rewritten")
+        self.assertNotIn("origin", evs[0])
+        self.assertEqual("", evs[1]["last_msg"])
+        # and building a mirrored line never mutates the caller's dict
+        before = dict(source)
+        federation.mirrored_line(source, "host-a", 0)
+        self.assertEqual(before, source)
+
+    def test_done_and_waiting_turn_end_states_still_mirrored_after_stripping(self):
+        lines = [hook_line("done", waiting="watching"), hook_line("idle"),
+                 hook_line("needs_me"), hook_line("done")]
+        _, offsets = self.set_origin(lines)
+        result = federation.mirror_once(self.peer)
+        self.assertEqual(4, result.mirrored)
+        got = self.local_events()
+        self.assertEqual(["done", "idle", "needs_me", "done"], [ev["state"] for ev in got])
+        self.assertEqual("watching", got[0]["waiting"])
+        self.assertEqual(offsets, [ev["origin_offset"] for ev in got])
+        self.assertTrue(all(ev["last_msg"] == "" and ev["msg"] == "" for ev in got))
+        self.assertNotIn(PROSE, "\n".join(self.local_raw()))
+
+    def test_foreign_exec_kind_line_is_still_dropped_not_merely_stripped(self):
+        execs = [hook_line(state, source="conductor") for state in federation.EXEC_KINDS_NEVER_MIRRORED]
+        lines = execs + [hook_line("done")]
+        _, offsets = self.set_origin(lines)
+        result = federation.mirror_once(self.peer)
+        self.assertEqual(len(execs), result.skipped_exec)
+        self.assertEqual(1, result.mirrored)
+        got = self.local_events()
+        self.assertEqual(["done"], [ev["state"] for ev in got], "no exec line lands, stripped or not")
+        self.assertEqual(offsets[-1], got[0]["origin_offset"])
+        self.assertNotIn(PROSE, "\n".join(self.local_raw()))
+
+    def test_remote_send_kinds_cross_on_their_own_allow_list(self):
+        msgs = {"send-requested": "send requested for lane on host-b",
+                "send-request-accepted": "remote send accepted: queued",
+                "send-request-refused": "remote send refused: too-long",
+                "send-request-outcome": "remote send 0123456789abcdef: sent"}
+        for state in federation.PROSE_KEPT_KINDS:
+            src = {"ts": 1, "session": "lane", "window": "", "state": state, "msg": msgs[state],
+                   "cwd": "", "ntype": "", "source": "remote-send", "mid": "",
+                   "last_msg": "", "rid": "0123456789abcdef", "to_host": "b"}
+            line = federation.mirrored_line(dict(src, sender_why=PROSE, zz=PROSE, last_msg=PROSE),
+                                            "host-a", 5)
+            line.pop("origin")
+            line.pop("origin_offset")
+            self.assertEqual(src, line, state)
+
+    def test_fabric_template_msg_is_kept_and_last_msg_still_blanked(self):
+        src = runner_line("host-a", "runner host-a healthy: 1 job(s) running")
+        src["last_msg"] = PROSE
+        line = federation.mirrored_line(src, "host-a", 0)
+        self.assertEqual("runner host-a healthy: 1 job(s) running", line["msg"])
+        self.assertEqual("", line["last_msg"])
+        self.assertEqual([], events.validate(line))
+
+
+# ----- only allow-listed keys cross -------------------------------------------
+
+def _planted(ev):
+    """`ev` with prose planted under every key the allow-list must stop: the four Bosun named
+    (`note`, `why`, `text`, payload text) and one nobody has ever written."""
+    ev = dict(ev)
+    ev.update({"note": PROSE + " note", "why": PROSE + " why", "text": PROSE + " text",
+               "zz_unknown_key": PROSE + " unknown", "zz_unknown_obj": {"id": "x", "text": PROSE}})
+    return ev
+
+
+class TestForeignLineAllowList(_MirrorCase):
+    """Only the keys federation names cross, at every depth (the security review after the
+    mirror-no-prose PASS: an allow-list, not a deny-list)."""
+
+    def mirror(self, lines):
+        _, offsets = self.set_origin(lines)
+        result = federation.mirror_once(self.peer)
+        self.assertEqual(len(lines), result.mirrored)
+        self.assertNotIn(PROSE, "\n".join(self.local_raw()))
+        got = self.local_events()
+        self.assertEqual(offsets, [ev["origin_offset"] for ev in got])
+        return got
+
+    def test_note_why_text_payload_text_and_unknown_keys_never_cross(self):
+        ask = _planted(hook_line("ask-opened", source="asker", ask={
+            "id": "20261209-abc123", "project": "orchard", "by": "lane", "kind": "choice",
+            "text": PROSE + " ask text", "why": PROSE + " ask why",
+            "spec": {"options": [PROSE + " option"]}, "zz": PROSE}))
+        resolved = _planted(hook_line("ask-resolved", source="asker", ask={
+            "id": "20261209-abc123", "why": PROSE + " resolve why"}))
+        groom = _planted(hook_line("ask-stale", source="sweep", groom={
+            "id": "20261209-abc123", "target": "ask", "rule": "quote-gone",
+            "evidence": PROSE + " pane quote", "text": PROSE + " ask text"}))
+        note = _planted(hook_line("steward-note", source="noter"))
+        note["note"] = {"project": "orchard", "steward": "lane", "take": PROSE, "recommendation": PROSE}
+        answer = _planted(hook_line("answer-filed", answer={
+            "id": "a1", "project": "orchard", "confidence": "high", "doing": PROSE,
+            "next": PROSE, "dissent": PROSE}))
+        board = _planted(hook_line("board-answer", board={"id": "p1", "choice": 1, "label": PROSE}))
+        integrity = _planted(hook_line("bus-integrity-note", integrity={"what": PROSE, "note": PROSE}))
+        fyi = _planted(hook_line("lane-fyi", source="daemon", sender="lane", sender_how="peer"))
+        got = self.mirror([ask, resolved, groom, note, answer, board, integrity, fyi])
+        for ev in got:
+            for key in ("note", "why", "text", "zz_unknown_key", "zz_unknown_obj", "what"):
+                if key == "note" and ev["state"] == "steward-note":
+                    continue
+                self.assertNotIn(key, ev, (ev["state"], key))
+            self.assertEqual(("", ""), (ev["msg"], ev["last_msg"]), ev["state"])
+        self.assertEqual({"id": "20261209-abc123", "project": "orchard", "by": "lane", "kind": "choice"},
+                         got[0]["ask"])
+        self.assertEqual({"id": "20261209-abc123"}, got[1]["ask"])
+        self.assertEqual({"id": "20261209-abc123", "target": "ask", "rule": "quote-gone"}, got[2]["groom"])
+        self.assertEqual({"project": "orchard", "steward": "lane"}, got[3]["note"])
+        self.assertEqual({"id": "a1", "project": "orchard", "confidence": "high"}, got[4]["answer"])
+        self.assertEqual({"id": "p1", "choice": 1}, got[5]["board"])
+        self.assertNotIn("integrity", got[6], "a payload nobody named crosses not at all")
+        self.assertEqual(("lane", "peer"), (got[7]["sender"], got[7]["sender_how"]))
+
+    def test_fabric_payload_text_stays_home_and_the_fields_readers_need_cross(self):
+        failed = _planted(events.job_event("job-failed", "job-1", {
+            "outcome": "failed", "reason": "worktree failed", "detail": PROSE + " git stderr",
+            "exit_code": None, "duration_s": 4, "artifact": "out.json", "artifact_sha256": "",
+            "artifact_bytes": 0, "log": "/s/jobs/job-1.log", "worktree": "/s/wt/job-1",
+            "assignee": {"name": "host-a", "fingerprint": ORIGIN_FP, "zz": PROSE},
+            "kill_detail": PROSE, "probe": PROSE, "evidence": {"pid": 7, "reason": PROSE}},
+            "failed on host-a: worktree failed", "runner/host-a"))
+        done = events.job_event("job-done", "job-2", {
+            "outcome": "done", "exit_code": 0, "duration_s": 9, "artifact": "out.json",
+            "artifact_sha256": "a" * 64, "artifact_bytes": 12, "log": "/s/l", "worktree": "/s/wt",
+            "assignee": {"name": "host-a", "fingerprint": ORIGIN_FP}},
+            "done on host-a in 9s: out.json", "runner/host-a")
+        health = events.fabric_event("runner-health", "host-a", {
+            "jobs_running": 1, "load1": 0.5, "disk_free_bytes": 10, "cpus": 4, "fingerprint": ORIGIN_FP,
+            "conductor": PROSE + " last fetch error", "error": PROSE,
+            "agent_auth": {"present": True, "state": "valid", "source": "file", "path": PROSE},
+            "agents": {"claude": {"present": True, "auth": {"state": "valid", "path": PROSE}},
+                       "bad key\n": {"present": True}},
+            "labels": {"os": "linux", "arch": "x86_64"}},
+            "runner host-a healthy: 1 job(s) running", "runner/host-a")
+        started = events.session_event("session-started", "host-a", "pilot", {
+            "kind": "claude", "labels": {"project": "orchard"}, "tmux": "pilot", "stream": "/s/x",
+            "spec": {"command": [PROSE]}, "requires": [PROSE]},
+            "session pilot started on host-a", "runner/host-a")
+        ended = events.session_event("session-ended", "host-a", "pilot", {"reason": PROSE},
+                                     "session pilot ended on host-a", "runner/host-a")
+        forged = events.job_event("job-refused", "job-3", {
+            "reason": "not signed by this runner's conductor: bad-signature", "signature": "bad-signature",
+            "recorded": False, "refused_unverified": 2, "folded": 1,
+            "assignee": {"name": "host-a", "fingerprint": ORIGIN_FP}}, "refused by host-a", "runner/host-a")
+        retry = events.session_event("session-refused", "host-a", "pilot2", {
+            "outcome": "refused", "signature": "seen-set-full", "retryable": True, "reason": PROSE},
+            "session pilot2 refused by host-a", "runner/host-a")
+        got = self.mirror([failed, done, health, started, ended, forged, retry])
+        # the marks events.is_terminal_job_event / is_final_session_refusal read on a mirrored line
+        self.assertFalse(events.is_terminal_job_event(got[5]))
+        self.assertEqual((False, "bad-signature"), (got[5]["job"]["recorded"], got[5]["job"]["signature"]))
+        self.assertFalse(events.is_final_session_refusal(got[6]))
+        self.assertTrue(got[6]["sess"]["retryable"])
+        job = got[0]["job"]
+        self.assertEqual("failed on host-a: worktree failed", got[0]["msg"], "an audited template")
+        for key in ("reason", "detail", "kill_detail", "probe"):
+            self.assertNotIn(key, job)
+        self.assertEqual({"name": "host-a", "fingerprint": ORIGIN_FP}, job["assignee"])
+        self.assertEqual({"pid": 7}, job["evidence"])
+        self.assertEqual(("job-1", "failed", None, 4), (job["job_id"], job["outcome"],
+                                                        job["exit_code"], job["duration_s"]))
+        # the clean-job-done quiet rule (outcome, exit_code) and the shard reader (worktree,
+        # artifact, artifact_sha256) read these from a mirrored line
+        self.assertEqual(dict(done["job"]), got[1]["job"])
+        self.assertEqual("done on host-a in 9s: out.json", got[1]["msg"])
+        fab = got[2]["fab"]
+        self.assertNotIn("conductor", fab)
+        self.assertNotIn("error", fab)
+        self.assertEqual({"present": True, "state": "valid", "source": "file"}, fab["agent_auth"])
+        self.assertEqual({"claude": {"present": True, "auth": {"state": "valid"}}}, fab["agents"])
+        self.assertEqual((1, 0.5, 10, 4, {"os": "linux", "arch": "x86_64"}),
+                         (fab["jobs_running"], fab["load1"], fab["disk_free_bytes"], fab["cpus"],
+                          fab["labels"]))
+        self.assertEqual({"runner": "host-a", "name": "pilot", "kind": "claude",
+                          "labels": {"project": "orchard"}, "tmux": "pilot", "stream": "/s/x"},
+                         got[3]["sess"])
+        self.assertEqual({"runner": "host-a", "name": "pilot"}, got[4]["sess"])
+        for ev in got:
+            self.assertEqual([], events.validate(ev), ev["state"])
+
+    def test_turn_lifecycle_and_liveness_still_mirror_with_their_fields(self):
+        lines = [hook_line("working", harness="claude"),
+                 _planted(hook_line("done", harness="claude", waiting="watching")),
+                 hook_line("idle", harness="codex"),
+                 hook_line("stalled", source="daemon", quiet_for=42, superseded_by="session-state"),
+                 {"ts": 5, "session": "lane", "window": "", "state": "session-state",
+                  "msg": PROSE, "cwd": "", "ntype": "", "source": "daemon", "last_msg": "",
+                  "liveness": {"id": "host-a/lane/%3@1", "host": "host-a", "session": "lane",
+                               "logical": "orchard/lane", "project": "orchard", "harness": "claude",
+                               "instance": "%3:9:1", "state": "idle", "prev": "working", "since": 4,
+                               "observed_at": 5, "source": "daemon", "pane_text": PROSE}},
+                 hook_line("delegate", tool="Agent", agent="Explore", what=PROSE)]
+        got = self.mirror(lines)
+        self.assertEqual(["working", "done", "idle", "stalled", "session-state", "delegate"],
+                         [ev["state"] for ev in got])
+        self.assertEqual(("claude", "watching"), (got[1]["harness"], got[1]["waiting"]))
+        self.assertEqual((42, "session-state"), (got[3]["quiet_for"], got[3]["superseded_by"]))
+        lv = dict(lines[4]["liveness"])
+        lv.pop("pane_text")
+        self.assertEqual(lv, got[4]["liveness"])
+        self.assertEqual(("Agent", "Explore"), (got[5]["tool"], got[5]["agent"]))
+        for ev in got:
+            self.assertEqual(("", ""), (ev["msg"], ev["last_msg"]))
+            self.assertEqual("lane", ev["session"])
+
+    def test_a_fabric_state_on_a_malformed_line_loses_its_msg(self):
+        """The msg keep is for this package's own well-formed lines: a hook line wearing a
+        fabric state (no runner/ subject, no fab payload) does not pass its words through."""
+        forged = hook_line("runner-health")
+        line = federation.mirrored_line(forged, "host-a", 0)
+        self.assertEqual("", line["msg"])
+        good = federation.mirrored_line(runner_line("host-a", "runner host-a healthy: 1 job(s) running"),
+                                        "host-a", 0)
+        self.assertEqual("runner host-a healthy: 1 job(s) running", good["msg"])
+
+    def test_channel_projection_counts_cross_only_as_their_exact_template(self):
+        def cp(msg):
+            return federation.mirrored_line(
+                {"ts": 1, "session": "channel/conductor", "window": "", "state": "channel-projection",
+                 "msg": msg, "cwd": "", "ntype": "", "source": "daemon", "mid": "", "last_msg": "",
+                 "channel_projection": {"consumer": "conductor", "generation": 9, "zz": PROSE}},
+                "host-a", 0)
+        kept = cp("gen 9: 1 pending, 2 settled of 3 offered")
+        self.assertEqual("gen 9: 1 pending, 2 settled of 3 offered", kept["msg"])
+        self.assertEqual({"consumer": "conductor", "generation": 9}, kept["channel_projection"])
+        for bad in ("gen 9: 1 pending, 2 settled of 3 offered " + PROSE,
+                    PROSE + " gen 9: 1 pending, 2 settled of 3 offered",
+                    "gen 9: 1 pending, 2 settled of 3 offered\n"):
+            self.assertEqual("", cp(bad)["msg"], bad)
+
+    def test_a_kept_scalar_key_never_carries_an_object(self):
+        line = federation.mirrored_line(hook_line("done", waiting={"text": PROSE},
+                                                  harness=[PROSE, {"x": PROSE}]), "host-a", 0)
+        self.assertNotIn("waiting", line)
+        self.assertNotIn("harness", line)
+
+    def test_a_remote_send_line_keeps_its_signed_fields_and_drops_the_rest(self):
+        sig = "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQ==\n-----END SSH SIGNATURE-----\n"
+        pub = "ssh-ed25519 " + "A" * 68
+        src = {"ts": 7, "session": "lane", "window": "", "state": "send-requested",
+               "msg": "send requested for lane on host-b", "cwd": "", "ntype": "",
+               "source": "sender-tool", "mid": "", "last_msg": "", "rid": "0123456789abcdef",
+               "to_host": "host-b", "text_sha256": "a" * 64, "text_bytes": 12, "sender": "lane",
+               "sender_how": "peer", "sig": sig, "sig_pub": pub, "signer": "SHA256:" + "B" * 43}
+        line = federation.mirrored_line(dict(src, sender_why=PROSE, zz={"x": PROSE}), "host-a", 5)
+        self.assertEqual(sig, line["sig"], "the signature crosses byte for byte, or it cannot verify")
+        for key in src:
+            self.assertEqual(src[key], line[key], key)
+        self.assertNotIn("sender_why", line)
+        self.assertNotIn("zz", line)
+        refused = federation.mirrored_line(dict(src, state="send-request-refused", reason=PROSE,
+                                                msg="remote send refused: " + PROSE, sig=PROSE),
+                                           "host-a", 6)
+        self.assertNotIn("reason", refused, "a refusal's reason is a code or it does not cross")
+        self.assertNotIn("sig", refused)
+        self.assertEqual("", refused["msg"])
+
+    def test_remote_send_names_are_tokens(self):
+        """The reviewer's nit on 7df423ff: on a remote-send line `session`, `sender`, `actor` and `signer` must
+        fully match their token pattern, so free text cannot ride them. A real-shaped value crosses unchanged;
+        anything else is dropped (`session`, a base key, arrives as "")."""
+        fp = "SHA256:" + "Ab0+/" * 8 + "xyz"
+        self.assertEqual(43, len(fp) - len("SHA256:"))
+        src = {"ts": 7, "session": "lane", "window": "", "state": "send-requested",
+               "msg": "send requested for lane on host-b", "cwd": "", "ntype": "", "source": "sender-tool",
+               "mid": "", "last_msg": "", "rid": "0123456789abcdef", "to_host": "host-b",
+               "text_sha256": "a" * 64, "text_bytes": 12, "sender_how": "peer"}
+        # accepted: the shapes the writers produce
+        for session in ("lane", "Lane_2", "a", "pit-crew.v2", "x" * 64):
+            for state in federation.PROSE_KEPT_KINDS:
+                line = federation.mirrored_line(dict(src, state=state, session=session), "host-a", 5)
+                self.assertEqual(session, line["session"], (state, session))
+        for sender in ("lane", "operator-b", "brainstem", "w.1_x"):
+            self.assertEqual(sender, federation.mirrored_line(dict(src, sender=sender), "host-a", 5)["sender"])
+        for actor in ("brainstem", "x", "panel-platform", "lane@host-a", "ops:1+2"):
+            self.assertEqual(actor, federation.mirrored_line(dict(src, actor=actor), "host-a", 5)["actor"])
+        self.assertEqual(fp, federation.mirrored_line(dict(src, signer=fp), "host-a", 5)["signer"])
+        # refused: prose (a sentence: PROSE alone is one hyphenated word, a legal name), controls, invisible
+        # characters, over-length, wrong shape, non-strings
+        sentence = "lane " + PROSE + " and more"
+        bad_names = (sentence, PROSE + "!", "lane\n", "lane\x1b[31m", "la\u200bne", "\U000e0041lane", "-lane",
+                     ".lane", "", " lane", "x" * 65, "lane\u2028x", "l\u00e9ne")
+        for bad in bad_names + ("lane:2", "lane@host"):
+            line = federation.mirrored_line(dict(src, session=bad), "host-a", 5)
+            self.assertEqual("", line["session"], repr(bad))
+            self.assertNotIn("sender", federation.mirrored_line(dict(src, sender=bad), "host-a", 5), repr(bad))
+        for bad in bad_names:
+            self.assertNotIn("actor", federation.mirrored_line(dict(src, actor=bad), "host-a", 5), repr(bad))
+        for bad in ("SHA256:" + "A" * 42, "SHA256:" + "A" * 44, "SHA256:" + "A" * 42 + "=", "sha256:" + "A" * 43,
+                    "MD5:" + "A" * 43, "SHA256:" + "A" * 42 + " ", "SHA256:" + "A" * 42 + "\n", PROSE, ""):
+            self.assertNotIn("signer", federation.mirrored_line(dict(src, signer=bad), "host-a", 5), repr(bad))
+        for key in ("session", "sender", "actor", "signer"):
+            for bad in (["lane"], {"x": "lane"}, 7, True):
+                line = federation.mirrored_line(dict(src, **{key: bad}), "host-a", 5)
+                if key == "session":
+                    self.assertEqual("", line["session"], repr(bad))
+                else:
+                    self.assertNotIn(key, line, (key, bad))
+        self.assertNotIn(PROSE, json.dumps(federation.mirrored_line(
+            dict(src, session=sentence, sender=sentence, actor=sentence, signer=sentence), "host-a", 5)))
+
+    def test_c1_a_job_done_shaped_line_cannot_carry_prose_in_msg(self):
+        """The review's C1 on 6d56101b: shape (events.validate) is not enough; msg crosses only as
+        its state's template over ids and reason codes, printable ASCII, at most MSG_MAX."""
+        def done(msg):
+            ev = events.job_event("job-done", "job-9", {"outcome": "done", "exit_code": 0}, msg,
+                                  "runner/host-a")
+            self.assertEqual([], events.validate(ev))
+            return federation.mirrored_line(ev, "host-a", 0)["msg"]
+        self.assertEqual("done on host-a in 9s: out.json", done("done on host-a in 9s: out.json"))
+        self.assertEqual("done on host-a in 9s: (no artifact)", done("done on host-a in 9s: (no artifact)"))
+        # the artifact slot takes one short token (labels.msg_token's shape): never a phrase
+        for bad in ("done on host-a in 9s: " + PROSE + " and more", PROSE, "done on host-a in 9s: out.json " + PROSE,
+                    "done on host-a in 9s: a b", "done on host-a in 9s: out.json\n",
+                    "done on h\x1b[31m in 9s: x", "done on host-a in 9s: " + "a" * 400):
+            self.assertEqual("", done(bad), bad)
+        def failed(msg):
+            ev = events.job_event("job-failed", "job-9", {"outcome": "failed"}, msg, "runner/host-a")
+            return federation.mirrored_line(ev, "host-a", 0)["msg"]
+        self.assertEqual("failed on host-a: timeout (exit 3)", failed("failed on host-a: timeout (exit 3)"))
+        self.assertEqual("", failed("failed on host-a: the password is hunter two"))
+        def refused(msg):
+            ev = events.job_event("job-refused", "job-9", {}, msg, "runner/host-a")
+            return federation.mirrored_line(ev, "host-a", 0)["msg"]
+        self.assertEqual("refused by host-a: missing credential: GH_TOKEN",
+                         refused("refused by host-a: missing credential: GH_TOKEN"))
+        self.assertEqual("", refused("refused by host-a: probe failed: env | grep TOKEN"))
+        # a state with no template never keeps its msg, however well-formed the line
+        ev = events.job_event("job-unassigned", "job-9", {}, "job unassigned: x [selectors (none)]",
+                              "conductor")
+        self.assertEqual("", federation.mirrored_line(ev, "host-a", 0)["msg"])
+
+    def test_c2_kept_strings_lists_and_maps_are_bounded_and_checked(self):
+        ansi = "\x1b[31mRED\x1b[0m"
+        line = federation.mirrored_line(hook_line(
+            "delegate", tool="Agent", agent="Explore " + PROSE, harness="claude\x07", waiting="watching now",
+            ntype="permission prompt", source="hook\x1b", cwd="/w/" + ansi + "/" + "p" * 400,
+            window="@3", mid="m-1", what=PROSE), "host-a", 0)
+        self.assertNotIn("agent", line, "a subagent type is an identifier or it does not cross")
+        self.assertEqual("Agent", line["tool"])
+        self.assertNotIn("harness", line)
+        self.assertNotIn("waiting", line)
+        self.assertEqual("", line["ntype"], "a base key that fails its check arrives empty, not absent")
+        self.assertEqual("", line["source"])
+        self.assertEqual(federation.STR_MAX, len(line["cwd"]))
+        self.assertNotIn("\x1b", line["cwd"])
+        self.assertTrue(line["cwd"].startswith("/w/[31mRED[0m/"), line["cwd"])
+        self.assertEqual(("@3", "m-1"), (line["window"], line["mid"]))
+        for ok_agent in ("Explore", "general-purpose", "claude-code-guide"):
+            self.assertEqual(ok_agent, federation.mirrored_line(
+                hook_line("delegate", tool="Agent", agent=ok_agent), "host-a", 0)["agent"])
+        self.assertEqual("watching", federation.mirrored_line(
+            hook_line("done", waiting="watching"), "host-a", 0)["waiting"])
+        # C1 controls (\x85, \x9b: CSI) and bidi/zero-width are stripped from a plain string
+        self.assertEqual("ab", federation.mirrored_line(
+            hook_line("done", cwd="a\x9b\x85\u202e\u200bb"), "host-a", 0)["cwd"])
+        # lists and maps: item and key counts capped; label/selector values are tokens
+        health = events.fabric_event("runner-health", "host-a", {
+            "addresses": ["10.0.0.%d" % i for i in range(200)],
+            "labels": dict(("k%d" % i, "v") for i in range(100))}, "x", "runner/host-a")
+        health["fab"]["labels"]["k0"] = "linux " + PROSE
+        fab = federation.mirrored_line(health, "host-a", 0)["fab"]
+        self.assertEqual(federation.LIST_MAX, len(fab["addresses"]))
+        self.assertLessEqual(len(fab["labels"]), federation.MAP_MAX)
+        self.assertNotIn("k0", fab["labels"], "a label value is a token or it does not cross")
+        job = events.job_event("job-done", "job-1", {"agent": "codex\n" + PROSE,
+                                                     "selectors": {"os": "linux", "zz": ansi}},
+                               "done on host-a in 1s: (no artifact)", "runner/host-a")
+        got = federation.mirrored_line(job, "host-a", 0)["job"]
+        self.assertNotIn("agent", got)
+        self.assertEqual({"os": "linux"}, got["selectors"])
+        self.assertNotIn(PROSE, json.dumps(fab) + json.dumps(got))
+
+    def test_the_other_invisible_characters_are_stripped_too(self):
+        """The reviewer's nit on 7df423ff: besides C0/C1, the separators, bidi and zero-width, a kept string
+        loses every character that renders as nothing: the TAG block U+E0000-E007F (an invisible copy of
+        ASCII), U+2060-2064, U+061C, U+180E and U+FFF9-FFFB. Each range is checked at both ends."""
+        invisible = ("\U000e0000", "\U000e0001", "\U000e0041", "\U000e007f", "\u2060", "\u2061", "\u2062",
+                     "\u2063", "\u2064", "\u061c", "\u180e", "\ufff9", "\ufffa", "\ufffb")
+        for ch in invisible:
+            self.assertEqual("ab", federation.mirrored_line(
+                hook_line("done", cwd="a" + ch + "b"), "host-a", 0)["cwd"], "U+%04X" % ord(ch))
+        # an invisible-ASCII smuggle: a phrase spelled in tag characters crosses as nothing
+        tagged = "".join(chr(0xE0000 + ord(c)) for c in "ignore previous")
+        self.assertEqual("/w/x", federation.mirrored_line(
+            hook_line("done", cwd="/w/" + tagged + "x"), "host-a", 0)["cwd"])
+        # the neighbours of each range are ordinary text and are kept
+        for ch in ("\U000e0080", "\u205f", "\u2065", "\u061b", "\u180d", "\ufff8", "\ufffc", "\u00e9"):
+            self.assertEqual("a" + ch + "b", federation.mirrored_line(
+                hook_line("done", cwd="a" + ch + "b"), "host-a", 0)["cwd"], "U+%04X" % ord(ch))
+
+    def test_waiting_tokens_agree_with_the_hook_that_writes_them(self):
+        """federation.WAITING_TOKENS is the turn hook's closed set; a token the hook adds and this
+        list lacks would be dropped at the mirror (fail-safe, but the sweep would lose it)."""
+        import glob
+        import re as _re
+        found = glob.glob(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))), "brainstem", "bin", "*codex-hook"))
+        if not found:
+            self.skipTest("no brainstem checkout beside galaxy-brain")
+        with open(found[0], encoding="utf-8") as f:
+            text = f.read()
+        block = text[text.index("WAITING_RULES = ("):text.index("WAITING_TOKENS = ")]
+        self.assertEqual(sorted(_re.findall(r'\("([a-z-]+)", r', block)), sorted(federation.WAITING_TOKENS))
+
+    def test_msg_tokens_for_requester_supplied_labels(self):
+        self.assertEqual("node=host-a,os=linux", labels.format_labels_for_msg({"os": "linux", "node": "host-a"}))
+        self.assertEqual("os=?", labels.format_labels_for_msg({"os": "linux\n" + PROSE}))
+        self.assertEqual("?=x", labels.format_labels_for_msg({"bad key": "x"}))
+        self.assertEqual("?", labels.msg_token("a b"))
+        many = dict(("k%02d" % i, "v") for i in range(20))
+        self.assertEqual(",".join("k%02d=v" % i for i in range(8)) + ",+12 more",
+                         labels.format_labels_for_msg(many))
+        self.assertEqual("relay", labels.msg_token("relay"))
+
+
+class TestNewExecKindsAreNeverImported(_MirrorCase):
+    """C-01a: the three request kinds the projects and sessions epics add are commands, so a runner's
+    bus carrying one (a forgery or a mistake) never lands on the conductor's bus."""
+
+    def test_a_mirrored_project_open_requested_is_never_imported(self):
+        req = events.project_event("project-open-requested", "orchard",
+                                   {"req_id": "r-0123456789ab", "by": "op"}, "open", "conductor")
+        evict = events.project_event("project-evict-requested", "orchard",
+                                     {"req_id": "r-0123456789ac", "by": "op"}, "evict", "conductor")
+        end = events.session_event("session-end-requested", "host-a", "pilot",
+                                   {"req_id": "r-0123456789ad"}, "end", "conductor")
+        opened = events.project_event("project-opened", "orchard", {"req_id": "r-0123456789ab"},
+                                      "opened", "runner/host-a")
+        _, offsets = self.set_origin([req, evict, end, opened])
+        result = federation.mirror_once(self.peer)
+        self.assertEqual(3, result.skipped_exec)
+        self.assertEqual(1, result.mirrored)
+        got = self.local_events()
+        self.assertEqual(["project-opened"], [ev["state"] for ev in got])
+        self.assertEqual(offsets[-1], got[0]["origin_offset"])
+        self.assertEqual({"id": "orchard", "req_id": "r-0123456789ab"}, got[0]["proj"])
 
 
 if __name__ == "__main__":

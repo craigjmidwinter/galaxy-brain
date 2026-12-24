@@ -24,8 +24,15 @@ settings file that already runs it, so a host never reports a turn twice.
 
     stem-hook working|done|notify|clear|delegate [MSG]   (payload on stdin)
     stem-hook --install [--python EXE] [--tmux PATH] [--settings FILE]
+    stem-hook --check [--settings FILE]... [--emit]
+                 (exit 0 all hooks present, 1 missing, 2 a file does not parse;
+                 only --install's entries count: not for a node install.sh wired)
     stem-hook --prose-check STATE [MSG]                   (payload on stdin)
     stem-hook --probe-bus                 (exit 0 when events can be written)
+
+On a host whose bus another machine mirrors, `touch <bus dir>/hook-no-prose`:
+every event then carries ids and fixed values only (msg and last_msg empty,
+no `what`); the states and `waiting` are written as before.
 """
 import argparse
 import importlib.machinery
@@ -34,6 +41,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -194,14 +202,20 @@ def stamp(tmux, win, state, msg, now):
 
 def append(ev):
     """Through galaxybrain.bus (locked, fsynced; the file the mirror serves).
+    With `hook-no-prose` beside the bus file (stem-codex-hook NO_PROSE_FILE), the
+    event is written with ids and fixed values only, on either path.
     Without it: one O_APPEND write on POSIX, as cc-flag.sh does, and nothing on
     Windows, where an unlocked append can interleave inside a line."""
     bus = CX._load_shared_bus()
     if bus is not None:
+        if CX.no_prose(bus.bus_path()):
+            ev = CX.without_prose(ev)   # a mirrored host: ids and fixed values only
         return bool(bus.append(ev))
     if os.name == "nt":
         return False
     state = os.environ.get("CC_COCKPIT_STATE") or os.path.expanduser("~/.cockpit")
+    if CX.no_prose(os.path.join(state, "events.jsonl")):
+        ev = CX.without_prose(ev)
     try:
         os.makedirs(state, exist_ok=True)
         fd = os.open(os.path.join(state, "events.jsonl"),
@@ -317,6 +331,115 @@ def install(settings, python, script, tmux=None, probe=None):
     return added, replaced, where
 
 
+# ---- check ------------------------------------------------------------------
+
+REANNOUNCE_S = 6 * 3600
+
+
+def _runs(command, mine):
+    """Ours by install()'s match (the script path is in the command), and the
+    script the command names still exists."""
+    if mine not in command:
+        return False
+    try:
+        tokens = shlex.split(command.replace("\\", "/"))
+    except ValueError:
+        return False
+    return any(mine in t and os.path.isfile(t) for t in tokens)
+
+
+def check_settings(settings, script):
+    """(parsed, missing): the HOOK_PLAN events with no live entry of ours in
+    this settings file. A file that is not there is missing them all; one that
+    cannot be read as settings is (False, all of them)."""
+    every = [event for event, _, _ in HOOK_PLAN]
+    try:
+        data = json.loads(Path(settings).expanduser().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return True, every
+    except (OSError, ValueError):
+        return False, every
+    hooks = data.get("hooks", {}) if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return False, every
+    mine = str(script).replace("\\", "/")
+    missing = []
+    for event in every:
+        groups = hooks.get(event)
+        if not any(isinstance(h, dict) and _runs(str(h.get("command", "")), mine)
+                   for g in (groups if isinstance(groups, list) else [])
+                   if isinstance(g, dict) and isinstance(g.get("hooks"), list)
+                   for h in g["hooks"]):
+            missing.append(event)
+    return True, missing
+
+
+def emit_presence(results, now):
+    """`results` is [(settings, missing)] in --settings order. Appends
+    hooks-absent / hooks-present on a transition, and hooks-absent again every
+    REANNOUNCE_S while it lasts. The bus line names a file by its index only.
+    A line that could not be appended is not recorded, so the next run retries."""
+    home = Path(os.environ.get("CC_COCKPIT_STATE") or os.path.expanduser("~/.cockpit"))
+    state_file = home / "hooks-check.json"
+    try:
+        seen = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        seen = {}
+    if not isinstance(seen, dict):
+        seen = {}
+    changed = False
+    for index, (settings, missing) in enumerate(results):
+        key = os.path.abspath(os.path.expanduser(str(settings)))
+        was = seen.get(key) if isinstance(seen.get(key), dict) else {}
+        announced = was.get("announced")
+        if missing:
+            due = (was.get("state") != "absent"
+                   or not isinstance(announced, (int, float))
+                   or now - announced >= REANNOUNCE_S)
+        else:
+            due = was.get("state") == "absent"
+        if due:
+            ev = {"ts": int(now), "session": "", "window": "",
+                  "state": "hooks-absent" if missing else "hooks-present",
+                  "msg": "", "cwd": "", "ntype": "", "source": PROG,
+                  "last_msg": "", "schema": 1,
+                  "hooks": {"missing": list(missing), "settings_index": index}}
+            if not append(ev):
+                print("%s: could not append %s" % (PROG, ev["state"]), file=sys.stderr)
+                continue
+        elif was:
+            continue
+        seen[key] = {"state": "absent" if missing else "present", "announced": now}
+        changed = True
+    if changed:
+        try:
+            home.mkdir(parents=True, exist_ok=True)
+            CX._atomic_text(state_file, json.dumps(seen) + "\n")
+        except OSError as e:
+            print("%s: cannot write hooks-check.json: %s" % (PROG, e.strerror),
+                  file=sys.stderr)
+
+
+def check(settings_files, script, emit=False, now=None):
+    """--check: print the verdict per file and return the exit code."""
+    results, rc = [], 0
+    for index, settings in enumerate(settings_files):
+        parsed, missing = check_settings(settings, script)
+        where = "settings %d: " % index if len(settings_files) > 1 else ""
+        if not parsed:
+            rc = 2
+            print("%ssettings file does not parse" % where)
+        elif missing:
+            rc = max(rc, 1)
+            print("%shooks missing: %s" % (where, ", ".join(missing)))
+        else:
+            print("%shooks ok" % where)
+        results.append((settings, missing))
+    if emit:
+        emit_presence(results, time.time() if now is None else now)
+    return rc
+
+
 # ---- run ----------------------------------------------------------------------
 
 def _payload():
@@ -377,24 +500,39 @@ def main(argv=None):
                     help="merge this hook into a Claude Code settings file")
     ap.add_argument("--python", default=sys.executable,
                     help="interpreter written into the installed command")
-    ap.add_argument("--settings", default=str(Path.home() / ".claude" / "settings.json"),
-                    help="settings file for --install")
+    ap.add_argument("--check", action="store_true",
+                    help="are these hooks in the settings file? (exit 0 yes, 1 no, "
+                         "2 the file does not parse). Only entries written by --install "
+                         "count: do not run it on a node wired by install.sh (cc-flag.sh), "
+                         "where every hook reads as missing")
+    ap.add_argument("--emit", action="store_true",
+                    help="with --check: put hooks-absent / hooks-present on the bus")
+    ap.add_argument("--settings", action="append",
+                    help="settings file for --install or --check (--check takes it "
+                         "more than once)")
     ap.add_argument("--tmux", default=os.environ.get("COCKPIT_TMUX") or None,
                     help="tmux or psmux binary (default: $COCKPIT_TMUX, then tmux)")
     ap.add_argument("state", nargs="?", choices=STATES, help="the lifecycle state")
     ap.add_argument("msg", nargs="?", default="", help="an explicit message")
     a = ap.parse_args(argv)
+    if a.emit and not a.check:
+        ap.error("--emit goes with --check")
+    if a.check and (a.install or a.state):
+        ap.error("--check takes no --install and no state")
+    files = a.settings or [str(Path.home() / ".claude" / "settings.json")]
+    if a.check:
+        return check(files, Path(__file__).resolve(), a.emit)
     if a.install:
         tmux = a.tmux or shutil.which("tmux")
         try:
-            added, replaced, where = install(a.settings, a.python,
+            added, replaced, where = install(files[-1], a.python,
                                              Path(__file__).resolve(),
                                              tmux and os.path.abspath(tmux))
         except RuntimeError as e:
             print("%s: %s" % (PROG, e), file=sys.stderr)
             return 2
         print("%s: %d hooks written to %s (%d of ours replaced); events: %s; tmux: %s"
-              % (PROG, added, a.settings, replaced, where, tmux or "tmux on PATH"))
+              % (PROG, added, files[-1], replaced, where, tmux or "tmux on PATH"))
         return 0
     if not a.state:
         ap.error("a state is required")
@@ -469,6 +607,7 @@ SCHEMA_EXEMPT = {
     ("_stem_ops.py", "write"): "the ops spool and audit rows; the spool reaches the bus "
                                "through C.append_event, which stamps",
     ("_stem_secret.py", "audit"): "the secret audit log",
+    ("stem-door", "audit"): "door.log, the door's own call log",
     ("stem-notify", "_ledger_append"): "the notify ledger",
 }
 
@@ -609,8 +748,88 @@ def _selftest_schema(tmp):
         "the scan must catch an unstamped writer"
 
 
+def _selftest_no_prose(tmp):
+    """THE NO-PROSE SWITCH (`<bus dir>/hook-no-prose`): on a host whose bus is mirrored, every
+    event keeps its ids and fixed values and loses its prose, on both append paths; without the
+    file the event is written as built. The turn-end states and `waiting` survive."""
+    secret = "PROSE-MUST-NOT-CROSS"
+    done_pl = {"last_assistant_message": "%s. Started the run on farm-c. Watching it." % secret}
+    deleg_pl = {"tool_name": "Agent",
+                "tool_input": {"subagent_type": "Explore", "description": secret}}
+    built = [build_event(done_pl, "done", "", "s", "@1", "/w", 5)[2],
+             build_event(deleg_pl, "delegate", "", "s", "@1", "/w", 6)[2],
+             build_event({"notification_type": "idle_prompt", "message": secret},
+                         "notify", "", "s", "@1", "/w", 7)[2],
+             build_event({"notification_type": "permission_prompt", "message": secret},
+                         "notify", "", "s", "@1", "/w", 8)[2]]
+    assert built[0]["waiting"] == "watching" and secret in json.dumps(built), built
+
+    def check(lines, stripped):
+        recs = [json.loads(l) for l in lines]
+        assert [r["state"] for r in recs] == ["done", "delegate", "idle", "needs_me"], recs
+        assert recs[0]["waiting"] == "watching", recs[0]          # a fixed token survives
+        assert recs[1]["agent"] == "Explore" and recs[1]["tool"] == "Agent", recs[1]
+        for want, r in zip(built, recs):
+            assert r["session"] == "s" and r["window"] == "@1" and r["ts"] == want["ts"], r
+        if stripped:
+            assert secret not in "\n".join(lines), lines
+            assert all(r["msg"] == "" and r["last_msg"] == "" and "what" not in r
+                       for r in recs), recs
+            # nothing but the prose changed
+            assert [CX.without_prose(w) for w in built] == recs, (built, recs)
+        else:
+            assert all(r[k] == w[k] for w, r in zip(built, recs) for k in w), (built, recs)
+
+    # The switch reads ANY entry at that name, a dangling symlink included (refuse-safe).
+    assert not CX.no_prose(str(tmp / "nowhere" / "events.jsonl"))
+    assert not CX.no_prose("")
+
+    real_load = CX._load_shared_bus
+    prev = {k: os.environ.get(k) for k in ("GB_BUS", "CC_COCKPIT_STATE")}
+    try:
+        for label, loader in (("galaxybrain", real_load), ("plain", lambda: None)):
+            if label == "galaxybrain" and real_load() is None:
+                print("stem-hook selftest: no-prose through galaxybrain.bus SKIPPED: "
+                      "no galaxybrain package found", file=sys.stderr)
+                continue
+            if label == "plain" and os.name == "nt":
+                continue                       # the plain path writes nothing on Windows
+            d = tmp / ("np-" + label)
+            d.mkdir()
+            os.environ["GB_BUS"] = str(d / "events.jsonl")
+            os.environ["CC_COCKPIT_STATE"] = str(d)
+            CX._load_shared_bus = loader
+            for on in (False, True):
+                if on:
+                    (d / CX.NO_PROSE_FILE).write_text("")
+                (d / "events.jsonl").unlink() if (d / "events.jsonl").exists() else None
+                for ev in built:
+                    assert append(dict(ev)), (label, ev)
+                lines = [l for l in (d / "events.jsonl").read_text(encoding="utf-8")
+                         .splitlines() if l.strip()]
+                check(lines, on)
+            # the codex hook's append shares the switch
+            if label == "galaxybrain":
+                (d / "events.jsonl").unlink()
+                assert CX.append_event(dict(built[0]))
+                rec = json.loads((d / "events.jsonl").read_text(encoding="utf-8"))
+                assert rec["last_msg"] == "" and rec["msg"] == "" and rec["waiting"] == "watching", rec
+            if hasattr(os, "symlink"):
+                (d / CX.NO_PROSE_FILE).unlink()
+                os.symlink(str(d / "missing"), str(d / CX.NO_PROSE_FILE))
+                assert CX.no_prose(str(d / "events.jsonl")), "a dangling symlink still switches it on"
+    finally:
+        CX._load_shared_bus = real_load
+        for k, v in prev.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def _selftest_in(tmp):
     _selftest_schema(tmp)
+    _selftest_no_prose(tmp)
     # 1) GOLDEN: the same event as cc-flag.sh's emitter for every payload shape
     #    (review: no more prose than cc-flag.sh writes). Its --prose-check runs
     #    both of its emitters; the python one is the comparison.
@@ -810,6 +1029,100 @@ def _selftest_in(tmp):
         "--install exits 2 and writes nothing when the probe fails"
 
 
+def _selftest_check(tmp):
+    """--check and --emit: every append injected, the state home in `tmp`."""
+    import contextlib
+    import io
+    script = tmp / "My Hooks" / "stem-hook"
+    script.parent.mkdir()
+    script.write_text("")
+    okp = lambda python, script: (True, "x")
+
+    def settings(name, drop=None, at=script):
+        p = tmp / name
+        install(p, sys.executable, at, probe=okp)
+        if drop:
+            d = json.loads(p.read_text())
+            del d["hooks"][drop]
+            p.write_text(json.dumps(d))
+        return str(p)
+
+    def said(files, **kw):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = check(files, script, **kw)
+        return rc, out.getvalue().splitlines()
+
+    every = ", ".join(e for e, _, _ in HOOK_PLAN)
+    good = settings("good.json")
+    assert said([good]) == (0, ["hooks ok"])
+    one = settings("one.json", drop="Stop")
+    assert said([one]) == (1, ["hooks missing: Stop"])
+    gone = str(tmp / "none.json")
+    assert said([gone]) == (1, ["hooks missing: " + every])
+    for text in ("not json", "[]", '{"hooks": []}'):
+        bad = tmp / "bad.json"
+        bad.write_text(text)
+        assert said([str(bad)]) == (2, ["settings file does not parse"]), text
+    assert said([good, one]) == (1, ["settings 0: hooks ok",
+                                     "settings 1: hooks missing: Stop"])
+    assert said([str(bad), one])[0] == 2
+    # another copy's hooks are not ours, and a pruned script path is absent
+    other = settings("other.json", at=tmp / "elsewhere" / "stem-hook")
+    assert said([other])[0] == 1
+    pruned = tmp / "pin" / "stem-hook"
+    stale = settings("stale.json", at=pruned)
+    assert check_settings(stale, pruned) == (True, [e for e, _, _ in HOOK_PLAN])
+
+    got = []
+    real_append = globals()["append"]
+    prev = os.environ.get("CC_COCKPIT_STATE")
+    os.environ["CC_COCKPIT_STATE"] = str(tmp / "state")
+    try:
+        globals()["append"] = lambda ev: got.append(ev) or True
+        live = settings("live.json")
+        said([good, live], emit=True, now=1000)
+        assert got == [], "present from the start says nothing"
+        settings("live.json", drop="Stop")
+        said([good, live], emit=True, now=2000)
+        said([good, live], emit=True, now=2300)
+        assert len(got) == 1, got
+        assert got[0]["state"] == "hooks-absent" and got[0]["source"] == "stem-hook"
+        assert got[0]["hooks"] == {"missing": ["Stop"], "settings_index": 1}, got[0]
+        assert str(tmp) not in json.dumps(got), "no paths on the bus"
+        said([good, live], emit=True, now=2000 + REANNOUNCE_S - 1)
+        assert len(got) == 1
+        said([good, live], emit=True, now=2000 + REANNOUNCE_S)
+        assert len(got) == 2 and got[1]["state"] == "hooks-absent", got
+        said([good, live], emit=True, now=2300 + REANNOUNCE_S)
+        assert len(got) == 2, "the 6 hours run from the last announcement"
+        settings("live.json")
+        said([good, live], emit=True, now=30000)
+        said([good, live], emit=True, now=30000 + REANNOUNCE_S)
+        assert len(got) == 3 and got[2]["state"] == "hooks-present", got
+        assert got[2]["hooks"] == {"missing": [], "settings_index": 1}, got[2]
+        # a line that did not get onto the bus is tried again
+        globals()["append"] = lambda ev: False
+        with contextlib.redirect_stderr(io.StringIO()):
+            said([gone], emit=True, now=40000)
+        globals()["append"] = lambda ev: got.append(ev) or True
+        said([gone], emit=True, now=40001)
+        assert len(got) == 4 and got[3]["hooks"]["settings_index"] == 0, got
+        # the command line: repeated --settings, this script's own path
+        mine = settings("self.json", at=Path(__file__).resolve())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert main(["--check", "--settings", mine, "--settings", gone]) == 1
+        assert out.getvalue().splitlines() == [
+            "settings 0: hooks ok", "settings 1: hooks missing: " + every], out.getvalue()
+    finally:
+        globals()["append"] = real_append
+        if prev is None:
+            os.environ.pop("CC_COCKPIT_STATE", None)
+        else:
+            os.environ["CC_COCKPIT_STATE"] = prev
+
+
 def _selftest_bus(tmp):
     """Section 5 on its own, because it is most of this file's selftest time: 200
     fsync'd appends under one exclusive lock are serial by design, so on a loaded
@@ -883,8 +1196,8 @@ def _selftest_bus(tmp):
 
 
 #: The selftest's parts, heaviest first (the pool starts them in this order).
-SELFTEST_PARTS = ("bus", "core")
-_SELFTEST_PART_FN = {"bus": _selftest_bus, "core": _selftest_in}
+SELFTEST_PARTS = ("bus", "core", "check")
+_SELFTEST_PART_FN = {"bus": _selftest_bus, "core": _selftest_in, "check": _selftest_check}
 
 
 if __name__ == "__main__":

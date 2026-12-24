@@ -34,9 +34,11 @@ trusted LAN**. Every `gbd` binds a LAN address it has declared in a `trusted-net
 peers read each other's bus directly over the LAN, gated by a bearer: a per-node credential
 today (the captures below used the fleet's one shared token, which main now honours only while
 the legacy switch is on). The installer sets up no
-tailnet, no SSH tunnel, and no public port. Roaming in from outside is **your own WireGuard**
+tailnet and no public port, and it starts no link. Roaming in from outside is **your own WireGuard**
 into the LAN — Galaxy Brain neither installs nor manages it; reach the LAN however you already
-do. **Known issue, under repair ([SECURITY.md](../../SECURITY.md)):** a machine sends its credential before checking who answered at a peer's address, and a runner runs the jobs that whatever server it pulls from hands it. Until the fix ships, keep to one machine, or carry federation over SSH tunnels (or WireGuard, or Tailscale), and do not treat the LAN as a security boundary.
+do.
+
+**Links between machines.** Use `gb link` with an ssh tunnel today: `gb link add PEER --mode ssh-tunnel` declares it (with `--ssh` and `--forward`), then `keygen`, `trust-host`, `up` and `status`; point each peer's address at the loopback end. Install the printed `authorized_keys` line in a dedicated tunnel account on the far machine, or set `AllowStreamLocalForwarding no` for that account in its sshd (a `Match User` block): no key option stops unix-socket forwarding. A WireGuard or Tailscale link you set up yourself also works. Pinned TLS is designed (`galaxy-brain/docs/notes/DESIGN-link-auth-2026-12-22.md`) and not built. Plain HTTP over the LAN is not recommended. **Known issue, under repair ([SECURITY.md](../../SECURITY.md)):** a machine sends its credential before it has authenticated who answered at a peer's address, so do not treat the LAN as a security boundary. The captures below were made over plain LAN HTTP, before this advice.
 
 Requirements: python3 ≥ 3.8 (the floor is real), `git`, and `tmux` if you want sessions. No
 pip install; no third-party packages at runtime or in tests.
@@ -145,7 +147,9 @@ $ cat ~/.fabric/trusted-networks
 
 **`runners`** (on the conductor) — the authoritative inventory (D-20). The runner's address
 rides as a `host=` label (the inventory has no address column; §16.31), and connection labels
-are excluded from job selector-matching so `host=` can never pin a job. To aim a job at ONE machine, use the built-in
+are excluded from job selector-matching so `host=` can never pin a job. Where `fab` and `eye` ssh to
+attach to a session on the runner is a separate label, `ssh=<alias or user@host>`; without it they ssh to
+the runner's name, never to `host=`, and a loopback target is refused. To aim a job at ONE machine, use the built-in
 `--select node=<name>`: it matches the name the runner was admitted under (`host-e` below), with no label written:
 
 ```

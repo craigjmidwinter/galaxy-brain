@@ -166,5 +166,106 @@ class SchemaMarkerTest(unittest.TestCase):
         self.assertEqual([("writer.py", "append")], unstamped_writers(probe))
 
 
+class NewFamiliesCrossOnTheirListedKeysTest(unittest.TestCase):
+    """C-01a: a sample event of each new family (project, lane, link, key) keeps every key
+    federation.PAYLOAD_SPECS lists for its payload and drops one it does not list; a closed-code
+    field (`rule`, `step`, `reason`, `class`) crosses only as a token; `clearance` never crosses."""
+
+    UNLISTED = "zz_unlisted"
+
+    def samples(self):
+        proj = {"id": "orchard", "name": "orchard", "from": "idle", "to": "open", "by": "op",
+                "req_id": "r-0123456789ab", "clearance_id": "c-1", "file_sha256": "a" * 64,
+                "remote": "git@example.org:o/orchard.git", "sha": "b" * 40, "created": 1786979563,
+                "path": "/w/orchard", "rules": ["disk-floor"], "freed_bytes": 10, "branch": "main",
+                "dry": False, "repo_config": "default", "rule": "disk-floor"}
+        lane = {"lane": "orchard/l1", "project": "orchard", "name": "l1", "node": "host-a",
+                "role": "builder", "push": True, "isolation": "worktree", "template": "t1",
+                "spec_sha8": "0123abcd", "ttl_until": 1786979999, "idle_reap_s": 600,
+                "on_merged": "reap", "worktree_owner": "p-orchard", "by": "op",
+                "req_id": "r-0123456789ab", "clearance_id": "c-1", "session": "orchard-l1",
+                "path": "/w/orchard/wt/l1", "sha": "c" * 40, "hold_id": "h1", "until": 1786980000,
+                "freed_bytes": 5, "evicted": False, "rules": ["idle"], "session_live": True,
+                "last_commit_ts": 1786979000, "stream_mtime": 1786979500, "bytes": 99,
+                "key_state": "in-use", "step": "worktree", "rule": "idle", "reason": "ttl",
+                "class": "transient"}
+        link = {"peer": "host-b", "mode": "per-node", "fails": 2, "since": 1786979000,
+                "name": "host-b", "invite": "inv-1", "by": "op", "expires_at": 1786990000,
+                "source_ip": "10.0.0.2", "reason": "timeout"}
+        key = {"key_id": "k1", "repo": "o/orchard", "node": "host-a", "lane": "orchard/l1",
+               "template": "t1", "spec_sha8": "0123abcd", "title": "gb-orchard-l1",
+               "fingerprint": "SHA256:abc", "forge_id": 42, "write": True, "by": "op"}
+        return [
+            ("proj", events.project_event("project-opened", "orchard", proj, "x", "conductor")),
+            ("lane", events.lane_event("lane-up", "orchard", "l1", lane, "x", "runner/host-a")),
+            ("link", events.link_event("link-down", "host-b", link, "x", "conductor")),
+            ("key", events.key_event("key-added", "k1", key, "x", "conductor")),
+        ]
+
+    def test_each_new_family_keeps_its_listed_keys_and_drops_an_unlisted_one(self):
+        for pkey, ev in self.samples():
+            listed = set(federation.PAYLOAD_SPECS[pkey])
+            self.assertEqual(listed, set(ev[pkey]), "%s: the sample covers every listed key" % pkey)
+            ev[pkey][self.UNLISTED] = "free text that must stay home"
+            line = federation.foreign_line(ev)
+            self.assertIn(pkey, line, pkey)
+            self.assertNotIn(self.UNLISTED, line[pkey], pkey)
+            expected = dict(ev[pkey])
+            del expected[self.UNLISTED]
+            self.assertEqual(expected, line[pkey], pkey)
+            self.assertEqual(ev["session"], line["session"], pkey)
+            self.assertEqual([], events.validate(line), pkey)
+
+    def test_closed_code_fields_cross_only_as_tokens(self):
+        prose = "Rule Said No: see the log"
+        for pkey, ev in self.samples():
+            codes = [k for k in ("rule", "step", "reason", "class") if k in federation.PAYLOAD_SPECS[pkey]]
+            for k in codes:
+                ev[pkey][k] = prose
+            line = federation.foreign_line(ev)
+            for k in codes:
+                self.assertNotIn(k, line[pkey], (pkey, k))
+        self.assertEqual({"lane": ["step", "rule", "reason", "class"], "proj": ["rule"], "link": ["reason"],
+                          "key": []},
+                         dict((p, [k for k in ("step", "rule", "reason", "class")
+                                   if federation.PAYLOAD_SPECS[p].get(k) is not None])
+                              for p in ("proj", "lane", "link", "key")))
+
+    def test_sess_gains_req_id_and_a_closed_rule(self):
+        ev = events.session_event("session-end-refused", "host-a", "pilot",
+                                  {"req_id": "r-0123456789ab", "rule": "not-running"}, "x", "runner/host-a")
+        self.assertEqual({"runner": "host-a", "name": "pilot", "req_id": "r-0123456789ab", "rule": "not-running"},
+                         federation.foreign_line(ev)["sess"])
+        ev["sess"]["rule"] = "Not Running, see log"
+        self.assertNotIn("rule", federation.foreign_line(ev)["sess"])
+
+    def test_brainstem_payloads_cross_and_clearance_never_does(self):
+        self.assertEqual({"lane", "node", "idle_s", "ttl_expired"}, set(federation.PAYLOAD_SPECS["lanereap"]))
+        self.assertEqual({"missing", "settings_index"}, set(federation.PAYLOAD_SPECS["hooks"]))
+        self.assertEqual({"tid", "from", "to", "bytes", "sha256", "grant_id", "outcome", "reason"},
+                         set(federation.PAYLOAD_SPECS["tell"]))
+        self.assertEqual({"lane", "template", "template_sha8", "spec_sha8", "grant_id", "actor"},
+                         set(federation.PAYLOAD_SPECS["lanegrant"]))
+        self.assertNotIn("clearance", federation.PAYLOAD_SPECS)
+        ev = events.base("lane", "lane-tell", msg="", source="daemon")
+        ev["tell"] = {"tid": "t1", "from": "a", "to": "b", "bytes": 3, "sha256": "d" * 64, "grant_id": "g",
+                      "outcome": "sent", "reason": "ok", "text": "secret words"}
+        ev["clearance"] = {"id": "c-1", "token": "never"}
+        line = federation.foreign_line(ev)
+        self.assertNotIn("text", line["tell"])
+        self.assertNotIn("clearance", line)
+
+    def test_the_request_kinds_are_signed_and_never_mirrored(self):
+        from galaxybrain import remotesig
+        kinds = {"session-end-requested": "sess", "project-open-requested": "proj",
+                 "project-evict-requested": "proj"}
+        for state, body in kinds.items():
+            self.assertIn(state, remotesig.EXEC_KINDS)
+            self.assertEqual(body, remotesig.BODY_KEYS[state])
+            self.assertIn(state, federation.EXEC_KINDS_NEVER_MIRRORED)
+        self.assertEqual(set(remotesig.EXEC_KINDS), set(federation.EXEC_KINDS_NEVER_MIRRORED))
+        self.assertEqual(set(remotesig.EXEC_KINDS), set(remotesig.BODY_KEYS))
+
+
 if __name__ == "__main__":
     unittest.main()

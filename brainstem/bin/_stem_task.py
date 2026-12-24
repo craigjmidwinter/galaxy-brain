@@ -260,6 +260,8 @@ def fold(items, out=None, self_host=""):
         st = ev.get("state")
         if st == C.ASK_RESOLVED:
             aid = (ev.get("ask") or {}).get("id") if isinstance(ev.get("ask"), dict) else None
+            if C.advisory_dismissal(ev.get("ask")):
+                continue                 # an unsigned "dismissed" closes nothing (card dismiss)
             if isinstance(aid, str) and aid not in resolved:
                 resolved.add(aid)
                 out["asks_resolved"].append(aid)

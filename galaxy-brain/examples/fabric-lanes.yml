@@ -1,0 +1,20 @@
+# Example project file with a role and a lane session (see docs/CLI.md).
+# Copy to your repository as .fabric.yml.
+version: 1
+project: demo-proj
+remote: git@github.com:example/demo-proj.git
+runbook: RUNBOOK.md
+roles:
+  builder:
+    instructions: roles/builder.md
+    harness: claude
+    model: claude-sonnet-5
+    priority: internal
+sessions:
+  - name: demo-build-1
+    kind: lane
+    role: builder
+    lane:
+      push: none
+      ttl: 14d
+      idle_reap: 24h

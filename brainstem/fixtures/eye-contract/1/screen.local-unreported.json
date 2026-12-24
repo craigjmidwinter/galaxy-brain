@@ -1,0 +1,19 @@
+{
+  "route": "GET /api/screen/<x>",
+  "case": "local-unreported",
+  "note": "A multiplexer that reports no size or cursor: each is null, never a guess. Default lines (60): nothing truncated.",
+  "request": {"method": "GET", "path": "/api/screen/beta"},
+  "status": 200,
+  "exact": ["$.lines_asked", "$.truncated"],
+  "body": {
+    "session": "beta",
+    "text": "plain",
+    "cols": null,
+    "height": null,
+    "captured_at": 1700000000.5,
+    "cursor": null,
+    "mode": "read-only",
+    "lines_asked": 60,
+    "truncated": false
+  }
+}

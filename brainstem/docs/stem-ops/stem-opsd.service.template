@@ -38,10 +38,10 @@ UMask=0077
 # the token of the caller the door names.
 # UNVERIFIED on the fleet host: whether its systemd supports LoadCredentialEncrypted=
 # (spec section 10).
-#LoadCredentialEncrypted=pac.pac-dashboard.expense:/etc/credstore.encrypted/pac.pac-dashboard.expense
-#LoadCredentialEncrypted=pac.pac-dashboard.file:/etc/credstore.encrypted/pac.pac-dashboard.file
-#LoadCredentialEncrypted=pac.pac-dashboard.shopping:/etc/credstore.encrypted/pac.pac-dashboard.shopping
-#LoadCredentialEncrypted=pac.pac-dashboard.agent:/etc/credstore.encrypted/pac.pac-dashboard.agent
+#LoadCredentialEncrypted=pac.<caller>.expense:/etc/credstore.encrypted/pac.<caller>.expense
+#LoadCredentialEncrypted=pac.<caller>.file:/etc/credstore.encrypted/pac.<caller>.file
+#LoadCredentialEncrypted=pac.<caller>.shopping:/etc/credstore.encrypted/pac.<caller>.shopping
+#LoadCredentialEncrypted=pac.<caller>.agent:/etc/credstore.encrypted/pac.<caller>.agent
 
 [Install]
 WantedBy=multi-user.target

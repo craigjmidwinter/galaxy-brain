@@ -32,6 +32,7 @@ function Invoke-Installer([string] $ScriptPath, [string[]] $ArgList, [string] $S
     $saved = @{}
     $vars = @{
         USERPROFILE = $Scratch; HOME = $Scratch
+        HOMEDRIVE = (Split-Path -Qualifier $Scratch); HOMEPATH = (Split-Path -NoQualifier $Scratch)
         GB_STATE = (Join-Path $Scratch '.fabric'); FABRIC_STATE = (Join-Path $Scratch '.fabric')
         CC_COCKPIT_STATE = (Join-Path $Scratch '.cockpit')
     }
@@ -73,6 +74,47 @@ try {
         $ErrorActionPreference = 'Stop'
         Check ($LASTEXITCODE -eq 0) "brainstem: stem-status.cmd --help runs (rc $LASTEXITCODE)"
     }
+} finally { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue }
+
+# 1b. brainstem: the installer installs the Claude Code hooks; a second run changes nothing
+$hasMux = [bool]((Get-Command tmux.exe -ErrorAction SilentlyContinue) -or (Get-Command psmux.exe -ErrorAction SilentlyContinue))
+if (-not $hasMux) {
+    $packages = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+    $hasMux = [bool](Get-ChildItem -Path $packages -Filter 'marlocarlo.psmux_*' -Directory -ErrorAction SilentlyContinue |
+        Where-Object { (Test-Path -LiteralPath (Join-Path $_.FullName 'tmux.exe')) -or
+                       (Test-Path -LiteralPath (Join-Path $_.FullName 'psmux.exe')) })
+}
+$p = New-Scratch
+try {
+    $brainstem = Join-Path $Root 'brainstem\install.ps1'
+    $settings = Join-Path $p '.claude\settings.json'
+    $r = Invoke-Installer $brainstem @() $p
+    Check ($r[0] -eq 0) "brainstem install.ps1 with hooks exits 0"
+    if ($hasMux) {
+        Check (Test-Path -LiteralPath $settings) "brainstem: settings.json written in the scratch profile"
+        if (Test-Path -LiteralPath $settings) {
+            $hooks = (Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json).hooks
+            foreach ($event in @('UserPromptSubmit', 'Notification', 'Stop', 'SessionStart', 'PreToolUse')) {
+                $commands = @($hooks.$event | ForEach-Object { $_.hooks } | ForEach-Object { $_.command })
+                Check (($commands -join ' ') -match 'brainstem/bin/stem-hook') "brainstem: settings.json has the $event hook"
+            }
+            $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($settings))
+            $r = Invoke-Installer $brainstem @() $p
+            Check ($r[0] -eq 0) "brainstem install.ps1 a second time exits 0"
+            $after = [Convert]::ToBase64String([IO.File]::ReadAllBytes($settings))
+            Check ($after -ceq $before) "brainstem: settings.json is byte-identical after a second install"
+        } else { Write-Host $r[1] }
+    } else {
+        Check ($r[1] -match 'hooks: skipped \(psmux not found\)') "brainstem: without psmux the hooks are skipped by name"
+        Check (-not (Test-Path -LiteralPath $settings)) "brainstem: without psmux no settings.json"
+    }
+} finally { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue }
+
+$p = New-Scratch
+try {
+    $r = Invoke-Installer (Join-Path $Root 'brainstem\install.ps1') @('-NoHooks') $p
+    Check ($r[0] -eq 0) "brainstem install.ps1 -NoHooks exits 0"
+    Check (-not (Test-Path -LiteralPath (Join-Path $p '.claude\settings.json'))) "brainstem: -NoHooks writes no settings.json"
 } finally { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue }
 
 # 2. galaxy-brain: code + gbd/gb shims under -Prefix, a protected state dir, -Uninstall removes the shims

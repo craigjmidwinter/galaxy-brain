@@ -258,6 +258,8 @@ def main(argv=None):
         if not question:
             C.die(PROG, "a decision needs the actual question — nothing to decide")
         options = C.board_options(a.option)
+        if C.reserved_option_in(options) is not None:
+            C.die(PROG, "%r is reserved: every card already ends with it" % C.DISMISS_LABEL)
         if len(options) < C.BOARD_MIN_OPTIONS:
             # ONE OPTION IS NOT A CHOICE. The operator asked for multiple choice so they
             # could settle a question with one click; a single button settles

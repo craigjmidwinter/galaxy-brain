@@ -49,8 +49,8 @@ yourself — run `eye release` first. See [docs/CONTRACT.md](docs/CONTRACT.md) �
 | **Mind's Eye** (`minds-eye`) | this. The interface: the workspace composer. |
 
 eye depends on Galaxy Brain; Galaxy Brain never depends on eye. The entire dependency is
-[`mindseye/skein.py`](mindseye/skein.py) — five symbols (`state_home`, `ensure_dir`, `observe`,
-`host_for`, `navigator_min_cols`) — and eye runs without it, with
+[`mindseye/skein.py`](mindseye/skein.py) — seven symbols (`state_home`, `ensure_dir`, `observe`,
+`host_for`, `ssh_target`, `ssh_problem`, `navigator_min_cols`) — and eye runs without it, with
 session-aware panels quiet. That module keeps a former name of Galaxy Brain (it carried three:
 `skein`, then `agent-fabric`, now Galaxy Brain); the file name is internal and is scheduled with
 the rest of the legacy namespace below, not left as an oversight.

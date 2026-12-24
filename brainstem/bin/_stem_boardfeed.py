@@ -85,6 +85,11 @@ EXPECTED_EVERY_MINUTES = 15    # the floor: a quiet bus still publishes this oft
 ALERT_AFTER_HOURS = 6
 ALERT_REPEAT = 86400
 ALERT_STATE = "board-feed-refused"
+# A session build() dropped because its name or host tripped a privacy rule:
+# one line when the per-runner counts first appear or change, at most one an
+# hour, naming the count and the runner and never the session.
+DROPPED_STATE = "board-feed-dropped"
+DROPPED_EVERY = 3600
 BACKOFF_MAX = 900.0            # a down overview costs one attempt per 15 min at worst (F3)
 PUT_TIMEOUT = 10.0
 POLL_EVERY = 2.0
@@ -202,7 +207,11 @@ SECRET_RULES = (
 # "SN 09UZ..." in an ask's text identifies a person's hardware and has no
 # place on a board. Filtered in code, not by anyone's care, and rescanned by
 # validate(). Deliberately broad: a long run of letters AND digits is treated
-# as an identifier, at the cost of the odd over-redacted word.
+# as an identifier, at the cost of the odd over-redacted word. One shape is
+# exempt from "alnum": a word with a short number on its end (landmarks2,
+# worker12, castsmith007), which is how lanes are named, not how hardware is.
+# A serial interleaves its digits; a run that has any digit before its last
+# letter, or more than three trailing digits, is still an identifier.
 DEVICE_RULES = (
     ("serial", re.compile(r"(?i)\b(?:s/?n|serial(?:\s*(?:no\.?|number|#))?)\s*[:#]?\s*"
                           r"(?=[a-z0-9-]*\d)[a-z0-9][a-z0-9-]{4,}")),
@@ -212,7 +221,8 @@ DEVICE_RULES = (
     ("ipv6", re.compile(r"(?i)\b(?=[0-9a-f:]{0,39}[a-f])(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}\b"
                         r"|(?i:\b[0-9a-f]{1,4}(?:::?[0-9a-f]{1,4}){0,6}::(?:[0-9a-f]{1,4}\b)?)")),
     ("digits", re.compile(r"\b\d{12,}\b")),
-    ("alnum", re.compile(r"\b(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{10,}\b")),
+    ("alnum", re.compile(r"\b(?![A-Za-z]+\d{1,3}\b)(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])"
+                         r"[A-Za-z0-9]{10,}\b")),
 )
 
 
@@ -415,6 +425,7 @@ class Activity(object):
         self.path_fn = path_fn or C.events_path
         self.tail = tail
         self.ino, self.offset, self.head = None, 0, b""
+        self.kept = C.KeptFd()  # the bus descriptor, kept between polls (C.KeptFd)
         self.last = {}      # (runner, name) -> {"ts", "state"}
         self.cwd = {}       # (runner, name) -> the session's last working dir (never emitted)
         self.notes = {}     # project name -> newest steward-note {ts, steward, take, recommendation}
@@ -429,7 +440,7 @@ class Activity(object):
         now = time.time() if now is None else now
         path = self.path_fn()
         try:
-            with open(path, "rb") as f:
+            with self.kept.open(path) as f:
                 st = os.fstat(f.fileno())
                 head = f.read(4096)
                 if (st.st_ino != self.ino or st.st_size < self.offset
@@ -564,6 +575,7 @@ def build(now, asks, session_rows, self_runner, activity, plans, briefs, holds_d
     now = int(now)
     counts = {"clock_skew": 0, "dropped_ts": 0, "dropped_id": 0, "duplicate": 0,
               "unmapped_asks": 0, "dropped_hold": 0, "no_evidence": 0, "excerpt_dropped": 0,
+              "session_dropped": 0, "session_dropped_by": {},
               "future_on_bus": getattr(activity, "future", 0)}
 
     def clamp(ts, what="clock_skew"):
@@ -641,6 +653,15 @@ def build(now, asks, session_rows, self_runner, activity, plans, briefs, holds_d
         sid = slug(name) if runner == self_runner else slug("%s:%s" % (runner, name))
         if not ID_RE.match(sid) or not runner or not name:
             counts["dropped_id"] += 1
+            continue
+        # A name or host that trips a privacy rule drops THIS session, counted,
+        # rather than letting validate() refuse the whole board: one lane named
+        # like a serial froze the board for six hours.
+        if string_problems(sid) or string_problems(slug(runner) or "unknown"):
+            counts["session_dropped"] += 1
+            where = slug(runner) or "unknown"
+            where = "an unnamed runner" if string_problems(where) else where
+            counts["session_dropped_by"][where] = counts["session_dropped_by"].get(where, 0) + 1
             continue
         if sid in sess_ids:
             counts["duplicate"] += 1
@@ -1688,6 +1709,7 @@ class Feed(object):
         now = getattr(self, "snap_now", now)     # the clock the snapshot was built with
         errs = validate(snap, now)
         state.update({"last_attempt_at": int(now), "counts": counts})
+        self._dropped(state, now, counts)
         if counts.get("unlisted") != getattr(self, "_unlisted", None):
             self._unlisted = counts.get("unlisted")
             if self._unlisted:
@@ -1760,6 +1782,29 @@ class Feed(object):
                                      "rules": list(state.get("refused") or [])[:20]}}):
             state["alerted_at"] = now
         self.log("%s: no publish for %dh (%s)" % (ALERT_STATE, hours, result))
+
+    def _dropped(self, state, now, counts):
+        """DROPPED_STATE when the per-runner drop counts appear or change, at
+        most once per DROPPED_EVERY. A steady count says nothing again; a count
+        that returns to zero is forgotten silently, so its return is news."""
+        now = int(now)
+        cur = {k: v for k, v in (counts.get("session_dropped_by") or {}).items() if v}
+        if not cur:
+            state["dropped_seen"] = {}
+            return
+        if cur == state.get("dropped_seen"):
+            return
+        last = state.get("dropped_alerted_at")
+        if isinstance(last, int) and not isinstance(last, bool) and 0 <= now - last < DROPPED_EVERY:
+            return
+        total = sum(cur.values())
+        msg = "board-feed: %d session%s dropped by privacy filter on %s" % (
+            total, "" if total == 1 else "s", ", ".join(sorted(cur)))
+        if self.emit({"ts": now, "session": "conductor", "window": "", "state": DROPPED_STATE,
+                      "msg": msg, "cwd": "", "ntype": "", "source": "board-feed", "last_msg": "",
+                      "board_feed": {"session_dropped": total, "runners": dict(sorted(cur.items()))}}):
+            state["dropped_seen"], state["dropped_alerted_at"] = cur, now
+        self.log(msg)
 
     def loop(self, stop, every=POLL_EVERY):
         while not stop.is_set():

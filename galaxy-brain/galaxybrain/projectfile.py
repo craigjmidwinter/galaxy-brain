@@ -2,7 +2,9 @@
 
 `.fabric.yml` (or `.fabric.json`) DESCRIBES a project's fabric surface — its long-lived
 `sessions` and its `jobs` — as declarations over primitives that ALREADY EXIST (`gb session
-request` and `gb post`). It provisions nothing, owns no resources, and grants no authority:
+request` and `gb post`). It may also describe `roles`, a `remote`, a `runbook`, custom `lifecycle`
+states and `kind: lane` sessions; those are requests only, and anything that is authority (branches,
+budget, keys, a host) is refused by name. It provisions nothing, owns no resources, and grants no authority:
 `needs` entries are NAMES the runner must already hold (never values), `requires` are stable
 host-prerequisite probes, and jobs are pinned to an immutable commit. See docs/notes/PROPOSALS-FAB-UP.md,
 and the manifest ruling (docs/notes/PROPOSALS-PROJECT-MANIFEST.md §7) for why this is the shape that
@@ -23,6 +25,7 @@ other construct by name rather than guessing.
 from __future__ import annotations
 
 import os
+import re
 
 from . import json_or_yaml
 from . import sessions as sessions_mod
@@ -31,27 +34,56 @@ VERSION = 1
 #: A project name is the same safe slug a session name is (letters/digits/-/_), because it is
 #: used to namespace session names on the bus and to tag the project's jobs.
 PROJECT_RE = sessions_mod.NAME_RE
-SESSION_KINDS = ("pinned", "job")
+SESSION_KINDS = ("pinned", "job", "lane")
 DEFAULT_TIMEOUT_S = 3600
 MAX_TIMEOUT_S = 86400
 #: Searched in order when no explicit file is given.
 DEFAULT_FILENAMES = (".fabric.yml", ".fabric.yaml", ".fabric.json")
 
-_TOP_KEYS = {"version", "project", "sessions", "jobs"}
-_SESSION_KEYS = {"name", "kind", "select", "labels", "requires", "needs", "cwd", "command"}
+_TOP_KEYS = {"version", "project", "sessions", "jobs", "remote", "runbook", "roles",
+             "lifecycle"}
+_SESSION_KEYS = {"name", "kind", "select", "labels", "requires", "needs", "cwd", "command",
+                 "role", "lane"}
 _JOB_KEYS = {"name", "repo", "ref", "select", "labels", "requires", "needs", "artifact",
              "timeout", "command", "prompt", "agent"}
+_ROLE_KEYS = {"instructions", "harness", "model", "worker_class", "priority"}
+_LANE_KEYS = {"push", "template", "ref", "worktree_owner", "ttl", "idle_reap", "on_merged",
+              "isolation"}
+_STATE_KEYS = ("places", "reaps_idle", "evicts", "quiet")
+_BUILTIN_STATES = ("active", "dormant", "archived")
+#: Keys that would be authority. They come from a grant or the operator's policy files, so a role
+#: or a lane that carries one is refused by name rather than as a merely unknown key.
+_AUTHORITY_KEYS = {"branches", "budget", "may_run", "permission_mode", "worker", "host", "node",
+                   "key", "deploy_key"}
+# All of these are used with `fullmatch`: `$` alone would let a trailing newline through.
+_SLUG_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+_MODEL_RE = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+_DURATION_RE = re.compile(r"[1-9][0-9]{0,3}[hd]")
+#: URL remotes are printable ASCII without `?` or `#`: a query or fragment can carry a token.
+#: rehydrate.py and projectops.py copy this pattern; the three copies must agree.
+_REMOTE_RE = re.compile(r'''git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+|(?:ssh|https)://[!"$->@-~]+''')
+#: A value matching this is never quoted in a problem. Whitespace is left to the pattern check.
+_UNQUOTABLE_RE = re.compile(r"[?#]|[^\x20-\x7e\t\r\n]")
+MAX_REMOTE_LEN = 300
+MAX_RELPATH_LEN = 200
+MAX_LANE_SESSION_LEN = 64
 
 
 class ProjectFile(object):
     """A parsed, validated project file. `ok` is True only when `problems` is empty.
 
     `sessions` and `jobs` hold the validated declarations (normalised dicts); the two mapping
-    methods turn them into the exact kwargs the dispatch layer expects.
+    methods turn them into the exact kwargs the dispatch layer expects. `roles` maps a role name
+    to its defaulted dict; `lifecycle` is `{}` or `{"states": {name: {four booleans}}}`.
     """
 
-    def __init__(self, project="", sessions=None, jobs=None, problems=None, path=""):
+    def __init__(self, project="", sessions=None, jobs=None, problems=None, path="",
+                 remote="", runbook="", roles=None, lifecycle=None):
         self.project = project
+        self.remote = remote
+        self.runbook = runbook
+        self.roles = dict(roles or {})
+        self.lifecycle = dict(lifecycle or {})
         self.sessions = list(sessions or [])
         self.jobs = list(jobs or [])
         self.problems = list(problems or [])
@@ -62,9 +94,12 @@ class ProjectFile(object):
         return not self.problems
 
     def session_requests(self):
-        """One kwargs dict per session, ready to splat into `dispatch.request_session`."""
+        """One kwargs dict per session, ready to splat into `dispatch.request_session`.
+        `kind: lane` entries are skipped: a lane is started by `gb lane up`, never by `gb up`."""
         out = []
         for s in self.sessions:
+            if s.get("kind") == "lane":
+                continue
             out.append({
                 "name": s["name"],
                 "kind": s.get("kind", "pinned"),
@@ -74,6 +109,25 @@ class ProjectFile(object):
                 "needs": list(s.get("needs") or []),
                 "selectors": dict(s.get("select") or {}),
                 "requires": list(s.get("requires") or []),
+            })
+        return out
+
+    def lanes(self):
+        """One dict per `kind: lane` session, with a fully defaulted `lane` mapping. `session`
+        is the tmux and gb session name, `<project>--<name>`."""
+        out = []
+        for s in self.sessions:
+            if s.get("kind") != "lane":
+                continue
+            out.append({
+                "name": s["name"],
+                "session": _lane_session_name(self.project, s["name"]),
+                "role": s.get("role", ""),
+                "select": dict(s.get("select") or {}),
+                "labels": dict(s.get("labels") or {}),
+                "requires": list(s.get("requires") or []),
+                "needs": list(s.get("needs") or []),
+                "lane": dict(s.get("lane") or {}),
             })
         return out
 
@@ -157,14 +211,33 @@ def parse(data, path=""):
         problems.append("unknown top-level key %r (allowed: %s)"
                         % (key, ", ".join(sorted(_TOP_KEYS))))
 
-    sessions = _parse_items(data.get("sessions"), "sessions", _validate_session, problems)
+    remote = _remote(data.get("remote"), problems)
+    runbook = ""
+    if data.get("runbook") is not None:
+        runbook = _relpath(data.get("runbook"), "", "runbook", problems)
+    roles = _parse_roles(data.get("roles"), problems)
+    lifecycle = _parse_lifecycle(data.get("lifecycle"), problems)
+
+    raw = data.get("sessions")
+    lane_names = [item.get("name") for item in (raw if isinstance(raw, list) else [])
+                  if isinstance(item, dict) and item.get("kind") == "lane"]
+
+    def validate_session(item, where, probs):
+        out = _validate_session(item, where, probs)
+        _validate_role_and_lane(item, out, where, probs, project=project, roles=roles,
+                                has_remote=data.get("remote") is not None,
+                                lane_names=lane_names)
+        return out
+
+    sessions = _parse_items(raw, "sessions", validate_session, problems)
     jobs = _parse_items(data.get("jobs"), "jobs", _validate_job, problems)
 
     if not sessions and not jobs and not problems:
         problems.append("nothing to do: declare at least one session or job")
 
     return ProjectFile(project=project, sessions=sessions, jobs=jobs,
-                       problems=problems, path=path)
+                       problems=problems, path=path, remote=remote, runbook=runbook,
+                       roles=roles, lifecycle=lifecycle)
 
 
 def _parse_items(value, where, validate, problems):
@@ -187,6 +260,9 @@ def _parse_items(value, where, validate, problems):
 
 def _validate_session(item, where, problems):
     for key in sorted(set(item) - _SESSION_KEYS):
+        if key in _AUTHORITY_KEYS and item.get("kind") == "lane":
+            problems.append(_authority_problem(where, key))
+            continue
         problems.append("%s: unknown key %r (allowed: %s)"
                         % (where, key, ", ".join(sorted(_SESSION_KEYS))))
     name = item.get("name")
@@ -207,6 +283,207 @@ def _validate_session(item, where, problems):
     if "command" in item:
         out["command"] = _argv(item.get("command"), where, problems)
     return out
+
+
+def _lane_session_name(project, name):
+    return "%s--%s" % (project, name)
+
+
+def _validate_role_and_lane(item, out, where, problems, project, roles, has_remote,
+                            lane_names):
+    """The `role` / `lane` half of a session entry. Writes into `out` (the normalised dict)."""
+    is_lane = out["kind"] == "lane"
+    role = item.get("role")
+    if role is not None:
+        if isinstance(role, str) and role in roles:
+            out["role"] = role
+        else:
+            problems.append("%s: role must name a declared role, got %r" % (where, role))
+    elif is_lane:
+        problems.append("%s: kind lane needs a role (the name of a declared role)" % where)
+    if not is_lane:
+        if "lane" in item:
+            problems.append("%s: lane is only allowed on a kind lane session" % where)
+        return
+
+    if not has_remote:
+        problems.append("%s: kind lane needs a top-level remote" % where)
+    for key in ("command", "cwd"):
+        if key in item:
+            problems.append("%s: a lane's command and cwd are derived, remove %r" % (where, key))
+            out.pop(key, None)
+
+    name = out["name"]
+    session = _lane_session_name(project, name)
+    if len(session) > MAX_LANE_SESSION_LEN or "--" in name:
+        message = ("%s: lane session name %s must be at most %d characters"
+                   % (where, session, MAX_LANE_SESSION_LEN))
+        if "--" in name:
+            message += " (and a lane name may not contain '--')"
+        problems.append(message)
+    out["lane"] = _parse_lane(item.get("lane"), where, name, lane_names, problems)
+
+
+def _parse_lane(value, where, name, lane_names, problems):
+    out = {"push": "none", "template": "", "ref": "HEAD", "worktree_owner": "self", "ttl": "",
+           "idle_reap": "", "on_merged": "keep", "isolation": "none"}
+    if value is None:
+        return out
+    if not isinstance(value, dict):
+        problems.append("%s: lane must be a mapping, got %s" % (where, type(value).__name__))
+        return out
+    inner = "%s.lane" % where
+    _refuse_keys(value, _LANE_KEYS, inner, problems)
+
+    out["push"] = _choice(value, "push", ("none", "branch"), "none", inner, problems)
+    out["on_merged"] = _choice(value, "on_merged", ("reap", "keep"), "keep", inner, problems)
+    out["isolation"] = _choice(value, "isolation", ("none", "uid", "docker"), "none", inner,
+                               problems)
+
+    if "template" in value:
+        out["template"] = _matching(value["template"], _SLUG_RE, inner, "template", "", problems)
+        if out["push"] != "branch":
+            problems.append("%s: template is only allowed with push branch" % where)
+    elif out["push"] == "branch":
+        problems.append("%s: push branch needs a template" % where)
+    if out["push"] == "branch" and out["isolation"] == "none":
+        problems.append("%s: push branch needs isolation uid or docker" % where)
+
+    ref = value.get("ref", "HEAD")
+    if not isinstance(ref, str) or not ref.strip():
+        problems.append("%s: ref must be a non-empty string, got %r" % (inner, ref))
+    else:
+        out["ref"] = ref.strip()
+
+    owner = value.get("worktree_owner", "self")
+    if owner == "self" or (isinstance(owner, str) and owner != name and owner in lane_names):
+        out["worktree_owner"] = owner
+    else:
+        problems.append("%s: worktree_owner must be self or the name of another lane session "
+                        "in this file, got %r" % (inner, owner))
+
+    for key in ("ttl", "idle_reap"):
+        if key in value:
+            out[key] = _matching(value[key], _DURATION_RE, inner, key, "", problems)
+    return out
+
+
+def _has_credentials(remote):
+    """True for userinfo in an http(s) URL, or a password in an ssh one.
+
+    Copied in projectfile.py, rehydrate.py and projectops.py; the three copies must agree.
+    """
+    found = re.search(r"(?i)(https?|ssh)://([^/]*)@", remote)
+    return bool(found) and (found.group(1).lower() != "ssh" or ":" in found.group(2))
+
+
+def _remote(value, problems):
+    if value is None:
+        return ""
+    # Before the pattern check, whose problem quotes the value.
+    if _has_credentials(str(value)):
+        problems.append("remote must not carry credentials (user:password@ or token@ in the URL)")
+        return ""
+    text = value if isinstance(value, str) else repr(value)
+    # A non-string's repr escapes control characters, so there a backslash counts too.
+    if _UNQUOTABLE_RE.search(text) or (not isinstance(value, str) and "\\" in text):
+        problems.append("remote must be a plain git URL without a query, fragment or control characters")
+        return ""
+    if not isinstance(value, str) or len(value) > MAX_REMOTE_LEN \
+            or any(c.isspace() for c in value) or not _REMOTE_RE.fullmatch(value):
+        problems.append("remote must be a git URL (git@host:path, ssh:// or https://), got %r"
+                        % (value,))
+        return ""
+    return value
+
+
+def _relpath(value, where, key, problems):
+    """A path that stays inside the repo: relative, no drive letter, `..` or backslash."""
+    if not isinstance(value, str) or not value or len(value) > MAX_RELPATH_LEN \
+            or value.startswith("/") or re.match(r"[A-Za-z]:", value) \
+            or "\\" in value or "\0" in value or ".." in value.split("/"):
+        prefix = "%s: " % where if where else ""
+        problems.append("%s%s must be a relative path inside the repo, got %r"
+                        % (prefix, key, value))
+        return ""
+    return value
+
+
+def _parse_roles(value, problems):
+    """`{name: defaulted role dict}`. A role with problems is still declared, so a session that
+    names it is not also reported as naming an unknown role."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        problems.append("roles must be a mapping, got %s" % type(value).__name__)
+        return {}
+    out = {}
+    for name, item in value.items():
+        if not isinstance(name, str) or not sessions_mod.NAME_RE.fullmatch(name):
+            problems.append("roles: name must be a slug matching %s, got %r"
+                            % (sessions_mod.NAME_RE.pattern, name))
+            continue
+        where = "roles.%s" % name
+        role = {"instructions": "", "harness": "claude", "model": "", "worker_class": "agent",
+                "priority": "internal"}
+        out[name] = role
+        if not isinstance(item, dict):
+            problems.append("%s must be a mapping, got %s" % (where, type(item).__name__))
+            continue
+        _refuse_keys(item, _ROLE_KEYS, where, problems)
+        if "instructions" in item:
+            role["instructions"] = _relpath(item["instructions"], where, "instructions",
+                                            problems)
+        else:
+            problems.append("%s: instructions is required" % where)
+        role["harness"] = _choice(item, "harness", ("claude", "codex"), "claude", where,
+                                  problems)
+        role["priority"] = _choice(item, "priority", ("commercial", "internal"), "internal",
+                                   where, problems)
+        if "model" in item:
+            role["model"] = _matching(item["model"], _MODEL_RE, where, "model", "", problems)
+        if "worker_class" in item:
+            role["worker_class"] = _matching(item["worker_class"], _SLUG_RE, where,
+                                             "worker_class", "agent", problems)
+    return out
+
+
+def _parse_lifecycle(value, problems):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        problems.append("lifecycle must be a mapping, got %s" % type(value).__name__)
+        return {}
+    for key in sorted(set(value) - {"states"}, key=str):
+        problems.append("lifecycle: unknown key %r (allowed: states)" % (key,))
+    states = value.get("states")
+    if not isinstance(states, dict):
+        problems.append("lifecycle: states is required and must be a mapping, got %s"
+                        % type(states).__name__)
+        return {}
+    out = {}
+    for name, row in states.items():
+        if name in _BUILTIN_STATES:
+            problems.append("lifecycle.states: %r is built in" % name)
+            continue
+        if not isinstance(name, str) or not _SLUG_RE.fullmatch(name):
+            problems.append("lifecycle.states: name must be a slug matching ^%s$, got %r"
+                            % (_SLUG_RE.pattern, name))
+            continue
+        where = "lifecycle.states.%s" % name
+        if not isinstance(row, dict):
+            problems.append("%s must be a mapping, got %s" % (where, type(row).__name__))
+            continue
+        for key in sorted(set(row) - set(_STATE_KEYS), key=str):
+            problems.append("%s: unknown key %r (allowed: %s)"
+                            % (where, key, ", ".join(_STATE_KEYS)))
+        for key in _STATE_KEYS:
+            if not isinstance(row.get(key), bool):
+                problems.append("%s: %s is required and must be true or false, got %r"
+                                % (where, key, row.get(key)))
+        if all(isinstance(row.get(k), bool) for k in _STATE_KEYS):
+            out[name] = {k: row[k] for k in _STATE_KEYS}
+    return {"states": out}
 
 
 def _validate_job(item, where, problems):
@@ -261,6 +538,34 @@ def _validate_job(item, where, problems):
 
 
 # ----- small typed validators (each records a problem and returns a safe default) -----
+
+def _authority_problem(where, key):
+    return ("%s: %r is authority and comes from a grant or the operator's policy, not the "
+            "project file" % (where, key))
+
+
+def _refuse_keys(value, allowed, where, problems):
+    for key in sorted(set(value) - allowed, key=str):
+        if key in _AUTHORITY_KEYS:
+            problems.append(_authority_problem(where, key))
+        else:
+            problems.append("%s: unknown key %r (allowed: %s)"
+                            % (where, key, ", ".join(sorted(allowed))))
+
+
+def _choice(mapping, key, allowed, default, where, problems):
+    value = mapping.get(key, default)
+    if value not in allowed:
+        problems.append("%s: %s must be one of %s, got %r" % (where, key, list(allowed), value))
+        return default
+    return value
+
+
+def _matching(value, pattern, where, key, default, problems):
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        problems.append("%s: %s must match ^%s$, got %r" % (where, key, pattern.pattern, value))
+        return default
+    return value
 
 def _str(value, where, key, problems):
     if not isinstance(value, str):

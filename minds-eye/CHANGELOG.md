@@ -87,6 +87,13 @@ version and a date.
 
 ### Fixed
 
+- **A remote panel attached to this machine instead of the remote one.** After
+  a tunnel cutover a runner's `host=` label is `127.0.0.1`, and eye used that
+  label as the ssh target. The target is now the line's `ssh=` label, or the
+  node's name, and never `host=`; loopback and option-shaped targets are
+  refused and eye says which node needs `ssh=`; `--` precedes the target in
+  every ssh argv. The fleet-learned cache moved to `mindseye-ssh-targets.json`,
+  so addresses an older eye saved from `host=` are not read again.
 - **`prefix j` onto a local session did nothing on Windows ("it still keeps
   the session open").** A local session with one window and one pane cannot be
   borrowed without destroying it, so eye refused. The refusal was printed

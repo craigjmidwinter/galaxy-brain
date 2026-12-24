@@ -34,7 +34,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from galaxybrain import actions_runners, api, dispatch, federation, spec  # noqa: E402
-from galaxybrain.cloud import aws, digitalocean  # noqa: E402
+from galaxybrain.cloud import aws, digitalocean, docker  # noqa: E402
 
 CANARY = "CANARY-a-value-no-repr-should-print"
 
@@ -64,6 +64,8 @@ def subjects():
          aws.AwsCliProvider(lambda argv, env: (0, "", ""), ["us-east-1"], ("gb", "t"), env={"AWS_SECRET_ACCESS_KEY": CANARY}), None),
         ("digitalocean.DoctlProvider",
          digitalocean.DoctlProvider(lambda argv, env: (0, "", ""), ["nyc3"], ("gb", "t"), env={"DIGITALOCEAN_ACCESS_TOKEN": CANARY}), None),
+        ("docker.DockerProvider",
+         docker.DockerProvider(lambda argv, env: (0, "", ""), ["lanehost"], ("gb", "t"), env={"DOCKER_HOST": CANARY}), None),
     ]
 
 

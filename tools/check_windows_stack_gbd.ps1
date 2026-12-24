@@ -26,14 +26,24 @@ The real Windows machine's run conditions (FANOUT-grades, "Row 4 job: ... final"
 Also: -SkipFirewall on install and on uninstall (the live firewall rule is never touched), -NoAdopt,
 -NoStemd, a unique mutex and task name, a scratch launcher dir.
 
-usage (from the repository root, NOT elevated):
-  powershell -NoProfile -ExecutionPolicy Bypass -File tools\check_windows_stack_gbd.ps1
+usage (from the repository root, ELEVATED; not elevated it prints NEEDS-ADMIN and exits 3):
+  powershell -NoProfile -ExecutionPolicy Bypass -File tools\check_windows_stack_gbd.ps1 [-LogonType S4U|Interactive]
 Prints key=value lines and ends with verdict=PASS or verdict=FAIL <why>.
 #>
 [CmdletBinding()]
-param()
+param(
+    # The task's logon type, passed to the installer. S4U needs no desktop logon (this check is run
+    # elevated, possibly over ssh); Interactive needs the user logged on at the desktop.
+    [ValidateSet('Interactive', 'S4U')] [string] $LogonType = 'S4U'
+)
 
 $ErrorActionPreference = 'Continue'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$windowsPrincipal = New-Object Security.Principal.WindowsPrincipal($identity)
+if (-not $windowsPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Output 'NEEDS-ADMIN'
+    exit 3
+}
 $installer = Join-Path (Split-Path -Parent $PSScriptRoot) 'galaxy-brain\install\install-windows-stack.ps1'
 $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
 $taskName = "gb-scratch-gbd-$id"
@@ -76,6 +86,7 @@ function Peer-Files {
 
 Say 'check' 'windows-stack-gbd'
 Say 'scratch_task' $taskName
+Say 'logon_type' $LogonType
 if (-not (Test-Path -LiteralPath $installer)) { Say 'verdict' "FAIL no installer at $installer"; exit 1 }
 $port = Free-Port
 if (-not $port -or $port -eq 8787) { Say 'verdict' 'FAIL no free loopback port other than 8787'; exit 1 }
@@ -90,10 +101,15 @@ Say 'port_8787_owner_before_is_live_gbd' $owner8787IsLive
 if (-not $owner8787IsLive) { Say 'verdict' 'FAIL port 8787 is not owned by a live gbd before the run, so the run cannot show it untouched'; exit 1 }
 New-Item -ItemType Directory -Path $scratch -Force | Out-Null
 
+# S4U registration needs -Elevated; -SkipSafeDirectory keeps this run out of the user's git config
+# (the ACL step of -Elevated only touches the scratch state root).
+$logonArgs = @{ LogonType = $LogonType }
+if ($LogonType -eq 'S4U') { $logonArgs.Elevated = $true; $logonArgs.SkipSafeDirectory = $true }
+
 try {
     $out = & $installer -TaskName $taskName -LauncherDir $scratch -SkipFirewall `
         -StateRoot $scratch -MutexName $mutex -NoAdopt -NoStemd -ScratchRun `
-        -RunnerPort $port -TrustedNetwork '127.0.0.1/32' 2>&1 | Out-String
+        -RunnerPort $port -TrustedNetwork '127.0.0.1/32' @logonArgs 2>&1 | Out-String
     Say 'install_out' ((($out -split "`r?`n") | Where-Object { $_ }) -join ' | ')
     $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     Say 'registered' ([bool]$task)
