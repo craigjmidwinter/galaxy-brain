@@ -1993,10 +1993,22 @@ def selftest():
         for path, b in (("/api/send", send_body("lane-a", "x", ts=S2)), (RP, answer_body()),
                         ("/api/eye/unlock", unlock_body(S2))):
             check(sc(post(path, b, writer=unset, now=S2, idem=IDEM)) == (503, "protected-list-unset"), path)
-        # S-8: a body nested past the parser's depth, and a lone surrogate, are 400 bad-field
-        for raw in (b"[" * 60000, b'{"session": "\\ud800"}', b'{"\\udfff": 1}'):
+        # S-8: a lone surrogate is 400 bad-field; a body nested past the parser's depth is a 400 too. Which code
+        # that one gets is the parser's doing: it gives up (bad-field), or, on a Python whose limit follows the
+        # stack size (3.14) with a large stack, it reads on and finds broken JSON (bad-json).
+        for raw, codes in ((b"[" * 60000, ("bad-field", "bad-json")), (b'{"session": "\\ud800"}', ("bad-field",)),
+                           (b'{"\\udfff": 1}', ("bad-field",))):
             st, out = wf.post("/api/send", {}, raw, now=S2)
-            check((st, out.get("code")) == (400, "bad-field"), (raw[:20], st, out))
+            check(st == 400 and out.get("code") in codes, (raw[:20], st, out))
+        # ...and where the parser does read it, a deep value in any field is refused like any other wrong type
+        deep = "[" * 20000 + "]" * 20000
+        for path, b in (("/api/send", send_body("lane-a", "x", ts=S2)), (RP, answer_body()),
+                        ("/api/eye/unlock", unlock_body(S2))):
+            for k in sorted(b):
+                raw = json.dumps(dict(b, **{k: "@deep@"})).replace('"@deep@"', deep).encode("utf-8")
+                wd = mk(S2 - NONCE_TTL_S - 1)
+                st, out = wd.post(path, {"Idempotency-Key": IDEM, "Content-Type": "application/json"}, raw, now=S2)
+                check(400 <= st < 500 and out.get("code"), (path, k, st, out))
         # S-9: the refusal cap's memory stays bounded under a stream of device names
         wf.refused_at = dict(("dev-%d" % i, S2 - 3600) for i in range(300))
         wf._refused("laptop-eye", "send", "stale", None, S2 + 120)
