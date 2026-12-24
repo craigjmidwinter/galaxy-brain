@@ -17,6 +17,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
@@ -80,10 +81,13 @@ class JobIdTest(unittest.TestCase):
             self.assertTrue(ids.is_job_id(job_id), "%r failed its own validator" % job_id)
             self.assertTrue(re.match(r"^\d{8}-\d{6}-[0-9a-f]{6}$", job_id))
 
-    def test_ids_from_one_second_still_differ(self):
-        """Same second, different ids: the suffix is what prevents a collision."""
-        ids_seen = set(ids.new_job_id(1787644194) for _ in range(200))
-        self.assertEqual(200, len(ids_seen), "job ids collided within one second")
+    def test_each_id_carries_the_random_bytes_it_was_given(self):
+        """Same second, different ids: the suffix is what tells them apart. The bytes are supplied, so nothing here is left to chance."""
+        drawn = [b"\x00\x00\x00", b"\x00\x00\x01", b"\xab\xcd\xef", b"\xff\xff\xff"]
+        with mock.patch.object(ids.os, "urandom", side_effect=drawn) as source:
+            made = [ids.new_job_id(1787644194) for _ in drawn]
+        self.assertEqual(["20260825-074954-" + x for x in ("000000", "000001", "abcdef", "ffffff")], made)
+        self.assertEqual([mock.call(3)] * len(drawn), source.call_args_list)
 
     def test_ids_sort_chronologically_as_strings(self):
         """Sortable is a documented property; `ls` and a bus grep both rely on it."""

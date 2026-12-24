@@ -40,9 +40,10 @@ Everything else is built on knowing that state:
   idle session its next task, and stays quiet otherwise. A sweep every five minutes finds sessions that died or
   stalled, and the conductor's instructions tell it to restart them. Those instructions are
   [a file you can read and edit](brainstem/charters/director.md), not hidden code.
-- **Galaxy Brain never types into a session's permission dialog.** A message waits until the session is ready for
-  one. If a dialog is on screen, the message is refused, nothing is typed, and the question stays yours. (The
-  conductor itself runs with permission prompts off; see [Try it](#try-it).)
+- **Galaxy Brain doesn't answer a session's permission dialog by accident.** It reads the screen before it types a message, and again
+  before it presses Enter. If a dialog is open, the message is refused and nothing is typed. If one opens while it is
+  typing, or the screen can't be read, it holds back Enter and asks you. One small gap is left: a dialog that opens just after
+  a check can still receive the keys that follow it. (The conductor itself runs with permission prompts off; see [Try it](#try-it).)
 - **Questions are kept, not lost.** An agent's question gets an id the moment it is asked and keeps it until someone
   answers. Galaxy Brain quotes it back word for word, and every open one is in one Inbox.
 - **Jobs go to the machine that fits, once.** A job says what it needs (`--select os=windows`, `--select docker=true`);

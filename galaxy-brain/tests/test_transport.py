@@ -95,7 +95,7 @@ class TestBindGuard(_StateCase):
         """RE-RULED 2026-08-17 (CONTRACT §16.1): Tailscale is out. The CGNAT range and the
         Tailscale ULA that used to be hardcoded as permitted are now refused by default, like
         any other non-loopback address, because loopback-only is the v1 SSH-carrier default."""
-        for addr in ("100.64.0.1", "100.101.102.103", "100.127.255.254", "100.83.14.7",
+        for addr in ("100.64.0.1", "100.101.102.103", "100.127.255.254", "100.90.0.1",
                      "fd7a:115c:a1e0::1", "fd7a:115c:a1e0:ab12:4843:cd96:1234:5678"):
             self.assertFalse(transport.is_allowed_bind(addr), addr)
             with self.assertRaises(transport.BindRefused):

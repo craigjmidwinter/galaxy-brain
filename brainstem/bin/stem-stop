@@ -27,7 +27,7 @@ more frequent subagent tasks.
 A STOP STOPS WORK. It does not roll anything back, and this never touches a
 session's files or git state — the whole surface is one keystroke.
 
-THERE IS NO --force, deliberately. `stem-send --force` exists for a human
+THERE IS NO --force, deliberately. `stem-send --force` is for a human
 looking at the pane; the equivalent here would be a stop typed into a dialog,
 which is the one thing this must never do (see the dialog refusal in main()).
 

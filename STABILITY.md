@@ -59,6 +59,8 @@ promises. The surface gate lists these routes as `unstable: true`.
 
 - **PATCH** (0.2.0 to 0.2.1): bug fixes, docs, and changes that bring behaviour back to what is documented. A patch
   never adds, removes or changes a public surface.
+  One exception: a security fix may make an existing flag or route refuse more than it did, when the old behaviour broke a safety
+  promise in these docs. The changelog says so under Security.
 - **MINOR** (0.2 to 0.3): may add surfaces, such as routes, flags, event kinds, optional fields or new commands. It
   may remove or change a surface only after the deprecation rule below has been met.
 - **1.0 and later:** a breaking change requires a major release. Pre-release tags (`-rc.N`) promise nothing.

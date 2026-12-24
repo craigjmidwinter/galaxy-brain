@@ -562,6 +562,48 @@
       "sha256": "f21df9fca53dbb3162d4d5e10499fb4bb2f43dbcffc5de7c813d9d55612e2433",
       "type": "pane"
     },
+    "panes/slash-clear-menu-live-esc.txt": {
+      "bytes": 1794,
+      "captured_at": "2026-12-24T02:36:33-0500",
+      "escapes": true,
+      "expect_state": "unknown",
+      "harness": "claude",
+      "kind": "capture",
+      "note": "Claude Code 2.1.357, a fresh throwaway pane, '/clear' typed and NOT entered. The composer between the two rules reads exactly '/clear'. The slash menu below the lower rule paints one suggestion row that starts with the same prompt and the same command, indented: a reader that takes the last prompt row reads that one. The menu replaces the footer line, which is why there is no footer to classify. Trailing blank rows dropped, as capture.py does; the capture before that was sha256 e5a9a43c5ef3eac644f4cefa01991ada032ac865e3b65ffadfab81743f17d4b8.",
+      "provenance": "tmux capture-pane -p -e -S -40 on a throwaway pane",
+      "session": "throwaway",
+      "sha256": "56a3634e0f7cf055e3a302b6238193809bd4dffc9cbbc7e381efb776b5813ada",
+      "type": "pane",
+      "window": "throwaway"
+    },
+    "panes/unknown-auto-mode-ghost-live-esc.txt": {
+      "bytes": 1520,
+      "captured_at": "2026-12-24T02:40:01-0500",
+      "escapes": true,
+      "expect_state": "unknown",
+      "harness": "claude",
+      "kind": "capture",
+      "note": "Claude Code 2.1.357, a fresh throwaway pane, nothing typed. The composer holds only a ghost suggestion, painted faint (SGR 2). The character after the prompt is U+00A0, not a space, here and in slash-clear-menu-live-esc. The footer says only auto mode on, which classify() does not know as an idle footer, so the band is unknown; the composer still reads clear and the send gate says send. Trailing blank rows dropped, as capture.py does; the capture before that was sha256 df6e6eb861c3430a098360a5a1ff41df5bc47bf292e0b518c646f5af5f57d5ab.",
+      "provenance": "tmux capture-pane -p -e -S -40 on a throwaway pane",
+      "session": "throwaway",
+      "sha256": "24601001cfe2fef1e1d5398d053edfd40d61afc385e5821826ae8334811f9263",
+      "type": "pane",
+      "window": "throwaway"
+    },
+    "panes/unknown-pasted-unsent-live-esc.txt": {
+      "bytes": 1519,
+      "captured_at": "2026-12-24T03:44:19-0500",
+      "escapes": true,
+      "expect_state": "unknown",
+      "harness": "claude",
+      "kind": "capture",
+      "note": "Claude Code 2.1.357, a throwaway pane holding an unsent paste, never entered. The chip '[Pasted text #1 +4 lines]' is painted in NORMAL text, not faint, so the composer is typed and the pane is not idle. The line under it is 'paste again to expand', not a mode line. Trailing blank rows dropped, as capture.py does; the capture before that was sha256 d856707f7fe3d51743e926127941d0f0295e24ca659678365dba12ef4e9e02a1.",
+      "provenance": "tmux capture-pane -p -e on a throwaway pane",
+      "session": "throwaway",
+      "sha256": "ecc0e263808a7ac6abd5f303f1074bea1cf9978cb3d84bf742c8f30e981c8d94",
+      "type": "pane",
+      "window": "throwaway"
+    },
     "panes/unknown-typed-draft.txt": {
       "bytes": 2525,
       "captured_at": "2026-12-07T00:00:00Z",

@@ -271,8 +271,8 @@ def _rmtree(path):
 
 def _scratch_clone(repo, sha, dest):
     """A scratch clone of `repo` at `sha`. core.longpaths: the repository has file names long enough to pass the 260-character path limit when cloned
-    into a temp directory on Windows."""
-    subprocess.run(["git", "clone", "-q", "--no-hardlinks", "-c", "core.longpaths=true", repo, dest], check=True)
+    into a temp directory on Windows. --no-tags: the callers make tag v<VERSION> in the clone, and a checkout of a release already carries it."""
+    subprocess.run(["git", "clone", "-q", "--no-hardlinks", "--no-tags", "-c", "core.longpaths=true", repo, dest], check=True)
     _git(dest, "checkout", "-q", sha)
 
 
@@ -395,6 +395,17 @@ def _selftest():
         _p1, d1 = build(r, "v0.1.0", out1)
         _p2, d2 = build(r, "v0.1.0", out2)
         check_("the artifact is reproducible: the same tag, the same sha256", d1 == d2)
+        # release.yml runs these checks on a checkout of the tag: detached, no branch, and the version's own tag already there
+        at = os.path.join(tmp, "at-the-tag")
+        subprocess.run(["git", "init", "-q", at], check=True)
+        _git(at, "fetch", "-q", r, "refs/tags/v0.1.0:refs/tags/v0.1.0")
+        _git(at, "checkout", "-q", "--detach", "v0.1.0")
+        for name, run in (("reproducible", lambda: reproducible(at) == ([], d1)), ("shipped", lambda: shipped(at)[0] == [])):
+            try:
+                passed = run()
+            except subprocess.CalledProcessError:
+                passed = False
+            check_("%s passes on a checkout that already carries its own version tag" % name, passed)
         # a scratch clone holds read-only git files (on Windows a plain rmtree leaves them behind): _rmtree removes them
         ro = os.path.join(tmp, "ro")
         os.makedirs(os.path.join(ro, "d"))

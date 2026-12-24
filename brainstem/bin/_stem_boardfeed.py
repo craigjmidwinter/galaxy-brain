@@ -209,7 +209,7 @@ SECRET_RULES = (
 # validate(). Deliberately broad: a long run of letters AND digits is treated
 # as an identifier, at the cost of the odd over-redacted word. One shape is
 # exempt from "alnum": a word with a short number on its end (landmarks2,
-# worker12, castsmith007), which is how lanes are named, not how hardware is.
+# worker12, renderlane007), which is how lanes are named, not how hardware is.
 # A serial interleaves its digits; a run that has any digit before its last
 # letter, or more than three trailing digits, is still an identifier.
 DEVICE_RULES = (

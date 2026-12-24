@@ -1077,7 +1077,10 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --force               send even if a dialog is on screen (humans only)
+  --force               type even if the composer already holds a line, or no
+                        Claude Code runs there (humans only). Never past a
+                        dialog it recognises, or a pane that cannot be read:
+                        those two hold with or without it
   --clear-first         /clear, wait for a fresh prompt, then send
   --no-daemon           type directly instead of enqueueing with stemd — the
                         way to reach a session the queue is holding (a manager
@@ -1087,7 +1090,10 @@ options:
                         only the WAIT, not the safety checks. What it gives up
                         is the daemon's bookkeeping — bus records, send
                         spacing, per-session ordering and the echo-race re-
-                        capture
+                        capture. After typing it reads the pane again and
+                        presses Enter only when the composer holds exactly
+                        this text; otherwise the text stays, an ask is opened
+                        and the exit code is 3
   --send-gap SEND_GAP   minimum seconds since the last write to this pane
                         (default 4.5; back-to-back writes jam the TUI)
   --wait                block until the bus says this message was sent (exit 0

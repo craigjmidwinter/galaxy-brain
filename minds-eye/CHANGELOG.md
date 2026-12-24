@@ -3,10 +3,8 @@
 Written for the person using this, not as a commit-log dump. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); newest first.
 
-**Nothing here has been released.** There are no tags and no version numbers
-yet, so the only section below is `Unreleased` — that is the honest state, not
-an omission. When the first tag is cut, the entries above the line get a
-version and a date.
+**This is the history from before the three layers became one repository. Releases since then are in the root
+[CHANGELOG.md](../CHANGELOG.md).** Nothing below was released on its own, so it all sits under `[Unreleased]`.
 
 ## [Unreleased]
 

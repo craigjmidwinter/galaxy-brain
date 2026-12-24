@@ -49,6 +49,7 @@ import threading
 import time
 import urllib.parse
 
+import _stem_json as J
 import _stem_opscheck as K
 
 # ----- constants ---------------------------------------------------------------
@@ -498,7 +499,7 @@ def parse_body(raw):
     except UnicodeDecodeError:
         raise Malformed("not_utf8")
     try:
-        obj = json.loads(text, object_pairs_hook=_no_dupes, parse_constant=_no_constants)
+        obj = J.loads(text, object_pairs_hook=_no_dupes, parse_constant=_no_constants)
     except Malformed:
         raise
     except (ValueError, RecursionError):

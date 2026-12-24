@@ -365,6 +365,8 @@ def tmux(args, timeout=10):
     try:
         command = [tmux_bin(), *args]
         fake_dir = os.environ.get("COCKPIT_FAKE_DIR")
+        if fake_dir:
+            timeout = max(timeout, 60)     # selftests only: a busy node is not a pane that cannot be read
         if os.name == "nt" and fake_dir:
             command = [sys.executable, os.path.join(fake_dir, "tmux.py"), *args]
         # CreateProcess cannot execute a .cmd directly.  This branch is used
@@ -4258,6 +4260,9 @@ def _sgr_faint(params, faint):
 
 
 
+_RULE = re.compile(r"^\s*[─━]{8,}")
+
+
 def strip_ghost(line):
     """Dim runs dropped, then colour off. What is left is what a human typed.
 
@@ -4276,6 +4281,28 @@ def strip_ghost(line):
     return "".join(out)
 
 
+def composer_start(plain, harness="claude"):
+    """The index of the composer's prompt line in `plain` (rows with their colour off), or None.
+
+    Claude Code draws its composer between two rules, the prompt at column 0. The LAST prompt-like row is
+    not always it: with a slash command typed, the menu BELOW the lower rule has a row that starts with the
+    same prompt and the same command, indented (`  \u276f /clear   Start a new session...`, captured on 2.1.357,
+    2026-12-24). So the last row with a rule right above it and a rule somewhere below it wins; a screen with
+    no such row (Codex, an older box, a capture cut above the upper rule) keeps the last prompt-like row."""
+    composer_any = _CODEX_COMPOSER_ANY if harness == "codex" else _COMPOSER_ANY
+    last, rule_below = None, False
+    for i in range(len(plain) - 1, -1, -1):
+        if composer_any.match(plain[i]):
+            if last is None:
+                last = i
+            if harness != "codex" and rule_below and plain[i][:1] in ("\u276f", ">") \
+                    and i and _RULE.match(plain[i - 1]):
+                return i
+        elif _RULE.match(plain[i]):
+            rule_below = True
+    return last
+
+
 def composer_state(rows, harness="claude", klass="unknown"):
     """('clear' | 'typed' | 'absent', why) — is there a human's line in there?
 
@@ -4292,10 +4319,9 @@ def composer_state(rows, harness="claude", klass="unknown"):
 
     `klass` is only used to make "absent" say something useful; pass the footer
     classification when you have it."""
-    composer_any = _CODEX_COMPOSER_ANY if harness == "codex" else _COMPOSER_ANY
     composer_bare = _CODEX_COMPOSER_BARE if harness == "codex" else _COMPOSER_BARE
-    composer = next((l for l in reversed(rows or [])
-                     if composer_any.match(strip_sgr(l))), None)
+    start = composer_start([strip_sgr(r) for r in (rows or [])], harness)
+    composer = None if start is None else rows[start]
     if composer is None:
         # NAME THE GRAMMAR, because the bare sentence sends the reader to the
         # wrong layer. "no composer visible" reads as a RENDERING problem —
@@ -4331,7 +4357,6 @@ def composer_state(rows, harness="claude", klass="unknown"):
 # So delivery now looks: it waits for the text to RENDER before pressing Enter,
 # and afterwards reads the composer back. These are the readers.
 
-_RULE = re.compile(r"^\s*[─━]{8,}")
 
 
 def composer_text(rows, harness="claude"):
@@ -4340,13 +4365,8 @@ def composer_text(rows, harness="claude"):
 
     The box starts at the LAST prompt line (`❯`, or `›` for Codex) and runs to
     the next horizontal rule (Claude) or the first blank line (Codex)."""
-    composer_any = _CODEX_COMPOSER_ANY if harness == "codex" else _COMPOSER_ANY
     plain = [strip_sgr(strip_ghost(r)) for r in (rows or [])]
-    start = None
-    for i in range(len(plain) - 1, -1, -1):
-        if composer_any.match(plain[i]):
-            start = i
-            break
+    start = composer_start(plain, harness)
     if start is None:
         return None
     body = []
@@ -4370,13 +4390,8 @@ def without_composer(rows, harness="claude"):
     reads `unknown`, and a running turn looks like a composer nobody
     submitted: the bulk of 2026-11-04's send-unsubmitted false alarms (S1).
     Rows without a composer come back unchanged."""
-    composer_any = _CODEX_COMPOSER_ANY if harness == "codex" else _COMPOSER_ANY
     plain = [strip_sgr(strip_ghost(r)) for r in (rows or [])]
-    start = None
-    for i in range(len(plain) - 1, -1, -1):
-        if composer_any.match(plain[i]):
-            start = i
-            break
+    start = composer_start(plain, harness)
     if start is None:
         return list(rows or [])
     end = len(plain)
@@ -4441,6 +4456,90 @@ def composer_holds(rows, text, harness="claude"):
     # in the same 32-character sign-off must not be taken for each other.
     want = squashed[-(SUBMIT_TAIL_LONG if len(squashed) >= SUBMIT_LONG_AT else SUBMIT_TAIL):]
     return bool(got) and bool(want) and _squash(got).endswith(want)
+
+
+# ----- typed, and before Enter: what every sender looks at ------------------------
+#
+# Shared by stemd's queue and stem-send's direct path, so "may Enter follow what was
+# just typed" is decided by one piece of code.
+
+# SUBMISSION IS VERIFIED (2026-10-23). See composer_holds for the incident.
+RENDER_WAIT = 2.0       # most seconds to wait for typed text to show before Enter
+# ...for a paste-sized text (paste_sized), which Claude Code folds into a
+# paste chip only once the whole burst has arrived (measured 2026-11-10: not
+# visible 2 s after typing, nor 1.5 s after the Enter).
+RENDER_WAIT_PASTE = 8.0
+RENDER_POLL = 0.15
+ENTER_SETTLE = 0.3      # after the text shows, before Enter: past the paste window
+VERIFY_ROWS = 40        # a long message wraps into a tall composer
+
+HELD_UNREADABLE = "the pane could not be read after typing"
+HELD_DIALOG = "a dialog appeared while it was typed"
+HELD_NOT_SHOWN = "the typed text did not show in the composer"
+HELD_NO_COMPOSER = "no composer was on the screen after typing"
+
+
+def composer_is_only_sent(composer, sent):
+    """True when EVERYTHING visible in the composer belongs to the sent text:
+    the composer is a tail of it (a long send scrolls its head out). Stricter
+    than composer_holds, which is true for a draft followed by our text,
+    and that draft is exactly what must be masked (fabric review on 5323337)."""
+    if chip_only(composer) and paste_sized(sent):
+        return True                    # our paste, folded into a chip
+    got = _squash(composer or "")
+    return bool(got) and _squash(sent or "").endswith(got)
+
+
+def composer_fit(rows, text, harness="claude"):
+    """How the composer compares with `text`, just typed into it:
+
+      exact    everything in it is ours: composer_is_only_sent (a long send
+               may scroll its head out; a paste-sized one may be a chip)
+      partial  a strict prefix of it: still rendering
+      empty    nothing in it, or no composer could be read
+      extra    anything else: more than ours, or not ours. Somebody typed.
+
+    Whitespace-blind, as composer_holds is, because the TUI wraps and indents.
+    Codex has no chip, so a chip-shaped Codex composer is not exact."""
+    got = composer_text(rows, harness)
+    if got is None or not _squash(got):
+        return "empty"
+    if harness == "codex" and chip_only(got):
+        return "extra"
+    if composer_is_only_sent(got, text):
+        return "exact"
+    if _squash(text).startswith(_squash(got)):
+        return "partial"
+    return "extra"
+
+
+def enter_hold(rows, text, harness="claude"):
+    """Why Enter must NOT follow `text`, just typed into the pane that reads as
+    `rows`: HELD_UNREADABLE, HELD_DIALOG, or "" when neither applies.
+
+    Nothing to read (tmux too slow, or gone) holds: an Enter nobody can see
+    could submit someone's half line or take a dialog's first option. Then a
+    dialog, BEFORE the composer is compared: its "❯ 1. Yes" row reads as a
+    composer to composer_text, and that is a dialog to answer, not a
+    collision. Whole rows count only when the composer is not exactly ours:
+    our own words ("(y/n)") must not read as a dialog."""
+    if not rows or not any((r or "").strip() for r in rows):
+        return HELD_UNREADABLE
+    if classify(without_composer(rows, harness), harness).state == "dialog" \
+            or (composer_fit(rows, text, harness) != "exact"
+                and classify(rows, harness).state == "dialog"):
+        return HELD_DIALOG
+    return ""
+
+
+def withheld_ask_text(session, mid, why, who="stemd"):
+    """The ask for a line typed by `who` whose Enter was withheld. A FIXED
+    template: `why` is one of the HELD_* phrases or the like, never the message
+    and never anything read off the pane."""
+    return ("A message %s typed into %s (id %s) was NOT submitted: %s. "
+            "The line is still in that composer. Open the pane, deal with whatever "
+            "is on screen yourself, then send or clear that line."
+            % (who, session, mid or "?", why))
 
 
 def safe_to_resubmit(rows, harness="claude"):
@@ -7679,8 +7778,11 @@ logged and succeed; split-window -P prints a fixed new pane id (%99).
 $COCKPIT_FAKE_FAIL=1 makes every call fail like a dead server.
 $COCKPIT_FAKE_FAIL_CMD=<cmd> fails just that subcommand, after
 $COCKPIT_FAKE_FAIL_AFTER of them have succeeded — which is how a send-keys
-whose Enter half fails gets exercised."""
-import json, os, sys
+whose Enter half fails gets exercised.
+$COCKPIT_FAKE_ECHO=1 shows literal text in the composer line once it is typed, until
+Enter, as a real composer does. While typed text is there a capture advances no
+frame, and after_<id> (a body) or gone_<id> (no answer) says what it shows instead."""
+import json, os, re, sys
 
 # UTF-8 on every stream and file (fork, for Windows): the console code page
 # there is not UTF-8, and the pane text this fake serves is full of footer
@@ -7716,6 +7818,7 @@ def slurp(name):
 
 
 cmd = argv[0]
+echo = os.environ.get("COCKPIT_FAKE_ECHO") == "1"
 if cmd == "list-windows":
     # two different questions share this command: the session inventory, and
     # stem-home asking how wide a window is. Answer by what -F asked for.
@@ -7748,6 +7851,12 @@ elif cmd == "display-message":
 elif cmd == "capture-pane":
     tgt = argv[argv.index("-t") + 1] if "-t" in argv else ""
     safe = "".join(c if c.isalnum() else "_" for c in tgt)
+    typed = slurp("typed_" + safe) if echo else None
+    if typed and slurp("gone_" + safe) is not None:
+        sys.exit(1)
+    if typed and slurp("after_" + safe) is not None:
+        sys.stdout.write(slurp("after_" + safe))
+        sys.exit(0)
     body = slurp("pane_" + safe)
     if body is None:
         sys.stderr.write("can't find pane: %s\n" % tgt)
@@ -7755,9 +7864,26 @@ elif cmd == "capture-pane":
     frames = body.split("\n@@@\n")
     cf = os.path.join(d, "frame_" + safe)
     n = int(slurp("frame_" + safe) or 0)
+    if typed:
+        rows = frames[min(max(n - 1, 0), len(frames) - 1)].split("\n")
+        for i in range(len(rows) - 1, -1, -1):
+            if re.match(r"(?:\x1b\[[0-9;]*m)*\s*❯", rows[i]):
+                rows[i] = "❯ " + typed
+                break
+        sys.stdout.write("\n".join(rows))
+        sys.exit(0)
     sys.stdout.write(frames[min(n, len(frames) - 1)])
     with open(cf, "w") as f:
         f.write(str(n + 1))
+elif cmd == "send-keys" and echo:
+    tgt = argv[argv.index("-t") + 1] if "-t" in argv else ""
+    tf = "typed_" + "".join(c if c.isalnum() else "_" for c in tgt)
+    if "-l" in argv:
+        text = (slurp(tf) or "") + argv[-1]
+    else:
+        text = "" if argv[-1] == "Enter" else (slurp(tf) or "")
+    with open(os.path.join(d, tf), "w", encoding="utf-8") as f:
+        f.write(text)
 elif cmd == "new-session":
     # REAL TMUX CREATES A WINDOW HERE AND THE FAKE USED NOT TO, which made a
     # whole class of check untestable: a tool that verifies what it just created
@@ -7780,7 +7906,7 @@ sys.exit(0)
 
 def fake_tmux(dirpath, windows=(), panes=None, fail=False, pane_rows=None,
               display=None, widths=None, fail_cmd=None, fail_after=0,
-              new_pane=None):
+              new_pane=None, echo=False, after=None):
     """Write the shim + its canned answers into dirpath; return an env dict
     (a copy of os.environ) pointing $COCKPIT_TMUX at it.
 
@@ -7792,7 +7918,13 @@ def fake_tmux(dirpath, windows=(), panes=None, fail=False, pane_rows=None,
                "@1 120" (stem-home reads the window width through it)
     new_pane:  what a window CREATED during the run paints. Omitted means it
                paints nothing, which is what a pane whose agent never started
-               looks like"""
+               looks like
+    echo:      literal text shows in the composer line from the moment it is
+               typed until Enter, as in a real pane. Off by default: the pane
+               then paints nothing for a keystroke
+    after:     {window_id: text or None}, with echo: what the pane shows while
+               typed text is in it, in place of that echo. None is a capture
+               that gets no answer"""
     os.makedirs(dirpath, exist_ok=True)
     # POSIX can execute the shebang script directly.  Windows cannot; give
     # subprocess a real .cmd entry point which invokes the same Python that is
@@ -7835,12 +7967,18 @@ def fake_tmux(dirpath, windows=(), panes=None, fail=False, pane_rows=None,
             body = "\n@@@\n".join(body)
         with open(os.path.join(dirpath, "pane_" + safe), "w", encoding="utf-8") as f:
             f.write(body)
+    for wid, body in (after or {}).items():
+        safe = "".join(c if c.isalnum() else "_" for c in wid)
+        with open(os.path.join(dirpath, ("gone_" if body is None else "after_") + safe), "w",
+                  encoding="utf-8") as f:
+            f.write(body or "")
     env = dict(os.environ)
     env["COCKPIT_TMUX"] = shim
     env["COCKPIT_FAKE_DIR"] = dirpath
     env["COCKPIT_FAKE_FAIL"] = "1" if fail else "0"
     env["COCKPIT_FAKE_FAIL_CMD"] = fail_cmd or ""
     env["COCKPIT_FAKE_FAIL_AFTER"] = str(fail_after)
+    env["COCKPIT_FAKE_ECHO"] = "1" if echo else "0"
     return env
 
 

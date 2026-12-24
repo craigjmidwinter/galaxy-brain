@@ -794,7 +794,7 @@ failure into a placement refusal that names its reason.
 ### Worked examples
 
 ```json
-{"ts": 1786979563, "session": "runner/host-a", "window": "", "state": "runner-online", "msg": "runner host-a online on 100.83.14.7", "cwd": "", "ntype": "", "source": "runner/host-a", "mid": "", "last_msg": "", "fab": {"labels": {"os": "linux", "docker": "true"}, "version": "0.1.0-phase1", "bind": "100.83.14.7", "python": "3.8.10", "fingerprint": "SHA256:kP9vQ2mE7xR4tYuI0oA1sD3fG5hJ8kL2zX6cV9bN4mQ", "runner": "host-a"}}
+{"ts": 1786979563, "session": "runner/host-a", "window": "", "state": "runner-online", "msg": "runner host-a online on 192.0.2.7", "cwd": "", "ntype": "", "source": "runner/host-a", "mid": "", "last_msg": "", "fab": {"labels": {"os": "linux", "docker": "true"}, "version": "0.1.0-phase1", "bind": "192.0.2.7", "python": "3.8.10", "fingerprint": "SHA256:kP9vQ2mE7xR4tYuI0oA1sD3fG5hJ8kL2zX6cV9bN4mQ", "runner": "host-a"}}
 ```
 ```json
 {"ts": 1786979563, "session": "runner/host-a", "window": "", "state": "runner-health", "msg": "runner host-a healthy: 1 job running", "cwd": "", "ntype": "", "source": "runner/host-a", "mid": "", "last_msg": "", "fab": {"jobs_running": 1, "load1": 0.42, "disk_free_bytes": 836745183232, "agent_auth": {"present": true, "expires_at": 1755500000, "refresh_expires_at": 1757000000, "subscription": "max"}, "runner": "host-a"}}

@@ -1,7 +1,7 @@
 # Changelog
 
-Notable changes. There are no releases and no tags yet — the tip of `main` is
-the only supported version — so this is organised by date, and `git log` is the
+Notable changes from before the three layers became one repository; releases since then are in the root
+[CHANGELOG](../CHANGELOG.md). It is organised by date, and `git log` is the
 fuller record. Commit messages here carry the measurement that produced the
 change, deliberately.
 

@@ -679,7 +679,8 @@ what the project claims just from the test names, per this repo's own standard.
 
 Not yet true, stated plainly:
 
-- **Two releases so far: `v0.1.0` (2026-12-07), the first public one, and `v0.2.0`.** It is pre-1.0, and
+- **Two releases so far: `v0.1.0` (2026-12-07), the first public one, and `v0.2.1`.** The tag `v0.2.0` has no
+  release. It is pre-1.0, and
   [STABILITY.md](../STABILITY.md) says what a 0.x version does and does not promise. The
   history before it is private (see the root [CHANGELOG.md](../CHANGELOG.md)).
 - **CI runs the full suite on a real Python 3.8 interpreter** (a `python:3.8` container) and on
@@ -718,7 +719,7 @@ Not yet true, stated plainly:
 
 Built and proven, with dates, not adjectives:
 
-- **4085 tests pass** on this machine today (`python3 -m unittest discover -s tests -q`,
+- **4086 tests pass** on this machine today (`python3 -m unittest discover -s tests -q`,
   a 6-core VM under Python 3.12.3 on 2026-12-24, 8 skips) — job spec/validation, placement, claiming, worktree isolation, the runner loop, crash
   reconciliation and adoption, the GET-only HTTP surface and its bind guard, the `gb` CLI, the
   MCP read tools, `gb preflight`, and the darwin/linux installer.

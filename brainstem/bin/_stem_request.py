@@ -126,6 +126,27 @@ def _clean(s, n=TEXT_MAX):
     return " ".join(str(s or "").split())[:n]
 
 
+def _feed_unsafe(c):
+    """A character a question never carries to a reader: every control (Cc: C0, DEL, C1 with the
+    one-byte CSI), every format character (Cf: bidi embeddings, overrides and isolates, zero-width,
+    BOM, soft hyphen, ...) and the line and paragraph separators U+2028/2029. The operator copies
+    commands from these cards, so what they copy must be what they read. LF and TAB are kept."""
+    import unicodedata
+    return c not in "\n\t" and (unicodedata.category(c) in ("Cc", "Cf") or c in "\u2028\u2029")
+
+
+def _shown(v):
+    """`v` as a question shows it: a string without its _feed_unsafe characters, anything else as it
+    is. For what is ASKED only (text, option labels, spec fields), never for an answer: a signed
+    answer is checked exactly as it was signed. A string with none of them comes back unchanged,
+    so the version of an ordinary question does not move."""
+    return "".join(c for c in v if not _feed_unsafe(c)) if isinstance(v, str) else v
+
+
+def _shown_text(s):
+    return _clean(_shown(_clean(s, FEED_TEXT_MAX)), FEED_TEXT_MAX)
+
+
 def bus_lines():
     """The lines every reader here folds: asks, and `request-responded` for
     _last_response. Streamed and filtered (C.ask_lines): this ran on every
@@ -310,10 +331,15 @@ def collect(lines=None, board=None, asks=None, meta=None):
     out = []
     for r in C.open_asks(asks=asks):
         kind, spec, prio = meta.get(r["id"], ("answer", {}, None))
-        spec = dict(spec or {})
+        spec = {k: _shown(v) for k, v in (spec or {}).items()}
         media = {k: spec.pop(k) for k in ("options", "image", "option_images") if k in spec}
         if kind == "choose":
             opts = media.get("options")
+            if isinstance(opts, list):
+                raw, opts = opts, [_shown(o) for o in opts]
+                if len({str(o) for o in opts}) < len({str(o) for o in raw}):
+                    opts = None      # labels that differed only by what is not shown: one signature would fit both
+                media["options"] = opts
             if not (isinstance(opts, list) and 2 <= len(opts) <= C.BOARD_MAX_OPTIONS
                     and all(isinstance(o, str) and o for o in opts)
                     and C.reserved_option_in(opts) is None):
@@ -326,7 +352,7 @@ def collect(lines=None, board=None, asks=None, meta=None):
             media.pop("options", None)
             media.pop("option_images", None)
         item = {"id": r["id"], "kind": kind, "store": "ask",
-                "project": r["project"], "text": _clean(r["text"], FEED_TEXT_MAX),
+                "project": r["project"], "text": _shown_text(r["text"]),
                 "opened": r.get("opened") or 0, "state": r["state"]}
         if C.ask_snoozed(r):
             item["snoozed_until"] = r["snoozed_until"]    # NOT in item_version
@@ -352,14 +378,17 @@ def collect(lines=None, board=None, asks=None, meta=None):
     for r in C.fold_board(board).values():
         if not r["open"] or r["kind"] != C.BOARD_DECISION or r["choice"] is not None:
             continue
-        if C.reserved_option_in(r["options"]) is not None:
+        labels = [_shown(o) for o in r["options"]]
+        if len({str(o) for o in labels}) < len({str(o) for o in r["options"]}) or not all(labels):
+            continue                 # labels that differ only by what is not shown, or show nothing
+        if C.reserved_option_in(labels) is not None:
             # a decide line written around stem-board's refusal: never served as a
             # card whose own option looks like the operator's dismissal
             continue
         item = {"id": r["id"], "kind": "choose", "store": "board",
-                "project": BOARD_PROJECT, "text": _clean(r["text"], FEED_TEXT_MAX),
+                "project": BOARD_PROJECT, "text": _shown_text(r["text"]),
                 "opened": r.get("pinned") or 0, "state": "open",
-                "options": list(r["options"]), "board_int": r.get("priority") or 0}
+                "options": labels, "board_int": r.get("priority") or 0}
         if _valid_priority(r.get("priority_obj")):
             item["priority"] = r["priority_obj"]
         out.append(item)

@@ -9,11 +9,12 @@ and key channel (`/api/press`), against several sessions that share `@1` and `%1
 
 The fixture. Every session runs a stand-in process NAMED `claude` that paints one of brainstem's recorded pane fixtures (an idle
 prompt, a working footer, a permission dialog), then reads its input in RAW mode and appends every character to a log file in
-SCRATCH. The receipt of a send is that file, not the pane, so the pane keeps its fixture (the tools classify it) and the receipt
-does not depend on the terminal echoing keystrokes.
+SCRATCH, and shows typed text in the composer when the fixture has a bare one. The receipt of a send is that file, not the pane: it
+does not depend on how the terminal draws keystrokes.
 
     psprobe-a, psprobe-b    idle prompt        stem-send --no-daemon, and stemd /api/send
     psprobe-wa, psprobe-wb  working footer     stem-stop on wa: one Escape reaches wa only
+    psprobe-h               idle prompt        its stand-in hides typed text: stem-send --no-daemon holds Enter, exit 3
     psprobe-da, psprobe-db  permission dialog  stemd /api/press key 1 on da: reaches da only
     psprobe-c               ONE window, TWO panes, neither reading as an agent (no usable single pane)
 
@@ -54,18 +55,32 @@ BIN = os.path.join(ROOT, "brainstem", "bin")
 NT = os.name == "nt"
 SESSIONS = (("psprobe-a", "prompt-idle-orchard"), ("psprobe-b", "prompt-idle-orchard"),
             ("psprobe-wa", "working-tool-call"), ("psprobe-wb", "working-tool-call"),
-            ("psprobe-da", "dialog-trust-folder"), ("psprobe-db", "dialog-trust-folder"))
+            ("psprobe-da", "dialog-trust-folder"), ("psprobe-db", "dialog-trust-folder"),
+            ("psprobe-h", "prompt-idle-orchard"))
+HIDES = "psprobe-h"         # its stand-in never shows what is typed
 
-# the stand-in agent: paint the fixture, then log every raw character typed into it (one per line, its code point)
-AGENT = r'''import sys, time
+# the stand-in agent: paint the fixture, then log every raw character typed into it (one per line, its code point). Where the
+# fixture has a bare composer the typed text shows there, as an agent's does: stem-send presses Enter only on text it can see.
+AGENT = r'''import os, sys, time
 fixture, log = sys.argv[1], sys.argv[2]
-sys.stdout.write(open(fixture, encoding="utf-8").read())
+rows = open(fixture, encoding="utf-8").read().split("\n")
+sys.stdout.write("\n".join(rows))
 sys.stdout.flush()
+bare = [i for i, r in enumerate(rows) if r.strip() == "\u276f"] if sys.argv[3:] != ["hide"] else []
+line = ""
 def record(ch):
+    global line
     with open(log, "a", encoding="utf-8") as f:
         f.write("%d\n" % ord(ch))
+    if not bare or not (ch.isprintable() or ch == "\r"):
+        return
+    line = "" if ch == "\r" else line + ch
+    shown = rows[:bare[-1]] + ["\u276f " + line] + rows[bare[-1] + 1:]
+    sys.stdout.write("\x1b[H\x1b[2J" + "\r\n".join(shown))
+    sys.stdout.flush()
 if sys.platform == "win32":
     import msvcrt
+    os.system("")            # turns escape sequences on in a Windows console
     while True:
         record(msvcrt.getwch())
 else:
@@ -277,8 +292,8 @@ def main(argv):
         print("stand-in agent process: %s" % os.path.basename(py))
 
         def agent_cmd(fx, name):
-            return '"%s" "%s" "%s" "%s"' % (py, agent_py, os.path.join(FIX, fx + ".txt"),
-                                            os.path.join(scratch, "logs", name + ".txt"))
+            return '"%s" "%s" "%s" "%s"%s' % (py, agent_py, os.path.join(FIX, fx + ".txt"),
+                                              os.path.join(scratch, "logs", name + ".txt"), " hide" if name == HIDES else "")
         for name, fx in SESSIONS:
             rc, out = tm("new-session", "-d", "-s", name, "-x", "160", "-y", "50", agent_cmd(fx, name))
             step("create %s" % name, rc == 0, out.strip()[:160])
@@ -326,13 +341,24 @@ def main(argv):
 
         # 2. stem-send --no-daemon to each of two sessions
         for sess, mark in (("psprobe-a", "MARK_A"), ("psprobe-b", "MARK_B")):
+            enters = {o: typed(o).count("\r") for o, _fx in SESSIONS if o != sess}
             rc, out = stem("stem-send", "--no-daemon", sess, mark)
-            landed = wait_typed(sess, mark, 15)
-            others = [o for o, _fx in SESSIONS if o != sess and mark in typed(o)]
+            landed = wait_typed(sess, mark + "\r", 15)      # the text AND its Enter
+            others = [o for o in enters if mark in typed(o) or typed(o).count("\r") != enters[o]]
             ev = event_for(mark)
-            step("2. stem-send --no-daemon %s: %s typed there and nowhere else; target on the bus: %s"
+            step("2. stem-send --no-daemon %s: %s and Enter typed there and nowhere else; target on the bus: %s"
                  % (sess, mark, (ev or {}).get("target", "none")), rc == 0 and landed and not others and target_ok(ev),
                  "rc %s, landed %s, also in %s, event %s; output %r" % (rc, landed, others, ev, out[-200:]))
+
+        # 2. the hold: text that never shows in the composer gets no Enter
+        rc, out = stem("stem-send", "--no-daemon", HIDES, "MARK_H")
+        landed = wait_typed(HIDES, "MARK_H", 15)
+        time.sleep(1)
+        ev = event_for("MARK_H") or {}
+        step("2. stem-send --no-daemon %s, whose composer never shows the text: exit 3, MARK_H typed, no Enter" % HIDES,
+             rc == 3 and landed and "\r" not in typed(HIDES) and ev.get("state") == "send-unsubmitted"
+             and ev.get("enter_withheld") is True,
+             "rc %s, typed %r, event %s; output %r" % (rc, typed(HIDES), ev, out[-200:]))
 
         # 3. stem-stop on psprobe-wa: one Escape, to wa only
         rc, out = stem("stem-stop", "--why", "psmux send probe", "psprobe-wa")

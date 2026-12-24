@@ -42,7 +42,7 @@ Three categories:
 | A held message is never force-delivered | `stemd` queue | past `STUCK_AFTER` it is *reported* stuck and keeps waiting |
 | The human-key channel cannot carry text | `_stem.py` `HUMAN_KEYS` | a closed token whitelist; **no parameter exists** that becomes typed characters |
 | …and refuses when there is no dialog | `key_gate()` | opposite polarity to `gate()`; a pane satisfying one fails the other |
-| One writer types into panes | `stemd` selftest | the queue and `stem-send --no-daemon` are the only callers of `send_keys`, asserted by a scan of `bin/` — the doorbell and `stem-ring` were deleted, and until 2026-08-25 that deletion WAS the mechanism, which is a fact about history rather than a guard against the next one |
+| One writer types into panes | `stemd` selftest | the queue and `stem-send`'s direct path are the only callers of `send_keys`, `type_text` and `press_enter`, asserted by a scan of `bin/` — the doorbell and `stem-ring` were deleted, and until 2026-08-25 that deletion WAS the mechanism, which is a fact about history rather than a guard against the next one |
 | The deterministic filter's deny-list | `_stem.event_noise` | unclassified kinds are **shown**; fails toward the human |
 | The filter runs before the router | `_stem_router.route` | raises `ValueError` on any event the filter suppressed |
 | The router cannot lower a verdict | `_stem_router.merge` | `max` over rank, exhaustive over every (rule, model) pair |
@@ -98,7 +98,7 @@ Three categories:
 |---|---|
 | **Never dispatch beyond the granted autonomy** | **Nothing.** Traced end to end: `read_plan()` and `session_autonomy` are read only by the daemon's `plan`, `plans` and `set_autonomy` ops — display and setting. **No send path consults them.** `stem-send` never opens the plan file. A director may dispatch into any session whose pane is idle, plan or no plan, `watch` or not. |
 | "No plan means `watch`" | The default exists in `read_plan()` and is returned to *readers*. Nothing acts on it. |
-| `--force` is the operator's flag, not the Director's | `--force` bypasses the daemon entirely and skips all three refusals in `stem-send` — dialog (`has a dialog on screen and this never answers one`), never-started (`has no Claude Code running in its agent window`) and a human's draft (`there is already a line in`). It names on stderr what it is typing past, including the draft itself, and types anyway. Any caller may pass it. |
+| `--force` is the operator's flag, not the Director's | `--force` bypasses the daemon entirely and skips two of the refusals in `stem-send`: never-started (`has no Claude Code running in its agent window`) and a human's draft (`there is already a line in`). It names on stderr what it is typing past, including the draft itself, and types anyway. Any caller may pass it. It never skips a dialog it recognises (`has a dialog on screen and this never answers one`) or a pane that cannot be read, before typing or before Enter. |
 | Never approve anything / never answer a permission prompt | The key channel refuses when no dialog is up — but when one *is* up, it is designed to answer it. Who may press is charter-only. |
 | Never notify without a specific extracted ask | `silent_notice` restricts *which session*, never whether the message contains a real ask. `terminal-notifier` is a shell away regardless. |
 | Never `--ack` before you have acted | The cursor moves when asked. Nothing checks that anything happened. |

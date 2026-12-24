@@ -256,6 +256,42 @@ def read_kill_epoch(gb_state):
 TEXT_DIR = "remote-send-texts"
 TEXT_TTL = 600
 TEXT_MAX = 65536
+#: The security review: an UNCLAIMED text is swept this long after it was written, not TEXT_TTL. A text is no use after
+#: its request expires: a target refuses a request more than EXPIRES_S (300 s) old by its own clock, and one dated more than
+#: 60 s ahead of it, so no target can type a request later than EXPIRES_S + 60 s after the sender signed it. 120 s past
+#: EXPIRES_S keeps a margin for the mirror and the runner's fetch. TEXT_TTL (600) stays: it is what read_text, and
+#: galaxy-brain's own reader and route, accept, and this shorter sweep only removes the file sooner.
+TEXT_SWEEP_S = EXPIRES_S + 120
+
+
+def scrub_unlink(path):
+    """Overwrite a kept text with zeros, flush it to disk, then unlink it. Best effort, never raises; a symlink (or anything
+    that is not a regular file) is only unlinked, never followed or written through.
+
+    WHAT THIS DOES NOT GUARANTEE: on a copy-on-write filesystem (btrfs, ZFS, APFS) and on any filesystem with snapshots, the
+    zeros go to NEW blocks and the old ones keep the text until they are reused or the snapshot is dropped; on an SSD the
+    flash translation layer remaps writes, so the old cells can still hold it; a journal (data=journal) or a backup taken
+    while the file existed holds a copy too. It narrows the window on a plain ext4/xfs disk and stops the name from
+    resolving at once; it is not secure erasure. The backup must exclude TEXT_DIR (docs/REMOTE-SEND.md)."""
+    try:
+        fd = os.open(path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))   # a FIFO never blocks us
+    except OSError:
+        fd = None
+    if fd is not None:
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and 0 < st.st_size <= TEXT_MAX:
+                os.write(fd, b"\0" * st.st_size)
+                os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    try:
+        os.unlink(path)
+        return True
+    except OSError:
+        return False
 
 
 def text_path(gb_state, rid):
@@ -307,14 +343,14 @@ def read_text(gb_state, rid, now):
 
 
 def drop_text(gb_state, rid):
-    try:
-        os.unlink(text_path(gb_state, rid))
-    except OSError:
-        pass
+    """Scrub and remove the kept text for `rid`(overwritten before the unlink, best effort; see scrub_unlink)."""
+    if gb_state and RID_RE.match(rid or ""):
+        scrub_unlink(text_path(gb_state, rid))
 
 
 def sweep_texts(gb_state, now):
-    """Remove text records past TEXT_TTL (a request that was never claimed). Returns how many."""
+    """Scrub and remove text records past TEXT_SWEEP_S (a request that was never claimed; sooner than TEXT_TTL,
+    overwritten before the unlink). Returns how many."""
     n = 0
     d = os.path.join(gb_state or "", TEXT_DIR)
     try:
@@ -324,8 +360,7 @@ def sweep_texts(gb_state, now):
     for name in names:
         p = os.path.join(d, name)
         try:
-            if now - os.lstat(p).st_mtime > TEXT_TTL:
-                os.unlink(p)
+            if now - os.lstat(p).st_mtime > TEXT_SWEEP_S and scrub_unlink(p):
                 n += 1
         except OSError:
             pass

@@ -346,7 +346,7 @@ def run(root):
     said = out + err
     require(token not in said, 2, "stem-answer-sign printed the respond token")
     require(rc == 0 and " -> 200 " in out, 2, "stem-answer-sign was not accepted (rc %d): %s"
-            % (rc, said.strip()[:200]))
+            % (rc, said.strip()[-1500:]))
     require(aid not in open_ids(base), 2, "[ask:%s] is still open after a 200" % aid)
     run.passed += 1
     print("PASS 2/5 sign: stem-answer-sign with the enrolled test key -> 200, the ask is closed")

@@ -1028,14 +1028,14 @@ class TestTheConductorGate(_GateCase):
     """
 
     def test_no_conductor_record_means_this_machine_is_the_conductor(self):
-        self.write_inventory(["%s host-a host=100.83.14.7" % self.other_fingerprint()])
+        self.write_inventory(["%s host-a host=192.0.2.7" % self.other_fingerprint()])
         plan = federation.mirror_plan()
         self.assertTrue(plan["conductor"])
         self.assertEqual(["host-a"], [p["name"] for p in plan["peers"]])
         self.assertEqual([], plan["problems"])
 
     def test_a_conductor_record_means_this_machine_is_a_runner_and_mirrors_nothing(self):
-        self.write_inventory(["%s host-a host=100.83.14.7" % self.other_fingerprint()])
+        self.write_inventory(["%s host-a host=192.0.2.7" % self.other_fingerprint()])
         self.become_a_runner()
 
         plan = federation.mirror_plan()
@@ -1067,7 +1067,7 @@ class TestSelfIsExcludedByFingerprint(_GateCase):
     def test_this_machine_is_not_in_its_own_peer_list(self):
         self.write_inventory([
             "%s conductorbox host=127.0.0.1" % self.fingerprint,
-            "%s host-a host=100.83.14.7" % self.other_fingerprint(),
+            "%s host-a host=192.0.2.7" % self.other_fingerprint(),
         ])
         plan = federation.mirror_plan()
         self.assertEqual(["host-a"], [p["name"] for p in plan["peers"]])
@@ -1080,16 +1080,16 @@ class TestSelfIsExcludedByFingerprint(_GateCase):
         """
         self.write_inventory([
             "%s twin host=127.0.0.1" % self.fingerprint,
-            "%s twin host=100.83.14.7" % self.other_fingerprint("b"),
+            "%s twin host=192.0.2.7" % self.other_fingerprint("b"),
         ])
         plan = federation.mirror_plan()
         self.assertEqual(1, len(plan["peers"]))
         self.assertEqual(self.other_fingerprint("b"), plan["peers"][0]["fingerprint"])
-        self.assertEqual("100.83.14.7", plan["peers"][0]["host"])
+        self.assertEqual("192.0.2.7", plan["peers"][0]["host"])
 
     def test_a_conductor_that_cannot_identify_itself_declines_to_mirror(self):
         """Fail closed: with no fingerprint there is no safe way to leave ourselves out."""
-        self.write_inventory(["%s host-a host=100.83.14.7" % self.other_fingerprint()])
+        self.write_inventory(["%s host-a host=192.0.2.7" % self.other_fingerprint()])
         saved = transport.ensure_identity
 
         def no_identity():
@@ -1121,22 +1121,22 @@ class TestInventoryPeers(_GateCase):
         return federation.inventory_peers(exclude_fingerprint=self.fingerprint)
 
     def test_host_and_the_default_port(self):
-        peers, problems = self.peers(["%s host-a host=100.83.14.7"
+        peers, problems = self.peers(["%s host-a host=192.0.2.7"
                                       % self.other_fingerprint()])
         self.assertEqual([], problems)
         self.assertEqual({"name": "host-a", "fingerprint": self.other_fingerprint(),
-                          "host": "100.83.14.7", "port": transport.DEFAULT_PORT,
+                          "host": "192.0.2.7", "port": transport.DEFAULT_PORT,
                           "token": self.token}, peers[0])
 
     def test_a_port_label_is_honoured(self):
-        peers, _ = self.peers(["%s host-a host=100.83.14.7,port=9001"
+        peers, _ = self.peers(["%s host-a host=192.0.2.7,port=9001"
                                % self.other_fingerprint()])
         self.assertEqual(9001, peers[0]["port"])
 
     def test_a_url_label_wins_over_host(self):
-        peers, _ = self.peers(["%s host-a url=http://100.83.14.7:9001,host=10.0.0.1"
+        peers, _ = self.peers(["%s host-a url=http://192.0.2.7:9001,host=10.0.0.1"
                                % self.other_fingerprint()])
-        self.assertEqual("http://100.83.14.7:9001", peers[0]["url"])
+        self.assertEqual("http://192.0.2.7:9001", peers[0]["url"])
         self.assertNotIn("host", peers[0])
 
     def test_an_entry_with_no_address_is_named_and_never_guessed(self):

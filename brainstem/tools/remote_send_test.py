@@ -441,6 +441,41 @@ check("status: send-hosts replaces the default", R.status(cc, gbs)["allowed"] ==
 open(os.path.join(cc, R.OFF_FILE), "w").close()
 check("status: the opt-out wins over everything", not R.status(cc, gbs)["on"] and R.OFF_FILE in R.status(cc, gbs)["why"])
 
+# ---- the kept text is overwritten before it is unlinked, and an unclaimed one is swept well before TEXT_TTL ---------
+g4 = tempfile.mkdtemp(dir=tmp)
+check("store a text to scrub", R.store_text(g4, "d4d4d4d4d4d4", "box-b", "SECRET-TEXT", int(NOW)) == "")
+if hasattr(os, "link"):
+    _alias = os.path.join(g4, "alias")
+    os.link(R.text_path(g4, "d4d4d4d4d4d4"), _alias)          # a second name on the same inode shows what happened to the bytes
+    R.drop_text(g4, "d4d4d4d4d4d4")
+    _bytes = open(_alias, "rb").read()
+    check("drop_text overwrites the record's bytes with zeros before unlinking it",
+          not os.path.exists(R.text_path(g4, "d4d4d4d4d4d4")) and _bytes and set(_bytes) == {0} and b"SECRET" not in _bytes, _bytes[:40])
+check("drop_text of a missing or malformed id is a no-op", R.drop_text(g4, "d4d4d4d4d4d4") is None and R.drop_text(g4, "../x") is None)
+check("the sweep age is inside a request's useful life plus a margin, and shorter than TEXT_TTL",
+      R.EXPIRES_S + 60 < R.TEXT_SWEEP_S <= R.EXPIRES_S + 120 < R.TEXT_TTL, (R.TEXT_SWEEP_S, R.TEXT_TTL))
+_n = time.time()
+for _rid, _age in (("d5d5d5d5d5d5", R.TEXT_SWEEP_S + 5), ("d6d6d6d6d6d6", R.TEXT_SWEEP_S - 60)):
+    R.store_text(g4, _rid, "box-b", "x", int(_n))
+    os.utime(R.text_path(g4, _rid), (_n - _age, _n - _age))
+_outside = os.path.join(tmp, "kept-outside")
+with open(_outside, "w") as _f:
+    _f.write("must survive")
+_has_link = False
+try:
+    os.symlink(_outside, os.path.join(g4, R.TEXT_DIR, "d7d7d7d7d7d7.json"))
+    os.utime(os.path.join(g4, R.TEXT_DIR, "d7d7d7d7d7d7.json"), (_n - 10 ** 4, _n - 10 ** 4), follow_symlinks=False)
+    _has_link = True
+except (OSError, NotImplementedError, AttributeError):
+    print("SKIP  the sweep's symlink case: no symlink with its own mtime here")
+_swept = R.sweep_texts(g4, _n)
+check("sweep: a text older than TEXT_SWEEP_S goes, a younger one stays",
+      not os.path.exists(R.text_path(g4, "d5d5d5d5d5d5")) and os.path.exists(R.text_path(g4, "d6d6d6d6d6d6")), _swept)
+if _has_link:
+    check("sweep: a symlink in the text dir is removed, never followed or written through",
+          not os.path.lexists(os.path.join(g4, R.TEXT_DIR, "d7d7d7d7d7d7.json")) and open(_outside).read() == "must survive")
+
+
 # ---- once -------------------------------------------------------------------------------------------------------
 sp = os.path.join(tempfile.mkdtemp(dir=tmp), "seen")
 seen = R.Seen(sp)

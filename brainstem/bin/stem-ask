@@ -533,6 +533,47 @@ def _selftest_verify(tmp, me):
     ok, line, notes = R.verify_resolved(fid, lines(), keys=TP, now=T)
     assert ok and notes == ["ignored 1 earlier answer line(s) that do not verify"], (line, notes)
 
+    # c2) WHAT IS SHOWN IS WHAT IS COPIED: a question's text, labels and spec lose every control and format character
+    #     before any reader has them; an ordinary question keeps its version; an ANSWER is never rewritten
+    for name, chars in (("C0", "\x00\x01\x07\x08\x1b"), ("DEL", "\x7f"), ("C1 incl. CSI", "\x80\x9b\x9f"),
+                        ("bidi embeddings/overrides", "\u202a\u202b\u202c\u202d\u202e"),
+                        ("bidi isolates", "\u2066\u2067\u2068\u2069"), ("zero-width and marks", "\u200b\u200c\u200d\u200e\u200f"),
+                        ("BOM", "\ufeff"), ("soft hyphen", "\u00ad")):
+        assert R._shown_text("rm -rf ./bu" + chars + "ild") == "rm -rf ./build", (name, R._shown_text("bu" + chars + "ild"))
+        assert R._shown("bu" + chars + "ild") == "build", name
+    plain = "caf\u00e9 \u2014 \u65e5\u672c \U0001f600"
+    assert R._shown_text(plain) == plain and R._shown(plain + "\tx  y\n") == plain + "\tx  y\n" and R._shown(7) == 7
+    assert R._shown_text("\U0001f468\u200d\U0001f4bb ok?") == "\U0001f468\U0001f4bb ok?", "a joined emoji is split, on purpose"
+
+    def shown_one(kind, text, spec):
+        ev = C.ask_event("20990101-abcdef", C.ASK_OPEN, "harbor", "q", now=T)
+        ev["ask"].update(text=text, kind=kind, spec=spec)
+        return ev, R.collect(lines=[json.dumps(ev)], board=[])[0]
+    _ev, one = shown_one("choose", "run ./bu\u202eild?", {"options": ["ye\u200bs", "no"]})
+    assert one["text"] == "run ./build?" and one["options"] == ["yes", "no"], one
+    assert one == shown_one("choose", "run ./build?", {"options": ["yes", "no"]})[1], "the version is of what is shown"
+    _ev, one = shown_one("enter-secret", "q", {"name": "KE\u200bY", "sink": "va\u202eult"})
+    assert one["spec"] == {"name": "KEY", "sink": "vault"}, one
+    # labels that differ only by what is not shown would share one signature; a hidden character does not hide the
+    # reserved label: neither is ever a choice
+    for opts in (["yes", "yes\u200b"], [C.DISMISS_LABEL[:3] + "\u200b" + C.DISMISS_LABEL[3:], "no"], ["\u200b", "no"]):
+        _ev, one = shown_one("choose", "q", {"options": opts})
+        assert one["kind"] == "answer" and "options" not in one, (opts, one)
+    # a question opened before this filter: its version moved, and an answer signed over the OLD text does not verify
+    old_ev, new = shown_one("answer", "deploy bu\u202eild?", {})
+    old = R.public_item(dict(new, text="deploy bu\u202eild?"))
+    assert old["version"] != R.public_item(new)["version"]
+    was = resolved(old["id"], old, text="yes")
+    assert not R.verify_resolved(old["id"], [json.dumps(old_ev), json.dumps(was)], keys=TP, now=T)[0], \
+        "signed over text the reader no longer shows: refused, never verified wrongly"
+    now_ok = resolved(new["id"], R.public_item(new), text="yes")
+    assert R.verify_resolved(new["id"], [json.dumps(old_ev), json.dumps(now_ok)], keys=TP, now=T)[0], "answered again: verifies"
+    # an answer that itself carries such a character is checked exactly as signed
+    raw = resolved(new["id"], R.public_item(new), text="ye\u200bs")
+    assert R.verify_resolved(new["id"], [json.dumps(old_ev), json.dumps(raw)], keys=TP, now=T)[0], "the answer as signed"
+    raw["ask"]["answer_text"] = "yes"
+    assert not R.verify_resolved(new["id"], [json.dumps(old_ev), json.dumps(raw)], keys=TP, now=T)[0], "a cleaned answer is not it"
+
     # d) TAMPERED, one field at a time, each on its own copy of the bus
     tid = mint("deploy?", "--free-text")
     tit = item(tid)

@@ -3,8 +3,8 @@
 
 The Conductor dispatches *prompts*, never permissions. So this refuses to type
 into a pane whose footer classifies as `dialog` (a permission or choice prompt
-is on screen) — exit 2, with the line that triggered it. --force exists for a
-human who is looking at the pane; the Conductor must not use it.
+is on screen) — exit 2, with the line that triggered it, --force or not. --force
+is for a human who is looking at the pane; the Conductor must not use it.
 
 It refuses on `never-started` for the same exit code and a blunter reason:
 there is no Claude Code in that window, so the "instruction" would be handed to
@@ -16,11 +16,14 @@ quoting the error, and sends.
 
 Keys go in as `send-keys -l` (literal — the text is never interpreted as tmux
 key names) followed by a separate `send-keys Enter`, which is the only sequence
-that reliably submits a Claude Code composer.
+that reliably submits a Claude Code composer. When this types directly (stemd is
+down, --no-daemon, --clear-first) it reads the pane between the two: Enter follows
+only when the composer holds exactly the text. --force drops that last condition
+and no other: a dialog, or a pane that cannot be read, never gets an Enter.
 
   stem-send fitness "run the pgn parser tests and fix what breaks"
   stem-send fitness --clear-first "new topic: wire the book into the eval loop"
-  stem-send fitness --force "…"        # human override, dialog and all
+  stem-send fitness --force "…"        # human override: a draft or a shell, never a dialog
   stem-send lane-b --kind verdict --re "fix-public a3d8b781" --sha-of fix-public --repo .
       --verdict "PASS-WITH-NITS (public)" --evidence REPORT.md     # one ENV1 envelope
   stem-send --selftest
@@ -35,17 +38,20 @@ pane, bare ❯, token nudge gone), then sends the text — for when the next tas
 is unrelated and the context is worth the tokens it costs.
 
 Exit codes: 0 sent · 1 bad usage / no such session / no server · 2 refused, the
-pane is unsafe to type into (a dialog, or no Claude Code in it) · 3 THE TEXT IS
-NOT IN THE PANE: either --clear-first timed out (the /clear was sent, the text
-was NOT), or the daemon queued it and nothing has confirmed delivery yet, or
-the daemon took the request and never answered (it may be queued: check the
-bus before resending; nothing is typed on that path).
+pane is unsafe to type into (a dialog, or no Claude Code in it) · 3 THE TEXT WAS
+NOT DELIVERED: --clear-first timed out (the /clear was sent, the text was NOT),
+or the daemon queued it and nothing has confirmed delivery yet, or the daemon
+took the request and never answered (it may be queued: check the bus before
+resending; nothing is typed on that path), or it was typed directly and Enter
+was withheld (the pane could not be read, a dialog came up, or the composer is
+not exactly the text): the line is left there and an ask is open.
 
-0 MEANS THE TEXT IS IN THE PANE, on every path that returns it. The ordinary
-queued send therefore exits 3, not 0 — stemd has taken the message, which is not
-the same as the session receiving it, and a caller that cannot tell those apart
-will report work as dispatched that never arrived. `--wait` turns the 3 into a
-real answer by blocking on the bus for the `sent` event.
+0 MEANS THE TEXT WENT INTO THE PANE AND ENTER AFTER IT, on every path that
+returns it. The ordinary queued send therefore exits 3, not 0 — stemd has
+taken the message, which is not the same as the session receiving it, and a
+caller that cannot tell those apart will report work as dispatched that never
+arrived. `--wait` turns the 3 into a real answer by blocking on the bus for
+the `sent` event.
 """
 import argparse
 import json
@@ -61,20 +67,84 @@ import _stem as C  # noqa: E402
 import _stem_envelope as E  # noqa: E402
 
 PROG = "stem-send"
-SETTLE = 0.2          # pause between the literal text and Enter
 POLL = 0.5            # --clear-first poll interval
 TIMEOUT = 15.0        # --clear-first patience
 
 
-def send_text(wid, text, settle=SETTLE, gap=C.SEND_GAP):
-    """Space, then type. (ok, why).
+def type_then_look(target, text, harness="claude", force=False):
+    """Type `text`, READ THE PANE, then Enter: ("sent" | "failed" | "held", why).
 
-    Both halves live in _stem now: the minimum interval between writes to one
-    pane, and the check that BOTH send-keys calls actually succeeded. This used
-    to fire and forget, which meant a failed Enter reported success while an
-    unsent line sat in the pane."""
-    C.space_sends(wid, gap)
-    return C.send_keys(wid, text, settle)
+    The direct path used to press Enter 0.2 s after typing without looking, so a
+    dialog that came up in between, or a line somebody was typing, took that
+    Enter. Now the pane is read until the text shows (or the wait runs out) and
+    once more just before Enter, which is pressed only when the composer holds
+    EXACTLY this text. stemd's queue lets a text that never showed through,
+    because it checks afterwards what became of it; nothing checks here, so an
+    empty or half-drawn composer holds too. Nothing is ever cleared: the pane
+    does not say which characters are whose.
+
+    `force` drops the comparison with the text (a person means to type onto what
+    is there) and nothing else: an unreadable pane and a dialog always hold."""
+    try:
+        text, spilled = C.spill_text(text)
+    except OSError:
+        spilled = None                 # cannot spill: type it, as send_keys does, rather than drop it
+    ok, why = C.type_text(target, text)
+    if not ok:
+        return "failed", why
+    paste = harness != "codex" and C.paste_sized(text)
+    waited, limit = 0.0, C.RENDER_WAIT_PASTE if paste else C.RENDER_WAIT
+    while waited < limit:
+        time.sleep(C.RENDER_POLL)
+        waited += C.RENDER_POLL
+        if C.composer_fit(C.capture(target, C.VERIFY_ROWS, esc=True), text, harness) \
+                in ("exact", "extra"):
+            break
+    time.sleep(C.ENTER_SETTLE)
+    rows = C.capture(target, C.VERIFY_ROWS, esc=True)
+    why = C.enter_hold(rows, text, harness)
+    if not why and not force:
+        fit = C.composer_fit(rows, text, harness)
+        if fit == "extra":
+            why = "the composer holds something other than the typed text alone"
+        elif fit != "exact":
+            why = C.HELD_NOT_SHOWN
+    if why:
+        return "held", why
+    ok, why = C.press_enter(target)
+    if not ok:
+        return "failed", ("text typed into %s but %s — an unsent line is sitting in "
+                          "that composer" % (target, why))
+    return "sent", "sent to %s" % target + (" (full text spilled to %s)" % spilled if spilled else "")
+
+
+def report_held(session, tgt, wid, text, why):
+    """Typed, Enter WITHHELD: the ask FIRST, then the outcome line, as stemd
+    writes them (a crash between the two loses the line, never the ask). The
+    ask is the shared fixed template: no message text, nothing off the pane.
+    The line is `send-unsubmitted` with `enter_withheld`, never `sent`."""
+    now = int(time.time())
+    mid = "direct." + os.urandom(4).hex()          # ties the ask to its line; no queue holds this id
+    asked = C.append_event(C.ask_event(
+        C.new_ask_id(now), C.ASK_OPEN, session, C.withheld_ask_text(session, mid, why, PROG), now=now))
+    ev = {"ts": now, "session": session, "window": wid, "state": "send-unsubmitted",
+          "msg": "%s: typed, Enter NOT pressed (%s); the line is left in the composer%s"
+                 % (PROG, why, "; an ask is open" if asked else ""),
+          "cwd": "", "ntype": "", "source": PROG, "mid": mid,
+          "last_msg": text[:C.SEND_TEXT_MAX], "enter_withheld": True}
+    if tgt != wid:
+        ev["target"] = tgt
+    who = C.actor()
+    if who:
+        ev["actor"] = who
+    C.append_event(ev)
+    sys.stderr.write(
+        "%s: NOT submitted — the text was typed into %s and Enter was not pressed: %s.\n"
+        "  the line is still in that composer%s. `stem-peek %s` to read the pane; do not resend "
+        "until it is dealt with.\n"
+        % (PROG, session, why, ", and an ask is open" if asked
+           else ", and the ask could NOT be written to the bus", session))
+    return 3
 
 
 def wait_fresh(wid, before, poll=POLL, timeout=TIMEOUT, harness="claude"):
@@ -472,7 +542,10 @@ def send_envelope(a):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog=PROG, description="guarded send into an agent pane")
     ap.add_argument("--force", action="store_true",
-                    help="send even if a dialog is on screen (humans only)")
+                    help="type even if the composer already holds a line, or no "
+                         "Claude Code runs there (humans only). Never past a "
+                         "dialog it recognises, or a pane that cannot be read: "
+                         "those two hold with or without it")
     ap.add_argument("--clear-first", action="store_true",
                     help="/clear, wait for a fresh prompt, then send")
     ap.add_argument("--poll", type=float, default=POLL, help=argparse.SUPPRESS)
@@ -486,7 +559,10 @@ def main(argv=None):
                          "line; it skips only the WAIT, not the safety "
                          "checks. What it gives up is the daemon's bookkeeping "
                          "— bus records, send spacing, per-session ordering "
-                         "and the echo-race re-capture")
+                         "and the echo-race re-capture. After typing it reads "
+                         "the pane again and presses Enter only when the "
+                         "composer holds exactly this text; otherwise the text "
+                         "stays, an ask is opened and the exit code is 3")
     ap.add_argument("--send-gap", type=float, default=C.SEND_GAP,
                     help="minimum seconds since the last write to this pane "
                          "(default %.1f; back-to-back writes jam the TUI)" % C.SEND_GAP)
@@ -723,11 +799,19 @@ def main(argv=None):
     harness = C.target_harness(wid, panes_s)
     before = C.capture(tgt, C.CAPTURE_FOOTER)
     f = C.classify(before, harness)
-    if f.state == "dialog" and not a.force:
+    # AN UNREADABLE PANE HOLDS, --force AS WELL (the security review's ruling): it may be showing a dialog, or
+    # somebody's half-typed line. Both reads count: a second one that failed used to pass as "no draft".
+    draft = C.capture(tgt, C.CAPTURE_FOOTER, esc=True)
+    if not all(any((r or "").strip() for r in rows or ()) for rows in (before, draft)):
+        sys.stderr.write("%s: refusing — %s's pane could not be read, so nothing was typed. "
+                         "--force does not cover that.\n" % (PROG, a.session))
+        return 2
+    # A dialog holds with --force too: keys typed into one can answer it before any Enter.
+    if f.state == "dialog":
         sys.stderr.write(
             "%s: refusing — %s has a dialog on screen and this never answers one.\n"
             "  saw: %s\n"
-            "  a human decides this. `stem-peek %s` to read it; --force to override.\n"
+            "  a human decides this. `stem-peek %s` to read it; --force does not override it.\n"
             % (PROG, a.session, f.why, a.session))
         return 2
     if f.state == "never-started" and not a.force:
@@ -752,8 +836,7 @@ def main(argv=None):
     # It does NOT refuse on `working`: a busy pane with a bare composer is the
     # case this path exists for, and Claude Code queues the text as a
     # follow-up. Only an actual draft stops it.
-    composer, why_c = C.composer_state(
-        C.capture(tgt, C.CAPTURE_FOOTER, esc=True), harness, f.state)
+    composer, why_c = C.composer_state(draft, harness, f.state)
     if composer == "typed" and not a.force:
         sys.stderr.write(
             "%s: refusing — there is already a line in %s's composer.\n"
@@ -770,7 +853,7 @@ def main(argv=None):
         sys.stderr.write("%s: --force: typing onto a composer that already "
                          "holds %s\n" % (PROG, why_c))
 
-    if f.state in ("dialog", "never-started"):
+    if f.state == "never-started":
         sys.stderr.write("%s: --force: typing past %s on %s\n"
                          % (PROG, f.state, a.session))
     elif f.state == "working":
@@ -781,14 +864,22 @@ def main(argv=None):
         sys.stderr.write("%s: note: %s died on %r — sending restarts it\n"
                          % (PROG, a.session, f.why))
 
+    # --force: typed onto what is there, so it is never compared with it. See type_then_look.
+    def deliver(body):
+        C.space_sends(tgt, a.send_gap)
+        return type_then_look(tgt, body, harness, force=a.force)
+
     if a.clear_first and a.require_idle and lane_rotate_off():
         # stemd's lane rotation: its kill switch, read once more right before the /clear is typed
         # (anything at the path, or a path that cannot be examined, means stop). Nothing typed.
         sys.stderr.write("%s: refusing — the lane-rotate kill switch is on; nothing was typed.\n" % PROG)
         return 2
     if a.clear_first:
-        ok, why = send_text(tgt, "/clear", gap=a.send_gap)
-        if not ok:
+        state, why = deliver("/clear")
+        if state == "held":
+            sys.stderr.write("%s: /clear was not submitted, so the text was NOT typed.\n" % PROG)
+            return report_held(a.session, tgt, wid, "/clear", why)
+        if state != "sent":
             C.die(PROG, "could not send /clear to %s: %s" % (a.session, why))
         if not wait_fresh(tgt, before, a.poll, a.timeout, harness):
             sys.stderr.write(
@@ -796,8 +887,10 @@ def main(argv=None):
                 % (PROG, a.session, a.timeout))
             return 3
 
-    ok, why = send_text(tgt, text, gap=a.send_gap)
-    if not ok:
+    state, why = deliver(text)
+    if state == "held":
+        return report_held(a.session, tgt, wid, text, why)
+    if state != "sent":
         C.die(PROG, why)
 
     # THE DIRECT PATH LEFT NO TRACE AT ALL, and that turned out to matter more
@@ -887,11 +980,13 @@ def _selftest():
             "or DNS (ENOTFOUND)\n\n✻ Crunched for 2m 59s\n\n" + idle)
     shell = "alice@host-a orchard ❯ "
 
-    def fake(panes):
+    def fake(panes, after=None):
         d = os.path.join(tmp, "fake-%d" % fake.n)
         fake.n += 1
         wins = [("proj", 1, "@4", "agent", "idle", 1700000000)]
-        env = C.fake_tmux(d, wins, panes)
+        # echo: a typed line shows in the composer, as in a real pane, so the look before
+        # Enter has something to read; `after` is what the pane shows instead of it
+        env = C.fake_tmux(d, wins, panes, echo=True, after=after)
         env["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit")
         # THE ROLE IS PINNED: this machine is the conductor (no conductor.json)
         # unless a test says otherwise, so a runner host's own record cannot
@@ -954,7 +1049,7 @@ def _selftest():
         dd = os.path.join(tmp, "fake-collide")
         envc = C.fake_tmux(dd, [("alpha", 1, "@4", "agent", "idle", 1700000000),
                                 ("beta", 1, "@4", "agent", "idle", 1700000000)],
-                           {"=alpha:1": idle, "=beta:1": idle})
+                           {"=alpha:1": idle, "=beta:1": idle}, echo=True)
         envc["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit")
         envc["GB_CONDUCTOR"] = os.path.join(tmp, "no-conductor.json")
         rc, out, err = C.run_tool(me, ["alpha", "ship", "it"], envc)
@@ -976,7 +1071,7 @@ def _selftest():
         envp = C.fake_tmux(dp, [("alpha", 1, "@4", "agent", "idle", 1700000000),
                                 ("beta", 1, "@4", "agent", "idle", 1700000000)],
                            {"=alpha:1.0": idle, "=beta:1.0": idle},
-                           pane_rows=[prow("alpha", ["1", "0"]), prow("beta", ["1", "0"])])
+                           pane_rows=[prow("alpha", ["1", "0"]), prow("beta", ["1", "0"])], echo=True)
         envp["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit-pane")
         envp["GB_CONDUCTOR"] = os.path.join(tmp, "no-conductor.json")
         rc, out, err = C.run_tool(me, ["alpha", "ship", "it"], envp)
@@ -1010,7 +1105,7 @@ def _selftest():
                            {"=alpha:1": idle, "=beta:1": idle},
                            pane_rows=[prow("alpha", ["1", "0"]).replace("claude", "bash"),
                                       prow("alpha", ["1", "1"]).replace("claude", "bash").replace("%1", "%2"),
-                                      prow("beta", ["1", "0"]).replace("claude", "bash")])
+                                      prow("beta", ["1", "0"]).replace("claude", "bash")], echo=True)
         envm["CC_COCKPIT_STATE"] = os.path.join(tmp, "cockpit")
         envm["GB_CONDUCTOR"] = os.path.join(tmp, "no-conductor.json")
         rc, out, err = C.run_tool(me, ["alpha", "ship", "it"], envm)
@@ -1226,8 +1321,11 @@ def _selftest():
         #     mutation cleanly. Against a real tmux it is the whole ballgame: a
         #     stripped capture makes a dim suggestion byte-identical to a typed
         #     line and this send would refuse on nearly every idle pane.
+        #     (Only the reads BEFORE the first key count: the look after typing keeps its escapes too.)
+        calls = C.fake_log(d)
+        first = next(i for i, c in enumerate(calls) if c[:1] == ["send-keys"])
         assert any(c[:2] == ["capture-pane", "-p"] and "-e" in c
-                   for c in C.fake_log(d)), \
+                   for c in calls[:first]), \
             "the composer capture must keep its escapes: %r" % C.fake_log(d)
 
         # 2e) A BUSY PANE WITH A BARE COMPOSER IS THE CASE THIS PATH EXISTS FOR.
@@ -1257,6 +1355,139 @@ def _selftest():
         assert "already a line" in err and "halfway through" in err, err
         assert keys(d) == [], keys(d)
 
+        #     ...and when only the SECOND read fails (the one that looks for a draft), it is not "no draft":
+        #     that typed onto the line above, once, on a node too slow to answer (2026-12-24).
+        for force in ([], ["--force"]):
+            for frames in ([SPIN + typing, ""], [idle, ""], ["", idle]):
+                d, env = fake({"@4": frames})
+                rc, out, err = C.run_tool(me, force + ["proj", "carry on"], env)
+                assert rc == 2 and keys(d) == [] and "could not be read" in err, (force, frames[1:], rc, err, keys(d))
+
+        # 2g) THE LOOK BETWEEN TYPING AND ENTER. This path used to press Enter 0.2 s
+        #     after typing without reading anything, so whatever was on screen by
+        #     then took it. Each case types the text once, presses NO Enter, leaves
+        #     the line there, writes one fixed-wording ask and then
+        #     `send-unsubmitted`, never `sent`, and exits 3.
+        bus_f = os.path.join(tmp, "cockpit", "events.jsonl")
+
+        def bus_since(n):
+            with open(bus_f, encoding="utf-8") as f:
+                return [json.loads(l) for l in f if l.strip()][n:]
+
+        def composer(text):
+            return idle.replace("❯ ", "❯ " + text)
+        said = "carry on with zebra"
+        n0 = len(bus_since(0))
+        d, env = fake({"@4": idle})
+        rc, out, err = C.run_tool(me, ["proj", said], env)
+        assert rc == 0 and keys(d) == [["send-keys", "-t", "@4", "-l", "--", said],
+                                       ["send-keys", "-t", "@4", "Enter"]], (rc, err, keys(d))
+        assert [e["state"] for e in bus_since(n0)] == ["sent"], bus_since(n0)
+        for what, after, why in (
+                ("a blank screen", "", C.HELD_UNREADABLE),
+                ("no answer from tmux", None, C.HELD_UNREADABLE),
+                ("a dialog came up", dialog, C.HELD_DIALOG),
+                ("somebody's text after ours", composer(said + " and someone's half"),
+                 "the composer holds something other than the typed text alone"),
+                ("somebody's text before ours", composer("someone " + said),
+                 "the composer holds something other than the typed text alone"),
+                ("half of it showed", composer("carry on"), C.HELD_NOT_SHOWN),
+                ("an empty composer", idle, C.HELD_NOT_SHOWN)):
+            for flags in ([], ["--no-daemon"]):
+                n0 = len(bus_since(0))
+                d, env = fake({"@4": idle}, after={"@4": after})
+                rc, out, err = C.run_tool(me, flags + ["proj", said], env)
+                assert keys(d) == [["send-keys", "-t", "@4", "-l", "--", said]], (what, "Enter was pressed", keys(d))
+                assert rc == 3 and "NOT submitted" in err and why in err and "sent to" not in out, (what, rc, out, err)
+                evs = bus_since(n0)
+                assert [e["state"] for e in evs] == [C.ASK_OPEN, "send-unsubmitted"], (what, evs)
+                ask, un = evs
+                assert "NOT submitted: %s. The line is still in that composer." % why in ask["ask"]["text"] \
+                    and un["mid"] in ask["ask"]["text"] and ask["ask"]["project"] == "proj", (what, ask)
+                assert "zebra" not in json.dumps(ask) and "someone" not in json.dumps(ask), (what, ask)
+                assert un["enter_withheld"] is True and un["source"] == PROG and un["last_msg"] == said, (what, un)
+        #     Our own words are not a dialog: a text that reads like one, shown exactly, is sent.
+        d, env = fake({"@4": idle})
+        rc, out, err = C.run_tool(me, ["proj", "Do you want to proceed? (y/n)"], env)
+        assert rc == 0 and len(keys(d)) == 2, (rc, err, keys(d))
+        #     --clear-first: a /clear that is held is where it stops; the text is never typed.
+        d, env = fake({"@4": stale}, after={"@4": dialog})
+        rc, out, err = C.run_tool(me, ["--clear-first", "--poll", "0.05", "--timeout", "2", "proj", said], env)
+        assert rc == 3 and keys(d) == [["send-keys", "-t", "@4", "-l", "--", "/clear"]], (rc, err, keys(d))
+        assert "the text was NOT typed" in err and C.HELD_DIALOG in err, err
+        #     A REAL SLASH MENU (fixtures/panes/slash-clear-menu-live-esc.txt, Claude Code 2.1.357): '/clear' typed,
+        #     not entered. The composer is what stands between the two rules. The suggestion row under the lower rule
+        #     starts with the same prompt and command, and reading it instead would hold every --clear-first.
+        with open(os.path.join(os.path.dirname(os.path.dirname(me)), "fixtures", "panes",
+                               "slash-clear-menu-live-esc.txt"), encoding="utf-8") as f:
+            menu = f.read()
+        mrows = menu.split("\n")
+        assert sum(1 for r in mrows if C._squash(C.strip_sgr(r)).startswith("\u276f/clear")) == 2, "composer and suggestion"
+        assert C.composer_text(mrows) == "/clear", C.composer_text(mrows)
+        assert C.composer_fit(mrows, "/clear") == "exact" and C.enter_hold(mrows, "/clear") == ""
+        assert C.composer_state(mrows)[0] == "typed", "a line somebody typed there is still a line"
+        assert C.composer_fit([r.replace("/clear\x1b[39m", "/clear x\x1b[39m") for r in mrows], "/clear") == "extra", \
+            "more than ours, between the rules, still counts"
+        #     the menu's row can never stand in for an empty composer
+        bare = [r.replace("/clear\x1b[39m", "\x1b[39m") if r.startswith("\x1b[39m\u276f") else r for r in mrows]
+        assert C.composer_text(bare) == "" and C.composer_fit(bare, "/clear") == "empty", C.composer_text(bare)
+        #     a fresh pane's ghost suggestion is not somebody's text, alone or beside that menu
+        ghost = idle.replace("\u276f ", "\u276f \x1b[2mTry \"refactor <filepath>\"\x1b[0m").split("\n")
+        assert C.composer_state(ghost)[0] == "clear" and C.composer_text(ghost) == "" \
+            and C.composer_fit(ghost, "/clear") == "empty", C.composer_text(ghost)
+        #     THE REAL GHOST (fixtures/panes/unknown-auto-mode-ghost-live-esc.txt), and U+00A0 after the prompt on both screens
+        with open(os.path.join(os.path.dirname(os.path.dirname(me)), "fixtures", "panes",
+                               "unknown-auto-mode-ghost-live-esc.txt"), encoding="utf-8") as f:
+            fresh = f.read()
+        frows = fresh.split("\n")
+        assert "\u276f\u00a0" in fresh and "\u276f\u00a0" in menu, "both captures carry the no-break space"
+        assert C.composer_state(frows)[0] == "clear" and C.composer_text(frows) == "" \
+            and C.composer_fit(frows, "/clear") == "empty", C.composer_text(frows)
+        #     a ghost painted in a COLOUR is not known to be a ghost: it is never taken for ours, before or after typing
+        paint = fresh.replace("\x1b[2mTry", "\x1b[38;5;248mTry").split("\n")
+        assert C.composer_state(paint)[0] == "typed" and C.composer_fit(paint, "/clear") == "extra", C.composer_text(paint)
+        #     our own text counts whatever colour it is painted in; with a coloured tail after it, it does not
+        assert C.composer_fit([r.replace("/clear\x1b[39m", "/clear\x1b[38;5;248m now\x1b[39m") for r in mrows],
+                              "/clear") == "extra"
+        #     faint text is never evidence that ours was typed
+        assert C.composer_fit(fresh.replace("Try \"edit <filepath> to\u2026\"", "/clear").split("\n"), "/clear") == "empty"
+        #     end to end from that fresh screen: typed, shown, one Enter
+        d, env = fake({"@4": fresh})
+        rc, out, err = C.run_tool(me, ["proj", said], env)
+        assert rc == 0 and keys(d) == [["send-keys", "-t", "@4", "-l", "--", said],
+                                       ["send-keys", "-t", "@4", "Enter"]], (rc, err, keys(d))
+        #     AN UNSENT PASTE (fixtures/panes/unknown-pasted-unsent-live-esc.txt) is somebody's text, painted like any text
+        with open(os.path.join(os.path.dirname(os.path.dirname(me)), "fixtures", "panes",
+                               "unknown-pasted-unsent-live-esc.txt"), encoding="utf-8") as f:
+            paste = f.read()
+        prows = paste.split("\n")
+        assert C.composer_state(prows)[0] == "typed" and "[Pasted text #1" in C.composer_text(prows) \
+            and C.composer_fit(prows, "/clear") == "extra", C.composer_text(prows)
+        for flags in ([], ["--clear-first"]):          # already there: nothing is typed over it
+            d, env = fake({"@4": paste})
+            rc, out, err = C.run_tool(me, flags + ["proj", said], env)
+            assert rc == 2 and keys(d) == [], (flags, rc, err, keys(d))
+        d, env = fake({"@4": idle}, after={"@4": paste})      # it came while we typed: no Enter
+        rc, out, err = C.run_tool(me, ["proj", said], env)
+        assert rc == 3 and keys(d) == [["send-keys", "-t", "@4", "-l", "--", said]], (rc, err, keys(d))
+        #     end to end: over that screen /clear gets its Enter. (The fake shows it for the next text too, and
+        #     there it is not our text, so that one holds.)
+        d, env = fake({"@4": [stale, stale, idle, idle]}, after={"@4": menu})
+        rc, out, err = C.run_tool(me, ["--clear-first", "--poll", "0.05", "--timeout", "2", "proj", said], env)
+        assert keys(d) == [["send-keys", "-t", "@4", "-l", "--", "/clear"], ["send-keys", "-t", "@4", "Enter"],
+                           ["send-keys", "-t", "@4", "-l", "--", said]] and rc == 3, (rc, err, keys(d))
+        #     --force: a dialog that comes up after typing, or a pane that cannot be read, still gets
+        #     no Enter; only the comparison with the text is dropped (2c), for a draft or a shell.
+        for after, why in ((dialog, C.HELD_DIALOG), ("", C.HELD_UNREADABLE), (None, C.HELD_UNREADABLE)):
+            n0 = len(bus_since(0))
+            d, env = fake({"@4": idle}, after={"@4": after})
+            rc, out, err = C.run_tool(me, ["--force", "proj", said], env)
+            assert rc == 3 and keys(d) == [["send-keys", "-t", "@4", "-l", "--", said]], (why, rc, err, keys(d))
+            assert [e["state"] for e in bus_since(n0)] == [C.ASK_OPEN, "send-unsubmitted"] and why in err, (why, err)
+        d, env = fake({"@4": idle}, after={"@4": composer("someone " + said)})
+        rc, out, err = C.run_tool(me, ["--force", "proj", said], env)
+        assert rc == 0 and len(keys(d)) == 2, ("--force over somebody's text is its purpose", rc, err, keys(d))
+
         # 2b) no Claude Code in the window: refuse. The pane looks idle — that
         #     `❯` is zsh's — so without the never-started class this would type
         #     an English sentence at a shell and press Enter.
@@ -1276,10 +1507,14 @@ def _selftest():
                             "resume where you stopped"],
                            ["send-keys", "-t", "@4", "Enter"]], keys(d)
 
-        # 3) --force is the human override, for both refusals.
+        # 3) --force is the human override for a shell (and a draft, 2c). NEVER for a dialog, or for a pane that
+        #    cannot be read: not one key is typed, since a typed "1" or "y" can answer a dialog by itself.
         d, env = fake({"@4": dialog})
         rc, out, err = C.run_tool(me, ["--force", "proj", "yes go"], env)
-        assert rc == 0 and len(keys(d)) == 2, (rc, keys(d))
+        assert rc == 2 and keys(d) == [] and "dialog on screen" in err, (rc, err, keys(d))
+        d, env = fake({"@4": ""})
+        rc, out, err = C.run_tool(me, ["--force", "proj", "yes go"], env)
+        assert rc == 2 and keys(d) == [] and "could not be read" in err, (rc, err, keys(d))
         d, env = fake({"@4": shell})
         rc, out, err = C.run_tool(me, ["--force", "proj", "ls"], env)
         assert rc == 0 and len(keys(d)) == 2, (rc, keys(d))
@@ -1306,9 +1541,12 @@ def _selftest():
             d, env = fake({"@4": pane_text})
             rc, out, err = C.run_tool(me, ["--clear-first", "--require-idle", "proj", "stem-event: resume"], env)
             assert rc == 2 and keys(d) == [], (pane_text[:40], rc, err, keys(d))
-        d, env = fake({"@4": dialog})
-        rc, out, err = C.run_tool(me, ["--clear-first", "--require-idle", "--force", "proj", "x"], env)
-        assert rc == 2 and keys(d) == [] and "not idle" in err, (rc, err)
+        # --force does not lift it, whatever is on the screen. A dialog has its own refusal, and that one comes first.
+        for pane_text, why in ((idle, "not idle"), (SPIN + idle, "not idle"), (typing, "not idle"), (shell, "not idle"),
+                               (dialog, "has a dialog on screen")):
+            d, env = fake({"@4": pane_text})
+            rc, out, err = C.run_tool(me, ["--clear-first", "--require-idle", "--force", "proj", "x"], env)
+            assert rc == 2 and keys(d) == [] and why in err, (pane_text[:40], why, rc, err, keys(d))
         # ...and the lane-rotate kill switch, read again right before /clear is typed: on, nothing is typed
         d, env = fake({"@4": [stale, stale, idle, idle]})
         os.makedirs(env["CC_COCKPIT_STATE"], exist_ok=True)

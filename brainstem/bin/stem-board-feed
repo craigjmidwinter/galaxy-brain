@@ -681,7 +681,7 @@ def _selftest(tmp, check):
     lane["sessions"][0]["name"] = "worker-1:lane-landmarks2"
     check(not [r for r, _ in F.validate(lane, now) if r.startswith("device:")],
           "9 a lane name is not a device id")
-    for ok in ("lane-landmarks2", "landmarks12", "castsmith007", "worker-1",
+    for ok in ("lane-landmarks2", "landmarks12", "renderlane007", "worker-1",
                "panel-platform-steward3"):
         check(not F.string_problems(ok) and F.plain(ok, 64) == ok, "9 lane name passes %r" % ok)
     for dev in ("FAKE0SERIAL0", "09UZ7K3M2PQ", "A1B2C3D4E5", "landmarks1234",

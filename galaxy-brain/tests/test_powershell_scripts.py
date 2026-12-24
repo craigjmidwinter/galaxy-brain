@@ -57,6 +57,7 @@ import os
 import re
 import shutil
 import subprocess
+import types
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -419,9 +420,10 @@ class PsmuxServersProbeTest(unittest.TestCase):
         self.text = text
         self.source = text[text.index("$probeSource = @'\n") + 18:text.index("\n'@\n")]
 
-    def _functions(self):
+    def _functions(self, own_pid=9999):
         start, end = self.source.index("def alive("), self.source.index("def asked(")
-        scope = {"os": os}
+        # a stand-in os: the probe skips its own pid, and the real one can equal a made-up pid below
+        scope = {"os": types.SimpleNamespace(getpid=lambda: own_pid)}
         exec(self.source[start:end], scope)
         return scope
 
@@ -439,6 +441,12 @@ class PsmuxServersProbeTest(unittest.TestCase):
         scope["grow"](reused, tracked)
         self.assertEqual({10: 100}, tracked)
         self.assertEqual([], scope["alive"](reused, tracked))
+
+    def test_the_probe_never_tracks_itself(self):
+        tracked = {10: 100}
+        self._functions(own_pid=11)["grow"]({10: (1, "psmux.exe", 100), 11: (10, "python.exe", 110),
+                                              12: (10, "powershell.exe", 120)}, tracked)
+        self.assertEqual({10: 100, 12: 120}, tracked)
 
     def test_no_cim_and_the_pids_are_psmux_own(self):
         for word in ("CimInstance", "WmiObject"):

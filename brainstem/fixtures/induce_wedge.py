@@ -108,7 +108,7 @@ assert fired == [], ("fired on a session that had already finished its turn — 
 #     zero true ones. Measured on the live fleet 2026-08-27:
 #
 #       getvect             state=done  pane=unknown  act 21s
-#       oscarsoutsider-com  state=idle  pane=unknown  act 780s
+#       docs-site           state=idle  pane=unknown  act 780s
 #       devlog              state=idle  pane=unknown
 #       galaxy-brain        state=idle  pane=unknown
 #

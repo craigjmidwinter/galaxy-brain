@@ -63,10 +63,11 @@
           quiet terminal. Run four of them and your day becomes checking windows.</li>
         <li>Galaxy Brain reads each agent's screen and knows the difference between working, done,
           waiting on you and dead. A conductor, itself an agent, uses that to hand out the next
-          task and restart what died. Galaxy Brain never types into a session's permission dialog:
-          those stay yours (the conductor itself runs with prompts off).</li>
+          task and restart what died. Galaxy Brain checks the screen before it types and again before it
+          presses Enter. If a permission dialog is open, nothing is typed and the question stays yours
+          (the conductor itself runs with prompts off).</li>
         <li>On the author's own fleet since August 2026: 10,354 jobs run, 41,816 messages
-          delivered to agents, 956 questions sent to one person's inbox. It is v0.1 and says so.</li>
+          delivered to agents, 956 questions sent to one person's inbox. It is early (v0.2) and says so.</li>
         <li><strong>Being built:</strong> typing into a session on another machine (the
           code is in this release, off by default, and not to be turned on until the security fix,
           see <a href="https://github.com/craigjmidwinter/galaxy-brain/blob/main/brainstem/docs/REMOTE-SEND.md">REMOTE-SEND.md</a>;
@@ -214,7 +215,7 @@ PASS tmux             /opt/homebrew/bin/tmux — attachable sessions available
     <div class="wrap">
       <p class="section-kicker">Status</p>
       <h2 id="status-heading">Pre-1.0, and honest about it</h2>
-      <p class="section-lede"><span style="color:var(--signal); font-family:var(--font-mono)">4085
+      <p class="section-lede"><span style="color:var(--signal); font-family:var(--font-mono)">4086
         tests</span> in the galaxy-brain layer pass on a clean checkout (a 6-core VM under Python 3.12.3 on 2026-12-24, 8 skips). The first cross-machine proof went green with a job
         posted on a laptop, claimed and run on a separate Proxmox VM, artifact hash verified
         independently. A third live runner — a real Windows 10 desktop — ran a 77-test suite end

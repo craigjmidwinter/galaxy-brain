@@ -53,7 +53,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-SOCKET = "stem-wedge-probe"
+# One server name per run: with a fixed name, two suites run at once by one user share a server, take
+# each other's session names and kill each other's panes.
+SOCKET = "stem-wedge-probe-%d" % os.getpid()
 
 # A frame that classify() must read as `working`. `esc to interrupt` is the
 # claude grammar's own marker — see _stem._ESC_INTERRUPT — so this is the real

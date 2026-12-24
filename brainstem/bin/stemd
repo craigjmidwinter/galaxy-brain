@@ -175,6 +175,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import _stem as C  # noqa: E402
+import _stem_json as BODYJSON  # noqa: E402
 import _stem_sessions as SESS  # noqa: E402
 import _stem_records as SREC  # noqa: E402
 import _stem_fedbearer as FB  # noqa: E402
@@ -2021,7 +2022,7 @@ class Fleet(object):
                 # explained by this line's absence. Measured 2026-08-27:
                 #
                 #   getvect             state=done     pane=unknown   act 21s
-                #   oscarsoutsider-com  state=idle     pane=unknown   act 780s
+                #   docs-site           state=idle     pane=unknown   act 780s
                 #   devlog              state=idle     pane=unknown
                 #   galaxy-brain        state=idle     pane=unknown
                 #
@@ -2674,16 +2675,13 @@ class Tails(object):
 BOOT_GRACE = 6.0        # seconds after first sight before a pane may be typed into
 REFUSAL_MEMORY = 50     # refused messages kept so a UI can show them
 STUCK_AFTER = 1800.0    # 30 min held -> reported as stuck (NOT force-delivered)
-# SUBMISSION IS VERIFIED (2026-10-23). See C.composer_holds for the incident.
-RENDER_WAIT = 2.0       # most seconds to wait for typed text to show before Enter
-# ...for a paste-sized text (C.paste_sized), which Claude Code folds into a
-# paste chip only once the whole burst has arrived (harbor 2026-11-10: not
-# visible 2 s after typing, nor 1.5 s after the Enter).
-RENDER_WAIT_PASTE = 8.0
-RENDER_POLL = 0.15
-ENTER_SETTLE = 0.3      # after the text shows, before Enter: past the paste window
+# Typed, and before Enter: shared with stem-send's direct path, so they live in _stem
+# (see its "typed, and before Enter" section, and C.composer_holds for the incident).
+RENDER_WAIT, RENDER_WAIT_PASTE, RENDER_POLL = C.RENDER_WAIT, C.RENDER_WAIT_PASTE, C.RENDER_POLL
+ENTER_SETTLE, VERIFY_ROWS = C.ENTER_SETTLE, C.VERIFY_ROWS
+DEEP_ROWS = 400         # the second look for a composer taller than VERIFY_ROWS
+composer_fit, composer_is_only_sent = C.composer_fit, C.composer_is_only_sent
 VERIFY_AFTER = 1.5      # first look at the composer after Enter
-VERIFY_ROWS = 40        # a long message wraps into a tall composer
 # S1 step 2 (the review's correction to D1a): send-unsubmitted is a claim made two
 # seconds after an Enter, and it was a false alarm 40 times on 2026-11-04. So
 # it is never an ask by itself. UNSUBMITTED_RECHECK seconds later the pane is
@@ -2842,29 +2840,6 @@ def midturn_pane_info(target):
         attached = None
     name = parts[2].strip() if len(parts) > 2 else ""
     return opted, attached, name
-
-
-def composer_fit(rows, text, harness="claude"):
-    """How the composer compares with `text`, just typed into it:
-
-      exact    everything in it is ours: composer_is_only_sent (a long send
-               may scroll its head out; a paste-sized one may be a chip)
-      partial  a strict prefix of it: still rendering
-      empty    nothing in it, or no composer could be read
-      extra    anything else: more than ours, or not ours. Somebody typed.
-
-    Whitespace-blind, as composer_holds is, because the TUI wraps and indents.
-    Codex has no chip, so a chip-shaped Codex composer is not exact."""
-    got = C.composer_text(rows, harness)
-    if got is None or not C._squash(got):
-        return "empty"
-    if harness == "codex" and C.chip_only(got):
-        return "extra"
-    if composer_is_only_sent(got, text):
-        return "exact"
-    if C._squash(text).startswith(C._squash(got)):
-        return "partial"
-    return "extra"
 
 
 def recheck_event(target, msg, outcome, now):
@@ -3844,28 +3819,12 @@ def composer_has_sent_then_more(composer, sent):
     return bool(tail) and tail in got and not got.endswith(tail)
 
 
-def composer_is_only_sent(composer, sent):
-    """True when EVERYTHING visible in the composer belongs to the sent text:
-    the composer is a tail of it (a long send scrolls its head out). Stricter
-    than C.composer_holds, which is true for a draft followed by our text,
-    and that draft is exactly what must be masked (fabric review on 5323337)."""
-    if C.chip_only(composer) and C.paste_sized(sent):
-        return True                    # our paste, folded into a chip
-    got = C._squash(composer or "")
-    return bool(got) and C._squash(sent or "").endswith(got)
-
-
 def mask_capture(rows, sent, harness="claude"):
     """(rows, composer_row, composer) with every row masked except the
     composer box and the footer, which are kept raw only when the composer is
     empty or ends with `sent`. composer: none | empty | sent | other."""
-    composer_any = C._CODEX_COMPOSER_ANY if harness == "codex" else C._COMPOSER_ANY
     plain = [C.strip_sgr(C.strip_ghost(r)) for r in (rows or [])]
-    start = None
-    for i in range(len(plain) - 1, -1, -1):
-        if composer_any.match(plain[i]):
-            start = i
-            break
+    start = C.composer_start(plain, harness)
     if start is None:
         return [mask_text(r) for r in plain], None, "none"
     text = C.composer_text(rows, harness) or ""
@@ -4875,8 +4834,8 @@ class Queues(object):
     def _withheld(self, target, msg, batch, why, now):
         """Typed, and Enter WITHHELD. Two causes, either or both:
 
-          unentered  R1: a dialog came up after typing, or (mid-turn) the text
-                     did not show exactly. An ask is minted from a fixed
+          unentered  R1: the pane could not be read after typing, a dialog
+                     came up, or (mid-turn) the text did not show exactly. An ask is minted from a fixed
                      template (stemd's asks carry no pane text), FIRST, so a
                      crash between the two loses the event line, never the ask.
           collision  the composer held MORE than what stemd typed: somebody
@@ -4893,10 +4852,7 @@ class Queues(object):
         self._take(target, msg)
         msg.typing = False
         if msg.unentered:
-            text = ("A message stemd typed into %s (id %s) was NOT submitted: %s. "
-                    "The line is still in that composer. Open the pane, deal with whatever "
-                    "is on screen yourself, then send or clear that line."
-                    % (msg.session, msg.id or "?", why))
+            text = C.withheld_ask_text(msg.session, msg.id, why)
             if self._append(C.ask_event(C.new_ask_id(now), C.ASK_OPEN, msg.session, text,
                                         now=now)):
                 self.asked += 1
@@ -5140,10 +5096,11 @@ class Queues(object):
         her composer: the TUI was still taking the burst as a paste, and the
         Enter went in as a newline. Waiting for the tail to render, plus
         ENTER_SETTLE, puts the Enter after the paste window. If the text never
-        shows (a slow repaint, a composer this reader cannot parse) Enter is
+        shows (a slow repaint) but the composer is there, Enter is
         pressed anyway and _verify_submit decides what happened, EXCEPT: the
-        composer holds more than our text (a collision), a dialog came up, or
-        a mid-turn note is not shown exactly. Then no Enter (see below)."""
+        pane cannot be read at all or has no composer, it holds more than our text (a
+        collision), a dialog came up, or a mid-turn note is not shown exactly.
+        Then no Enter (see below)."""
         sleep = sleep or time.sleep
         # A MID-TURN send is typed with its prefix, and only here, so every
         # path that does not type it keeps the body as queued. A failure puts
@@ -5176,6 +5133,9 @@ class Queues(object):
                 break
         sleep(ENTER_SETTLE)
         # AFTER typing and BEFORE Enter, read once more, on EVERY path.
+        #   (d) nothing could be read (tmux too slow, or gone): no Enter. An Enter
+        #       nobody can see could submit someone's half line or take a dialog's
+        #       first option. The text stays, and the same ask says so.
         #   (c) the composer holds MORE than our text: somebody typed. No Enter.
         #   R1  a dialog has come up (it would take this Enter as "1. Yes").
         #   R1  mid-turn only: the text must show EXACTLY, or no Enter. The idle
@@ -5187,13 +5147,17 @@ class Queues(object):
         fit = composer_fit(fin, msg.text, harness)
         if msg.midturn:
             held = self._midturn_hold_enter(fin, msg.text)
-        elif fin and (C.classify(C.without_composer(fin, harness), harness).state == "dialog"
-                      or (fit != "exact" and C.classify(fin, harness).state == "dialog")):
-            # Whole rows count only when the composer is not exactly ours: our
-            # own words ("(y/n)") must not read as a dialog.
-            held = "a dialog appeared while it was typed"
         else:
-            held = ""
+            held = C.enter_hold(fin, msg.text, harness)     # unreadable, then a dialog
+        if not held and not msg.midturn and C.composer_text(fin, harness) is None:
+            # (e) NO COMPOSER ON THE SCREEN, which composer_fit calls "empty" too: a menu nobody taught us
+            # would take the Enter, as a dialog would. It was there before typing (_fresh_before_type), so it
+            # went away. One innocent way: a long text in a narrow pane pushes the prompt row above the rows
+            # read so far. One deeper read, and only our exact text in it counts.
+            if composer_fit(C.capture(target, DEEP_ROWS, esc=True), msg.text, harness) == "exact":
+                fit = "exact"
+            else:
+                held = C.HELD_NO_COMPOSER
         if held:
             msg.unentered = True
             return False, held
@@ -5203,7 +5167,7 @@ class Queues(object):
             return False, "the composer holds more than the text stemd typed"
         if msg.midturn and fit != "exact":
             msg.unentered = True
-            return False, "the typed text did not show in the composer"
+            return False, C.HELD_NOT_SHOWN
         ok, why = C.press_enter(target)
         if not ok:
             msg.text, msg.midturn = body, False
@@ -5238,17 +5202,17 @@ class Queues(object):
         and only the footer rows are scanned, so transcript prose above the
         spinner cannot either."""
         if not rows or not any((r or "").strip() for r in rows):
-            return "the pane could not be read after typing"
+            return C.HELD_UNREADABLE
         # Classified WITHOUT the composer: whole rows would read our own note
         # as a dialog when it says "(y/n)". A dialog row the composer reader
         # mistook for the composer ("❯ 1. Yes") fails composer_fit.
         rest = C.without_composer(rows, "claude")
         if C.classify(rest, "claude").state == "dialog":
-            return "a dialog appeared while it was typed"
+            return C.HELD_DIALOG
         for line in [C.strip_sgr(r) for r in rest[-C.CAPTURE_FOOTER:]]:
             if C._CHOICE.search(line) or C._OPTION.search(line) or C._YN.search(line) \
                     or C._ASK.search(line):
-                return "a dialog appeared while it was typed"
+                return C.HELD_DIALOG
         return ""
 
     def _cap_dir(self):
@@ -7605,10 +7569,39 @@ def remote_send_pass(offset, queues, allow, seen, host, first=False, outcomes=No
     return new_off
 
 
+def remote_send_answered(lines, hosts):
+    """The security review: the request ids, among this machine's OWN requests, that their target has answered: an
+    accepted, refused or outcome line for the rid whose `origin` (stamped by the mirror that carried it here, never a claim in
+    the body) is the host the request was sent to. `hosts` maps rid -> to_host and is updated with this machine's own
+    `send-requested` lines (no `origin`) as they go by. Once answered, the target has claimed the rid and the runner has
+    fetched (or failed to fetch) the text, so the sender's kept copy is no longer needed. A forged answer could only drop a
+    text early: denial of service, never typing."""
+    out = []
+    for raw in lines:
+        text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+        if '"rid"' not in text:
+            continue
+        try:
+            ev = json.loads(text)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict) or not isinstance(ev.get("rid"), str) or not RSEND.RID_RE.match(ev["rid"]):
+            continue
+        state, origin = ev.get("state"), str(ev.get("origin") or "").strip().lower()
+        if state == RSEND.REQUESTED and not origin:
+            hosts[ev["rid"]] = str(ev.get("to_host") or "").strip().lower()
+        elif state in (RSEND.ACCEPTED, RSEND.REFUSED, RSEND.OUTCOME) and origin and hosts.get(ev["rid"]) == origin:
+            out.append(ev["rid"])
+    return out
+
+
 def remote_send_watch_pass(offset, watch, queues, now, first=False, max_chunks=64, kept=None):
     """One pass of the SENDER side's clock (RSEND.Watch): every request this machine recorded is followed until a target
     line answers it; one unanswered for RSEND.LOST_AFTER_S becomes a `send-lost` line and an alert queued to the session
     that sent it (when that session is on this machine). Returns the new offset. `first` starts near the tail.
+
+    The kept text of a request is scrubbed and removed as soon as its target's answer is read (remote_send_answered), or
+    when it is declared lost, rather than only at the sweep.
 
     NOTHING IS DECLARED ON A PARTIAL VIEW (the security review's F1 on b1824eca): the bus is read chunk by chunk to the end
     it had when the pass began, and only then is anything due. Declared chunk by chunk, a request read early in a restart's
@@ -7617,9 +7610,14 @@ def remote_send_watch_pass(offset, watch, queues, now, first=False, max_chunks=6
     size = bus_size()
     if first or offset > size:
         offset = line_start(max(0, size - NUDGE_READ_MAX))
+    hosts = {rid: str(q.get("host") or "").lower() for rid, q in watch.open.items()}
+    gbs = _gb_state()
     for _ in range(max_chunks):
         frames, new_off = read_frames(offset, limit=READ_MAX, kept=kept)
-        watch.feed([line for _end, line in frames])
+        lines = [line for _end, line in frames]
+        for rid in remote_send_answered(lines, hosts):
+            RSEND.drop_text(gbs, rid)                 # answered, so the sender's kept text goes now, not at the sweep
+        watch.feed(lines)
         if new_off == offset:
             break
         offset = new_off
@@ -7631,6 +7629,7 @@ def remote_send_watch_pass(offset, watch, queues, now, first=False, max_chunks=6
         if not C.append_event(RSEND.lost_event(rid, req, now)):
             watch.open[rid] = req
             continue
+        RSEND.drop_text(gbs, rid)                     # declared lost, so its kept text is no use any more
         if req["sender"] and RSEND.SESSION_RE.match(req["sender"]):
             handle("enqueue", {"session": req["sender"], "text": RSEND.lost_alert(rid, req), "source": "remote-lost",
                                "actor": "stemd"}, None, queues, peer=None)
@@ -8949,7 +8948,7 @@ def _serve_conn(conn, fleet, queues=None, watch=None, key=None, unix=False):
             buf += chunk
         line = buf.split(b"\n", 1)[0].decode("utf-8", "replace")
         try:
-            req = json.loads(line) if line.strip() else {}
+            req = BODYJSON.loads(line) if line.strip() else {}
         except ValueError:
             req = {}
         if not isinstance(req, dict):
@@ -10879,7 +10878,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return self._refuse({"error": "body too large", "max": MAX_BODY}, 413)
         try:
-            body = json.loads(self.rfile.read(n) or b"{}")
+            body = BODYJSON.loads(self.rfile.read(n) or b"{}")
         except (ValueError, OSError):
             return self._json({"error": "bad json body"}, 400)
         if not isinstance(body, dict):
@@ -13367,10 +13366,26 @@ def _selftest_remote_send(tmp):
                 if ans:
                     f.write(json.dumps({"ts": t0 + 1, "session": "alpha", "state": ans, "rid": rid, "origin": "box-c",
                                         "source": RSEND.SOURCE}) + "\n")
+            # a request whose only "answer" comes from ANOTHER origin than its target (box-z for a box-c request)
+            f.write(json.dumps({"ts": now, "session": "alpha", "state": RSEND.REQUESTED, "rid": "9" * 16, "to_host": "box-c",
+                                "sender": "alpha", "source": "stem-send", "last_msg": ""}) + "\n")
+            f.write(json.dumps({"ts": now, "session": "alpha", "state": RSEND.ACCEPTED, "rid": "9" * 16, "origin": "box-z",
+                                "source": RSEND.SOURCE}) + "\n")
+        for rid in ("1" * 16, "2" * 16, "9" * 16):     # the sender's kept texts for those three requests
+            assert RSEND.store_text(gbs, rid, "box-c", "kept " + rid, now) == ""
         del evs[:]
         real_append_watch = C.append_event
         depth0, w = q.depth(), RSEND.Watch()
         off_w = remote_send_watch_pass(0, w, q, now, first=True)
+        # the answered request's text goes when its target's answer is read, the lost one's when it is declared; an
+        # answer from another origin than the request's target drops nothing
+        assert not os.path.exists(RSEND.text_path(gbs, "2" * 16)), "answered by its target: the kept text is dropped"
+        assert not os.path.exists(RSEND.text_path(gbs, "1" * 16)), "declared lost: the kept text is dropped"
+        assert os.path.exists(RSEND.text_path(gbs, "9" * 16)), "an answer from another origin must not drop the text"
+        assert remote_send_answered([json.dumps({"state": RSEND.REQUESTED, "rid": "a" * 16, "to_host": "Box-C"}),
+                                     json.dumps({"state": RSEND.REFUSED, "rid": "a" * 16, "origin": "box-c"}),
+                                     json.dumps({"state": RSEND.OUTCOME, "rid": "b" * 16, "origin": "box-c"})], {}) == ["a" * 16]
+        RSEND.drop_text(gbs, "9" * 16)
         lost = [e for e in evs if e.get("state") == RSEND.LOST]
         assert [e["rid"] for e in lost] == ["1" * 16] and lost[0]["to_host"] == "box-c" and "NO ANSWER" in lost[0]["msg"] \
             and "origin" not in lost[0], lost
@@ -14392,6 +14407,14 @@ def _selftest_limit_account(tmp):
     q.drain_once(now=T, sleep=lambda *_: None)
     q.drain_once(now=T + 1, sleep=lambda *_: None)
     assert "%3" in typed() and "%4" in typed(), typed()   # typed at the agent pane
+    # ONE READ THAT FAILS while the limit holds: still held, and it says what it knows ("cannot see the pane", since
+    # that pane may show a dialog). Never stuck, never typed; the next good read names the limit again.
+    _cap, C.capture = C.capture, lambda *a, **k: []
+    try:
+        q.drain_once(now=T, sleep=lambda *_: None)
+    finally:
+        C.capture = _cap
+    assert "%2" not in typed() and mb.last_why == "cannot see the pane" and q.sweep_stuck(now=T + 3600) == [], mb.last_why
     # (a) B is HELD though its pane reads idle: past STUCK_AFTER and LOST_AFTER, never stuck
     for now in (T, T + 3600, T + 2 * 3600, reset + LIMIT_GRACE - 1):
         q.drain_once(now=now, sleep=lambda *_: None)
@@ -15016,6 +15039,46 @@ def _selftest_midturn(tmp):
         # R1 on the idle path: a dialog after typing takes no Enter
         k, n, st = _e2e([idle] * 2, _fr("", dialog=True))
         assert k == ["hello there"] and n == 0 and C.ASK_OPEN in st, ("R1 idle", k, n, st)
+        # (d) the read after typing shows nothing, on the idle path: typed, NO Enter, one ask that names the pane
+        # as unreadable. Both ways it happens: a blank screen, and tmux giving no answer at all (capture is []).
+        # The dialog under it is what a blind Enter would have answered.
+        for what, after in (("blank", ""), ("no answer", None)):
+            _type_real, _cap_real, _typed = C.type_text, C.capture, []
+            if after is None:
+                C.type_text = lambda *a, **k: (_typed.append(1), _type_real(*a, **k))[1]
+                C.capture = lambda *a, **k: [] if _typed else _cap_real(*a, **k)
+            _asks = []
+            _ask_real, C.ask_event = C.ask_event, lambda *a, **k: (_asks.append(a[3]), _ask_real(*a, **k))[1]
+            try:
+                k, n, st = _e2e([idle] * 2, _fr("", dialog=True) if after is None else after)
+            finally:
+                C.type_text, C.capture, C.ask_event = _type_real, _cap_real, _ask_real
+            assert k == ["hello there"] and n == 0, ("(d) idle, unreadable after typing: no Enter", what, k, n, st)
+            assert st.count(C.ASK_OPEN) == 1 and "send-unsubmitted" in st and "sent" not in st, ("(d)", what, st)
+            assert len(_asks) == 1 and "NOT submitted: the pane could not be read after typing" in _asks[0] \
+                and "still in that composer" in _asks[0] and "hello there" not in _asks[0], ("(d)", what, _asks)
+        # (e) no composer on the screen after typing, on the idle path: a menu this code does not know, so not a
+        # dialog to it. No Enter, one ask. A menu whose chosen row looks like a prompt holds as somebody's text.
+        _menu = "Pick a colour scheme\n\n   * Dark\n     Light\n\n   enter to use it, esc to leave"
+        assert C.classify(_menu.split("\n")).state != "dialog" and C.composer_text(_menu.split("\n")) is None
+        _asks = []
+        _ask_real, C.ask_event = C.ask_event, lambda *a, **k: (_asks.append(a[3]), _ask_real(*a, **k))[1]
+        try:
+            k, n, st = _e2e([idle] * 2, _menu)
+        finally:
+            C.ask_event = _ask_real
+        assert k == ["hello there"] and n == 0, ("(e) no composer: no Enter", k, n, st)
+        assert st.count(C.ASK_OPEN) == 1 and "send-unsubmitted" in st and "sent" not in st, ("(e)", st)
+        assert len(_asks) == 1 and "NOT submitted: no composer was on the screen after typing" in _asks[0] \
+            and "hello there" not in _asks[0] and "Dark" not in _asks[0], ("(e)", _asks)
+        k, n, st = _e2e([idle] * 2, _menu.replace("   * Dark", " \u276f Dark"))
+        assert k == ["hello there"] and n == 0 and "sent" not in st, ("(e) a menu with a prompt-like row", k, n, st)
+        # ...but our own long text, its prompt row above the rows read first, is found by the deeper read: one Enter
+        _long = ["word%03d of a long message" % i for i in range(VERIFY_ROWS + 20)]
+        _tall = "\n".join(["x", RULE20, "\u276f " + _long[0]] + ["  " + w for w in _long[1:]] + [RULE20, "  footer"])
+        assert C.composer_text(_tall.split("\n")[-VERIFY_ROWS:]) is None
+        k, n, st = _e2e([idle] * 2, _tall, text=" ".join(_long))
+        assert k == [" ".join(_long)] and n == 1, ("(e) a tall composer of ours", n, st)
         # MID-TURN, all clear, and R2: the keys sent are the cleaned text
         k, n, st = _e2e([busy] * 3, _fr(MIDTURN_PREFIX + "stopnow go", running=True),
                         text="stop\x1b now\r\x03go", age=700.0)
@@ -15769,7 +15832,7 @@ def _selftest_part_http():
         # Both were `unknown` until 2026-08-31 -- fail-safe, because the gate
         # holds on unknown and nothing was ever typed into them, and still not
         # good enough: `unknown` carries no question, so a director cannot mint
-        # an ask and the session is simply silent. bravooutsider-com and
+        # an ask and the session is simply silent. one project and
         # a backup session sat on the trust prompt for thirteen minutes that way.
         _picker = ("  ✨ Update available! 0.149.0 -> 0.150.1\n\n"
                    "  Release notes: https://github.com/openai/codex/releases\n\n"
@@ -15780,7 +15843,7 @@ def _selftest_part_http():
         assert _f.state == "dialog", _f
         assert "Update available" in _f.why, _f.why
         _trust = ("  ? for shortcuts\n"
-                  "> You are in /Users/you/workspace/bravooutsider.com\n\n"
+                  "> You are in /Users/you/workspace/example.com\n\n"
                   "  Do you trust the contents of this directory? Working with "
                   "untrusted contents\n"
                   "  comes with higher risk of prompt injection.\n\n"
@@ -17215,7 +17278,7 @@ def _selftest_part_http():
                     self.requestline = "%s %s HTTP/1.1" % (method, path)
                     raw = "".join("%s: %s\r\n" % (k.replace("_", "-"), v)
                                   for k, v in hdr.items())
-                    data = b"" if body is None else json.dumps(body).encode()
+                    data = b"" if body is None else body if isinstance(body, bytes) else json.dumps(body).encode()
                     if method == "POST":
                         raw += ("Content-Type: application/json\r\n"
                                 "Content-Length: %d\r\n" % len(data))
@@ -17296,6 +17359,16 @@ def _selftest_part_http():
                 assert get(sid) == 200
                 assert Wire("POST", "/api/send", body={"session": "a", "text": "x"},
                             Cookie=ck, X_Stem_Client="gui").run().code == 200
+                # a body at our nesting limit is served; one past it is a 400, before and after sign-in, and runs nothing
+                for n in (BODYJSON.MAX_DEPTH, BODYJSON.MAX_DEPTH + 1, 30000):
+                    raw = b'{"session": "a", "text": "x", "token": "no", "pad": ' + b"[" * (n - 1) + b"]" * (n - 1) + b"}"
+                    w = Wire("POST", "/api/send", body=raw, Cookie=ck, X_Stem_Client="gui").run()
+                    assert (w.code, hasattr(w, "ran")) == ((200, True) if n <= BODYJSON.MAX_DEPTH else (400, False)), (n, w.code)
+                    w = Wire("POST", "/api/unlock", body=raw, X_Stem_Client="t").run()
+                    assert (w.code == 400) == (n > BODYJSON.MAX_DEPTH), ("unlock", n, w.code)
+                w = Wire("POST", "/api/send", body={"session": "a", "text": "[{" * 200 + ' \\"[['}, Cookie=ck,
+                         X_Stem_Client="gui").run()
+                assert w.code == 200 and w.ran, ("a message full of brackets still sends", w.code)
                 assert get(secrets.token_urlsafe(32)) == 401, "a random sid"
                 assert get(stok) == 401, "the LAN token in the cookie"
                 assert get(sid_hash(sid)) == 401, "the stored hash is not a cookie"
@@ -19533,6 +19606,11 @@ def _selftest_part_http():
             # entire point: idle SENDS and draft HOLDS.
             "codex-idle-live-esc.txt":           ("clear", "send"),
             "codex-draft-live-esc.txt":          ("typed", "hold"),
+            # Claude Code 2.1.357: "/clear" typed with its menu open, and a fresh composer holding only a ghost
+            "slash-clear-menu-live-esc.txt":     ("typed", "hold"),
+            "unknown-auto-mode-ghost-live-esc.txt": ("clear", "send"),
+            # an unsent paste: its chip is normal text, so the composer is typed
+            "unknown-pasted-unsent-live-esc.txt": ("typed", "hold"),
         }
         if os.path.isdir(_fixdir):
             _onlist = set(os.listdir(_fixdir))
@@ -19588,6 +19666,9 @@ def _selftest_part_http():
             # — the two channels stay mutually exclusive whatever is typed.
             "codex-idle-live-esc.txt":           ("refuse", "refuse", "refuse"),
             "codex-draft-live-esc.txt":          ("refuse", "refuse", "refuse"),
+            "slash-clear-menu-live-esc.txt":     ("refuse", "refuse", "refuse"),
+            "unknown-auto-mode-ghost-live-esc.txt": ("refuse", "refuse", "refuse"),
+            "unknown-pasted-unsent-live-esc.txt": ("refuse", "refuse", "refuse"),
             # The Codex first-run dialogs take keys exactly as the Claude ones
             # do, which is the correct polarity and the point of classifying
             # them: the write gate refuses, and the channel a HUMAN answers on
@@ -22161,6 +22242,14 @@ def _selftest_part_watch():
                 _reply = _a.recv(4096)
                 _a.close()
                 assert len(_got) == _n and b"foreign uid" in _reply, _reply
+                # a line at our nesting limit reaches handle(); one past it is an empty request, like any bad JSON
+                globals()["peer_of"] = lambda c: {"pid": os.getpid(), "uid": os.getuid()}
+                for _d in (BODYJSON.MAX_DEPTH, BODYJSON.MAX_DEPTH + 1):
+                    _a, _b = socket.socketpair(socket.AF_UNIX)
+                    _a.sendall(b'{"op": "queue", "pad": ' + b"[" * (_d - 1) + b"]" * (_d - 1) + b"}\n")
+                    _serve_conn(_b, Fleet(), unix=True)
+                    _a.close()
+                    assert (_got[-1].get("op") == "queue") == (_d <= BODYJSON.MAX_DEPTH), (_d, _got[-1].get("op"))
             finally:
                 globals()["handle"], globals()["peer_of"] = _prev_h, _prev_po
 
@@ -22534,7 +22623,10 @@ def _selftest_part_watch():
                 continue
             _cut = _src.find("def _selftest")
             _shipped = _src[:_cut] if _cut > 0 else _src
-            if "send_keys(" in _shipped.replace("def send_keys(", "") \
+            if _fn == "stem-door-call":
+                # its own type_text() only checks the text it hands to ssh; this one call, and no other, is not a typer
+                _shipped = _shipped.replace("data = type_text(read_stdin(stdin, MAX_TEXT + 1, STDIN_DEADLINE))", "", 1)
+            if re.search(r"(?<!def )\b(send_keys|type_text|press_enter)\(", _shipped) \
                     and _fn not in ("stemd", "stem-send", "_stem.py"):
                 _typers.append(_fn)
         assert not _typers, \

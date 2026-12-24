@@ -80,6 +80,7 @@ DOCS_ONLY = (
 )
 DIGESTS = {
     "fleet-ip": frozenset((
+        "9d04b511e8274fde18fc6a0b490a19fba6cee2b89d271bc97da723a3ad4b1a10",
         "c7c45ecc70fe9334bf35ca95a073ce1c7c651feb5a2fa5c0b578f969051e49b4",
         "6f9297fe5b1f3306f7d69fce5a714c2aa9081e509051f7bac3a8ee1af0786c17",
         "6cb8f1f12aeee502d321c24f86f409f86e39b46b9c4e819e6d2410cfb3c03740",
@@ -117,6 +118,12 @@ DIGESTS = {
     # matches only whole, never by its parts, so a generic part ("dashboard") is not a finding. A public
     # project's name is never added here.
     "project": frozenset((
+        "7a99c7e729eb62fe240dae896bef1be5ea01bd86a21901e51672b744c0817be3",
+        "97f6675a35eb6c220e6d1dcfe800cd6eb8d1bf23ceccd0884a74bcbd2c993391",
+        "d892142a1c12426fe5799114bb39215b4bc8e3f8922c53929ba53579050db6ab",
+        "feb9812f9a44ee701bc38bf45f22dc6f05001db20a1801a6daab0f3bc074f25a",
+        "647f34eed755416c831b1eddf59f2065460827a4330b8e6191bf56e5f9a1d4ad",
+        "d2bde17f266d1f75135098fd333d404eaa3bb32613149da0a074ba9d7401fe15",
         "0ca95ecd01f8f3c387c1528e3285665a5406a15b8fe0b4058b4549077a8e2f5f",
         "1e751767ae7ab6a20dc26c87d66b1ef580a050062ee9debacb4bfcaec6569bb4",
         "25854cc4191c9bdce2bf5ab8dad47f3b82f316eac5e8a6962234ad4f760908c7",

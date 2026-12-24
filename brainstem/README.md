@@ -263,7 +263,7 @@ comes.
 | [READINESS-REPORT](READINESS-REPORT.md) | every claim with the command that reproduces it, and what is NOT proven |
 | [SECURITY](SECURITY.md) | the trust boundary, where to report, and the accepted risks |
 | [CONTRIBUTING](CONTRIBUTING.md) | how to run the suite and what gets sent back |
-| [CHANGELOG](CHANGELOG.md) | notable changes by date; there are no releases yet |
+| [CHANGELOG](CHANGELOG.md) | notable changes from before the three layers became one repository; releases are in the root [CHANGELOG](../CHANGELOG.md) |
 | [docs/COCKPIT](docs/COCKPIT.md) | the cockpit, stemd's main page: the rail and its order, panes, a session's tabs, sending, the Inbox, keys, the phone drawer, themes, and its five writes |
 | [docs/CONSOLE](docs/CONSOLE.md) | the read-only operator console page, what it reads and the rule behind its agent tree |
 | [docs/REMOTE-SEND](docs/REMOTE-SEND.md) | typing into a session on another machine: how to turn it on (`send-hosts`), what is refused and why, what it does not do yet |

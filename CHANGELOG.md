@@ -6,6 +6,45 @@ Each layer's history before the merge stays in its own changelog:
 `galaxy-brain/CHANGELOG.md`, `brainstem/CHANGELOG.md` and
 `minds-eye/CHANGELOG.md`.
 
+## 0.2.1 (2026-12-24)
+
+Everything in 0.2.0, plus security fixes. No new command, flag or event. **0.2.0 was tagged but never released:** the release
+workflow failed on the tag, on its own tarball check and on a test that fails by chance, so no files were published for it. Coming
+from 0.1.0, read the 0.2.0 section below too.
+
+### Security
+
+- **A remote send's text is removed as soon as the target answers.** The sender's kept copy stayed in
+  `remote-send-texts/` until a sweep 600 s later. stemd now overwrites and removes it when the target's answer arrives or
+  the request is declared lost; one nobody claimed goes at 420 s. An answer from any other host removes nothing.
+  `brainstem/docs/REMOTE-SEND.md` says what overwriting does not guarantee, and to leave that directory out of backups.
+- **A question loses its hidden characters before anyone reads or copies it.** Its text, option labels and spec fields drop
+  control and format characters: bidirectional overrides, zero-width characters and soft hyphens, among others. Two
+  labels that would then read the same are not offered as a choice. An answer is still checked exactly as it was signed.
+  **After the upgrade, an answer already given to a question that held such characters no longer verifies and has to be
+  given again.** An emoji made of joined parts is shown as its separate parts.
+- **stemd does not press Enter on a pane it cannot read.** If the read after typing into an idle pane came back empty, Enter
+  was pressed anyway. Now the text stays in the composer, Enter is withheld, and an ask is raised; so it is when no composer is
+  on the screen, since an unrecognised menu would have taken the Enter. The front page said
+  Galaxy Brain never types into a permission dialog; it now says what is checked, and the small gap that remains.
+- **`stem-send` typed onto a half-typed line when its second look at the pane failed.** Typing by itself, it looks twice before the
+  first key; no answer to the second look counted as "nobody is typing there". Now both must answer, or nothing is typed.
+- **`stem-send` checks the screen before Enter when it types by itself, and `--force` no longer types into a dialog it recognises.** Without
+  stemd, or with `--no-daemon`, `--clear-first` or `--force`, it pressed Enter without looking again. Now it holds Enter, opens an ask
+  and exits 3 when a dialog came up, the pane cannot be read or, without `--force`, the composer holds anything but the text.
+  **`--force` was documented as typing over an open dialog; it now refuses one it recognises (exit 2). Answer the dialog in its own pane.**
+- **A deeply nested request body is refused before it is parsed.** How deep a body Python parses depends on its version and
+  on the thread's stack, and some combinations crash the process; on `/api/unlock` that could be reached before sign-in.
+  stemd's POST routes, its eye door and control socket,
+  and the ops broker now refuse more than 64 levels as they refuse other bad JSON. Brackets inside a string do not count.
+
+### Fixed
+
+- `brainstem/docs/STEM-OPS.md` names every file the ops broker needs, and its startup check covers them all.
+  `_stem_flock.py` was missing, so a broker installed from that list could not start.
+- `tools/release.py shipped` and `reproducible` work in a checkout that already carries the version's own tag, which is how the
+  release workflow runs them, and the job id test no longer depends on chance. These two stopped 0.2.0.
+
 ## 0.2.0 (2026-12-24)
 
 Work since 0.1.0: jobs that a runner checks before it runs them, lanes and projects declared in files, a ledger for keys

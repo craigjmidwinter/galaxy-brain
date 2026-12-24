@@ -108,5 +108,6 @@ sitting in the only place in the codebase where a name becomes shell syntax.
 
 ## Supported versions
 
-There are no releases and no tags. `main` is the only supported version; a fix
+minds-eye has no releases of its own: it ships in the galaxy-brain releases, tagged at the root of the
+repository. `main` is the only supported version; a fix
 lands there.

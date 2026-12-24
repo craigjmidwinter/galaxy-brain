@@ -4,10 +4,8 @@ All notable changes to Galaxy Brain are recorded here, in the format of
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Entries are written for the person
 running the tool, not as a commit-log dump.
 
-**No version has been tagged and no GitHub release exists yet.** Everything below lives under
-`[Unreleased]` honestly — this project has not reached a first release, and this file will not
-invent a version number or a date to pretend otherwise. When the first tag lands, this section
-becomes that release's notes and a new `[Unreleased]` opens above it.
+**This is the history from before the three layers became one repository. Releases since then are in the root
+[CHANGELOG.md](../CHANGELOG.md).** Nothing below was released on its own, so it all sits under `[Unreleased]`.
 
 ## [Unreleased]
 

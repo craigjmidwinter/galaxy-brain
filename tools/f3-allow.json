@@ -219,5 +219,13 @@
    ]
   }
  ],
- "pinned": []
+ "pinned": [
+  {
+   "path": "brainstem/bin/_stem_classify.py",
+   "reason": "one comment line in a file pinned by its own sha256 (watchers refuse a classifier with another hash): the line changes with the next classifier change, and this pin goes with it",
+   "lines": [
+    "a75b47c1262bdf39acd673ae9d830aa6af609da2159d2cde1d32e58e37ae7aa7"
+   ]
+  }
+ ]
 }

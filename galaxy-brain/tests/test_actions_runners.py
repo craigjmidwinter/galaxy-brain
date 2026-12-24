@@ -1257,7 +1257,7 @@ class SlotPerRepoTest(unittest.TestCase):
     child process recorded): distinct accounts, uids, dirs, homes, drop-ins and hooks; the cross-slot read check;
     the legacy slot moved; one slot removed and the other left running."""
 
-    A, B = "acme/alpha", "acme/bravooutsider.com"
+    A, B = "acme/alpha", "acme/bravo-example.com"
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -1308,7 +1308,7 @@ class SlotPerRepoTest(unittest.TestCase):
             self.assertRegex(e["user"], r"^ghr-[0-9a-f]{10}$")
             self.assertLessEqual(len(e["user"]), 32)
         import hashlib
-        self.assertEqual("ghr-" + hashlib.sha256(self.B.lower().encode()).hexdigest()[:10], ar.slot_user("ACME/BravoOutsider.com"))
+        self.assertEqual("ghr-" + hashlib.sha256(self.B.lower().encode()).hexdigest()[:10], ar.slot_user("ACME/Bravo-Example.com"))
         argvs = [c["argv"] for c in self.rec.calls]
         for e in (a, b):
             self.assertIn(["groupadd", "--system", "--gid", str(e["uid"]), e["user"]], argvs)
@@ -1680,7 +1680,7 @@ class SlotPerRepoTest(unittest.TestCase):
 
         class Held(object):
             def read(self, n):
-                release.wait(10)
+                release.wait(300)
                 return REG_TOKEN.encode()
         out = {}
 
@@ -1699,7 +1699,7 @@ class SlotPerRepoTest(unittest.TestCase):
             self.assertTrue(th.is_alive())
         finally:
             release.set()
-            th.join(10)
+            th.join(300)
         self.assertEqual("registered", out["held"])
 
     def test_the_real_docker_group_is_judged_on_register(self):

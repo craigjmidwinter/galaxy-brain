@@ -1777,7 +1777,7 @@ must not be. The token is read from stdin, assigned into the record, and `del`et
 frame as early as the language allows.
 
 ```
-$ printf '%s\n' "$TOKEN" | fabric conductor set --name cockpit --host 100.83.14.7 --token-stdin
+$ printf '%s\n' "$TOKEN" | fabric conductor set --name cockpit --host 192.0.2.7 --token-stdin
 ```
 
 Real run (token piped in):
@@ -1795,10 +1795,10 @@ This runner will pull that conductor's bus on its next tail. Nothing was sent an
 `--url` replacing `host`, with a fingerprint pinned:
 
 ```
-$ python3 bin/fabric conductor set --url http://100.83.14.7:8787 --fingerprint SHA256:gqKlIlRg9KebsVYzHKtgmnQKVF++NIoMErNtmVwOjP0
+$ python3 bin/fabric conductor set --url http://192.0.2.7:8787 --fingerprint SHA256:gqKlIlRg9KebsVYzHKtgmnQKVF++NIoMErNtmVwOjP0
 wrote /tmp/fabric-doc3/conductor.json (mode 0600)
   name         cockpit
-  address      http://100.83.14.7:8787
+  address      http://192.0.2.7:8787
   fingerprint  SHA256:gqKlIlRg9KebsVYzHKtgmnQKVF++NIoMErNtmVwOjP0
   token        present (value not printed)
 This runner will pull that conductor's bus on its next tail. Nothing was sent anywhere: this is local configuration.

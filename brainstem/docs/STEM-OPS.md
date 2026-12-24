@@ -125,7 +125,7 @@ in pattern verdicts or in match results.
 
 | Path | Owner, mode | Holds |
 | --- | --- | --- |
-| `/usr/local/lib/stem-ops/` | root, 0755 / 0644, everything beneath it | `stem-opsd`, **`stem-ops` (the door client)**, `_stem_ops.py`, `_stem_opscheck.py`, `vendor/panel-ops-b2482ee/` |
+| `/usr/local/lib/stem-ops/` | root, 0755 / 0644, everything beneath it | `stem-opsd`, **`stem-ops` (the door client)**, `_stem_ops.py`, `_stem_opscheck.py`, `_stem_json.py`, `_stem_flock.py`, `vendor/panel-ops-b2482ee/` |
 | `/etc/stem-ops/` | root, 0755 / 0644, walked recursively | `callers.json`, `panels.json`, any panel `ca_file` (e.g. `ca/pac.pem`), `disabled`, `door_authorized_keys`, `reconcile.json` (optional) |
 | `/etc/credstore.encrypted/<panel>.<caller>.<family>` | root | one encrypted token per (panel, caller, family) |
 | `/var/lib/stem-ops/` | stemops, **0700** | `audit.jsonl` and its rotated `audit.jsonl.<ns>` (0600): the audit and door log (D8) |

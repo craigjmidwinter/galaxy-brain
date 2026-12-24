@@ -209,7 +209,7 @@ class SelfTest(object):
             except transport.BindRefused:
                 pass
         # Loopback only — the SSH-carrier default (CONTRACT §16.1). The tailnet address that
-        # used to be here (100.83.14.7) is now correctly REFUSED, since tailscale is out and
+        # used to be here is now correctly REFUSED, since tailscale is out and
         # every fabricd binds loopback behind an SSH tunnel; testing it as "allowed" would
         # assert the opposite of the ruling.
         for addr in ("127.0.0.1", "::1"):

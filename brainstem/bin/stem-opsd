@@ -69,6 +69,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import _stem_ops as O  # noqa: E402
+import _stem_json as J  # noqa: E402
 import _stem_opscheck as K  # noqa: E402
 
 PROG = "stem-opsd"
@@ -77,6 +78,9 @@ REPO_VENDOR = os.path.join(os.path.dirname(HERE), O.VENDOR_REL)
 REQUEST_KEYS = ("schema", "request_id", "panel", "capability", "params", "dry_run", "priority", "from")
 MESSAGE_KEYS = ("schema", "request_id", "panel", "topic", "text", "priority", "from")
 NOT_FOUND = {"error": "not_found"}   # the guard's gate answer (sdk/panel-ops index.js)
+# Every file of ours this daemon loads: what an install copies (docs/STEM-OPS.md, "Paths") and what the startup
+# check must find root-owned. The selftest starts an installed copy, so a new import that is not here fails it.
+CODE_NAMES = ("stem-opsd", "_stem_ops.py", "_stem_opscheck.py", "_stem_json.py", "_stem_flock.py")
 
 
 class BrokerRefused(Exception):
@@ -342,7 +346,7 @@ class Broker(object):
         except socket.timeout:
             return finish(O.EXIT_MALFORMED, "read_timeout")
         try:
-            h = json.loads(hdr.decode("utf-8"))
+            h = J.loads(hdr.decode("utf-8"))
             caller, capability = h["caller"], h["capability"]
             assert isinstance(caller, str) and O.LABEL_RE.match(caller)
             assert isinstance(capability, str) and O.parse_door_command("submit " + capability) == capability
@@ -548,7 +552,7 @@ def main(argv=None):
     except KeyError:
         door_gid = None
     broker = Broker(paths, expect, expect.door_uid, os.environ.get("CREDENTIALS_DIRECTORY"),
-                    code_files=[os.path.realpath(__file__), O.__file__, K.__file__], door_gid=door_gid)
+                    code_files=[os.path.realpath(__file__)] + [m.__file__ for m in (O, K, J, O.FL)], door_gid=door_gid)
     try:
         broker.start()
     except BrokerRefused as e:
@@ -786,7 +790,7 @@ def _tree(root, sockdir=None):
                     (paths.spool_dir, 0o755)):
         os.makedirs(d, exist_ok=True)
         os.chmod(d, mode)
-    for name in ("_stem_ops.py", "_stem_opscheck.py", "stem-opsd", "stem-ops"):
+    for name in CODE_NAMES + ("stem-ops",):
         dst = os.path.join(paths.code_dir, name)
         shutil.copyfile(os.path.join(HERE, name), dst)
         os.chmod(dst, 0o644)
@@ -988,7 +992,12 @@ def _selftest():
         _write(paths.registry, registry)
         _write(paths.panels, {"schema": O.SCHEMA_PANELS,
                               "panels": {"pac": {"url": panel.url, "ca_file": panel.ca_file}}})
-        code_files = [os.path.join(paths.code_dir, n) for n in ("stem-opsd", "_stem_ops.py", "_stem_opscheck.py")]
+        code_files = [os.path.join(paths.code_dir, n) for n in CODE_NAMES]
+        # an install holding only the listed files starts: a module the list forgot is an ImportError here
+        for prog in ("stem-opsd", "stem-ops"):
+            r = subprocess.run([sys.executable, "-I", "-B", os.path.join(paths.code_dir, prog), "--help"], cwd=tmp,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+            assert r.returncode == 0, (prog, r.stdout[-300:])
         SHORT_FORWARD_TIMEOUT, BIG_FORWARD_TIMEOUT = 1.0, 10.0
         broker = Broker(paths, expect, me, creds, code_files=code_files,
                         forward_timeout=SHORT_FORWARD_TIMEOUT,
@@ -1053,6 +1062,27 @@ def _selftest():
         code, res, err = submit("demo-frontend", req("shopping.add"))
         # logs[-3:] names the exception CLASS behind an "internal" (never its text)
         assert code == 0 and res["status"] == "ok" and res["ids"], (code, res, err, logs[-3:])
+
+        # a body at our nesting limit parses; one past it is malformed on every Python, before the parser sees it
+        for n in (J.MAX_DEPTH, J.MAX_DEPTH + 1):
+            raw = b'{"a": ' + b"[" * (n - 1) + b"]" * (n - 1) + b"}"
+            try:
+                got = list(O.parse_body(raw))
+            except O.Malformed as e:
+                got = str(e)
+            assert got == (["a"] if n <= J.MAX_DEPTH else "not_json"), (n, got)
+
+        # the header line has the same limit: at it the broker goes on to the body, one past it the header is refused
+        for n in (J.MAX_DEPTH, J.MAX_DEPTH + 1):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(20)
+            s.connect(paths.socket_path)
+            s.sendall(b'{"caller": "demo-frontend", "capability": "shopping.add", "pad": ' + b"[" * (n - 1) + b"]" * (n - 1)
+                      + b"}\nnot json")
+            s.shutdown(socket.SHUT_WR)
+            rep = json.loads(s.recv(65536).decode("utf-8"))
+            s.close()
+            assert rep["exit"] == O.EXIT_MALFORMED and (rep["reason"] == "bad_header") == (n > J.MAX_DEPTH), (n, rep)
 
         # the peer uid on a macOS / FreeBSD kernel (struct xucred via LOCAL_PEERCRED), by a seam:
         # an unknown layout or an OS with no peer credential is an OSError, i.e. not allowed

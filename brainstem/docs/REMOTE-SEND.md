@@ -28,6 +28,18 @@ uses: the same queue, the same guard (it will not type into a dialog or over a d
 verdict, one `send-request-outcome`. `--wait` blocks on the sender's bus for those and exits 0 only when the outcome says the text is in
 the pane. **No bus line, at either end, carries the text.**
 
+**Where the text sits, for how long, and the backup.** A request's text is plaintext in `$GB_STATE/remote-send-texts/<rid>.json`
+(default `~/.fabric/remote-send-texts/`; owner-only, 0600 in a 0700 directory) on the conductor, and the same way on the runner
+that took the request in. The conductor's stemd scrubs and removes its copy as soon as the target's answer for that request
+reaches its bus, or when it declares the request lost; a target's stemd removes its copy once it has claimed the request; a copy
+nobody claims is swept 420 seconds after it was written (`TEXT_SWEEP_S`: the request's 300-second life, the 60 seconds of clock
+skew a target allows, and a margin), well before the 600 seconds galaxy-brain would still serve it. "Scrubs" means overwritten
+with zeros, flushed, then unlinked: best effort only. On a copy-on-write filesystem (btrfs, ZFS, APFS), under snapshots, or on an
+SSD the old blocks can keep the text, so this is not secure erasure. **Every backup, snapshot export or NAS copy of a machine
+that sends or takes in remote sends must exclude `$GB_STATE/remote-send-texts/`** (on a default install
+`~/.fabric/remote-send-texts/`; where `~/.cockpit` is a symlink to `~/.fabric`, that is the same directory). Setting up that
+exclusion is the backup owner's job; this is the path to exclude.
+
 ## Turning it on, one pair at a time
 
 Both files are needed; either one alone types nothing.

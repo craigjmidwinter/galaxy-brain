@@ -91,6 +91,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import _stem as C  # noqa: E402
 import _stem_answersig as A  # noqa: E402
+import _stem_json as J  # noqa: E402
 
 ALG = "webauthn-es256"
 WINDOW_ALG = "window-ed25519"
@@ -941,8 +942,8 @@ class Writer(object):
         if not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_BODY:
             return _refusal(413, "too-large")
         try:
-            body = json.loads(bytes(raw).decode("utf-8") or "{}")
-        except RecursionError:
+            body = J.loads(bytes(raw).decode("utf-8") or "{}")
+        except (J.TooDeep, RecursionError):
             return _refusal(400, "bad-field", "too-deep")              # S-8
         except (ValueError, UnicodeDecodeError):
             return _refusal(400, "bad-json")
@@ -1993,22 +1994,47 @@ def selftest():
         for path, b in (("/api/send", send_body("lane-a", "x", ts=S2)), (RP, answer_body()),
                         ("/api/eye/unlock", unlock_body(S2))):
             check(sc(post(path, b, writer=unset, now=S2, idem=IDEM)) == (503, "protected-list-unset"), path)
-        # S-8: a lone surrogate is 400 bad-field; a body nested past the parser's depth is a 400 too. Which code
-        # that one gets is the parser's doing: it gives up (bad-field), or, on a Python whose limit follows the
-        # stack size (3.14) with a large stack, it reads on and finds broken JSON (bad-json).
-        for raw, codes in ((b"[" * 60000, ("bad-field", "bad-json")), (b'{"session": "\\ud800"}', ("bad-field",)),
-                           (b'{"\\udfff": 1}', ("bad-field",))):
+        # S-8: a body nested past our own limit, and a lone surrogate, are 400 bad-field on every Python
+        for raw, why in ((b"[" * 60000, "too-deep"), (b'{"session": "\\ud800"}', "lone-surrogate"),
+                         (b'{"\\udfff": 1}', "lone-surrogate")):
             st, out = wf.post("/api/send", {}, raw, now=S2)
-            check(st == 400 and out.get("code") in codes, (raw[:20], st, out))
-        # ...and where the parser does read it, a deep value in any field is refused like any other wrong type
-        deep = "[" * 20000 + "]" * 20000
+            check((st, out.get("code"), out.get("reason")) == (400, "bad-field", why), (raw[:20], st, out))
+        # ...in any field of any write: at the limit it is parsed (and refused as a wrong type), one past it is not
         for path, b in (("/api/send", send_body("lane-a", "x", ts=S2)), (RP, answer_body()),
                         ("/api/eye/unlock", unlock_body(S2))):
             for k in sorted(b):
-                raw = json.dumps(dict(b, **{k: "@deep@"})).replace('"@deep@"', deep).encode("utf-8")
-                wd = mk(S2 - NONCE_TTL_S - 1)
-                st, out = wd.post(path, {"Idempotency-Key": IDEM, "Content-Type": "application/json"}, raw, now=S2)
-                check(400 <= st < 500 and out.get("code"), (path, k, st, out))
+                for lv in (J.MAX_DEPTH, J.MAX_DEPTH + 1):      # the object itself is one level
+                    deep = "[" * (lv - 1) + "]" * (lv - 1)
+                    raw = json.dumps(dict(b, **{k: "@deep@"})).replace('"@deep@"', deep).encode("utf-8")
+                    wd = mk(S2 - NONCE_TTL_S - 1)
+                    st, out = wd.post(path, {"Idempotency-Key": IDEM, "Content-Type": "application/json"}, raw, now=S2)
+                    check(400 <= st < 500 and out.get("code"), (path, k, lv, st, out))
+                    check((out.get("reason") == "too-deep") == (lv > J.MAX_DEPTH), (path, k, lv, st, out))
+        # ...and brackets in a message are text: it is queued
+        check(post("/api/send", send_body("lane-a", "[{" * 200 + " \\\"[[ ]", ts=S2), writer=mk(S2 - NONCE_TTL_S - 1),
+                   now=S2)[0] == 200, "a message full of brackets still sends")
+        # the count itself: brackets inside strings and escapes do not nest, siblings do not add up, bytes in
+        # another encoding are read as the parser reads them
+        for ok in ('{"a": "%s"}' % ("[" * 500), '["\\"[[[", "\\\\", %s]' % ", ".join(["[]"] * 500), "[" * 64 + "]" * 64,
+                   ("[" * 64 + "]" * 64).encode("utf-16"), b"\xef\xbb\xbf{}"):
+            J.loads(ok)
+        for bad in ("[" * 65, "[" * 65 + "]" * 65, '{"a":' * 65, '["\\\\", ' * 65, ("[" * 65).encode("utf-16"),
+                    ('["\\"",' * 65).encode("utf-16-le"), ('["\\"",' * 65).encode("utf-32")):
+            try:
+                J.loads(bad)
+                check(False, ("too deep, and parsed", bad[:12]))
+            except J.TooDeep:
+                check(True, "too deep")
+        # unbalanced or cut short: always refused, as bad JSON or as too deep, never parsed and never another error.
+        # Closers first cannot buy depth: the parser stops at the first bracket that does not match.
+        for bad in ("[", "]", "[[]", "[]]", "[}", '{"a": ]', '{"a": [}', '"[[[', '["[[[', '["\\', '["\\"', "[" * 64,
+                    "]" * 70 + "[" * 60000, "[]" + "]" * 70 + "[" * 60000, "[" + "}" * 70 + "[" * 60000,
+                    '["' + "]" * 70 + '", ' + "[" * 65):
+            try:
+                J.loads(bad)
+                check(False, ("unbalanced, and parsed", bad[:12]))
+            except ValueError:                # TooDeep is one; a RecursionError would not be
+                check(True, "refused")
         # S-9: the refusal cap's memory stays bounded under a stream of device names
         wf.refused_at = dict(("dev-%d" % i, S2 - 3600) for i in range(300))
         wf._refused("laptop-eye", "send", "stale", None, S2 + 120)
