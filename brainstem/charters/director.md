@@ -70,7 +70,7 @@ something you caused or something that says nothing changed:
    done, exit 0); every job cancel (the requester on job lines cannot be
    trusted, so no rule keys on it); `artifact-published` (it is on Overview already); `pipe-restored`; a
    `daemon-start` after a clean stop (after a crash it wakes you, so you can
-   check @cc_role and the held sends); FYI mail from a lane (`lane-fyi`,
+   check `@cc_role` and the held sends); FYI mail from a lane (`lane-fyi`,
    below); and, from the gate-run collector (`gate-runs-poll`), a
    `run-started` and a `run-ended` that ended clean, on the job-done
    precedent: outcome ended, rc 0, output bytes above 0, and secs within its

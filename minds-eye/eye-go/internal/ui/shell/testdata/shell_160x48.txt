@@ -1,0 +1,104 @@
+host  fox                    <enter> focus  <esc> clear filter  <l> transcript  <0> all hosts
+stemd fabric ✓               <w> watch      </> filter          <1> fabric      <?> more
+asks  3  type :asks          <d> detail     <:> cmd             <2> tulip-box
+twoup > fleet
+NAME                                                             HOST                                PROJECT                                STATE↑   CTX   AGE
+getvect                                                          tulip-box                           getvect                                asking   18%   9m
+skein                                                            tulip-box                           galaxy-brain                           done     92%   10m
+eye-lead                                                         fox                                 galaxy-brain                           idle     63%   2h
+weather                                                          fox                                 encoder                                idle     5%    40m
+brainstem                                                        fabric                              galaxy-brain                           working  41%   12m
+conductor                                                        fabric                              brainstem                              working  77%   3d
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/a  esc clears                                                                                                                                    6 of 6 (regex)
+stemd fabric ✓  │  14 sessions · 3 asks
+;;; attrs
+aaaaaabbb....................ccccccc........ccccc...............ccc.............ccc
+aaaaaa.......d...............ccc............ccc.................ccc.............ccc
+aaaaaa...aaaaaccccc..........ccc............ccc.................ccc
+aaaaaaaaeeeee
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ffaaaaaaaaaaaa...........................................................................................................................................aaaaaaa
+
+;;; styles
+a = fg:8
+b = fg:6
+c = bold fg:4
+d = fg:2
+e = bold fg:6
+f = bold

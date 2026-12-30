@@ -108,7 +108,7 @@ class Load(_State):
             self.assertTrue(problems)
 
     def test_unknown_keys_and_bad_values_are_problems(self):
-        window = ("nodes", "fleet-worker-1", "windows", 0)
+        window = ("nodes", "linux-worker-1", "windows", 0)
         agent = ("classes", "agent")
         cases = [((), "extra", 1), (agent, "extra", 1), (agent + ("floors",), "extra", 1),
                  (("nodes", "laptop"), "extra", 1), (window, "extra", 1),

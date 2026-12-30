@@ -146,6 +146,7 @@ sh tests/parity_check.sh                    # the acceptance bar, needs a real a
 
 [MIT](LICENSE) © 2026 Craig Midwinter.
 
-Mind's Eye is stdlib-only Python: nothing is vendored, so there is no third-party
-license to carry alongside this one. The optional sibling dependency (Galaxy Brain,
+Mind's Eye as installed is stdlib-only Python: nothing is vendored, so there is no third-party
+license to carry alongside this one. The Go version in [`eye-go/`](eye-go/README.md), not installed
+yet, vendors its dependencies; [`DEPENDENCIES.md`](eye-go/DEPENDENCIES.md) lists each one's license. The optional sibling dependency (Galaxy Brain,
 imported behind a `try/except ImportError` and never required) keeps its own.

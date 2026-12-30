@@ -633,6 +633,24 @@
     },
     {
      "action": "StoreAction",
+     "choices": [
+      "access",
+      "agent",
+      "contact",
+      "creds",
+      "hold",
+      "legal",
+      "public",
+      "spend"
+     ],
+     "flags": [
+      "--gated"
+     ],
+     "nargs": null,
+     "required": false
+    },
+    {
+     "action": "StoreAction",
      "flags": [
       "--image"
      ],
@@ -659,6 +677,14 @@
      "action": "StoreAction",
      "flags": [
       "--no-card"
+     ],
+     "nargs": null,
+     "required": false
+    },
+    {
+     "action": "StoreAction",
+     "flags": [
+      "--no-image"
      ],
      "nargs": null,
      "required": false
@@ -1161,6 +1187,14 @@
        "action": "StoreAction",
        "flags": [
         "--at"
+       ],
+       "nargs": null,
+       "required": false
+      },
+      {
+       "action": "StoreAction",
+       "flags": [
+        "--digest"
        ],
        "nargs": null,
        "required": false
@@ -2158,6 +2192,14 @@
     "install": {
      "options": [
       {
+       "action": "StoreTrueAction",
+       "flags": [
+        "--exact"
+       ],
+       "nargs": 0,
+       "required": false
+      },
+      {
        "action": "AppendAction",
        "flags": [
         "--new-link"
@@ -2182,6 +2224,14 @@
        "required": true
       },
       {
+       "action": "StoreTrueAction",
+       "flags": [
+        "--require-selftests-record"
+       ],
+       "nargs": 0,
+       "required": false
+      },
+      {
        "action": "StoreAction",
        "flags": [
         "--selftests-verified-at"
@@ -2202,6 +2252,14 @@
     "plan": {
      "options": [
       {
+       "action": "StoreTrueAction",
+       "flags": [
+        "--exact"
+       ],
+       "nargs": 0,
+       "required": false
+      },
+      {
        "action": "AppendAction",
        "flags": [
         "--new-link"
@@ -2216,6 +2274,14 @@
        ],
        "nargs": null,
        "required": true
+      },
+      {
+       "action": "StoreTrueAction",
+       "flags": [
+        "--require-selftests-record"
+       ],
+       "nargs": 0,
+       "required": false
       },
       {
        "action": "StoreAction",
@@ -2681,6 +2747,24 @@
        "action": "StoreAction",
        "flags": [
         "--due"
+       ],
+       "nargs": null,
+       "required": false
+      },
+      {
+       "action": "StoreAction",
+       "choices": [
+        "access",
+        "agent",
+        "contact",
+        "creds",
+        "hold",
+        "legal",
+        "public",
+        "spend"
+       ],
+       "flags": [
+        "--gated"
        ],
        "nargs": null,
        "required": false
@@ -5765,6 +5849,7 @@
    "ask-acked",
    "ask-aging",
    "ask-audit-fail",
+   "ask-no-image",
    "ask-opened",
    "ask-resolved",
    "ask-stale",
@@ -5776,6 +5861,7 @@
    "bus-split",
    "channel-projection",
    "clear",
+   "conductor-transcript",
    "cutover-recorded",
    "cutover-withdrawn",
    "daemon-start",
@@ -5791,6 +5877,7 @@
    "eye-door-down",
    "eye-door-refused",
    "eye-protected-list",
+   "eye-read",
    "focus",
    "grant-clearance",
    "grant-recorded",
@@ -5830,6 +5917,14 @@
    "project-woken",
    "queued",
    "recovered",
+   "rotate-abandoned",
+   "rotate-asked",
+   "rotate-cleared",
+   "rotate-failed",
+   "rotate-marker-cleared",
+   "rotate-marker-expired",
+   "rotate-marker-overheld",
+   "rotate-marker-set",
    "router-*",
    "ruling-recorded",
    "send-collision",

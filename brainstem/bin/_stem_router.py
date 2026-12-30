@@ -270,6 +270,11 @@ def rule_verdict(ev, asks=None, reader=None):
     has one: a groom finding about an ask that fold has resolved is moot.
     `reader` is the reading session's name, which only an envelope's handoff
     rule consults (envelope_verdict)."""
+    if C.never_skip_own(ev):
+        # WHO MAY WRITE, UNDER THE CONDUCTOR'S OWN NAME: it woke the reader, so it gets a line of its
+        # own, never a place in a count (peer-admitted is information under any other name). FIRST, because
+        # the writer controls every other field and could otherwise pick one that a quieter rule takes.
+        return ESCALATE, "who-may-write:%s" % ev.get("state")
     envv = envelope_verdict(ev, reader)
     if envv is not None:
         return envv

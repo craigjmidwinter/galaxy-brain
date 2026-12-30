@@ -243,7 +243,7 @@ absent.
 | # | feature | Claude Code | Codex | verdict | evidence | basis |
 |---|---|---|---|---|---|---|
 | S1 | the write gate (`send` / `hold` / `refuse`) | yes | yes, with Codex composer rules | **yes** | bin/_stem.py:3174-3266,3369 | live (rows 2, 3, 7) |
-| S2 | a dim placeholder is not a draft | yes | yes | **yes** | bin/_stem.py `strip_ghost`; bin/stemd selftest :8138-8152 | live (row 4) |
+| S2 | a dim placeholder is not a draft | yes | yes | **yes** | bin/_stem_classify.py `strip_ghost`; bin/stemd selftest :8138-8152 | live (row 4) |
 | S3 | the human-key gate | yes | yes, correct polarity on dialogs | **yes** | bin/_stem.py:3472 | live (rows 8, 10, 11) |
 | S4 | harness detection | a missing stamp means Claude | only from the `@stem_harness` stamp | **partial** | bin/_stem.py:425-446,633-666,799 | live (row 9) |
 | S5 | a send refuses if the harness changed since enqueue | yes | yes | **yes** | bin/stemd:3905-3926 | static |

@@ -27,7 +27,8 @@ These surfaces are covered by the rules below. Anything not listed is internal.
    offset semantics.
 8. **Environment variables** documented as configuration (`GB_STATE`, `GB_BUS`, and so on).
 9. **Operator config files** in the state home: `operator.json` (who the operator is: `name`, `board_login`,
-   `overview_actor`) and `answer-keys.json` (the answer route's trust root: `keys`, `keys_url`), each carrying
+   `overview_actor`, and the optional `s1_fallback_before`) and `answer-keys.json` (the answer route's trust root:
+   `keys`, `keys_url`), each carrying
    `"version": 1` ([`brainstem/docs/API.md`](brainstem/docs/API.md)). A **minor** release may add optional keys; a
    reader ignores keys it does not know. Removing or renaming a key, or changing what one means, needs a **major**
    version of the file: the reader refuses an unknown major version and says why. `infra-members` and

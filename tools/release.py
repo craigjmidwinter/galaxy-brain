@@ -196,7 +196,8 @@ FORBIDDEN_IN_TARBALL = (".git/", ".stem/", "katra/", "brainstem/katra/", "brains
 #: anything else a pattern on the whole path. Kept here as well, so an attribute line that is dropped, misspelt or overridden fails `shipped`.
 INTERNAL_NOTES = (".lead-notes/", "epic-notes/", "ROLLBACK-epic-*.md",
                   "galaxy-brain/docs/notes/REVIEW-*", "galaxy-brain/docs/notes/LEAD-NOTES*",
-                  "galaxy-brain/docs/notes/ROLLBACK-*", "galaxy-brain/docs/notes/IN-90-*")
+                  "galaxy-brain/docs/notes/ROLLBACK-*", "galaxy-brain/docs/notes/IN-90-*",
+                  "minds-eye/eye-go/docs/PREVIEW.md")
 
 
 def internal_notes(names):

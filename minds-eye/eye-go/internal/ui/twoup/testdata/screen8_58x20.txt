@@ -1,0 +1,75 @@
+;; typed from spike/8-narrow.svg (7c25359dd906) and spike/render.py (639e69963be3) and spike/twoup.py (31ce57f7208d); 58x20.
+;; Screen 8: tabs, the watch side shown (tab pressed); the hidden Conductor has asked (served by the test).
+;; How: the body is typed (RO-17) from the spike's text with render.py's box/hcat layout at this size, its
+;; colours mapped to the skin's roles (d -> dim fg:8, c -> accent fg:6, g -> ok fg:2, y -> warning fg:3,
+;; r -> error fg:1, b -> bold, sel -> selection reverse); the pane's own SGR is kept as the pane sends it.
+;; differences from the spike:
+;; - the chrome is RO-06's (accepted): the tab bar "◉ eye [conductor] ● │ ◉ brainstem ● │ tab flips"
+;;     with the shown tab reversed and "? keys" (under 24 rows), the crumb line and the status line; the
+;;     mock's chip-styled work tab, its footer of keys and its "< 100 cols ..." rule line are not drawn
+;;     (the rule is in ?).
+;; - "conductor: ◐ asked you something" is the line above the status line (RO-06), in the warning role,
+;;     not a line inside the box; the demo's asks do not name the Conductor, so the test serves one.
+;; - the status line counts the demo's 12 sessions; the spike says 14 but names 12.
+;; - the box header line is decision 6's (host · project · harness · ● class · age), dim but for the class:
+;;     no "ctx 63%" (S6: no percentage, ctx_limit is not served), no "up 3h12m", and no blank line under it.
+;; - the panes are the demo's one capture of each session (EC-02b): brainstem's carries the lines the spike
+;;     splits between its peek (screen 1) and its mirror (screens 5, 6, 8); the Conductor's ends with the
+;;     typed line as pane text, with no ▌ cursor and no "↵ send to conductor" hint (read-only build).
+;; - no mirror footer ("read-only · streaming · › = cropped, h/l pans"); a cropped row ends in a dim ›.
+;; - the panes say board-sync and stem-report where the spike says board-feed and stem-status: A10's
+;;     word rule (tools/eye_grep_gate.py) forbids those words in non-test code, fakestemd included.
+;; - the pane (15 rows) is taller than the box: bottom-anchored, its first three lines are cut.
+;; - the box is 56 cells inside, so rows crop at 56 (the mock crops at 32 for its "--sel›").
+◉ eye [conductor] ● │ ◉ brainstem ● │ tab flips     ? keys
+home                                      / filter · : cmd
+┌► ◉ watching brainstem · live ──────────────────────────┐
+│fabric · galaxy-brain · claude · ● working · 2s         │
+│⏺ Bash(python3 bin/stem-board-sync --selftest)          │
+│  ⎿ selftest: 31 checks OK                              │
+│                                                        │
+│⏺ Edit(brainstem/bin/stem-board-sync)                   │
+│  ⎿ Updated with 6 additions and 2 removals             │
+│                                                        │
+│⏺ Drop-and-count (7a57f48): porting the privacy-rule dr›│
+│  One question before the dropped line:                 │
+│  should the hourly cap be per runner or global?        │
+│  ✻ Thinking… (12s · esc to interrupt)                  │
+│───────────────────────────────────────────────────────›│
+│>                                                       │
+└────────────────────────────────────────────────────────┘
+conductor: ◐ asked you something
+FIRST panel: f, ↑↓, enter · SECOND panel: w, then enter
+stemd fabric ✓  │  12 sessions · 3 asks
+;;; attrs
+......................aaaaaaaaaaaaa.................b
+cccc......................................bbbbbbbbbbbbbbbb
+ddeeeeeeeeeeeeeeeeeeeeeeeeeeeeeddddddddddddddddddddddddddd
+dfffffffffffffffffffffffffffffffffg........fffff.........d
+dd.eeee..................................................d
+d..h.gggggggggggggggggggggg..............................d
+d........................................................d
+dd.eeee..................................................d
+d..h.....................................................d
+d........................................................d
+dd......................................................hd
+d........................................................d
+d........................................................d
+d..i.hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh..................d
+dhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhd
+dh.......................................................d
+dddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj
+.............b..bb..bbbbb.................b.......bbbbb
+
+;;; styles
+a = reverse
+b = bold fg:4
+c = bold fg:6
+d = fg:6
+e = bold
+f = fg:8
+g = fg:2
+h = dim
+i = fg:5
+j = fg:3

@@ -1,0 +1,22 @@
+{
+ "_source": "PROVISIONAL (EC-02). brainstem/docs/API.md GET /api/screen/<x> for a session on another runner.",
+ "request": {
+  "method": "GET",
+  "path": "/api/screen/demo-installer%40greenhouse"
+ },
+ "status": 200,
+ "body": {
+  "session": "demo-installer@greenhouse",
+  "runner": "greenhouse",
+  "remote": true,
+  "name": "demo-installer",
+  "cols": 80,
+  "rows": 24,
+  "captured_at": 1798000000.25,
+  "text": "\u001b[33mdemo\u001b[0m remote screen",
+  "truncated": false,
+  "bytes": 30,
+  "mode": "read-only",
+  "status": 200
+ }
+}

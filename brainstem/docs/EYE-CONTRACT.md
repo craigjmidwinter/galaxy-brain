@@ -85,13 +85,17 @@ fixtures when it lands.
 | `GET /api/focus` | `focus.ok.json`, `focus.none.json`, `focus.unavailable.json` | **UNSTABLE** |
 
 For the routes API.md documents as stable, API.md is the prose and the fixture is the shape. The rest of this
-page is what API.md does not say, or says for a different reader.
+page is what API.md does not say, or says for a different reader. Not in this table are the door's routes that need a
+signature first: the write routes, and `GET /api/chat/<x>` ([EYE-WRITES.md](EYE-WRITES.md)).
 
 ### `GET /api/health`
 
 API.md has the whole body. The eye reads `ok`, `eye_contract`, `now` (stemd's clock, epoch seconds with a
 fraction, to measure its own offset), `conductor` (`true` only on the conductor machine; a runner's stemd holds
 part of the fleet, and the eye refuses a door whose health says `false`), and the counters it shows.
+
+From the eye door it also reads `writes`, `chat`, `eye_send_algs` and `eye_answer_algs`: what the door takes, and which keys may sign a
+send and an answer. An absent list means an older stemd that takes neither without a prompt ([EYE-WRITES.md](EYE-WRITES.md)).
 
 ### `GET /api/fleet`
 
@@ -129,6 +133,9 @@ credential answers a board decision.
 `{queue: [...], refused: [...]}`. eye-contract/1 fixes the two lists. Today a queued message is `{id, session,
 target, text, source, waiting, tries, why, collapse, harness, stuck}` and a refusal carries `age`; treat the
 element keys as informative.
+
+On the eye door, and only there, the answer may also hold `settled`, how the eye's own sends ended ([API.md](API.md#the-read-only-eye-door)). Absent means
+the door cannot say, and an id in none of the lists is unknown, never delivered.
 
 ### `GET /api/dialog/<x>`
 

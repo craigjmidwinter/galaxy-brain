@@ -3,6 +3,9 @@
 
     stem-keys add-device LABEL PUB CREDENTIAL_ID   enrol one device's WebAuthn ES256 key
     stem-keys remove LABEL      remove every entry whose "label" is LABEL
+    stem-keys add-device LABEL PUB --assurance device   enrol its silent key (no prompt)
+    stem-keys remove LABEL KID  remove that one key and keep the device's other
+    stem-keys policy LABEL [device|presence]   print, or set, how the device's sends are signed
     stem-keys --selftest
 
 add-device writes one entry {alg: es256, status: active, pub, credential_id, rp_id, label: LABEL,
@@ -15,6 +18,15 @@ The kid is the first 16 hex of sha256 over the 65 key bytes. Each enrolment writ
 kid and the label only, never the key. Only the eye door's signed writes verify against such a
 key, and only while LABEL is an eye device holding eye-act. Exit: 0 enrolled, 2 usage or
 refused (nothing written).
+
+`--assurance device` enrols a key the device signs with and NO prompt: {alg: es256, status, pub,
+label, assurance: device}, one per device, beside its WebAuthn key. It signs sends, requests
+to read a chat, and answers that are input only: never an unlock, nor an answer that grants
+anything. Any program running as you on that machine can use it, so what it signed is an ordinary
+message, never your approval. `policy LABEL presence` makes that
+device ask for presence for each of these, at once; `policy LABEL device` (the default) lets its
+silent key sign. Only this command, on this host, changes it. A change writes one waking
+`answer-key-changed` line ({change: send-auth, label, send_auth, via}).
 
 answer-keys.json ($CC_COCKPIT_STATE) lists the keys that may answer an ask. Brainstem owns that
 file: `gb peer-token revoke` never writes it. When an eye device is revoked, rotated, or loses
@@ -42,6 +54,7 @@ import tempfile
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import _stem as C  # noqa: E402
+import _stem_answersig as A  # noqa: E402
 import _stem_eyedevices as ED  # noqa: E402
 import _stem_operator as OP  # noqa: E402
 
@@ -61,7 +74,34 @@ def main(argv, append=None, home=None):
             return 2
         print("enrolled the es256 key %s for device %s (assurance click)" % (kid, label))
         return 0
-    if len(argv) != 2 or argv[0] != "remove":
+    if len(argv) == 5 and argv[0] == "add-device" and argv[3:] == ["--assurance", "device"]:
+        try:
+            kid = ED.add_key(argv[1], argv[2], None, "stem-keys", append=append or C.append_event, home=home,
+                             assurance="device")
+        except ValueError as e:
+            sys.stderr.write("stem-keys: answer-keys.json not changed: %s\n" % e)
+            return 2
+        print("enrolled the silent send key %s for device %s (assurance device)" % (kid, argv[1]))
+        return 0
+    if len(argv) in (2, 3) and argv[0] == "policy":
+        if not OP.DEVICE_NAME_RE.match(argv[1]):
+            sys.stderr.write("stem-keys: a label is 3 to 32 of a-z, 0-9 and -\n")
+            return 2
+        if len(argv) == 2:
+            res = OP.answer_keys(home, note="none")
+            if argv[1] not in res["labels"].values():
+                print("no answer key is labelled %s" % argv[1])
+                return 1
+            print("%s: %s" % (argv[1], OP.send_auth(argv[1], res)))
+            return 0
+        try:
+            was = ED.set_send_auth(argv[1], argv[2], "stem-keys", append=append or C.append_event, home=home)
+        except ValueError as e:
+            sys.stderr.write("stem-keys: the policy is not changed: %s\n" % e)
+            return 2
+        print("%s: %s (was %s)" % (argv[1], argv[2], was))
+        return 0
+    if len(argv) not in (2, 3) or argv[0] != "remove" or (len(argv) == 3 and not A.KID_RE.match(argv[2])):
         sys.stderr.write(__doc__)
         return 2
     label = argv[1]
@@ -69,7 +109,8 @@ def main(argv, append=None, home=None):
         sys.stderr.write("stem-keys: a label is 3 to 32 of a-z, 0-9 and -\n")
         return 2
     try:
-        kids = ED.remove_keys(label, "stem-keys", append=append or C.append_event, home=home)
+        kids = ED.remove_keys(label, "stem-keys", append=append or C.append_event, home=home,
+                              kid=argv[2] if len(argv) == 3 else None)
     except ValueError as e:
         sys.stderr.write("stem-keys: answer-keys.json not changed: %s\n" % e)
         return 2
@@ -153,7 +194,60 @@ def selftest():
         check(main(["add-device", "new-eye", pub], append=got.append, home=tmp) == 2, "usage")
         check(main(["remove", "new-eye"], append=got.append, home=tmp) == 0 and got[-1]["state"] == ED.KEY_REMOVED,
               "removed, and that wakes too")
+        # the silent send key: beside the Hello key, apart from it in every reading, removed alone
+        OP.OVERRIDE_DEVICE_STATE = lambda label, now: "live-act"
+        spub = EW.b64u(TK.pub_raw(TK.KEY_D + 11))
+        hk, sk = EW.kid_of(TK.pub_raw(TK.KEY_D)), EW.kid_of(TK.pub_raw(TK.KEY_D + 11))
+
+        def kids():
+            with open(kp, encoding="utf-8") as f:
+                return set(json.load(f)["keys"])
+        check(main(["add-device", "new-eye", pub, EW.b64u(b"cred")], append=got.append, home=tmp) == 0, "Hello key")
+        silent = ["add-device", "new-eye", spub, "--assurance", "device"]
+        check(main(silent, append=lambda ev: False, home=tmp) == 2 and kids() == {hk},
+              "no line, no enrolment, and the Hello key stays")
+        del got[:]
+        check(main(silent, append=got.append, home=tmp) == 0 and kids() == {hk, sk}, "the silent key beside it")
+        check(len(got) == 1 and got[0]["answer_key"]["assurance"] == "device" and got[0]["answer_key"]["kids"] == [sk]
+              and C.quiet_info(got[0]) == "" and spub not in json.dumps(got), got)
+        ak = OP.answer_keys(tmp)
+        check(set(ak["es256"]) == {hk} and set(ak["device_send"]) == {sk} and not ak["keys"], ak)
+        w = EW.Writer(home=tmp, append=got.append, env=())
+        check(set(w.keys()) == {hk} and set(w.device_keys()) == {sk} and w.send_auth("new-eye") == "device", "the writer")
+        OP.OVERRIDE_DEVICE_STATE = lambda label, now: "revoked"
+        check(OP.answer_keys(tmp)["device_send"][sk]["status"] == "revoked", "a revoked device's silent key")
+        OP.OVERRIDE_DEVICE_STATE = lambda label, now: "live-act"
+        other = EW.b64u(TK.pub_raw(TK.KEY_D + 12))
+        check(main(["add-device", "new-eye", other, "--assurance", "device"], append=got.append, home=tmp) == 2,
+              "one silent key per device")
+        for bad in (["add-device", "eye-two", other, "--assurance", "typed"], ["add-device", "eye-two", "AAAA",
+                    "--assurance", "device"], ["policy"], ["policy", "new-eye", "never"], ["policy", "no-such-eye", "presence"],
+                    ["remove", "new-eye", "not-a-kid"]):
+            check(main(bad, append=got.append, home=tmp) == 2, bad)
+        check(kids() == {hk, sk} and len(got) == 1, "a refusal writes nothing")
+        # the policy: device by default, presence at once, a line per change, and unreadable is presence
+        check(main(["policy", "new-eye", "presence"], append=got.append, home=tmp) == 0
+              and w.send_auth("new-eye") == "presence" and w.send_auth("eye-two") == "device", "presence, this device only")
+        check(len(got) == 2 and got[1]["answer_key"] == {"change": "send-auth", "label": "new-eye",
+                                                         "send_auth": "presence", "via": "stem-keys"}
+              and C.quiet_info(got[1]) == "", got)
+        check(main(["policy", "new-eye", "presence"], append=got.append, home=tmp) == 0 and len(got) == 2, "no change, no line")
+        check(main(["policy", "new-eye", "device"], append=lambda ev: False, home=tmp) == 2
+              and w.send_auth("new-eye") == "presence", "lowered with no line: undone")
+        check(main(["remove", "new-eye", sk], append=got.append, home=tmp) == 0 and kids() == {hk}
+              and w.send_auth("new-eye") == "presence", "the silent key alone; the policy outlives it")
+        for value in ('"x"', "null", '{"new-eye": "x"}', '{"new-eye": null}'):
+            with open(kp, encoding="utf-8") as f:
+                doc = json.load(f)
+            with open(kp, "w", encoding="utf-8") as f:
+                f.write(json.dumps(dict(doc, send_auth=json.loads(value))))
+            OP._cache.clear()
+            check(w.send_auth("new-eye") == "presence", "send_auth %s reads as presence" % value)
+        check(main(["policy", "new-eye"], home=tmp) == 0 and main(["policy", "no-such-eye"], home=tmp) == 1, "printed")
+        os.unlink(kp)
+        OP.OVERRIDE_DEVICE_STATE = None
     finally:
+        OP.OVERRIDE_DEVICE_STATE = None
         shutil.rmtree(tmp, ignore_errors=True)
     n[0] += ED.selftest()
     n[0] += OP.selftest()

@@ -1,0 +1,23 @@
+{
+ "_source": "RO-08. _stem_request.py public_item(); host is M-02's.",
+ "request": {"method": "GET", "path": "/api/requests"},
+ "status": 200,
+ "body": {"generated": "2026-12-23T12:00:00Z", "requests": [
+  {"id": "ask-approve", "kind": "approve", "store": "ask", "project": "demo-shop", "by": "demo-deploy",
+   "text": "Ship the new checkout page?", "opened": "2026-12-23T11:30:00Z", "version": "v1"},
+  {"id": "ask-choose", "kind": "choose", "store": "ask", "project": "demo-shop", "by": "demo-build", "host": "fabric",
+   "text": "Which rounding rule?", "opened": "2026-12-23T07:00:00Z", "version": "v1",
+   "options": ["half even", "half up"], "image": "https://img.example.invalid/card.png",
+   "option_images": ["https://cdn.example.invalid/even.png", null]},
+  {"id": "ask-answer", "kind": "answer", "store": "ask", "project": "demo-docs", "by": "demo-writer",
+   "text": "What should the header say?", "opened": "2026-12-23T11:00:00Z", "version": "v1"},
+  {"id": "ask-live", "kind": "live-control", "store": "ask", "project": "demo-ops", "by": "demo-ops",
+   "text": "May I restart it?", "opened": "2026-12-23T11:50:00Z", "version": "v1",
+   "spec": {"target": "demo-server", "action": "restart the service"}},
+  {"id": "ask-secret", "kind": "enter-secret", "store": "ask", "project": "demo-ops", "by": "demo-ops",
+   "text": "The deploy needs a key.", "opened": "2026-12-23T11:55:00Z", "version": "v1",
+   "spec": {"name": "DEMO_API_KEY", "sink": "the vault"}},
+  {"id": "dec-1", "kind": "choose", "store": "board", "project": "demo-shop", "by": "demo-plan",
+   "text": "Keep the old logo?", "opened": "2026-12-23T08:00:00Z", "version": "v1", "options": ["keep", "drop"]}
+ ]}
+}

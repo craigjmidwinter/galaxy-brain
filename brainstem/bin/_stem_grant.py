@@ -573,6 +573,29 @@ CLEARANCE_STATE = "grant-clearance"
 CLEARANCE_TARGET_RE = re.compile(r"[A-Za-z0-9._/@-]{1,128}\Z")
 TTL_DEFAULT, TTL_MIN, TTL_MAX = 900, 60, 3600
 
+# WRITE ACCESS FOR AN EYE DEVICE (condition C-2). A clearance for this one
+# capability is bound to the card the operator answered (eye_act_refusal) and
+# to the device's token digest (`digest`, compared again by the spender,
+# `gb peer-token accept-device --scope eye-act`). It is an interlock: whoever
+# can append to the bus can still write a clearance line of their own.
+EYE_ACT = "eye-act"
+DEVICE_NAME_RE = re.compile(r"[a-z0-9-]{3,32}\Z")       # gb's eyedevices.NAME_RE
+DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
+# The one question whose signed answer may become write access: (device, token
+# digest). Compared exactly, so a card for two devices, a negated one or free
+# wording never clears.
+EYE_ACT_QUESTION = "Grant eye-act to device %s with token digest %s?"
+
+
+def normalize_digest(text):
+    """gb's eyedevices.normalize_digest: 64 lowercase hex from what is pasted
+    (a `sha256:` prefix and upper case allowed), or "" when it is not one."""
+    text = (text or "").strip()
+    if text.lower().startswith("sha256:"):
+        text = text[len("sha256:"):]
+    text = text.lower()
+    return text if DIGEST_RE.match(text) else ""
+
 
 def check(v, actor, capability, target):
     """Does a live grant cover ACTOR doing CAPABILITY on TARGET? `v` is
@@ -617,11 +640,102 @@ def clearance_refusal(verdict, capability):
     return "clearance refused: no live grant"
 
 
-def build_clearance(actor, capability, target, grant_id_, ttl_s, now, verified):
+def signed_question(g, ask_lines, keys=None, now=None, op=None):
+    """The free-text question the operator's signature on `g`'s card covers,
+    or None. The signed object holds ask_sha256, a hash over the ask's `kind`
+    and `text` (_stem_answersig.ASK_FIELDS), so the question is rebuilt from
+    the lines before the answer and the signature is checked over THAT text
+    here. An ask edited or opened again before the answer line no longer
+    verifies, and one written after it is never read. What is returned is the
+    text as the operator was served it, never the raw line."""
+    m = CARD_RE.match(g.get("source_ref") or "")
+    ids = sorted(card_asks(ask_lines).get(m.group(1), ())) if m else []
+    if len(ids) != 1:
+        return None
+    import _stem_answersig as A
+    import _stem_operator as O
+    import _stem_request as R
+    rid = ids[0]
+    mine = [line for line in ask_lines if rid in line]
+    ok, _line, _notes, ans = R.verified_answer(rid, mine, now=now, keys=keys, lapse=False, op=op)
+    if not ok or not isinstance(ans, dict) or not isinstance(ans.get("answer_text"), str):
+        return None
+    op = O.operator() if op is None else op
+    keys = O.answer_keys()["keys"] if keys is None else keys
+    found = R._resolve_lines(rid, mine)
+    skip = {i for i, _a in found}
+    for i, a in found:
+        if a != ans:
+            continue
+        prior = [line for j, line in enumerate(mine[:i]) if j not in skip]
+        item = {x["id"]: x for x in R.collect(prior, board=[])}.get(rid)
+        if item is None or item.get("kind") != "answer":
+            continue
+        pub = R.public_item(item)
+        if A.verify_answer(pub, a.get("attest"), answered_at=a.get("answered_at"), seq=a.get("seq"),
+                           text=a["answer_text"], keys=keys, now=now, for_=op.get("name"),
+                           resolver=O.resolver_of(op))[0]:
+            return pub["text"]
+    return None
+
+
+def _enforced_in_time(g, now):
+    """True when `enforced_at` is a UTC time from the grant's own recording
+    (`recorded_at`, which `record` writes together with the line's ts) to now."""
+    try:
+        times = [iso_to_epoch(g[k]) for k in ("recorded_at", "enforced_at") if ISO_RE.match(g[k])]
+    except (KeyError, TypeError, ValueError):
+        return False
+    return len(times) == 2 and times[0] <= times[1] <= (time.time() if now is None else now)
+
+
+def eye_act_refusal(v, grant_id_, target, digest, ask_lines, keys=None, now=None, op=None):
+    """None when the grant check() chose may clear `eye-act` for the device
+    `target`, else the refusal line, naming the rule and no text of the card.
+    `v` is the view check() judged. The grant must be signed, enforced since a
+    time that makes sense, for exactly this capability and this one device, and
+    the question on its card must be EYE_ACT_QUESTION for this device and this
+    token (`digest`, 64 lowercase hex), character for character: so an answer to
+    any other card, or a wider grant, never becomes write access. `enforced_at`
+    and `recorded_at` are the recorder's claims; the question is signed."""
+    def no(why):
+        return "clearance refused: %s: %s" % (EYE_ACT, why)
+    g = next((x for x in v.get("grants") or () if x.get("id") == grant_id_), None)
+    if g is None or g.get("state") != "live":
+        return no("no live grant")
+    if g.get("verified") != "signed":
+        return no("the grant is not signed")
+    if g.get("advisory", True) or not str(g.get("enforced_at") or "").strip():
+        return no("the grant is advisory (it names no enforced_at)")
+    if not _enforced_in_time(g, now):
+        return no("enforced_at is not a time between the grant's recording and now")
+    if g.get("capability") != EYE_ACT:
+        return no("the grant is not for exactly the capability %s" % EYE_ACT)
+    if not DEVICE_NAME_RE.match(target) or target == EYE_ACT:
+        return no("the target is not a device name (3 to 32 of a-z, 0-9 and -)")
+    if g.get("targets") != [target]:
+        return no("the grant does not name exactly this one target")
+    if not isinstance(digest, str) or not DIGEST_RE.match(digest):
+        return no("no usable device digest")
+    question = signed_question(g, ask_lines, keys, now, op)
+    if question is None:
+        return no("no free-text question is covered by the signature on the grant's card")
+    if question != EYE_ACT_QUESTION % (target, digest):
+        return no("the card's question is not the fixed question for this device and token")
+    return None
+
+
+def build_clearance(actor, capability, target, grant_id_, ttl_s, now, verified, digest=None):
     """One grant-clearance bus line: the base keys `_stem_project.event`
     writes, plus `clearance`. ts and expires_at come from the same int(now),
     so expires_at - ts == ttl_s exactly. Ids, slugs and numbers only: every
-    field is shape-checked (ValueError), so no free text reaches the bus."""
+    field is shape-checked (ValueError), so no free text reaches the bus.
+    `digest` (64 lowercase hex, the sha256 of a device's token and not a
+    secret) is required for eye-act and refused for anything else."""
+    if (capability == EYE_ACT) != (digest is not None):
+        raise ValueError("a device digest goes with %s, and only with it" % EYE_ACT)
+    if digest is not None and (not isinstance(digest, str) or not DIGEST_RE.match(digest)):
+        raise ValueError("digest must be 64 lowercase hex")
     if not isinstance(actor, str) or not NAME_RE.match(actor):
         raise ValueError("actor must match %s" % NAME_RE.pattern)
     if not isinstance(capability, str) or not CAP_RE.match(capability):
@@ -636,11 +750,14 @@ def build_clearance(actor, capability, target, grant_id_, ttl_s, now, verified):
         raise ValueError("verified must be signed or attested")
     ts = int(now)
     cid = "c-" + os.urandom(6).hex()
+    cl = {"id": cid, "capability": capability, "target": target, "actor": actor,
+          "grant_id": grant_id_, "expires_at": ts + ttl_s, "verified": verified}
+    if digest is not None:
+        cl["digest"] = digest
     return {"ts": ts, "session": actor, "window": "", "state": CLEARANCE_STATE,
             "msg": "clearance %s for %s on %s" % (cid, capability, target),
             "cwd": "", "ntype": "", "source": "stem-grant", "last_msg": "",
-            "clearance": {"id": cid, "capability": capability, "target": target, "actor": actor,
-                          "grant_id": grant_id_, "expires_at": ts + ttl_s, "verified": verified}}
+            "clearance": cl}
 
 
 # ------------------------------------------------------------------ writing

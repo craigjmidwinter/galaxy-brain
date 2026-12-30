@@ -1,0 +1,17 @@
+{
+ "request": {
+  "method": "GET",
+  "path": "/api/bus"
+ },
+ "status": 200,
+ "body": {
+  "unconsumed": 13,
+  "cursor": 0,
+  "size": 4401,
+  "behind": 4401,
+  "watching": true,
+  "watch_every": 10.0,
+  "watch_age": 4.0,
+  "silent_found": 0
+ }
+}

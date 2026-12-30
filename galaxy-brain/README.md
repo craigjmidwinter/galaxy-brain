@@ -679,7 +679,7 @@ what the project claims just from the test names, per this repo's own standard.
 
 Not yet true, stated plainly:
 
-- **Two releases so far: `v0.1.0` (2026-12-07), the first public one, and `v0.2.1`.** The tag `v0.2.0` has no
+- **Three releases so far: `v0.1.0` (2026-12-07), the first public one, `v0.2.1` and `v0.3.0`.** The tag `v0.2.0` has no
   release. It is pre-1.0, and
   [STABILITY.md](../STABILITY.md) says what a 0.x version does and does not promise. The
   history before it is private (see the root [CHANGELOG.md](../CHANGELOG.md)).
@@ -719,8 +719,8 @@ Not yet true, stated plainly:
 
 Built and proven, with dates, not adjectives:
 
-- **4086 tests pass** on this machine today (`python3 -m unittest discover -s tests -q`,
-  a 6-core VM under Python 3.12.3 on 2026-12-24, 8 skips) — job spec/validation, placement, claiming, worktree isolation, the runner loop, crash
+- **4100 tests pass** on this machine today (`python3 -m unittest discover -s tests -q`,
+  a 6-core VM under Python 3.12.3 on 2026-12-25, 8 skips) — job spec/validation, placement, claiming, worktree isolation, the runner loop, crash
   reconciliation and adoption, the GET-only HTTP surface and its bind guard, the `gb` CLI, the
   MCP read tools, `gb preflight`, and the darwin/linux installer.
 - **The first cross-machine proof is green** (2026-08-17): a job posted on a laptop was claimed,

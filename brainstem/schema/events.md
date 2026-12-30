@@ -132,6 +132,7 @@ is the one thing a log of ACTIONS exists to stop anyone doing. Both carry
 | `ask-acked` | `ask` | seen, not answered |
 | `ask-resolved` | `ask` | answered. **Absorbing** — an ask never reopens. A signed answer adds `resolver`, `attest`, `answered_at`, `seq`, `ask_sha256`, `class`, `outcome` and one of `choice` + `option_key`, `verb` or `answer_text`. **A dismissal** (the card's reserved "Dismiss / not needed") has `outcome: "dismissed"`, `why: "dismissed"`, `verdict: "no"` and `text: "dismissed (not needed)"`, and none of `choice`, `option_key`, `verb` or `answer_text`: a no, never a yes. Only its signature makes it the operator's (`stem-ask --verify`). One with no `attest` is advisory: it closes nothing, and the ask stays open, labelled `dismissal: "unverified"`; see [INTERACTION-REQUESTS.md](../docs/INTERACTION-REQUESTS.md) |
 | `ask-audit-fail` | — | a turn surfaced an ask without minting one |
+| `ask-no-image` | `ask` | `stem-ask --no-image` minted a decision whose text points at pictures behind a link, with none on the card. `ask` is `{id}`; the reason given is never on the line. It wakes the Conductor |
 | `ask-stale` | `groom` | the condition an open ask quotes is measurably gone. Also from `stemd`: a newer dialog replaced the one a dialog-held ask was for. **A flag, never a resolution** |
 | `ask-aging` | `groom` | one line per day an open ask survives past the first |
 | `pin-stale` | `groom` | the same for a board pin, plus the disk claim it can measure |
@@ -203,6 +204,25 @@ Spec: `docs/STEM-OPS.md`.
 | `delegate` | `hook` | a subagent was DISPATCHED — a `PreToolUse` matcher on `Task`, written at the moment it happens because nothing is recoverable afterwards. Carries `tool`, `agent` (subagent_type, ABSENT not guessed) and `what` |
 | `focus` | `stem-focus` | the mirror pane was pointed at a session |
 | `upload` | `stemd` | a file was handed to a session through the viewer |
+
+## The Conductor's rotation
+
+All from source `stemd`, under the Conductor's name except `rotate-marker-expired` and `rotate-marker-overheld` (session `""`, so stemd's own nudge gate, which skips the Conductor's lines of these kinds, wakes for them). `rotate` is `{ask_at, set_at}`, integers
+only; it is what binds the marker file (`<state>/rotating/conductor.json`) to these lines, so
+`stem-events --wait` honours a file only when the first `rotate-marker-set` for an `ask_at`
+names its `set_at` and no ending line follows (`_stem.marker_verdict`).
+
+| state | payload | means |
+|---|---|---|
+| `rotate-asked` | `rotate: {ask_at}` | past `ROTATE_AT` tokens, stemd asked the Conductor to write its brief. Info |
+| `rotate-cleared` | — | the brief is in: `/clear` and `stem-event: resume` sent. Info |
+| `rotate-abandoned` | — | the rotate was given up (no fresh brief, a later turn, a brief others can read, an empty one); asked again later. Escalates |
+| `rotate-failed` | — | the `/clear` step exited non-zero: the rc and a fixed code, never stderr. Escalates |
+| `rotate-marker-set` | `rotate: {ask_at, set_at}` | the brief is newer than the ask: drain wakes are held (stemd's nudge, `--wait`) until the `/clear` has run, at most 600 s, except for operator input and the never-hold set (`_stem.NEVER_HOLD_STATES`: key-revoke-failed, key-orphan, auth-refused, legacy-auth-refused, address-report-refused, join-refused, send-request-refused, rotate-marker-overheld, ask-opened, board-feed-refused, eye-act-refused, eye-auth-refused, answer-rate-exceeded; and an `eye-act`, except a send to a session that is not protected signed without a presence check, which waits, attached target or not). Quiet |
+| `rotate-marker-cleared` | `rotate: {ask_at, set_at}` | the marker is gone: the `/clear` step ran, the rotate was given up, or an earlier daemon's file was removed. Quiet |
+| `rotate-marker-expired` | `rotate: {ask_at, set_at}` | session `""`, not the Conductor's: the marker reached 600 s without the rotate finishing (a rotate that did not finish); wakes are back. Wakes (not quiet: security review condition 4) |
+| `rotate-marker-overheld` | `rotate: {ask_at[, set_at]}` | session `""`, not the Conductor's: the markers held drain wakes 900 s of the last 3600 s (`_stem.ROTATE_HOLD_CAP`), so the marker is ignored by every reader (stemd from memory, `--wait` from these lines) and wakes are back. ONE per ask; also written when a new ask finds the cap spent, and then no marker is set. Wakes |
+| `conductor-transcript` | `transcript`, `how` | which transcript the Conductor is in, once per change: the id and how it was located, never a path. Info |
 
 ## Integrity
 
@@ -392,7 +412,7 @@ the base keys as the grant lines are.
 
 | state | fields | means |
 |---|---|---|
-| `pin-installed` | `pin, from, build, commits, links, new_links, backup_stamp, smoke` | the live links moved to a new pin. `smoke` says whether the smoke after the restart passed |
+| `pin-installed` | `pin, from, build, commits, links, new_links, backup_stamp, smoke` | the live links moved to a new pin. `commits` are the reviewed commits picked onto `from`, or for an `--exact` install the pin's own commit. `smoke` says whether the smoke after the restart passed |
 | `pin-reverted` | `pin, to, reason, backup_stamp, links, smoke` | the links moved back (`reason`: `manual`, `suite-regression` or `smoke`). A failed smoke leaves `pin-installed` then `pin-reverted` |
 | `pin-install-refused` | `reason` | nothing moved |
 
@@ -410,9 +430,26 @@ keys-access ledger) and the line has no `origin` key: a mirrored line carries it
 key's presence at all, even empty, wakes. Every other `key-*` line wakes, including `key-requested`, `key-in-use`,
 `key-revoke-pending`, `key-revoke-failed` and `key-orphan`.
 
+`claude-version` lines have their own rule too (`_stem.CLAUDE_VERSION_STATE`). Nothing in this repository writes one yet.
+The payload is `claude_version` `{node, session, running, installed, behind}`, where `behind` counts the releases between
+the Claude Code a session runs and the newest one. The line is quiet only when `behind` is the integer 0 or 1. Two or more
+behind, any other value, or no payload wakes.
+
+The coordinating agent's own lines do not wake it: stemd's nudge skips every line whose `session` is that agent's own
+session name. One set of kinds is never skipped there (security review ruling, 2026-12-24; `_stem.NEVER_SKIP_OWN_STATES`):
+the ones that change who may write, send, answer or join. Any writer can put any name on a line, so under that name they
+are mail and wake at once, whatever their `source` or `origin`, even a kind that is quiet under another name. They are
+`grant-clearance`, `grant-recorded`, `grant-revoked`, `lane-grant-instantiated`, `answer-key-changed`,
+`answer-key-removed`, `eye-device-changed`, `eye-device-store-unavailable`, `eye-protected-list`, `device-accepted`,
+`device-rotated`, `device-scope-granted`, `device-revoked`, `key-added`, `key-revoked`, `key-revoke-failed`, `key-orphan`,
+`peer-admitted`, `peer-revoked`, `peer-token-created`, `peer-token-accepted`, `legacy-switch`, `loopback-trusted`,
+`join-invited` and `join-accepted`. While the rotate marker holds, only operator input and the never-hold set wake, so all
+but `key-revoke-failed` and `key-orphan` wait until it is gone. Waiting is not losing: a held line stays unread, wakes when the
+hold ends (`ROTATING_MAX`, 600 s, at the latest), and gets a line of its own in the digest, never a place in a count.
+
 | state | payload | quiet or wakes | means |
 |---|---|---|---|
-| `grant-clearance` | `clearance` `{id, capability, target, actor, grant_id, verified, expires_at}` | quiet | `stem-grant check --emit-clearance` cleared one actor for one capability and target until `expires_at`. `verified` is `signed` or `attested`. Never mirrored between machines |
+| `grant-clearance` | `clearance` `{id, capability, target, actor, grant_id, verified, expires_at[, digest]}` | wakes | `stem-grant check --emit-clearance` cleared one actor for one capability and target until `expires_at`. `verified` is `signed` or `attested`. `digest` is there for `eye-act` only: the sha256 of the device's token (not a secret), which `gb peer-token accept-device --scope eye-act` compares with the one it is given. The line is an interlock, not proof: anyone who can append to this bus can write one, so each one wakes, whatever its `source`, `origin` or `session` (the coordinating agent's own name included). Never mirrored between machines |
 | `lane-reap-candidate` | `lanereap` `{lane, node, idle_s, ttl_expired}` | wakes | a lane is a candidate for reaping: idle past its `idle_reap` window (a TTL past its end alone is flagged in `ttl_expired`, never a candidate) |
 | `lane-grant-instantiated` | `lanegrant` `{lane, template, template_sha8, spec_sha8, grant_id, actor}` | quiet | a lane grant template was instantiated as a grant for one lane |
 | `hooks-absent` | `hooks` `{missing, settings_index}` | wakes | expected hooks are missing |
@@ -440,9 +477,10 @@ written by `stem-keys`, whose `via` says so.
 | `eye-device-store-unavailable` | `eyedev` `{device: "", reason}` | the device store cannot be consulted, so every answer key whose label names a device is refused at verify time (fail closed; unlabelled keys are unaffected). `reason` is a closed `<file>: <code>` (the store is untrusted: a symlink, group or other bits, another owner, too large, unreadable) or `import` (Galaxy Brain cannot be imported here; written only while answer-keys.json holds a device-labelled key, since nothing else depends on it). Once per state change: a new reason writes again, and the store coming back resets it |
 | `answer-key-removed` | `answer_key` `{label, kids, via}` | the answer-keys.json entries whose `label` is a device's name were removed, atomically, by Brainstem as the file's owner. `via` is `stemd` (the device was revoked, rotated or lost eye-act in the store: never on a bus line alone) or `stem-keys` (by hand). Until it is removed such a key already reads as revoked when an answer is verified |
 | `eye-device-first-use` | `eyedev` `{device, digest_id}` | the first request the eye door accepted for this digest. Once per digest, remembered across restarts |
-| `answer-key-changed` | `answer_key` `{change: "added", label, kids, alg: "es256", assurance: "click", via: "stem-keys"}` | one eye device's WebAuthn ES256 key was enrolled in answer-keys.json by hand (`stem-keys add-device`). The kid and the label only, never the key. Removal is `answer-key-removed` |
-| `eye-act` | `eye` `{door, device, verb, protected, attached, session?, host?, mid?, request?, via?}` | the eye door accepted a signed write: `verb` is `answer`, `send` or `unlock`; `via` (`presence` or `window`) on a send; `mid` the queued send's id; `request` the answered ask. Never the text. Never quiet (`EYE_ACT_QUIET_ALLOWED` is False). See [docs/EYE-WRITES.md](../docs/EYE-WRITES.md) |
-| `eye-act-refused` | `eye` `{device, verb, code, reason?, door, count, keys?, lost?}` | the eye door refused a signed write. `code` and `reason` are closed sets ([docs/EYE-WRITES.md](../docs/EYE-WRITES.md)); this line, not the HTTP answer, carries the cause of a refusal made before the signature verified (that answer is always `422 bad_attest`). `device` is empty unless the claimed name is well formed. At most one per device per minute and ten a minute in all; `count` is the refusals for that device since its last line (repeats are held and counted, written by its next line or the flush after its minute; due devices are written oldest first-held first, ties by arrival, never by name). Past ten lines a minute, ONE line a minute with `code` `overflow`, `verb` `other`, `device` empty, `count` the refusals held, `keys` the devices holding them and `lost` the refusals past the held-device bound |
-| `answer-rate-exceeded` | `eye` `{kid, device, verb, door, limit, scope}` | `scope` `verified`: one eye key's VERIFIED signatures passed `limit` (12) in a minute; every one past it is refused 429; one line per key per minute. `scope` `failures` (`kid` and `device` empty): failed verifications across every key passed `limit` (30) in a minute; further failures are refused 429; one line a minute. A failure never counts against a key |
-| `eye-protected-list` | `eye` `{change, count?, reason?}` | the personal-sessions list the eye's protected set reads changed: `change` is `changed` or `absent` (with `count`, the number of names it now holds: never a name), or `unreadable` (with a closed `reason`: `unstattable`, `untrusted`, `empty`, `not-json`, `no-sessions-list`). While it is unreadable every session is protected: an eye send needs a fresh presence assertion. The first read writes a line only when it is unreadable |
+| `answer-key-changed` | `answer_key` `{change: "added", label, kids, alg: "es256", assurance: "click" or "device", via: "stem-keys"}`, or `{change: "send-auth", label, send_auth: "device" or "presence", via}` | an eye device's ES256 key (`click`: WebAuthn; `device`: its silent key, which grants nothing) was enrolled in answer-keys.json by hand (`stem-keys add-device`), or how its sends must be signed was changed (`stem-keys policy`). The kid and the label only, never the key. Removal is `answer-key-removed` |
+| `eye-act` | `eye` `{door, device, verb, protected, attached, session?, host?, mid?, request?, via?, kid?, delivery?, gated?}` | the eye door accepted a signed write: `verb` is `answer`, `send` or `unlock`; `via` (`presence`, `window` or `device`) and the signing `kid` on a send, where a `device` one is an ordinary message and never an approval; a `device` answer is input and grants nothing, with the ask's `gated` class; `delivery` on a send, `immediate` (it may be typed into a running turn) or `queued` (it waits for idle), the rule and not the outcome, which is on the `sent` line with the same `mid`; `mid` the queued send's id; `request` the answered ask. Never the text. Never quiet (`EYE_ACT_QUIET_ALLOWED` is False). See [docs/EYE-WRITES.md](../docs/EYE-WRITES.md) |
+| `eye-act-refused` | `eye` `{device, verb, code, reason?, door, count, keys?, lost?, kid?}` | the eye door refused a signed write. `code` and `reason` are closed sets ([docs/EYE-WRITES.md](../docs/EYE-WRITES.md)); this line, not the HTTP answer, carries the cause of a refusal made before the signature verified (that answer is always `422 bad_attest`). `device` is empty unless the claimed name is well formed. A silent send refused with `presence-required` after its signature verified is written at once, one line each, with the `kid`. Otherwise at most one per device per minute and ten a minute in all; `count` is the refusals for that device since its last line (repeats are held and counted, written by its next line or the flush after its minute; due devices are written oldest first-held first, ties by arrival, never by name). Past ten lines a minute, ONE line a minute with `code` `overflow`, `verb` `other`, `device` empty, `count` the refusals held, `keys` the devices holding them and `lost` the refusals past the held-device bound |
+| `eye-read` | `eye` `{device, verb, door, kid, session, change, until?, pages?}` | a paired device may read one session's chat on the eye door: `change` is `opened` (with `until`) or `ended` (with `pages`, how many were read). A device that opens more than 30 in an hour gets one `many` line an hour (with `count`). Never text, never the pass. `opened` and `ended` are quiet from this machine's stemd (`eye-read` in `--why`); `many` wakes. |
+| `answer-rate-exceeded` | `eye` `{kid, device, verb, door, limit, scope}` | `scope` `verified`: one eye key's VERIFIED signatures passed `limit` (12) in a minute; every one past it is refused 429; one line per key per minute. `scope` `device-60s` or `device-3600s`: a silent send key passed `limit` (20 or 300) sends in that many seconds. `scope` `answers-600s`: a device passed 10 silent answers in ten minutes. `scope` `failures` (`kid` and `device` empty): failed verifications across every key passed `limit` (30) in a minute; further failures are refused 429; one line a minute. A failure never counts against a key |
+| `eye-protected-list` | `eye` `{change, count?, reason?}` | the personal-sessions list the eye's protected set reads changed: `change` is `changed` or `absent` (with `count`, the number of names it now holds: never a name), or `unreadable` (with a closed `reason`: `missing` (`$STEM_PERSONAL_SESSIONS` names a file that is not there), `unstattable`, `untrusted`, `empty`, `not-json`, `too-deep`, `duplicate-key`, `no-sessions-list`, `bad-entry`). While it is unreadable every session is protected: an eye send needs a fresh presence assertion. The first read writes a line only when it is unreadable |
 | `eye-auth-refused` | `eyedev` `{device, reason, door}` | the eye door refused a bearer of the known format. `reason` is `unknown`, `revoked`, `expired`, `wrong-device` or `store-unsafe`; `device` is the name the bearer claims. At most one per device per minute and ten a minute in all. A bearer not of the known format writes nothing |

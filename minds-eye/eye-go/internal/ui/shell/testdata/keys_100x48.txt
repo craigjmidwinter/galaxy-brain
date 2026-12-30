@@ -1,0 +1,103 @@
+host  fox                    <:> cmd
+stemd fabric ✓               <esc> close
+asks  3  type :asks
+twoup > fleet > keys
+FLEET
+  enter      focus
+  w          watch
+  s          send (read-only build)
+  d          detail
+  l          transcript
+  t          attach (no typing over ssh)
+
+TABLE
+  up         up
+  down       down
+  k          up
+  j          down
+  pgup       page up
+  pgdown     page down
+  home       first row
+  end        last row
+  shift+N    sort by Name
+  shift+H    sort by Host
+  shift+P    sort by Project
+  shift+S    sort by State
+  shift+C    sort by Ctx
+  shift+A    sort by Age
+  0          all hosts
+  1          fabric
+  2          tulip-box
+
+GLOBAL
+  :          command; the names show as you type
+  /          filter
+  ?          keys
+  esc        clear filter, back
+  ctrl+c     quit, also :q
+
+
+
+
+
+
+
+
+
+esc closes this help · ? opens it again
+stemd fabric ✓  │  14 sessions · 3 asks
+;;; attrs
+aaaaaabbb....................ccc
+aaaaaa.......d...............ccccc
+aaaaaa...aaaaaccccc
+aaaaaaaaaaaaaaaaeeee
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ccc....................c
+
+;;; styles
+a = fg:8
+b = fg:6
+c = bold fg:4
+d = fg:2
+e = bold fg:6

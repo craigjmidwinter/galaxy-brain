@@ -396,6 +396,14 @@ def _verify_answer(item, attest, answered_at, seq, choice, decision, text, keys,
 DEVICE_ALG = "webauthn-es256"
 
 
+#: The silent device key's envelope (_stem_eyewrite.DEVICE_ALG). It never verifies as an approval, by any route.
+SILENT_ALG = "device-es256"
+
+
+def is_silent_attest(attest):
+    return isinstance(attest, dict) and attest.get("alg") == SILENT_ALG
+
+
 def is_device_attest(attest):
     """True for the eye door's attest form: a WebAuthn ES256 assertion envelope
     {alg: "webauthn-es256", kid, authenticatorData, clientDataJSON, signature}

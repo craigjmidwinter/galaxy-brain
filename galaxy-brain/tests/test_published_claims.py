@@ -113,6 +113,19 @@ class PublishedSiteMatchesTheRepoTest(unittest.TestCase):
                              ("README claims %s tests pass today; discovery finds %d."
                               + FIX_HINT) % (claimed, actual))
 
+    def test_the_front_page_test_count_matches_too(self):
+        """The repository's own README states the count as well. 0.2.1 was released with a stale number there, because this
+        guard and the sync tool read only the files inside galaxy-brain/."""
+        actual = discovered_count()
+        with open(os.path.join(MONO_ROOT, "README.md"), encoding="utf-8") as handle:
+            found = re.findall(r"\b(\d[\d,]*) tests in galaxy-brain\b", handle.read())
+        self.assertTrue(found, "the front page no longer states galaxy-brain's test count: if that was deliberate, "
+                               "delete this assertion with it")
+        for claimed in found:
+            self.assertEqual(actual, int(claimed.replace(",", "")),
+                             ("the front page says %s tests in galaxy-brain; discovery finds %d."
+                              + FIX_HINT) % (claimed, actual))
+
     def test_the_readme_and_the_site_state_one_number(self):
         """The two surfaces agree with EACH OTHER, without asking the suite. The other two tests compare each with the discovered
         count, so when both are stale the message says only that each differs from the suite; this says the pair has split,

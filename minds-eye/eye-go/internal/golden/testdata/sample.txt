@@ -1,0 +1,17 @@
+;; A typed frame for the harness's own tests: 20x5, a wide cluster and a selected row.
+;; Typed by hand; its letters and field order differ from what -update would write.
+fabric · stemd ok
+NAME    STATE
+skein   done
+東京    asking
+
+;;; attrs
+hhhhhh
+
+ssssssssssssssss
+wwww
+
+;;; styles
+h = fg:6 bold
+s = reverse
+w = fg:3

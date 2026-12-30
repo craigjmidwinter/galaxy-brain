@@ -1,0 +1,107 @@
+;; Generated with -update from this package's fixture and reviewed, not typed (EC-08). No spike screen covers this view.
+host  ?                      <enter> focus  <esc> back  <?> keys
+stemd none                   <w> watch      </> filter
+asks  0                      <d> detail     <:> cmd
+twoup > queue  5 messages ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+STATE    TARGET                                              HOST        AGE   SOURCE     REASON
+queued   demo-docs:0                                         fabric      42s   stem-send  pane is busy
+stuck    demo-build:0                                        fabric      16m   ask-wake   a dialog is open
+queued   demo-review:1                                       fabric      5s    operator   -
+refused  demo-tests                                          fabric      -     stem-send  no pane for this session
+refused  demo-bench                                          fabric      -     bridge     envelope refused: unknown verb
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+stemd: not connected
+;;; attrs
+aaaaaab......................ccccccc........ccccc.......ccc
+aaaaaaaaaa...................ccc............ccc
+aaaaaa.......................ccc............ccc
+aaaaaaaaddddd.............aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+eeeeeeee.eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.eeeeeeeeeee.eeeee.eeeeeeeeee.eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ggggg
+
+hhhhhhh
+hhhhhhh
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+;;; styles
+a = fg:8
+b = fg:6
+c = bold fg:4
+d = bold fg:6
+e = bold
+f = reverse
+g = fg:3
+h = fg:1

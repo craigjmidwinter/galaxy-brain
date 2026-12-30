@@ -102,13 +102,17 @@ until the flag is given.
   `deadline`).
 - **No credential layer.** It reads no token and no cookie and sets no cookie;
   the tunnel's `permitopen` is the boundary.
-- **Signed writes, and only those.** While `$STEM_EYE_PROTECTED_SESSIONS` names a
-  session, the door also serves `POST` on the three write routes of
-  [docs/EYE-WRITES.md](docs/EYE-WRITES.md) (answer, unlock, send), each
-  authenticated by an enrolled device's WebAuthn assertion alone. The loopback,
+- **Signed writes, and only those.** While `$STEM_EYE_PROTECTED_SESSIONS` is set (empty for
+  none), the door also serves `POST` on the four signed routes of
+  [docs/EYE-WRITES.md](docs/EYE-WRITES.md) (answer, unlock, send, read), each
+  authenticated by an enrolled device's signature alone. The loopback,
   `Host` and browser rules come first; any other `POST` is refused as below. While
   the list is unset the door serves no write at all. No `POST` on the door reaches
   the shared handler's own `POST` path.
+- **A chat is text only, and signed for.** `GET /api/chat/<session>` serves a session's current conversation
+  without tool output, thinking or system text, to a device whose key signed a read request in the
+  last 10 minutes. Anyone else gets a 401 that is the same for every session. A paired device can
+  therefore read your sessions' current conversations (text only).
 - **No browser.** A request with any `Origin` header, or a `Sec-Fetch-Site` of
   `cross-site` or `same-site`, is refused; the native viewer sends neither.
 - **Every refusal is on the bus.** Any other method, any other path, a `Host` that is
@@ -419,6 +423,10 @@ third of the rules in it are charter-only.
   device reads "unknown" and every device-labelled key is refused; and on Windows the copy's owner-only
   check needs a Galaxy Brain helper it cannot import there, so on a standalone Windows install a
   store that exists cannot be read and every device-labelled key is refused.
+- **A paired eye device sends with no prompt by default.** Once this machine is paired, any program running as you on it can send text to your sessions with no prompt. Treat such a send as an ordinary message, never as your approval of grants, keys, access, spending or deploys. To be asked every time, set this device to presence on the stemd host.
+  The command is `stem-keys policy LABEL presence`. Such a send is marked `via: "device"` on its `eye-act` line; operators and
+  agents must not take it for approval. An answer it signs is input only (`grant: no`), and
+  `stem-ask --verify` never passes on it. See [docs/EYE-WRITES.md](docs/EYE-WRITES.md).
 - **A stamp is a claim about the past and nothing retracts it.** A pane that
   once ran Codex keeps saying so for the rest of its life. Documented at
   `_stem.py`'s `pane_harness()`, with the measurement.
@@ -430,6 +438,9 @@ third of the rules in it are charter-only.
   `~/.claude/settings.json` — and installs launchd agents. It backs up every
   file it edits and refuses rather than half-installing, but read it before
   running it. Nothing in the README's first-success path requires it.
+- **Whoever can write `charter-local.md` can steer the Conductor.** `stem-install` adds that file from the state home to the
+  charter. It refuses a link, a file or directory another user can write, and an `@` import, but any program running as you can write one that passes. See
+  [docs/INSTALL.md](docs/INSTALL.md#your-own-rules-the-local-charter).
 
 ## Supported versions
 

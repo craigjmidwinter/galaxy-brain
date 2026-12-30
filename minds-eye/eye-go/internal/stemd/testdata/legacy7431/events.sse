@@ -1,0 +1,8 @@
+: open
+
+id: 2179
+data: {"ts": 1797999813.328281, "session": "alpha", "window": "@1", "state": "working", "msg": "capture line one", "source": "ro16-capture"}
+
+id: 2295
+data: {"ts": 1797999813.3283343, "session": "beta", "state": "idle", "msg": "capture line two", "source": "ro16-capture"}
+

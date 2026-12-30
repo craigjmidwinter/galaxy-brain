@@ -58,6 +58,7 @@ import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import _stem as C  # noqa: E402
+import _stem_json as J  # noqa: E402
 
 REQUESTED = "send-requested"
 ACCEPTED = "send-request-accepted"
@@ -548,6 +549,54 @@ def read_never(path):
     return {w for line in text.splitlines() for w in line.split("#", 1)[0].split() if SESSION_RE.match(w)}
 
 
+class _TwoOfOneKey(ValueError):
+    """An object that names one key twice: Python would keep the last and say nothing."""
+
+
+def _one_of_each(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise _TwoOfOneKey("a key is there twice")
+        d[k] = v
+    return d
+
+
+def _session_name_ok(name):
+    """A name a real session could have: not empty, no space around it, and no character that cannot be seen (control,
+    format, unassigned, a line separator) or read (U+FFFD, a byte that was not UTF-8). Any of those is a slip that matches nothing."""
+    return isinstance(name, str) and bool(name) and name == name.strip() \
+        and not any(c == "\ufffd" or unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp") for c in name)
+
+
+def parse_personal(text):
+    """(names, "") from the text of the operator's personal session list, or (None, reason) when it cannot be relied on.
+
+    ONE PARSER for every path that types: remote send and mid-turn (stemd), the eye and the ssh door. Anything wrong makes the WHOLE
+    list unreadable, which refuses, because a slip that is skipped protects nobody and says nothing. `{"sessions": []}` is a good list."""
+    if not (text or "").strip():
+        return None, "empty"
+    try:
+        doc = J.loads(text, object_pairs_hook=_one_of_each)
+    except (J.TooDeep, RecursionError):
+        return None, "too-deep"
+    except _TwoOfOneKey:
+        return None, "duplicate-key"
+    except Exception:                               # noqa: BLE001 - whatever the parser raised, the list was not read
+        return None, "not-json"
+    plist = doc.get("sessions") if isinstance(doc, dict) else None
+    if not isinstance(plist, list):
+        return None, "no-sessions-list"
+    if not all(isinstance(x, dict) and _session_name_ok(x.get("session")) for x in plist):
+        return None, "bad-entry"
+    return frozenset(x["session"] for x in plist), ""
+
+
+def listed(session, names):
+    """Is `session` on the personal list? ONE MATCH RULE for every path that types: the whole name, letter case aside."""
+    return session.casefold() in {n.casefold() for n in names}
+
+
 def protected(session, roles, personal, never):
     """The reason code when `session` may never be a remote target, else "". `roles` are the @cc_role values of its panes;
     `personal` and `never` are name sets, None when their file could not be read (which refuses everything)."""
@@ -555,7 +604,7 @@ def protected(session, roles, personal, never):
         return "protected-session"
     if personal is None or never is None:
         return "protected-list-unreadable"
-    if session in personal or session in never:
+    if listed(session, personal) or session in never:
         return "protected-session"
     return ""
 

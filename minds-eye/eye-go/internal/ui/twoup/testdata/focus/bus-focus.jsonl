@@ -1,0 +1,4 @@
+{"ts": 1798000008, "session": "bosun", "window": "@0", "state": "focus", "msg": "mirror focus -> bosun", "cwd": "", "ntype": "", "source": "stem-focus", "last_msg": "", "schema": 1}
+{"ts": 1798000009, "session": "demo-tests-gone", "window": "@0", "state": "focus", "msg": "mirror focus -> demo-tests-gone", "cwd": "", "ntype": "", "source": "stem-focus", "last_msg": "", "schema": 1}
+{"ts": 1798000010, "session": "brainstem", "window": "@0", "state": "focus", "msg": "mirror focus -> brainstem", "cwd": "", "ntype": "", "source": "someone-else", "last_msg": "", "schema": 1}
+{"ts": 1798000011, "session": "brainstem", "window": "@0", "state": "focus", "msg": "mirror focus -> brainstem", "cwd": "", "ntype": "", "source": "stem-focus", "last_msg": "", "schema": 1, "origin": "maple"}

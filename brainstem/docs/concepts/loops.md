@@ -44,6 +44,7 @@ if a bad install reverts without a person. `stem-pin` is that step for Brainstem
 ```
 stem-pin plan    --onto <live-pin-sha> <commit>...     a dry run; touches nothing
 stem-pin install --onto <live-pin-sha> <commit>...
+stem-pin --repo <repo> install --onto <live-pin-sha> --exact <commit>
 stem-pin revert  [--reason manual|suite-regression|smoke]
 stem-pin status
 ```
@@ -54,6 +55,20 @@ on the `--onto` pin. It builds the new pin, then runs the changed tools' selftes
 counts only if the old pin passes the same selftest, so the gate is "no new failures". Then it
 moves the links, restarts the daemon and smokes it. **Any smoke failure reverts at once**, restarts
 and smokes the reverted state.
+
+A pin can be cut from the standalone Brainstem repository, where the tools are in `bin/`, or from the
+galaxy-brain monorepo or a clone of it, where they are in `brainstem/bin/`. `stem-pin` looks at the
+tree to find out which, and refuses one that has the tools in both places or in neither. The links
+point into the pin's own tools directory, so each tool still finds the files beside it.
+
+`--exact` installs one commit itself, with no cherry-pick. Use it to move from a standalone pin to the
+monorepo: neither repository has the other's commits, so there is nothing to pick. Give `--repo` a full
+clone, not a partial one, the new commit as all 40 digits, and the live pin's commit as `--onto`. It
+refuses a shorter or unknown id, a commit without all nine tools, a live pin that has changes or is not
+your own git worktree, and a new pin directory that already exists, whatever is in it. To install a
+reverted commit again, remove its pin first with `git worktree remove`. The smoke and the backups are
+the same, and `stem-pin revert` goes back to the old pin. Later pins are picks onto the monorepo pin,
+with the same `--repo`.
 
 The selftests can run on another host instead. `install --selftests-verified-at RECORD` takes a
 runner's JSON evidence record, as a path or as a run id under `$STEM_PIN_RUNS_DIR`. The record
@@ -72,8 +87,26 @@ must hold:
   unchanged libraries and tools included, and no file the pin lacks;
 - every changed tool has rc 0 in it.
 
+For a monorepo pin, the `bin/` tree is that of `brainstem/bin/`, and the root tree is that of
+`brainstem/`.
+
 If any check fails, or the record cannot be parsed, install says why in one line and runs the
 local selftests as before. `plan` with the same flag prints the match table file by file.
+With `--require-selftests-record` it refuses instead, before it builds anything, and `plan` exits 2: use that on a
+live machine that must not run the selftests of every changed tool itself.
+
+Git runs with no hook, no replace ref, and neither the system's nor your own git config. So an identity in
+`~/.gitconfig` is not used for a pick: set `GIT_AUTHOR_NAME` and its like, or `user.name` in the repo, else
+`stem-pin` commits under its own name. `safe.directory` from there does not count either.
+
+A repo whose own config can run a command, or bring in other config, is refused with `repo-config-refused` and the
+names of the keys: filters, `diff` and `merge` drivers, `include` and `includeIf`, configured hooks (`hook.*`),
+`core.alternateRefsCommand`, `core.worktree` (a submodule has one), and a partial clone. The shared config and
+every `config.worktree` count, and the live
+pin's repo is held to the same rule. `git lfs install --local` writes such a filter. A hooks path, `core.fsmonitor`,
+`core.sshCommand`, the pager and the editor are replaced on every call, so a repo may name them. No git call of
+`stem-pin` can reach a remote, and none checks a signature. An exact install compares every file it checked out
+with the commit, byte for byte.
 
 Every outcome is one bus line made of ids, shas and enums: `pin-installed`, `pin-reverted`,
 `pin-install-refused`. A failed smoke therefore leaves two lines: the install (the links did move)

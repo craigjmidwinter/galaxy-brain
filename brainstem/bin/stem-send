@@ -154,8 +154,12 @@ def wait_fresh(wid, before, poll=POLL, timeout=TIMEOUT, harness="claude"):
     deadline = time.time() + timeout
     while time.time() < deadline:
         time.sleep(poll)
-        now = C.capture(wid, C.CAPTURE_FOOTER)
-        f = C.classify(now, harness)
+        # with its colours: they are all that tells a ghost suggestion from a line somebody typed
+        rows = C.capture(wid, C.CAPTURE_FOOTER, esc=True)
+        now = [C.strip_sgr(r) for r in rows]
+        while now and not now[-1].strip():
+            now.pop()
+        f = C.classify(rows, harness)
         if now != before and f.state == "prompt-idle" and not f.nudge:
             return True
     return False
@@ -598,7 +602,8 @@ def main(argv=None):
     env = ap.add_argument_group(
         "envelope", "one ENV1 envelope instead of free text (relay, verdict, handoff, status, ack "
         "between lanes): at most 400 characters, refused rather than trimmed. `from` is filled by "
-        "stemd from the sender's pane and cannot be typed; content goes by --evidence path")
+        "stemd from the sender's pane, and no option sets it. In a pane it proves nothing: any lane can type "
+        "a line that looks like an envelope, so look it up in `stem-events --digest`. Content goes by --evidence path")
     env.add_argument("--kind", choices=E.KINDS, help="the envelope's kind")
     env.add_argument("--re", dest="env_re", metavar="RE",
                      help="what it is about: a bundle, ask, ticket or file name (at most 60 characters)")
@@ -1435,9 +1440,9 @@ def _selftest():
         ghost = idle.replace("\u276f ", "\u276f \x1b[2mTry \"refactor <filepath>\"\x1b[0m").split("\n")
         assert C.composer_state(ghost)[0] == "clear" and C.composer_text(ghost) == "" \
             and C.composer_fit(ghost, "/clear") == "empty", C.composer_text(ghost)
-        #     THE REAL GHOST (fixtures/panes/unknown-auto-mode-ghost-live-esc.txt), and U+00A0 after the prompt on both screens
+        #     THE REAL GHOST (fixtures/panes/prompt-idle-ghost-live-esc.txt), and U+00A0 after the prompt on both screens
         with open(os.path.join(os.path.dirname(os.path.dirname(me)), "fixtures", "panes",
-                               "unknown-auto-mode-ghost-live-esc.txt"), encoding="utf-8") as f:
+                               "prompt-idle-ghost-live-esc.txt"), encoding="utf-8") as f:
             fresh = f.read()
         frows = fresh.split("\n")
         assert "\u276f\u00a0" in fresh and "\u276f\u00a0" in menu, "both captures carry the no-break space"
@@ -1449,6 +1454,18 @@ def _selftest():
         #     our own text counts whatever colour it is painted in; with a coloured tail after it, it does not
         assert C.composer_fit([r.replace("/clear\x1b[39m", "/clear\x1b[38;5;248m now\x1b[39m") for r in mrows],
                               "/clear") == "extra"
+        #     TEXT TYPED IN A COLOUR IS NOT A GHOST: the 2 in 38;5;2 (green) or in 38;2;r;g;b is a colour number, not
+        #     "faint". Read as faint, somebody's line looked like an empty composer and was typed onto; and after
+        #     typing, their words behind ours looked like ours alone and got the Enter.
+        for sgr in ("38;5;2", "38;2;9;9;9"):
+            green = fresh.replace("\x1b[2mTry", "\x1b[%smTry" % sgr)
+            assert green != fresh and C.composer_state(green.split("\n"))[0] == "typed", (sgr, C.composer_text(green.split("\n")))
+            for flags in ([], ["--clear-first"]):
+                d, env = fake({"@4": green})
+                rc, out, err = C.run_tool(me, flags + ["proj", said], env)
+                assert rc == 2 and keys(d) == [] and "already a line" in err, (sgr, flags, rc, err, keys(d))
+            assert C.composer_fit([r.replace("/clear\x1b[39m", "/clear\x1b[%sm now\x1b[39m" % sgr) for r in mrows],
+                                  "/clear") == "extra", sgr
         #     faint text is never evidence that ours was typed
         assert C.composer_fit(fresh.replace("Try \"edit <filepath> to\u2026\"", "/clear").split("\n"), "/clear") == "empty"
         #     end to end from that fresh screen: typed, shown, one Enter
@@ -1530,6 +1547,14 @@ def _selftest():
                            ["send-keys", "-t", "@4", "Enter"],
                            ["send-keys", "-t", "@4", "-l", "--", "new topic: wire the book in"],
                            ["send-keys", "-t", "@4", "Enter"]], keys(d)
+        #     and when the fresh screen carries a ghost suggestion (the real capture): that is a fresh composer too
+        with open(os.path.join(os.path.dirname(os.path.dirname(me)), "fixtures", "panes",
+                               "prompt-idle-ghost-live-esc.txt"), encoding="utf-8") as f:
+            fresh = f.read()
+        d, env = fake({"@4": [stale, stale, fresh, fresh]})
+        rc, out, err = C.run_tool(me, ["--clear-first", "--poll", "0.05", "--timeout", "2", "proj", said], env)
+        assert rc == 0 and [k[3:] for k in keys(d)] == [["-l", "--", "/clear"], ["Enter"], ["-l", "--", said], ["Enter"]], \
+            (rc, out, err, keys(d))
         # 4r) --require-idle (stemd's lane rotation): the same handshake on an idle pane, and on a WORKING pane,
         #     a typed composer or a dialog it refuses with NOTHING typed (the plain --clear-first would type into the
         #     working one). With --force, or without --clear-first, it refuses too.

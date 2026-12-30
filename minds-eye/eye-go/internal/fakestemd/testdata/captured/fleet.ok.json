@@ -1,0 +1,71 @@
+{
+ "request": {
+  "method": "GET",
+  "path": "/api/fleet"
+ },
+ "status": 200,
+ "body": {
+  "agents": [
+   {
+    "id": "demo-review",
+    "session": "demo-review",
+    "window": "%1",
+    "cc_state": "-",
+    "activity": 1798000000,
+    "pane": "dialog",
+    "note": "",
+    "why": "Do you want to proceed?",
+    "harness": "claude",
+    "viewer": false,
+    "seen_at": 1798000013.7220726,
+    "pane_id": "%1",
+    "pane_pid": "4001",
+    "created": "1798000000",
+    "cc_role": "",
+    "clients": 0,
+    "window_size": "latest",
+    "mux": {
+     "name": "tmux",
+     "version": "3.4"
+    },
+    "quiet_for": 1.5,
+    "snoozed": null,
+    "last_turn": null,
+    "pinned": false,
+    "ctx_tokens": null,
+    "ctx_limit": null
+   },
+   {
+    "id": "demo-build",
+    "session": "demo-build",
+    "window": "%0",
+    "cc_state": "-",
+    "activity": 1798000000,
+    "pane": "stalled",
+    "note": "no output for 14s \u2014 turn never ended",
+    "why": "\u273b Thinking\u2026 (12s \u00b7 esc to interrupt)",
+    "harness": "claude",
+    "viewer": false,
+    "seen_at": 1798000013.7220726,
+    "pane_id": "%0",
+    "pane_pid": "4000",
+    "created": "1797999999",
+    "cc_role": "",
+    "clients": 0,
+    "window_size": "latest",
+    "mux": {
+     "name": "tmux",
+     "version": "3.4"
+    },
+    "quiet_for": 1.5,
+    "snoozed": null,
+    "last_turn": 1797999950,
+    "pinned": false,
+    "ctx_tokens": null,
+    "ctx_limit": null
+   }
+  ],
+  "stale": 0.4,
+  "surveys": 3
+ }
+}

@@ -93,6 +93,9 @@ checksum. `stem-install --drift` diffs instance against template. That does
 not make anyone obey it; it means "is it running the charter we think?" has an
 answer.
 
+A fleet's own rules go in `charter-local.md` in the state home. Installing adds them after the shipped text, marked as
+local ([INSTALL](INSTALL.md#your-own-rules-the-local-charter)).
+
 ## The bus
 
 `~/.cockpit/events.jsonl`, append-only, one JSON object per line, ten base keys.

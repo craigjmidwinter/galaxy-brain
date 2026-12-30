@@ -1,0 +1,59 @@
+;; Generated with -update from this package's fixture and reviewed, not typed (EC-08). No spike screen covers this view.
+host  ?                      <enter> sessions  </> filter
+stemd none                   <d> detail        <:> cmd
+asks  0                      <esc> back        <?> keys
+fleet > runners  5 runners ─────────────────────────────────────────────────────
+STATE       RUNNER       HOST        OS      AUTH         LIVE  ERROR
+reachable   demo-alpha   demo-alpha  linux   pin          2     -
+reachable   demo-win     demo-win    windows tailnet-http 1     -
+withheld    demo-held    demo-held   linux   withheld     0     no pinned certi…
+unreachable demo-down    demo-down   darwin  pin          0     connection refu…
+observed    demo-vm      -           -       -            1     -
+
+
+
+
+
+
+
+
+
+
+
+
+
+stemd: not connected
+;;; attrs
+aaaaaab......................ccccccc...........ccc
+aaaaaaaaaa...................ccc...............ccc
+aaaaaa.......................ccccc.............ccc
+aaaaaaaaddddddd............aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+eeeeeeeeeee.eeeeeeeeeeee.eeeeeeeeeee.eeeeeee.eeeeeeeeeeee.eeeee.eeeeeeeeeeeeeeee
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ggggggggg
+
+hhhhhhhhhhh
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+;;; styles
+a = fg:8
+b = fg:6
+c = bold fg:4
+d = bold fg:6
+e = bold
+f = reverse
+g = fg:2
+h = fg:1

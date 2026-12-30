@@ -6,6 +6,154 @@ Each layer's history before the merge stays in its own changelog:
 `galaxy-brain/CHANGELOG.md`, `brainstem/CHANGELOG.md` and
 `minds-eye/CHANGELOG.md`.
 
+## 0.3.0 (2026-12-31)
+
+### Added
+
+- **`stem-pin plan` and `install` take `--exact`, and `stem-pin` works from a galaxy-brain clone.** `stem-pin --repo <clone> install --onto
+  <live-pin-sha> --exact <40-digit commit>` pins that one commit itself, with no cherry-pick, so a host can move from a pin of the standalone
+  Brainstem repository to the monorepo, and `stem-pin revert` goes back. The tools are found in `bin/` or in `brainstem/bin/`; a tree with both or
+  neither is refused. Later pins are picks onto the monorepo pin, as before. New refusal reasons: `commit-not-exact`, `tools-missing`,
+  `tools-dir-unclear` and `onto-pin-foreign` (the live pin is not your own git worktree). A pin directory that exists is never reused: remove
+  a reverted pin with `git worktree remove` before you install the same commit again. A partial clone is refused: use a full one.
+  An exact install compares every file it checked out with the commit. `--require-selftests-record` refuses when the
+  `--selftests-verified-at` record is not used, instead of running the selftests here (`selftests-record-not-used`). An evidence record for a monorepo pin
+  matches by the tree of `brainstem/bin/` or of `brainstem/`, or by its blobs. An install
+  from the standalone repository works as it did.
+- **A local charter: `charter-local.md` in the state home.** `stem-install` adds your fleet's own rules to the Conductor's
+  charter, after the shipped text and under a heading that says they are yours, so you no longer edit a copy of it. The shipped part wins
+  where the two disagree. A link, a file or directory others can write, a file over 64 KiB, one that is not UTF-8 or one with an `@` import is refused, and then nothing is
+  rendered. `--drift` reports your part in its own row, with its sha256. **Whoever can write that file can steer the Conductor.** It reaches only a Conductor
+  that runs in the state home's `director/`, not one that reads a checkout's `AGENTS.md`. With no file nothing changes. See
+  `brainstem/docs/INSTALL.md`.
+- **`stem-grant check --digest SHA256`, and an `eye-act` clearance bound to its card.** For `eye-act` only, a clearance
+  is cut only from a grant that is signed, names exactly `eye-act` and one device, and has an `enforced_at` between its
+  recording and now, when the signed question is exactly `Grant eye-act to device <NAME> with token digest <64hex>?`. The
+  digest is required and goes on the line as `clearance.digest`. `record --enforced-at now` stamps the moment of recording.
+  `--digest` is refused for every other capability, which are as they were. An interlock between
+  cooperating tools: anyone who can append to the bus can still write a clearance line.
+- **A rotating Conductor is not woken between its brief and the `/clear`.** Once stemd sees the brief it asked for, it sets a marker, and
+  its drain nudge and `stem-events --wait` hold their wakes until the `/clear` has run: ten minutes at most, and fifteen minutes in any
+  hour. Nothing is lost; held lines stay unread and wake it afterwards. Your own input, new asks, refused credentials, joins and eye writes,
+  and an eye write made with a presence check or to a protected session are never held. New bus lines: `rotate-marker-set` (wakes are
+  held from here), `rotate-marker-cleared` (the hold is over), `rotate-marker-expired` (ten minutes passed and the rotation did not
+  finish) and `rotate-marker-overheld` (the fifteen minutes are used up, so the marker is ignored); the last two wake.
+- **The bus lines of the Conductor's context rotation are now documented**, in `brainstem/schema/events.md`. `rotate-asked`: stemd asked the
+  Conductor to write its brief. `rotate-cleared`: the brief is in, and the `/clear` was sent. `rotate-abandoned`: no usable brief came, so
+  stemd gave up and asks again later. `rotate-failed`: the `/clear` step ended with an error. `conductor-transcript`: which transcript the
+  Conductor is in, by id and never by path, once per change.
+- **New names: `stem-ask --no-image "<why>"`, the bus line `ask-no-image`, and the setting `s1_fallback_before` in `operator.json`.** The flag
+  mints a decision whose pictures sit behind a link, and the bus line says that it was used. The setting is the time of an upgrade: signed
+  answers to questions opened before it still verify over the old one-line text. A time later than now counts as unset. Both are explained
+  under Changed.
+- **A paired eye device can send with no prompt.** `stem-keys add-device LABEL PUB --assurance device` enrols a second key for a device,
+  which signs sends, requests to read a chat, and answers that are input only. **Any program running as you on that machine can use it**, and
+  what it sends can be typed into a running turn: treat such a send as an ordinary message, never as your approval. At most 20 sends and
+  read requests a minute and 300 an hour. Such an `eye-act` line says `via: "device"`, names the key (`kid`) and says how the send goes (`delivery`).
+  `stem-keys policy LABEL presence` asks for a prompt every time (the setting `send_auth` in `answer-keys.json`), and `stem-keys remove LABEL KID`
+  removes one key. A session named in `STEM_EYE_PROTECTED_SESSIONS`, or on your personal session list, always asks. `GET /api/health`
+  lists what a send may be signed with, `eye_send_algs`.
+- **The eye can answer a decision or an approval with no prompt, as input.** Every answer from the eye, prompted or not, is recorded as
+  `eye:<device>` with `grant: "no"`, and `stem-ask --verify` never passes on one signed without a prompt. At most 10 in ten minutes per
+  device. `GET /api/health` lists `eye_answer_algs`.
+- **`stem-ask --gated CLASS` and `stem-request raise --gated CLASS`** mark a question that only your typed words can grant: `access`, `agent`,
+  `contact`, `creds`, `hold`, `legal`, `public` or `spend`. The mark is shown, served as `gated`, and part of what an answer signs. `stem-ask --verify`
+  never passes on an eye's answer to one.
+- **The eye can scroll back in a session's conversation.** `POST /api/eye/read`, signed, opens one session's chat to its device for ten minutes, and
+  `GET /api/chat/<session>` with the header `X-Eye-Read` serves it page by page, on the eye door only. Text only: no tool output, no
+  thinking, no system text. **A paired device can read your sessions' current conversations.** A session on your lists has no chat, and stemd must run on Linux:
+  on macOS and Windows no session has one, which health does not show. New
+  bus line: `eye-read`, a chat opened or ended, which is quiet; one that says a device opened more than 30 in an hour wakes.
+- **`GET /api/queue` on the eye door lists how the eye's own sends ended**, as `settled`: id, state, seconds taken, and whether the text was seen to go. Only
+  while exactly one eye device is enrolled. It is empty after a restart.
+- **stemd remembers the newest time each eye key has signed**, in `eye-last-ts.json` in the state home, so a send that was spent before a restart cannot be
+  played again after it, and a new one goes at once. Without the file, eye writes wait 30 seconds after a start (`503 starting`). **Going back to an older
+  build and then forward again: delete the file first.**
+
+### Changed
+
+- **`stem-pin` no longer reads your git config or runs a repo's hooks.** Every git call it makes ignores the system's and the user's git
+  config, hooks, replace refs and inherited `GIT_*` variables other than the author's and committer's. An identity from `~/.gitconfig` is not used
+  for a pick any more: set `GIT_AUTHOR_NAME` and its like, or `user.name` in the repo, else `stem-pin` commits under its own name.
+  `safe.directory` and the ignore file from there do not count either.
+- **`stem-pin` refuses a repo whose own git config can run a command or bring in other config** (`repo-config-refused`, naming the keys): filters,
+  diff and merge drivers, includes, configured hooks, an alternate-refs command, `core.worktree` (a submodule has one), a partial clone, in the
+  shared config or any `config.worktree`.
+  This holds for `--repo` and for the live pin's repo, for picks and `--exact` alike, so also for an install from the standalone repository.
+  If `git lfs install --local` or a tool of yours wrote such a key, use a clone without it. A hooks path, fsmonitor, `core.sshCommand`, the
+  pager and the editor are replaced on every call, so a repo may name them. No git call of `stem-pin` can reach a remote any more.
+- **A `claude-version` line is quiet while its session is at most one Claude Code release behind.** Two or more behind, or a line
+  without a usable count, still wakes the Conductor. Nothing in this repository writes the line yet.
+- **A question keeps its line breaks.** Its text was served on one line, so a command block could not be copied as it was written. Line
+  breaks and inner spaces now reach every reader; hidden characters are still dropped. **Action needed if you verify older signed
+  answers:** a signed answer, or a grant that rests on one, to a question with a line break or a double space was signed over the one
+  line and no longer verifies. Set `s1_fallback_before` in `operator.json` to the time of the upgrade and those verify as before; unset,
+  they do not. An open card with such a text changes its version once, so a client must read it again before it answers.
+- **`stem-ask` refuses a decision whose pictures sit behind a link.** With `--option`, a question that links to a site and says image,
+  screenshot, mockup, "side by side" or the like, and has no `--image` or `--option-image`, exits 2 and nothing is minted: put the pictures
+  on the card. The new `--no-image "<why>"` mints it anyway and adds one `ask-no-image` bus line, which holds the ask's id and never the
+  reason. It reads the question's text only, and no host is exempt. Free-text questions are not affected.
+- **A send from the eye does not wait for the turn to end.** It goes ahead of agents' mail, and into a running Claude Code turn at once. A dialog, or a
+  line somebody is typing, keeps it queued for up to 10 minutes; then one `send-refused` line says so, and it is not typed.
+  After a restart of stemd a send still waiting 15 minutes after it was accepted is not typed either, whether it reached that age before the restart
+  or in the queue after it: one waking `send-lost` line keeps its text.
+- **`STEM_EYE_PROTECTED_SESSIONS` may be empty.** Set but empty means no session of yours needs a prompt for each send, and the eye's writes are served. Unset, or
+  with a name that is not valid, they stay closed, as before.
+- **A question mirrored from another machine is not answered here.** The respond route says `409 asked-elsewhere` and names the machine; it used to close the question
+  on this machine only, while whoever asked went on waiting. A dismissal of one is refused too: use it on the machine that asked.
+- **A send the eye signed without a prompt can wait while the Conductor rotates**, like one in the eye's unlock window. An answer, a send to a protected session and
+  a line that says a device is over its limit never wait.
+
+### Security
+
+- **A `grant-clearance` line wakes the Conductor.** It was quiet, as a routine fabric operation. Anyone who can append to the bus
+  can write one that looks real, so each one wakes now, whatever its `source`, `origin` or session name.
+- **A change of who may write is never hidden under the Conductor's own name.** stemd does not wake the Conductor for lines under its
+  own session name, and any writer can put that name on a line. Grant, clearance, answer key, eye device, deploy key, peer and join
+  changes filed there now wake it at once, in stemd and in `stem-events --wait`. Other lines under that name are skipped as before.
+  During a rotation all but `key-revoke-failed` and `key-orphan` wait, unread, for at most ten minutes, and then wake it. Each gets its
+  own line in the digest. `brainstem/schema/events.md` lists the kinds.
+- **`gb peer-token accept-device --scope eye-act` checks the device's digest.** It refuses a clearance that does not carry the digest of the
+  token being accepted, so a clearance signed for one device's token cannot admit another. **Action needed:** a clearance cut before this
+  version has no digest; cut a new one with `stem-grant check --digest`.
+- **Text typed in a colour is never taken for a suggestion.** The 2 in a colour code such as `38;5;2` or `38;2;r;g;b` was read as
+  "faint", so somebody's line in such a colour looked like an empty composer and a send could be typed onto it. Now it holds the send.
+- **A personal session list that is named but missing refuses.** With `STEM_PERSONAL_SESSIONS` set to a file that does not exist, stemd
+  read the list as empty, so your own sessions could be typed into from another machine or through the eye's unlock window. It now
+  counts as unreadable, and so does a list with an entry that names no session, such as `{"sessions": ["mine"]}`: every remote send is refused, every eye send needs its own presence check, and the first eye send writes one
+  waking `eye-protected-list` line with reason `missing`. A dangling symlink is refused by remote send too. With the variable unset, no file still
+  means nobody extra.
+- **The ssh door never types into your own sessions.** `stem-door`'s `type` did not look at the personal session list. It now reads the
+  list itself on every call and refuses a session on it, stemd running or not. **Action needed:** add `"personal_sessions"` to
+  `door-callers.json`, the absolute path of the list (an empty list file if you have none). Until you do, and whenever the list is missing or
+  cannot be trusted, `type` refuses every session. The read verbs are unchanged. See `brainstem/docs/DOOR.md`.
+- **One reader and one match rule for the personal session list.** Remote send compared names by exact letter case while the eye and the
+  door did not, and a name with a space after it matched nothing anywhere. Now every path compares the whole name, letter case aside, and
+  a list that is nested too deep, names one key twice, or holds a name with a space around it or an invisible character is unreadable.
+- **`stem-pin` runs no command a pin's or repository's `core.fsmonitor` names, and writes no index while it looks.** `git status` in a
+  pin ran that command, and rewrote the pin's index. Every git call `stem-pin` makes now empties the setting and takes no optional lock.
+- **An answer from the eye no longer carries your name.** Both of its lines had your own `board:<login>`, so a reader that looked only there took a click on a
+  paired device for your signed answer. They now say `eye:<device>`. **Action needed:** an answer a device recorded before this version no longer verifies with
+  `stem-ask --verify`; ask again.
+- **The limit on failed prompts no longer tells whether a question exists.** Past 30 failures a minute every prompted eye answer is refused before its question is looked up.
+- **The eye does not answer board decisions.** Its click would have read as your ruling, and that record has nowhere to say it is input only.
+
+### Fixed
+
+- **`stem-ask --verify` finds the eye's Hello key.** It looked for that key in the wrong set, so an answer given with a Hello read as not verified.
+  An ordinary question answered that way now verifies, marked `grant: "no"`; a gated one still never does.
+- **An empty composer showing only a faint suggestion is idle.** Read with its colours, such a pane is `prompt-idle`; it was `unknown`, so
+  `stem-send --clear-first` waited for a fresh prompt until it gave up. A pane read without colours still says `unknown`, and so does one
+  with anything under the mode line, such as a shell prompt below a frame Claude Code left behind. The classifier
+  file changed, so a watcher job started with `--expect-classifier` needs the new sha256.
+- **`stem-pin` works where git has no `user.name` or `user.email`.** `plan` and `install` stopped with `git-error` there. The commits are now
+  made as `stem-pin <stem-pin@localhost.invalid>`, for whichever of author and committer git cannot name. A configured identity always wins, and
+  a picked commit keeps its own author.
+- **`stem-pin` finds a pin made by hand under a longer name.** A pin directory with 8 to 40 digits of the commit was refused as
+  `onto-pin-missing`, and its prefix was not read. When nothing has the 7-digit name, the one clean pin of the same commit stands in; two of
+  them are refused with the new reason `onto-pin-ambiguous`. It must be your own worktree of the same repository; no git runs in any other
+  directory. New pins still get 7 digits.
+
 ## 0.2.1 (2026-12-24)
 
 Everything in 0.2.0, plus security fixes. No new command, flag or event. **0.2.0 was tagged but never released:** the release

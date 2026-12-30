@@ -10,6 +10,10 @@ operator-identity design, Amendment 2 accepted), both read the way
                     and the "by"/"for" fields. `board_login` makes the one
                     resolver /respond accepts: "board:<board_login>".
                     `overview_actor` is the `by` written for wire actions.
+                    `s1_fallback_before` (optional, "YYYY-MM-DDTHH:MM:SSZ"):
+                    an answer signed when a question was still served on one
+                    line verifies over that one line, for an ask opened before
+                    this time (see S1 FALLBACK below).
   answer-keys.json  {"version": 1, "keys": {kid: {alg, status, pub}}, "keys_url"?}
                     the trust root of POST /api/requests/<id>/respond: the
                     ed25519 keys an answer may be signed with. `keys_url` is
@@ -33,6 +37,15 @@ The grant fold runs from byte 0, so while operator.json is missing or unsafe,
 grants already on the bus fold as refused too (C5); they come back as soon as
 the file is right again.
 
+S1 FALLBACK (the one optional setting of operator.json). A question's text keeps
+its line breaks now; it was served on one line before, and the operator signed
+what they were served. So a signed answer to an older question of several lines
+no longer verifies, unless `s1_fallback_before` names the time the machine began
+to keep the lines: then an ask opened before it is checked against its one-line
+text too. No setting, no fallback. A value that is not such a time, or is later than
+now when the file is read, is no fallback
+either, said once on stderr; the rest of the file still counts.
+
 RE-READ ON CHANGE (C3): each file is cached on its stat key (path, inode,
 mtime_ns, size, mode, uid), as `relay_table` is, so a running stemd picks up a
 revocation or a rotation without a restart. A key entry whose kid is not the
@@ -40,11 +53,13 @@ first 16 hex of sha256 over its raw key is DROPPED, with the reason on stderr.
 
 OVERRIDE_* are for selftests only and are never set in production.
 """
+import calendar
 import json
 import os
 import re
 import stat
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
@@ -55,6 +70,8 @@ MAX_BYTES = 65536
 # A security reviewer's C1: each identity value is a short lowercase slug, or the file is malformed.
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}\Z")
 IDENTITY = ("name", "board_login", "overview_actor")
+FALLBACK_KEY = "s1_fallback_before"
+_FALLBACK_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-5][0-9]Z\Z")
 DEFAULTS = {"name": "operator", "board_login": "operator", "overview_actor": "operator-overview"}
 KEY_STATUSES = ("active", "verify-only", "revoked")
 URL_MAX = 2048
@@ -154,6 +171,17 @@ def _untrusted(status):
     return dict(DEFAULTS, trusted=False, status=status)
 
 
+def _fallback_time(v):
+    """`s1_fallback_before` as epoch seconds, or None when it is not one UTC time
+    written YYYY-MM-DDTHH:MM:SSZ."""
+    if not isinstance(v, str) or not _FALLBACK_RE.match(v):
+        return None
+    try:
+        return calendar.timegm(time.strptime(v, "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return None
+
+
 def _build_operator(path):
     if path is None:
         return _untrusted("absent"), ["absent; grants are refused and /respond is closed "
@@ -166,11 +194,22 @@ def _build_operator(path):
         if not isinstance(v, str) or not NAME_RE.match(v):
             why = "malformed: %s must match [a-z0-9][a-z0-9-]{0,39}" % k
             return _untrusted(why), ["%s; grants are refused and /respond is closed" % why]
-    return fixed(doc["name"], doc["board_login"], doc["overview_actor"]), []
+    op, lines = fixed(doc["name"], doc["board_login"], doc["overview_actor"]), []
+    if FALLBACK_KEY in doc:
+        cut = _fallback_time(doc[FALLBACK_KEY])
+        if cut is not None and cut > time.time():
+            lines.append("%s is later than now, so it counts as unset; answers signed over the old "
+                         "one-line text do not verify" % FALLBACK_KEY)
+        elif cut is None:
+            lines.append("%s is not a UTC time like 2026-01-31T00:00:00Z; answers signed over the old "
+                         "one-line text do not verify" % FALLBACK_KEY)
+        else:
+            op[FALLBACK_KEY] = cut
+    return op, lines
 
 
 def operator(home=None, note="all"):
-    """{name, board_login, overview_actor, trusted, status}. Untrusted means
+    """{name, board_login, overview_actor, trusted, status, s1_fallback_before?}. Untrusted means
     the DEFAULTS, for display only: callers that decide trust read `trusted`."""
     if OVERRIDE_OPERATOR is not None:
         o = OVERRIDE_OPERATOR
@@ -204,9 +243,10 @@ def resolver(home=None):
 
 # --- answer-keys.json -------------------------------------------------------------
 
-def _keys_result(keys, url, status, problems=(), labels=None, es256=None):
+def _keys_result(keys, url, status, problems=(), labels=None, es256=None, device_send=None, send_auth=None):
     return {"keys": keys, "keys_url": url, "status": status, "problems": list(problems),
-            "labels": dict(labels or {}), "es256": dict(es256 or {})}
+            "labels": dict(labels or {}), "es256": dict(es256 or {}), "device_send": dict(device_send or {}),
+            "send_auth": {} if send_auth is None else send_auth}
 
 
 # --- device keys: ES256 WebAuthn credentials (the eye-writes ruling, item 2) ------------------
@@ -224,6 +264,24 @@ def _keys_result(keys, url, status, problems=(), labels=None, es256=None):
 # stemd's own state (eye-signcount.json), never this file.
 ES256_STATUSES = ("active", "revoked")
 ASSURANCES = ("click",)
+#
+# THE SILENT SEND KEY (the no-Hello ruling, 2026-12-24): an es256 entry with assurance "device" is a key the
+# device signs SENDS with and no prompt: {alg: "es256", status, pub, label, assurance: "device"}, no
+# credential_id and no rp_id. It is held APART again, in the result's `device_send`, never in `es256`, so no
+# answer, unlock or recorded-answer check can see it: only _stem_eyewrite's send and chat read use it.
+DEVICE_ASSURANCE = "device"
+# Per device, the operator's choice for its sends, in the same file: "send_auth": {LABEL: "device" | "presence"}.
+# Unlisted is "device" (the default). Any other value for a label, or a `send_auth` that is not an object, is
+# read as "presence": what cannot be read asks for more, never for less. Set by `stem-keys policy` alone.
+SEND_AUTHS = ("device", "presence")
+
+
+def send_auth(label, res):
+    """"device" or "presence": how `label`'s sends must be signed, from an answer_keys() result."""
+    listed = res.get("send_auth")
+    if not isinstance(listed, dict):
+        return "presence"
+    return "device" if listed.get(label, "device") == "device" else "presence"
 
 
 def _es256_problem(kid, e):
@@ -238,6 +296,12 @@ def _es256_problem(kid, e):
         return "pub is not an uncompressed P-256 point on the curve"
     if EW.kid_of(raw) != kid:
         return "the kid is not the first 16 hex of sha256 over the key"
+    if e.get("assurance") == DEVICE_ASSURANCE:
+        if "class" in e or "credential_id" in e or "rp_id" in e:
+            return "a device send key carries no credential_id, rp_id or class"
+        if not isinstance(e.get("label"), str) or not DEVICE_NAME_RE.match(e["label"]):
+            return "an es256 key needs a device label"
+        return None
     cid = A.b64url_decode(e.get("credential_id"))
     if cid is None or not 1 <= len(cid) <= 1023:
         return "credential_id is not 1-1023 base64url bytes"
@@ -280,13 +344,17 @@ def _build_keys(path):
     if not isinstance(listed, dict):
         why = "malformed: keys is not an object"
         return _keys_result({}, None, why), ["%s; /respond is closed" % why]
-    keys, lines, labels, es256 = {}, [], {}, {}
+    keys, lines, labels, es256, device_send = {}, [], {}, {}, {}
     for kid, e in listed.items():
         if isinstance(e, dict) and e.get("alg") == "es256":
             bad = _es256_problem(kid, e)
             if bad:
                 lines.append(("key %s dropped: %s" % (kid, bad)) if isinstance(kid, str)
                              and re.match(r"[0-9a-f]{16}\Z", kid) else "a key entry dropped: %s" % bad)
+                continue
+            if e["assurance"] == DEVICE_ASSURANCE:
+                device_send[kid] = {k: e[k] for k in ("alg", "status", "pub", "label", "assurance")}
+                labels[kid] = e["label"]
                 continue
             es256[kid] = {k: e[k] for k in ("alg", "status", "pub", "credential_id", "rp_id", "label",
                                             "assurance")}
@@ -318,7 +386,11 @@ def _build_keys(path):
         lines.append("%s; /respond is closed" % status)
     else:
         status = "ok (%d kid%s)" % (len(keys), "" if len(keys) == 1 else "s")
-    return _keys_result(keys, url, status, problems, labels, es256), lines
+    auth = doc.get("send_auth", {})
+    if not isinstance(auth, dict):
+        lines.append("send_auth is not an object: every eye send needs presence")
+        auth = "malformed"
+    return _keys_result(keys, url, status, problems, labels, es256, device_send, auth), lines
 
 
 # --- eye devices: a revoked device's key never answers (the C4 ruling, 2026-12-23) -------
@@ -397,13 +469,14 @@ def _deny_device_keys(res, now=None):
     import time
     now = time.time() if now is None else now
     keys, problems, changed = dict(res["keys"]), list(res.get("problems") or []), False
-    es256 = dict(res.get("es256") or {})
+    es256, device_send = dict(res.get("es256") or {}), dict(res.get("device_send") or {})
     for kid, label in sorted(labels.items()):
-        if kid in es256:
+        held = es256 if kid in es256 else device_send if kid in device_send else None
+        if held is not None:
             # a device key: the same refusal, in its own dict (it is never in `keys`)
             state = device_refusal(label, now, state_of)
-            if state is not None and es256[kid].get("status") != "revoked":
-                es256[kid] = dict(es256[kid], status="revoked")
+            if state is not None and held[kid].get("status") != "revoked":
+                held[kid] = dict(held[kid], status="revoked")
                 problems.append("key %s refused: its device label is %s" % (kid, state))
                 changed = True
             continue
@@ -420,7 +493,7 @@ def _deny_device_keys(res, now=None):
     active = sum(1 for e in keys.values() if e.get("status") == "active")
     status = ("ok (%d kid%s)" % (len(keys), "" if len(keys) == 1 else "s")) if active \
         else "empty: no valid active key"
-    return dict(res, keys=keys, problems=problems, status=status, es256=es256)
+    return dict(res, keys=keys, problems=problems, status=status, es256=es256, device_send=device_send)
 
 
 def has_device_labels(home=None):
@@ -443,8 +516,8 @@ def answer_keys(home=None, note="all"):
     return _deny_device_keys(_cached(os.path.join(_home(home), KEYS_FILE), _build_keys, note))
 
 
-def remove_labelled(label, home=None):
-    """Remove every answer-keys.json entry whose `label` is exactly `label`, as the file's owner
+def remove_labelled(label, home=None, kid=None):
+    """Remove every answer-keys.json entry whose `label` is exactly `label` (only `kid` when given), as the file's owner
     (the C4 ruling: brainstem owns the file; gb never writes it). Returns the kids removed, []
     when none matched or the file is absent. Raises ValueError, with nothing written, when the
     label is not a name or the file is unsafe or malformed. The rewrite is atomic, owner-only,
@@ -462,7 +535,8 @@ def remove_labelled(label, home=None):
         listed = doc.get("keys")
         if not isinstance(listed, dict):
             raise ValueError("malformed: keys is not an object")
-        gone = sorted(k for k, e in listed.items() if isinstance(e, dict) and e.get("label") == label)
+        gone = sorted(k for k, e in listed.items() if isinstance(e, dict) and e.get("label") == label
+                      and kid in (None, k))
         if not gone:
             return []
         new = dict(doc, keys=dict((k, e) for k, e in listed.items() if k not in gone))
@@ -476,8 +550,9 @@ def remove_labelled(label, home=None):
     raise ValueError("answer-keys.json kept changing while it was being rewritten; nothing written")
 
 
-def add_device_key(label, pub, credential_id, home=None):
-    """Enrol one es256 device key (see _es256_problem) labelled `label`, assurance click, status
+def add_device_key(label, pub, credential_id, home=None, assurance="click"):
+    """Enrol one es256 device key (see _es256_problem) labelled `label`, assurance click (or `device`, the
+    silent send key: `credential_id` None, one beside the click key), status
     active, as the file's owner. Returns its kid. Raises ValueError, with nothing written, when the
     entry is invalid, the kid is already listed, the label already has a key (one per device: remove
     it first), or the file is unsafe or malformed. An absent file is created owner-only. The
@@ -492,6 +567,10 @@ def add_device_key(label, pub, credential_id, home=None):
     kid = EW.kid_of(raw)
     entry = {"alg": "es256", "status": "active", "pub": pub, "credential_id": credential_id,
              "rp_id": EW.RP_ID, "label": label, "assurance": "click"}
+    if assurance != "click":
+        entry = {"alg": "es256", "status": "active", "pub": pub, "label": label, "assurance": assurance}
+        if credential_id is not None:
+            raise ValueError("a device send key has no credential id")
     bad = _es256_problem(kid, entry)
     if bad:
         raise ValueError(bad)
@@ -509,7 +588,9 @@ def add_device_key(label, pub, credential_id, home=None):
             raise ValueError("malformed: keys is not an object")
         if kid in listed:
             raise ValueError("kid %s is already listed" % kid)
-        if any(isinstance(e, dict) and e.get("label") == label for e in listed.values()):
+        if any(isinstance(e, dict) and e.get("label") == label
+               and (e.get("assurance") == DEVICE_ASSURANCE) == (assurance == DEVICE_ASSURANCE)
+               for e in listed.values()):
             raise ValueError("a key is already labelled %s: remove it first" % label)
         new = dict(doc, keys=dict(listed, **{kid: entry}))
         tmp = _write_private_tmp(target, json.dumps(new, indent=2, sort_keys=False) + "\n")
@@ -519,6 +600,37 @@ def add_device_key(label, pub, credential_id, home=None):
         os.replace(tmp, target)
         _cache.pop(target, None)
         return kid
+    raise ValueError("answer-keys.json kept changing while it was being rewritten; nothing written")
+
+
+def set_send_auth(label, value, home=None):
+    """Record how `label`'s sends must be signed ("device" or "presence"), as the file's owner. Returns the
+    value it had. Raises ValueError, with nothing written, for another value, a label no key carries, or a
+    file that is absent, unsafe or malformed. Atomic, like add_device_key."""
+    if value not in SEND_AUTHS:
+        raise ValueError("the policy is device or presence")
+    target = os.path.join(_home(home), KEYS_FILE)
+    for _attempt in range(3):
+        before = _stat_key(target)
+        if before is None:
+            raise ValueError("no key is labelled %s" % label)
+        doc, why = read_config(target)
+        if doc is None:
+            raise ValueError(why)
+        listed, auth = doc.get("keys"), doc.get("send_auth", {})
+        if not isinstance(listed, dict) or not isinstance(auth, dict):
+            raise ValueError("malformed: keys or send_auth is not an object")
+        if not any(isinstance(e, dict) and e.get("label") == label for e in listed.values()):
+            raise ValueError("no key is labelled %s" % label)
+        was = send_auth(label, {"send_auth": auth})     # none set yet is the default, not "unreadable"
+        new = dict(doc, send_auth=dict(auth, **{label: value}))
+        tmp = _write_private_tmp(target, json.dumps(new, indent=2, sort_keys=False) + "\n")
+        if _stat_key(target) != before:
+            os.unlink(tmp)
+            continue
+        os.replace(tmp, target)
+        _cache.pop(target, None)
+        return was
     raise ValueError("answer-keys.json kept changing while it was being rewritten; nothing written")
 
 
@@ -672,6 +784,31 @@ def selftest():
         put(op_path, dict(good, name="a" * 40, board_login="0-x", future_key={"x": 1}))
         check(operator(tmp)["trusted"], "40 characters, a digit first, and an unknown key are fine")
         put(op_path, good)
+
+        # s1_fallback_before: absent or not one UTC time means no fallback, never an untrusted file
+        put(op_path, dict(good, s1_fallback_before="2026-02-03T04:05:06Z"))
+        check(operator(tmp) == dict(fixed("ada", "ada", "ada-overview"), s1_fallback_before=1770091506),
+              ("the cutoff, as epoch seconds", operator(tmp)))
+        for bad in ("not a date", "", "2026-02-03", "2026-02-03T04:05:06", "2026-02-03T04:05:06+00:00", "2026-13-01T00:00:00Z",
+                    "2026-02-30T00:00:00Z", "2026-02-03T04:05:06Z\n", 1770091506, True, None, ["2026-02-03T04:05:06Z"]):
+            err[:] = []
+            put(op_path, dict(good, s1_fallback_before=bad))
+            check(operator(tmp) == fixed("ada", "ada", "ada-overview"), ("a bad cutoff is no cutoff", bad, operator(tmp)))
+            operator(tmp)
+            check(len(err) == 1 and err[0][1].startswith("s1_fallback_before is not a UTC time"),
+                  ("a bad cutoff is said once", bad, err))
+        # one later than now would keep the second check on for new questions: it counts as unset, and that is said once
+        at = lambda s: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + s))   # noqa: E731
+        for ahead in (at(120), at(400 * 86400), "9999-12-31T23:59:59Z"):
+            err[:] = []
+            put(op_path, dict(good, s1_fallback_before=ahead))
+            check(operator(tmp) == fixed("ada", "ada", "ada-overview"), ("a cutoff in the future is no cutoff", ahead, operator(tmp)))
+            operator(tmp)
+            check(len(err) == 1 and err[0][1].startswith("s1_fallback_before is later than now"), ("said once", ahead, err))
+        put(op_path, dict(good, s1_fallback_before=at(-2)))
+        check("s1_fallback_before" in operator(tmp), "one just past counts")
+        put(op_path, good)
+        check("s1_fallback_before" not in operator(tmp), "no setting, no cutoff")
 
         # answer-keys.json: the RFC 8032 TEST keys stand in, never a real pin
         def entry(pub_hex, status="active"):

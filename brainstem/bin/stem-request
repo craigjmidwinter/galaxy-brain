@@ -39,7 +39,7 @@ def render(items):
     out = []
     for r in items:
         out.append("%-16s %-13s %-14s\n    %s" % (r["id"], r["kind"], r["project"] or "-",
-                                                   r["text"] or "(no text)"))
+                                                   (r["text"] or "(no text)").replace("\n", "\n    ")))
         for i, o in enumerate(r.get("options") or ()):
             out.append("      [%d] %s" % (i, o))
     return "\n".join(out)
@@ -62,6 +62,8 @@ def main(argv=None):
     p.add_argument("--basis", help="priority basis: %s" % "|".join(R.PRIORITY_BASES))
     p.add_argument("--due", help="ISO 8601; only with --basis external-deadline")
     p.add_argument("--waiting-on", dest="waiting_on", help="the operator's name, or a session name")
+    p.add_argument("--gated", choices=C.GATED_CLASSES, metavar="CLASS",
+                   help="only typed words grant it: %s (not with choose)" % ", ".join(C.GATED_CLASSES))
     p = sub.add_parser("list", help="every open request, one list")
     p.add_argument("--kind", choices=R.KINDS)
     p.add_argument("--json", action="store_true")
@@ -86,13 +88,15 @@ def main(argv=None):
             who = "(board)" if a.kind == "choose" else (a.rest[0] if a.rest else "")
             prio = R.make_priority(a.level, a.basis, a.due, a.waiting_on, who)
             if a.kind == "choose":
+                if a.gated:
+                    C.die(PROG, "a board decision takes no --gated: mint it with stem-ask --for ... --option ... --gated")
                 pid = R.raise_choose(" ".join(a.rest), a.option, a.priority, prio)
                 print("[pin:%s]" % pid)
             else:
                 if len(a.rest) < 2:
                     C.die(PROG, "raise %s needs SESSION and the actual question" % a.kind)
                 spec = {"name": a.name, "sink": a.sink, "target": a.target, "action": a.action}
-                aid = R.raise_ask_request(a.kind, a.rest[0], " ".join(a.rest[1:]), spec, prio)
+                aid = R.raise_ask_request(a.kind, a.rest[0], " ".join(a.rest[1:]), spec, prio, gated=a.gated)
                 print("[ask:%s]" % aid)
             return 0
         if a.cmd == "list":
@@ -258,6 +262,9 @@ def _selftest():
         def bus_events():
             return [json.loads(x) for x in open(bus).read().splitlines()] if os.path.exists(bus) else []
 
+        # a board decision takes no gated class, and nothing is written
+        rc, out, err = run(["raise", "choose", "which?", "--option", "a", "--option", "b", "--gated", "spend"])
+        assert rc != 0 and "--gated" in err and not bus_events(), (rc, out, err)
         # 1) EVERY KIND RAISES, and prints the token of the store that owns it.
         rc, out, err = run(["raise", "answer", "fitness", "force-push over main?"])
         assert rc == 0 and out.startswith("[ask:"), (rc, out, err)
@@ -289,6 +296,11 @@ def _selftest():
         assert items[a_sec]["spec"] == {"name": "FLY_TOKEN", "sink": "fabric:/etc/fly.env"}
         rc, out, err = run(["list", "--kind", "approve"])
         assert a_app in out and a_ans not in out, out
+
+        # a question's own lines are indented under it, so none of them can look like another request's row
+        two = R._clean_text("run:\n20991231-aaaaaa   answer        jobs\n    [0] yes")
+        rows = render([{"id": "20991231-bbbbbb", "kind": "answer", "project": "jobs", "text": two}]).split("\n")
+        assert len(rows) == 4 and all(x.startswith("    ") for x in rows[1:]), ("a question line at the margin", rows)
 
         # 4) BAD RAISES REFUSE AND WRITE NOTHING.
         n = len(bus_events())
@@ -480,6 +492,20 @@ def _selftest():
             assert R.respond_http("20991126-f4f4f4", elsewhere, lines=q_lines, board=[], keys=TP,
                                   op=other)[1]["code"] == "bad_attest", "signed for the testkit operator, not someone-else"
             assert not caught
+            # a MIRRORED ask is not closed here either: refused by name once the signature verified, and only then
+            far = dict(C.ask_event("20991126-f5f5f5", C.ASK_OPEN, "fitness", "which branch?", now=int(time.time()) - 60),
+                       origin="node-2", origin_offset=1)
+            far["ask"]["kind"] = "answer"
+            far_lines = [json.dumps(far)]
+            fpub = R.public_item({i["id"]: i for i in R.collect(far_lines, [])}["20991126-f5f5f5"])
+            fbody = {"kind": "answer", "text": raw, "version": fpub["version"], "resolver": TK.RESOLVER}
+            fbody.update(TK.test_signed_fields(seed, fpub, answered_at=int(time.time()), seq=1, text=raw))
+            st, out = R.respond_http("20991126-f5f5f5", fbody, lines=far_lines, board=[], keys=TP, op=OP)
+            assert (st, out.get("code"), out.get("origin")) == (409, "asked-elsewhere", "node-2"), (st, out)
+            st, out = R.respond_http("20991126-f5f5f5", dict(fbody, text="unsigned words"), lines=far_lines, board=[],
+                                     keys=TP, op=OP)
+            assert out["code"] == "bad_attest" and "origin" not in out, (st, out)
+            assert not caught, "a mirrored ask is never closed here"
             assert R.respond_http("20991126-f4f4f4", body, lines=q_lines, board=[], keys=TP, op=OP) == \
                 (200, {"ok": True, "id": "20991126-f4f4f4"})
             del caught[:]

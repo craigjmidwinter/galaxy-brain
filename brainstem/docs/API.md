@@ -127,10 +127,11 @@ Response **200**:
  bind, lan, lan_suppressed, eye_door, tls_key_acl, code_stale, code_stale_secs, build, commit, version, operator, answer_keys,
  federation:{pinned:[name], downgraded:[name], tailnet:[name], withheld:[{name, reason}], legacy:[name],
              conductor?},
- eye_contract, now, conductor}
+ eye_contract, eye_send_algs, eye_answer_algs, now, conductor}
 ```
 
 `eye_contract` is the number of the first-party eye's contract (`1`; see [EYE-CONTRACT.md](EYE-CONTRACT.md)),
+`eye_send_algs` lists what a send may be signed with, `eye_answer_algs` an answer ([EYE-WRITES.md](EYE-WRITES.md));
 `now` is stemd's clock in epoch seconds with a fraction, and `conductor` is `true` on the conductor machine and
 `false` on a runner (whose stemd holds only part of the fleet).
 
@@ -308,9 +309,11 @@ src_offset, by, snoozed_until?}`. When the store cannot be read the answer is
 ### `GET /api/requests`
 
 **200** `{generated, requests:[{id, kind, store, project, text, opened (ISO
-8601), version, options?, image?, option_images?, spec?, by?, snoozed_until?,
+8601), version, options?, image?, option_images?, spec?, by?, origin?, gated?, snoozed_until?,
 priority?, dismissal?, dismiss}]}`. This is the public shape of the same asks `/api/asks` serves
-(note `opened` is ISO here, epoch there). `dismiss` is on every item and always
+(note `opened` is ISO here, epoch there). `origin` is present only on an ask mirrored from another
+machine and names it. `gated` is the class of an ask that only the operator's typed words grant (`stem-ask
+--gated`). `dismiss` is on every item and always
 its last key: the label of the reserved final option, `Dismiss / not needed`
 (see [INTERACTION-REQUESTS.md](INTERACTION-REQUESTS.md)).
 `dismissal: "unverified"` marks an open card somebody wrote an UNSIGNED dismissal for.
@@ -435,7 +438,7 @@ in `/api/health`. [examples/our-fleet/](../examples/our-fleet/) shows both.
 
 ```
 operator.json     {"version": 1, "name": "<id>", "board_login": "<login>",
-                   "overview_actor": "<actor>"}
+                   "overview_actor": "<actor>", "s1_fallback_before"?: "<UTC time>"}
 answer-keys.json  {"version": 1,
                    "keys": {"<kid>": {"alg": "ed25519", "status": "active",
                                       "pub": "<base64url, 32 bytes>"}},
@@ -449,6 +452,14 @@ answer-keys.json  {"version": 1,
   `overview_actor` is the `by` of a project snoozed or woken from Overview.
   With no valid file, those labels read `operator` / `operator-overview`, and
   nobody may grant or answer.
+- `s1_fallback_before` is optional: one UTC time, `YYYY-MM-DDTHH:MM:SSZ`. A question's text keeps its line
+  breaks and inner spaces now; it was served on one line before, and an answer signed over that one line no
+  longer verifies. Set this to the time stemd was upgraded, and a signed answer to a question opened before
+  it is checked against the one-line text too (`stem-ask --verify` and the grant fold). Without it there is
+  no second check, and a value that is not such a time, or is later than now when the file is read, counts as
+  none, said once on stderr. An answer an eye
+  device signed never gets the second check. Remove it once
+  no such answer or grant matters.
 - A `kid` must be the first 16 hex digits of sha256 over the raw key, and the
   key canonical and not of small order; an entry that is not is **dropped**
   (the reason on stderr), and the rest are kept. `status` is `active`,
@@ -618,6 +629,7 @@ handlers, trimmed as the list after the table says:
 | `GET /api/bus` | [above](#get-apibus) |
 | `GET /api/dialog/<x>` | [above](#get-apidialog) |
 | `GET /api/screen/<x>` | UNSTABLE, as on 7431 |
+| `GET /api/chat/<x>` | the door only, for a signed read request: [EYE-WRITES.md](EYE-WRITES.md#reading-a-chat) |
 
 How the door's answers differ from 7431's:
 
@@ -627,8 +639,17 @@ How the door's answers differ from 7431's:
   federation session row also loses `msg` and `recent` (its `cwd` is kept, the
   viewer shows it); a queued message's `text` is `""` with its length in
   `text_redacted`, and its `why` is removed.
-- **Health:** `writes` is `true` and `door` is `"eye"` while the signed write
-  routes are served (below), else `writes` is `false` and `door` is
+- **Queue:** `GET /api/queue` also has `settled`, how the eye's own signed sends ended (never any other sender's):
+  `[{id, state, took, verified}]`, at most 200 rows from the last 15 minutes. `id` is the send's `mid`; `state` is
+  its last bus line's (`sent`, `send-refused`, `send-unsubmitted`, `send-lost`, `send-cancelled`; a stuck send is still in
+  `queue`); `took` is seconds from accepted to Enter for a `sent` one, else to its end; `verified` is `true` only for a
+  `sent` one whose text was seen to leave the composer, which says nothing of a turn having run. A send that leaves
+  `queue` has its row by then. The rows are in memory only: after a restart, or 15 minutes, an `id` is in neither
+  list, and a reader must say it does not know. A read does not say which device asks, so `settled` is there (`[]` when
+  empty) only while the operator's key store names exactly one eye device, and holds that device's sends only; with two,
+  none, or a store that cannot be read it is left out.
+- **Health:** `writes` and `chat` are `true` and `door` is `"eye"` while the signed write
+  routes are served (below), else both are `false` and `door` is
   `"eye-read-only"`; every
   top-level key naming a stream or an event feed is left out (today `streams`).
   There is **no stream of any kind** on the door, so a viewer polls.
@@ -652,10 +673,10 @@ The door reads no token or cookie and sets none. Each refusal is counted onto an
 ([schema/events.md](../schema/events.md#the-read-only-eye-door)); see
 [SECURITY.md](../SECURITY.md#the-read-only-eye-door).
 
-**The signed writes.** While `$STEM_EYE_PROTECTED_SESSIONS` names a session
-(read when stemd starts), the door also answers `POST` on exactly three routes,
-`POST /api/requests/<id>/respond`, `POST /api/eye/unlock` and `POST /api/send`,
-each authenticated by a device's WebAuthn assertion and nothing else
+**The signed writes.** While `$STEM_EYE_PROTECTED_SESSIONS` is set (empty for none)
+(read when stemd starts), the door also answers `POST` on exactly four routes,
+`POST /api/requests/<id>/respond`, `POST /api/eye/unlock`, `POST /api/eye/read` and `POST /api/send`,
+each authenticated by an enrolled device's signature and nothing else
 ([EYE-WRITES.md](EYE-WRITES.md)). The rules above still come first: a `POST`
 from a peer that is not loopback, with a foreign `Host`, from a browser, with a
 query string or to any other path is the same **404** and line (`route` for a

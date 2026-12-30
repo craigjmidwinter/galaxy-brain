@@ -1,0 +1,68 @@
+{
+ "request": {
+  "method": "GET",
+  "path": "/api/sessions-index"
+ },
+ "status": 200,
+ "body": {
+  "schema": "sessions-index/1",
+  "at": 1798000011,
+  "reconciled_at": 1798000001,
+  "self": "fabric",
+  "sessions": [
+   {
+    "id": "fabric/demo-review",
+    "name": "demo-review",
+    "runner": "fabric",
+    "state": "started",
+    "live": "confirmed",
+    "ts": 1797999911,
+    "kind": "agent",
+    "project": "demo-docs",
+    "source": "bus",
+    "observed": "",
+    "harness": "",
+    "pane": "dialog"
+   },
+   {
+    "id": "fabric/demo-build",
+    "name": "demo-build",
+    "runner": "fabric",
+    "state": "started",
+    "live": "confirmed",
+    "ts": 1797999910,
+    "kind": "agent",
+    "project": "demo-shop",
+    "source": "bus",
+    "observed": "",
+    "harness": "",
+    "pane": "stalled"
+   }
+  ],
+  "snoozed": [],
+  "focus": {
+   "session": "demo-build",
+   "ts": 1798000008,
+   "source": "stem-focus"
+  },
+  "records": [
+   {
+    "id": "fabric/demo-build/%0@1797999910",
+    "host": "fabric",
+    "session": "demo-build",
+    "project": "demo-shop",
+    "harness": "claude",
+    "instance": "%0:4000:1797999910",
+    "state": "working",
+    "prev": "idle",
+    "since": 1797999950,
+    "observed_at": 1797999950,
+    "source": "stemd",
+    "ts": 1797999950,
+    "mirrored": false,
+    "shown": "working",
+    "heard": 1798000015
+   }
+  ]
+ }
+}

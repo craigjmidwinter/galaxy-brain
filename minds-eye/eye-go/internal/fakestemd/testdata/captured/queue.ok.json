@@ -1,0 +1,25 @@
+{
+ "request": {
+  "method": "GET",
+  "path": "/api/queue"
+ },
+ "status": 200,
+ "body": {
+  "queue": [
+   {
+    "id": "demo00.1",
+    "session": "demo-build",
+    "target": "%0",
+    "text": "invented",
+    "source": "demo",
+    "waiting": 4.0,
+    "tries": 1,
+    "why": "a turn is running (working)",
+    "collapse": null,
+    "harness": "claude",
+    "stuck": false
+   }
+  ],
+  "refused": []
+ }
+}

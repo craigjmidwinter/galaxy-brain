@@ -1,0 +1,22 @@
+# eye-go --demo with NO_COLOR=1 (tools/ux/lap.sh, one size): what is told by words and marks, not by colour.
+until panel
+shot 01-home
+want ● waiting
+key Tab
+want ┌►
+shot 02-other-panel
+type :fleet
+key Enter
+want home > fleet
+shot 03-session-list
+key ?
+want marks: ● working or waiting
+shot 03b-marks
+key Escape
+want home > fleet
+type :asks
+key Enter
+want home > fleet > asks
+want SUMMARY
+not SNZ
+shot 04-asks

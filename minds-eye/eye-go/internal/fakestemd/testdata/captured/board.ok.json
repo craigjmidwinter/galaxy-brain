@@ -1,0 +1,45 @@
+{
+ "request": {
+  "method": "GET",
+  "path": "/api/board"
+ },
+ "status": 200,
+ "body": {
+  "available": true,
+  "at": 1798000015,
+  "count": 2,
+  "board": [
+   {
+    "id": "20261201-1a1b1c",
+    "kind": "decision",
+    "text": "Which rounding mode for totals?",
+    "priority": 0,
+    "options": [
+     "half even",
+     "half up"
+    ],
+    "choice": null,
+    "answered": null,
+    "pinned": 1797999935,
+    "changed": 1797999935,
+    "open": true,
+    "seq": 1
+   },
+   {
+    "id": "20261201-0a0b0c",
+    "kind": "alert",
+    "text": "demo alert",
+    "priority": 0,
+    "options": [],
+    "choice": null,
+    "answered": null,
+    "pinned": 1797999930,
+    "changed": 1797999930,
+    "open": true,
+    "seq": 0,
+    "owner": "demo-tests",
+    "stale": false
+   }
+  ]
+ }
+}

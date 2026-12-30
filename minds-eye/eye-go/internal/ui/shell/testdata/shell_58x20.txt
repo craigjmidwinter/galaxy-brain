@@ -1,0 +1,48 @@
+fox · stemd fabric ✓ · 3 asks                       ? keys
+twoup > fleet                                        : cmd
+NAME          HOST      PROJECT       STATE↑   CTX   AGE
+getvect       tulip-box getvect       asking   18%   9m
+skein         tulip-box galaxy-brain  done     92%   10m
+eye-lead      fox       galaxy-brain  idle     63%   2h
+weather       fox       encoder       idle     5%    40m
+brainstem     fabric    galaxy-brain  working  41%   12m
+conductor     fabric    brainstem     working  77%   3d
+
+
+
+
+
+
+
+
+
+/a  esc clears                              6 of 6 (regex)
+stemd fabric ✓  │  14 sessions · 3 asks
+;;; attrs
+aaa................b................................c
+ddddddddeeeee........................................ccccc
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ffdddddddddddd.....................................ddddddd
+
+;;; styles
+a = fg:6
+b = fg:2
+c = bold fg:4
+d = fg:8
+e = bold fg:6
+f = bold

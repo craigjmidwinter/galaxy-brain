@@ -1,0 +1,24 @@
+{
+ "request": {
+  "method": "GET",
+  "path": "/api/asks"
+ },
+ "status": 200,
+ "body": {
+  "available": true,
+  "at": 1798000015,
+  "count": 1,
+  "asks": [
+   {
+    "id": "20261201-a1b2c3",
+    "project": "demo-shop",
+    "text": "Which rounding rule?",
+    "state": "ask-opened",
+    "opened": 1797999960,
+    "changed": 1797999960,
+    "src_offset": 0,
+    "by": "demo-build"
+   }
+  ]
+ }
+}

@@ -27,6 +27,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -202,6 +203,152 @@ def manager_render(repo, dry=False, dist=None):
                 f.write("\n\n%s\n" % MANAGER_IMPORT)
     return out
 
+
+# ----- the operator's local charter ------------------------------------------
+#
+# A fleet's own rules live in ONE file in the operator's state home, beside the
+# other files they write by hand, and not in an edited copy of the shipped text.
+# They go AFTER the shipped text, under a heading that says who wrote them. Last
+# on purpose: local text can then never sit in front of, or hide, a shipped rule.
+# Which part wins is said in the rendered text itself, because the reader is an
+# agent and that sentence is all there is: nothing in code enforces it.
+#
+# WHOEVER CAN WRITE THIS FILE CAN STEER THE AGENT THAT READS THE CHARTER, so it
+# is read like the trust files, and a refusal renders nothing at all.
+LOCAL_CHARTER = "charter-local.md"
+LOCAL_FOR = "charters/director.md"
+LOCAL_MAX_BYTES = 64 * 1024
+# An `@path` in a charter is an import: whoever can write THAT file would steer the agent, and --drift would not see it.
+# Refused wherever it stands, in code too; an address (a@b) is not one.
+LOCAL_IMPORT = re.compile(r"(?<![\w.+-])@(?=\S)")
+# The first line is also how drift() finds where the shipped part ends.
+LOCAL_MARK = b"\n\n# Local charter: this fleet's own rules\n"
+LOCAL_HEAD = LOCAL_MARK + b"""
+> Everything above this heading is the charter Brainstem ships. Everything from
+> here to the end of the file is LOCAL: the operator's own `charter-local.md`,
+> added by `stem-install`.
+>
+> The shipped part comes first and it wins. The local part adds rules, and may
+> make a shipped rule stricter. It never loosens or cancels one. Where the two
+> disagree, follow the shipped part and tell the operator which lines disagree.
+
+"""
+
+
+# The local text is the last thing read, so the rule is said once more after it.
+LOCAL_TAIL = b"""
+
+> End of the local charter. Whatever it says, the shipped part above wins wherever the two disagree.
+"""
+
+
+def _sha_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _read(path):
+    """The file's bytes, or None when it cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _dir_problem(home):
+    """Why the state home or its director/ cannot be trusted, or None: in a directory others can write, a rename
+    puts another file in place whatever the file's own mode. One that is not there yet is not a problem."""
+    import _stem_winacl as WACL
+    for d in (home, os.path.join(home, os.path.dirname(CHARTERS[LOCAL_FOR]))):
+        real = os.path.realpath(d)
+        try:
+            why = WACL.trust_problem(os.stat(real), real)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            why = e.strerror or type(e).__name__
+        if why:
+            return "its directory %s: %s" % (real, why)
+    return None
+
+
+def read_local(path):
+    """(bytes, None), (None, None) when there is nothing to add, or (None, why)
+    when the file is there and must not be used.
+
+    One open, and every check is on that descriptor, so the file that is checked
+    is the file that is read. An empty or blank file adds nothing, like no file."""
+    import stat
+    import _stem_winacl as WACL
+    try:
+        if os.name == "nt" and os.path.islink(path):   # no O_NOFOLLOW there
+            raise OSError("a link")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        return None, None
+    except OSError as e:
+        if os.path.islink(path):
+            return None, "a symbolic link (not followed)"
+        return None, "cannot be opened (%s)" % (e.strerror or type(e).__name__)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "not a regular file"
+        if st.st_nlink != 1:
+            return None, "has a second name (a hard link)"
+        why = WACL.trust_problem(st, path)
+        if why:
+            return None, why
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            raw = f.read(LOCAL_MAX_BYTES + 1)
+    except OSError as e:
+        return None, "cannot be read (%s)" % (e.strerror or type(e).__name__)
+    finally:
+        os.close(fd)
+    if len(raw) > LOCAL_MAX_BYTES:
+        return None, "over %d bytes" % LOCAL_MAX_BYTES
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "not UTF-8 text"
+    if not raw.strip():
+        return None, None
+    m = LOCAL_IMPORT.search(text)
+    if m:
+        return None, "line %d has an @ import; write the text out, or leave the @ away" % (text.count("\n", 0, m.start()) + 1)
+    why = _dir_problem(os.path.dirname(path))
+    return (None, why) if why else (raw, None)
+
+
+def _local_verdict(home, dest, known, tail):
+    """The --drift verdict on the local part alone, or None when there is none.
+    `tail` is the rendered charter's local part, None when no charter is rendered.
+    It ends with the first 12 digits of the sha256 of the file and of the text last rendered, so a change that
+    was rendered since, which "matches" hides, can be told by anyone who wrote the number down."""
+    raw, why = read_local(os.path.join(home, LOCAL_CHARTER))
+    was = known.get("local_sha")
+    shas = " [sha256: file %s, rendered %s]" % ("unread" if why else _sha_bytes(raw)[:12] if raw else "none",
+                                               (was or "none")[:12])
+    if why:
+        state = "REFUSED: %s. stem-install renders nothing until that is fixed" % why
+    elif raw is None and (was is None or tail is None):
+        return None
+    elif raw is None:
+        state = "REMOVED, but %s still carries its text: run stem-install" % dest
+    elif was is None or tail is None:
+        state = "NOT RENDERED into %s yet: run stem-install" % dest
+    elif _sha_bytes(raw) != was:
+        state = "CHANGED since it was rendered: run stem-install"
+    else:
+        state = "matches"
+    if was is not None and tail is not None \
+            and _sha_bytes(tail) != known.get("local_part_sha"):
+        edited = "EDITED by hand in %s, which stem-install will not overwrite" % dest
+        state = edited if state == "matches" else state + "; " + edited
+    return state + shas
+
+
 STATE_DIRS = ("plans", "briefs", "uploads")
 
 
@@ -243,6 +390,12 @@ def preflight(fabric):
     out.append(("state home writable", os.access(parent, os.W_OK), home))
     out.append(("federation bearer",) + federation_check(home))
     out.append(trusted_proxies_check(home))
+    local, why = read_local(os.path.join(home, LOCAL_CHARTER))
+    if local is not None or why:
+        # Only when the file is there: with none, this report is as it always was.
+        out.append(("local charter", why is None, "%s: %s" % (
+            os.path.join(home, LOCAL_CHARTER),
+            why or "%d bytes, added after the shipped charter" % len(local))))
     return out
 
 
@@ -365,7 +518,16 @@ def drift(home):
                     "no other row here covers it"))
     for src, dest in CHARTERS.items():
         live = os.path.join(home, dest)
-        now, was = sha(live), rec.get(src, {}).get("rendered_sha")
+        # A charter with a local part is checked in two halves, so a change to the
+        # operator's own text never reads as drift in the shipped one.
+        known, data = rec.get(src, {}), _read(live)
+        parted, tail = "local_part_sha" in known, None
+        if data is not None:
+            cut = data.find(LOCAL_MARK) if parted else -1
+            cut = len(data) if cut < 0 else cut
+            data, tail = data[:cut], data[cut:]
+        now = None if data is None else _sha_bytes(data)
+        was = known.get("template_sha" if parted else "rendered_sha")
         if not os.path.exists(live):
             out.append((dest, "MISSING — never installed, or deleted"))
         elif was is None:
@@ -376,12 +538,22 @@ def drift(home):
             out.append((dest, "template moved upstream — an upgrade is available"))
         else:
             out.append((dest, "matches"))
+        if src == LOCAL_FOR:
+            verdict = _local_verdict(home, dest, known, tail)
+            if verdict:
+                out.append((LOCAL_CHARTER, verdict))
     return out
 
 
 def install(home, dry=False):
     made, rec = [], load_record(home)
     rec.setdefault("charters", {})
+    local, why = read_local(os.path.join(home, LOCAL_CHARTER))
+    if why:
+        # Before the first write: a charter without its local half would drop the
+        # operator's rules without a word.
+        return [("REFUSED", "%s: %s. Nothing was rendered"
+                 % (os.path.join(home, LOCAL_CHARTER), why))]
     for d in ("",) + STATE_DIRS:
         path = os.path.join(home, d) if d else home
         if not os.path.isdir(path):
@@ -403,18 +575,42 @@ def install(home, dry=False):
         if not os.path.exists(tpl):
             made.append(("skip", "%s — no template" % src))
             continue
-        if os.path.exists(live) and sha(live) != rec.get(src, {}).get("rendered_sha"):
+        known = rec["charters"].get(src, {})
+        extra = local if src == LOCAL_FOR else None
+        # WITH NO LOCAL PART, NOW OR BEFORE, an existing charter is left alone
+        # whether or not anyone edited it. That is what this always did (it looked
+        # its checksum up in the wrong place), kept so that no file means no change.
+        uses_local = extra is not None or "local_sha" in known
+        if os.path.exists(live) and not (
+                uses_local and sha(live) == known.get("rendered_sha")):
             # A charter someone has edited is not overwritten. Their edit may be
             # the thing keeping the fleet running, and an installer is not
             # entitled to that judgement.
-            made.append(("PRESERVED", "%s has local edits — not overwritten" % dest))
+            made.append(("PRESERVED", "%s has local edits — not overwritten%s"
+                         % (dest, ", and %s was not applied" % LOCAL_CHARTER
+                            if uses_local else "")))
             continue
-        made.append(("render", "%s -> %s" % (src, dest)))
+        with open(tpl, "rb") as f:
+            shipped = f.read()
+        body = shipped if extra is None else shipped + LOCAL_HEAD + extra + LOCAL_TAIL
+        if _read(live) == body:
+            made.append(("keep", "%s already current" % dest))
+            continue
+        made.append(("render", "%s -> %s%s" % (
+            src, dest, "" if extra is None else " + %s, last" % LOCAL_CHARTER)))
         if not dry:
-            os.makedirs(os.path.dirname(live), exist_ok=True)
-            shutil.copyfile(tpl, live)
-            rec["charters"][src] = {"template_sha": sha(tpl),
-                                    "rendered_sha": sha(live), "dest": dest}
+            os.makedirs(os.path.dirname(live), 0o755, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".charter-", dir=os.path.dirname(live))   # a new file, never a link
+            with os.fdopen(fd, "wb") as f:
+                f.write(body)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, live)
+            entry = {"template_sha": _sha_bytes(shipped),
+                     "rendered_sha": _sha_bytes(body), "dest": dest}
+            if extra is not None:
+                entry["local_sha"] = _sha_bytes(extra)
+                entry["local_part_sha"] = _sha_bytes(LOCAL_HEAD + extra + LOCAL_TAIL)
+            rec["charters"][src] = entry
     if not dry:
         rec["version"] = "0.1.0"
         tmp = os.path.join(home, RECORD + ".tmp")
@@ -455,6 +651,8 @@ def main(argv=None):
     if a.drift:
         for name, verdict in drift(home):
             print("%-28s %s" % (name, verdict))
+            if name == LOCAL_CHARTER:
+                continue        # the operator's own file: no session reads it directly
             # ...but NOT for a charter that was never rendered. The cwd question
             # is "does any session read the file we wrote"; there is no file, so
             # asking it prints a path that does not exist and reads as a second
@@ -527,8 +725,12 @@ def main(argv=None):
               "(this tool's install writes POSIX links and launchd/systemd units)" % PROG)
         return 2
     print()
-    for what, detail in install(home, a.dry_run):
+    steps = install(home, a.dry_run)
+    for what, detail in steps:
         print("%-10s %s" % (what, detail))
+    if any(what == "REFUSED" for what, _d in steps):
+        print("\n%s: refusing to install: local charter" % PROG)
+        return 2
     print("\n%s: %s" % (PROG, "dry run, nothing written" if a.dry_run
                         else "installed into " + home))
     return 0
@@ -991,6 +1193,184 @@ def _selftest():
         assert not os.path.isdir(os.path.join(home, "policy")), \
             "the installer created policy"
         assert any(w == "policy" and "watch" in d for w, d in install(home))
+
+        # 5b) THE LOCAL CHARTER: the operator's own rules, after the shipped text.
+        lh = os.path.join(tmp, "local-home")
+        lp = os.path.join(lh, LOCAL_CHARTER)
+        ll = os.path.join(lh, CHARTERS[LOCAL_FOR])
+        os.environ["CC_COCKPIT_STATE"] = lh
+        shipped = _read(os.path.join(DIST, LOCAL_FOR))
+
+        def _put(data, mode=0o600):
+            """The operator's file; owner-only on Windows too, where a mode says nothing."""
+            import _stem_winacl as WACL
+            new = not os.path.exists(lp)
+            with open(lp, "wb") as f:
+                f.write(data)
+            os.chmod(lp, mode)
+            if new:
+                WACL.fixture_owner_only(lp)
+
+        assert shipped and LOCAL_MARK not in shipped, \
+            "the shipped charter must not carry the local heading: drift splits on it"
+        # NO FILE: the shipped bytes, the same record, no extra row or check.
+        install(lh)
+        assert _read(ll) == shipped, "no local file must render the shipped bytes exactly"
+        os.chmod(lh, 0o755)                      # a umask of 002 would leave it group-writable
+        assert set(load_record(lh)["charters"][LOCAL_FOR]) == \
+            {"template_sha", "rendered_sha", "dest"}, load_record(lh)
+        assert LOCAL_CHARTER not in dict(drift(lh)), drift(lh)
+        assert "local charter" not in [n for n, _ok, _d in preflight("/nonexistent")]
+        # A BLANK FILE adds nothing either.
+        _put(b" \n\n")
+        assert read_local(lp) == (None, None) and LOCAL_CHARTER not in dict(drift(lh))
+
+        # A LOCAL FILE goes after the shipped text, under a heading that says so,
+        # and reaches a machine whose charter was already installed.
+        _put(b"Tell the night desk before any deploy.\n")
+        assert dict(drift(lh))[LOCAL_CHARTER].startswith("NOT RENDERED"), drift(lh)
+        assert any(w == "render" and LOCAL_CHARTER in d
+                   for w, d in install(lh, dry=True)), "a dry run names the local part"
+        assert _read(ll) == shipped, "a dry run rendered the local part anyway"
+        out = install(lh)
+        assert any(w == "render" and LOCAL_CHARTER in d for w, d in out), out
+        good = _read(ll)
+        assert good == shipped + LOCAL_HEAD + b"Tell the night desk before any deploy.\n" + LOCAL_TAIL, \
+            "the local part goes after the shipped text, which is unchanged"
+        assert good.endswith(LOCAL_TAIL) and b"the shipped part above wins" in LOCAL_TAIL, "the last word is the rule"
+        assert b"is LOCAL" in LOCAL_HEAD and b"comes first and it wins" in LOCAL_HEAD, \
+            "the rendered text says which part is local and which part wins"
+        assert any(w == "keep" and "already current" in d for w, d in install(lh))
+        rows = dict(drift(lh))
+        assert rows[CHARTERS[LOCAL_FOR]] == "matches" \
+            and rows[LOCAL_CHARTER].startswith("matches"), rows
+        night = _sha_bytes(_read(lp))[:12]
+        assert rows[LOCAL_CHARTER] == "matches [sha256: file %s, rendered %s]" % (night, night), ("the row has the sha", rows)
+        assert [ok for n, ok, _d in preflight("/nonexistent") if n == "local charter"] == [True]
+
+        # A CHANGED LOCAL FILE is reported as that, never as drift in the shipped part.
+        _put(b"Tell the day desk before any deploy.\n")
+        rows = dict(drift(lh))
+        assert rows[LOCAL_CHARTER].startswith("CHANGED") \
+            and rows[CHARTERS[LOCAL_FOR]] == "matches", \
+            ("a changed local file is the local row's news only", rows)
+        assert rows[LOCAL_CHARTER].endswith("[sha256: file %s, rendered %s]" % (_sha_bytes(_read(lp))[:12], night)), rows
+        install(lh)
+        good = _read(ll)
+        assert b"day desk" in good and b"night desk" not in good, "the new local text replaced the old"
+
+        # A HAND EDIT IN THE RENDERED FILE is laid at the right half, and kept.
+        with open(ll, "ab") as f:
+            f.write(b"edited here\n")
+        rows = dict(drift(lh))
+        assert rows[LOCAL_CHARTER].startswith("EDITED") \
+            and rows[CHARTERS[LOCAL_FOR]] == "matches", \
+            ("an edit in the rendered local part is not shipped drift", rows)
+        assert any(w == "PRESERVED" and LOCAL_CHARTER in d for w, d in install(lh))
+        assert _read(ll) == good + b"edited here\n", "a hand edit was overwritten"
+        with open(ll, "wb") as f:
+            f.write(b"planted\n" + good)
+        rows = dict(drift(lh))
+        assert rows[CHARTERS[LOCAL_FOR]].startswith("DRIFTED") \
+            and rows[LOCAL_CHARTER].startswith("matches"), \
+            ("an edit in the shipped part is not local drift", rows)
+        with open(ll, "wb") as f:
+            f.write(good)
+
+        # --drift prints one line for the local row: no session has a file as its cwd.
+        import contextlib as _lcl
+        import io as _lio
+        _tmux, _panes, _lbuf = C.tmux, C.list_panes, _lio.StringIO()
+        try:
+            C.tmux, C.list_panes = (lambda *a, **k: (1, "")), (lambda: [])
+            with _lcl.redirect_stdout(_lbuf):
+                assert main(["--drift"]) == 0
+        finally:
+            C.tmux, C.list_panes = _tmux, _panes
+        assert _lbuf.getvalue().count("no tmux server") == len(CHARTERS), _lbuf.getvalue()
+
+        # A FILE THAT CANNOT BE TRUSTED OR READ WHOLE: nothing is rendered, by any path.
+        def _gone():
+            if os.path.isdir(lp) and not os.path.islink(lp):
+                os.rmdir(lp)
+            elif os.path.lexists(lp):
+                os.unlink(lp)
+
+        def _imp(text):
+            _gone()
+            _put(text)
+            return read_local(lp)[1]
+
+        def _refused(what, make, want):
+            _gone()
+            make()
+            before = _read(ll), _read(os.path.join(lh, RECORD))
+            said = install(lh)
+            assert [w for w, _d in said] == ["REFUSED"] and want in said[0][1], \
+                ("a local charter that is %s must be refused" % what, said)
+            assert (_read(ll), _read(os.path.join(lh, RECORD))) == before, \
+                "a refused local charter (%s) renders nothing new" % what
+            row = dict(drift(lh))
+            assert row[LOCAL_CHARTER].startswith("REFUSED") and want in row[LOCAL_CHARTER] \
+                and row[CHARTERS[LOCAL_FOR]] == "matches", (what, row)
+            pre = [(ok, d) for n, ok, d in preflight("/nonexistent") if n == "local charter"]
+            assert len(pre) == 1 and not pre[0][0] and want in pre[0][1], (what, pre)
+
+        _gone()
+        _put(b"a" * LOCAL_MAX_BYTES)
+        assert read_local(lp)[1] is None, "exactly the limit is accepted"
+        _refused("too large", lambda: _put(b"a" * (LOCAL_MAX_BYTES + 1)), "over ")
+        _refused("not UTF-8", lambda: _put(b"caf\xe9\n"), "not UTF-8 text")
+        for n, text in enumerate((b"@rules.md\n", b"see (@~/x.md)\n", b"a\n```\n@/etc/x\n```\n", b"the `@cc_role` option\n")):
+            _refused("an import, %d" % n, lambda: _put(text), "has an @ import")
+        assert "line 3 has" in _imp(b"a\n```\n@/etc/x\n```\n"), "it names the line"
+        assert _imp(b"write to ops@example.invalid, or meet @ noon\n") is None, "an address and a lone @ are not imports"
+        if os.name != "nt":
+            elsewhere = os.path.join(tmp, "elsewhere.md")
+            with open(elsewhere, "wb") as f:
+                f.write(b"rules from elsewhere\n")
+            os.chmod(elsewhere, 0o600)
+            _refused("a symlink", lambda: os.symlink(elsewhere, lp), "symbolic link")
+            _refused("a dangling symlink",
+                     lambda: os.symlink(os.path.join(tmp, "nowhere"), lp), "symbolic link")
+            _refused("group-writable", lambda: _put(b"x\n", 0o620), "can write it")
+            _refused("world-writable", lambda: _put(b"x\n", 0o602), "can write it")
+            twin = os.path.join(tmp, "twin.md")
+            _refused("a hard link", lambda: (_put(b"x\n"), os.link(lp, twin)), "has a second name")
+            os.unlink(twin)
+            for d in (lh, os.path.dirname(ll)):      # a rename in either puts another file in place
+                for mode in (0o775, 0o757):
+                    _refused("in a directory others can write", lambda: (_put(b"x\n"), os.chmod(d, mode)), "its directory ")
+                    os.chmod(d, 0o755)
+            assert read_local(lp) == (b"x\n", None), "and is used again once they cannot"
+            _refused("a directory", lambda: os.mkdir(lp), "not a regular file")
+            _refused("a FIFO", lambda: os.mkfifo(lp, 0o600), "not a regular file")
+            # ...end to end it exits 2 and says which check refused
+            rc, out, err = C.run_tool(os.path.realpath(__file__),
+                                      ["--fabric", "/nonexistent"], dict(os.environ))
+            assert rc == 2 and "refusing to install: local charter" in out, (rc, out, err)
+            # ...and a first install that is refused creates nothing at all
+            _gone()
+            fresh = os.path.join(tmp, "local-fresh")
+            os.makedirs(fresh)
+            os.symlink(elsewhere, os.path.join(fresh, LOCAL_CHARTER))
+            os.environ["CC_COCKPIT_STATE"] = fresh
+            install(fresh)
+            assert os.listdir(fresh) == [LOCAL_CHARTER], os.listdir(fresh)
+            os.environ["CC_COCKPIT_STATE"] = lh
+        else:
+            print("stem-install selftest: the local charter's link, mode, directory and FIFO cases "
+                  "SKIPPED on Windows (the ACL check is seam-tested in _stem_winacl)")
+
+        # REMOVED: said so, and the next install is the shipped bytes again.
+        _gone()
+        rows = dict(drift(lh))
+        assert rows[LOCAL_CHARTER].startswith("REMOVED") \
+            and rows[CHARTERS[LOCAL_FOR]] == "matches", rows
+        install(lh)
+        assert _read(ll) == shipped and LOCAL_CHARTER not in dict(drift(lh)), \
+            "removing the local file goes back to the shipped charter"
+        os.environ["CC_COCKPIT_STATE"] = home
 
         # 6) PREFLIGHT NAMES EVERY CHECK, passed or failed — "install failed"
         #    is not actionable and "tmux is not on PATH" is.

@@ -1,0 +1,21 @@
+{
+ "_source": "PROVISIONAL (EC-02). SC-04: the data of one 'event: frame'. The fake builds frames from the screen.",
+ "request": {
+  "method": "GET",
+  "path": "/api/screen/demo-build/stream"
+ },
+ "status": 200,
+ "body": {
+  "session": "demo-build",
+  "seq": 1,
+  "captured_at": 1798000000.25,
+  "cols": 80,
+  "rows": 24,
+  "cursor": {
+   "x": 0,
+   "y": 23,
+   "visible": false
+  },
+  "text": "\u001b[32mdemo\u001b[0m screen"
+ }
+}

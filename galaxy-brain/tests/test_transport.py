@@ -1333,6 +1333,10 @@ class BearerNeverFollowsARedirectTest(unittest.TestCase):
         ("galaxy-brain/tools/gbd_win_job.py", "<module>"): "handler",
         ("galaxy-brain/tools/gbd_win_job.py", "call"): "bearer-http",
         ("tools/console_win_check.py", "get"): "no-bearer",
+        ("tools/eye_capture_contract.py", "fetch"): "no-bearer",      # fixture capture: loopback to its own scratch stemd
+        ("tools/eye_capture_contract.py", "sse"): "no-bearer",
+        ("tools/eye_capture_legacy7431.py", "<module>"): "no-bearer",
+        ("tools/eye_capture_legacy7431.py", "get"): "no-bearer",
         ("tools/keystrokes.py", "build_remote"): "no-bearer",
         ("tools/keystrokes.py", "federation_row"): "no-bearer",
         ("tools/monorepo/fleetcount.py", "fleet"): "no-bearer",

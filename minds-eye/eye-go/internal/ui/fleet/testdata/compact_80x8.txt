@@ -1,0 +1,37 @@
+;; typed from spike/6-twoup-stacked.svg (8445b17fe2c5) and spike/render.py (639e69963be3) and spike/twoup.py (31ce57f7208d); 80x8.
+;; Screen 6's top box: the fleet's compact form, one line per host, brainstem selected (the box is RO-04's).
+;; How: the body is typed (RO-17) from the spike's text with render.py's box/hcat layout at this size, its
+;; colours mapped to the skin's roles (d -> dim fg:8, c -> accent fg:6, g -> ok fg:2, y -> warning fg:3,
+;; r -> error fg:1, b -> bold, sel -> selection reverse); the pane's own SGR is kept as the pane sends it.
+;; differences from the spike:
+;; - the spike's lane names are the demo's (EC-02b): demo-mesh, demo-game, demo-docs.
+;; - one line per host (RO-01), in the view's order (see fleet_160x48); the mock puts laptop and
+;;     greenhouse on one line.
+;; - each session is its glyph and name and then its wedged time, its open asks or its ctx_tokens figure
+;;     (82k, never a percentage), as the mock's items are (RO-17's fix: the view drew the name only).
+;; - at 80 columns fabric's line ends "+2" (daisy and kit-loop do not fit; the mock is 104 wide).
+;; - kit-loop is live in the demo (the mock: ○); maple is "maple (darwin)".
+fabric                ● conductor 82k  ● bosun 110k  ● brainstem 126k
+                      ◐ daisy 1 ask  ● kit-loop 24k
+greenhouse (windows)  ⏸ demo-docs  ◐ demo-game 2 asks  ● katra-n1
+laptop                ● eye-dev
+maple (darwin)        ✕ demo-mesh wedged 14m  ● gb-branch-lead  ● gb-lanes-lead
+
+
+
+;;; attrs
+aaaaaaaaaaaaaaaaaaaa..b................b.............cccccccccccccccc
+......................d..............b
+aaaaaaaaaaaaaaaaaaaa..eeeeeeeeeee..d...................b
+aaaaaaaaaaaaaaaaaaaa..b
+aaaaaaaaaaaaaaaaaaaa..f.......................b.................b
+
+
+
+;;; styles
+a = bold
+b = fg:2
+c = reverse
+d = fg:3
+e = fg:8
+f = fg:1

@@ -18,6 +18,17 @@ INSTALLED-<pin>.md notes:
      bin/stemd, after a clean stop; `stem-status --no-probe` answers.
   5. Revert = move each link back from its .bak, restart, smoke again.
 
+THE EXACT INSTALL (`--exact`) is the one way across two repositories. A pin cut from the standalone
+brainstem repo and a commit of the galaxy-brain monorepo have no common object, so nothing can be
+picked: the new pin is a worktree of the one named commit itself, and the live pin is read where the
+links point, in its own repository. Steps 2 to 5 are the same.
+
+THE LAYOUT. The tools of a tree or a pin are in bin/ (the standalone repo) or in brainstem/bin/ (the
+monorepo). tools_dir() is the one place that finds out which; a tree with both or with neither is
+refused. Links go straight to <pin>/<tools dir>/<tool>, because the tools use their siblings and
+../vendor and ../fixtures. Below, "bin/" of a pin, and "the root tree" of a brainstem record, mean
+that dir and the dir above it.
+
 The changed tools' --selftest run BEFORE any link moves, against the built
 pin, with a scratch state home. The gate is the reviewer's "0 new failures": a tool
 whose selftest fails on the new pin counts only if it passes on the --onto pin
@@ -55,6 +66,11 @@ SOURCE = "stem-pin"
 LINKS = ("stemd", "stem-sweep", "stem-ask", "stem-notify", "stem-events",
          "stem-router", "stem-send", "stem-request", "stem-board-feed")
 
+#: Where the tools are in a tree or a pin: the standalone repo, or the galaxy-brain monorepo.
+STANDALONE_TOOLS = "bin"
+MONOREPO_TOOLS = "brainstem/bin"
+LAYOUTS = (STANDALONE_TOOLS, MONOREPO_TOOLS)
+
 #: The pin directory prefix: a pin is <pins-dir>/<PIN_PREFIX><sha7>, and the bus line's
 #: `pin` field is that name. In order: STEM_PIN_PREFIX (lowercase letters, digits and '-',
 #: ending in '-'); else the prefix of the pin the live stemd link already points into, so an
@@ -62,6 +78,10 @@ LINKS = ("stemd", "stem-sweep", "stem-ask", "stem-notify", "stem-events",
 DEFAULT_PIN_PREFIX = "pin-"
 #: Any pin directory name: <prefix><sha7>.
 PIN_RE = re.compile(r"([a-z0-9][a-z0-9-]{0,31}-)[0-9a-f]{7}\Z")
+#: Only for reading the prefix off the pin the live link points into, which may have been
+#: made by hand under a longer name: <prefix><7 to 40 hex digits>. Nothing else uses it;
+#: a pin NAME, wherever one is recognised or written, is PIN_RE's exactly 7.
+LIVE_PIN_RE = re.compile(r"([a-z0-9][a-z0-9-]{0,31}-)[0-9a-f]{7,40}\Z")
 #: A real run writes its INSTALLED-<pin>.md record to --records-dir, else STEM_PIN_RECORDS,
 #: else the pins dir itself, beside the pins it describes.
 
@@ -79,14 +99,23 @@ def _pin_prefix(value=None, live=""):
     return fallback
 
 
+def _pin_dir_of(path):
+    """The pin dir a tool's path is in: <pin>/brainstem/bin/<tool> or <pin>/bin/<tool>. From the
+    path alone, so it also answers for a pin that is gone."""
+    d = os.path.dirname(path)
+    if d.endswith("/" + MONOREPO_TOOLS):
+        return d[:-len("/" + MONOREPO_TOOLS)]
+    return os.path.dirname(d)
+
+
 def live_prefix(bin_dir, pins_dir):
     """The prefix of the pin the live stemd link points into, or '' when it points nowhere
     under pins_dir."""
     real = os.path.realpath(os.path.join(bin_dir, "stemd"))
-    pin_dir = os.path.dirname(os.path.dirname(real))
+    pin_dir = _pin_dir_of(real)
     if os.path.dirname(pin_dir) != os.path.realpath(pins_dir):
         return ""
-    m = PIN_RE.match(os.path.basename(pin_dir))
+    m = LIVE_PIN_RE.match(os.path.basename(pin_dir))
     return m.group(1) if m else ""
 
 
@@ -99,6 +128,7 @@ SMOKE_FAILED = "failed"
 
 # refusals (install and plan)
 R_ONTO_MISSING = "onto-pin-missing"
+R_ONTO_AMBIGUOUS = "onto-pin-ambiguous"
 R_DIRTY = "onto-pin-dirty"
 R_LINKS = "links-not-on-onto"
 R_UNKNOWN_COMMIT = "unknown-commit"
@@ -112,9 +142,16 @@ R_NEW_LINK = "new-link-invalid"
 R_SELFTEST = "selftest-regression"
 R_LOCKED = "install-in-progress"
 R_GIT = "git-error"
-REFUSALS = (R_ONTO_MISSING, R_DIRTY, R_LINKS, R_UNKNOWN_COMMIT, R_MERGE_COMMIT,
+R_LAYOUT = "tools-dir-unclear"
+R_NOT_EXACT = "commit-not-exact"
+R_ONTO_FOREIGN = "onto-pin-foreign"
+R_TOOLS_MISSING = "tools-missing"
+R_RECORD = "selftests-record-not-used"
+R_CONFIG = "repo-config-refused"
+REFUSALS = (R_ONTO_MISSING, R_ONTO_AMBIGUOUS, R_DIRTY, R_LINKS, R_UNKNOWN_COMMIT, R_MERGE_COMMIT,
             R_CONFLICT, R_PATCH_ID, R_BUILD_MISMATCH, R_TARGET_EXISTS,
-            R_BACKUP_EXISTS, R_NEW_LINK, R_SELFTEST, R_LOCKED, R_GIT)
+            R_BACKUP_EXISTS, R_NEW_LINK, R_SELFTEST, R_LOCKED, R_GIT,
+            R_LAYOUT, R_NOT_EXACT, R_ONTO_FOREIGN, R_TOOLS_MISSING, R_RECORD, R_CONFIG)
 
 # revert reasons: the ones a caller may give, and the ones a smoke produces
 R_MANUAL = "manual"
@@ -265,12 +302,81 @@ class Env:
 # ----- git ---------------------------------------------------------------------
 
 
-def _git(repo, *args, check=True, input=None):
-    r = subprocess.run(["git", "-C", repo, "-c", "commit.gpgsign=false"] + list(args),
+#: On every git call. core.fsmonitor names a command git runs to learn what changed, and it is read from the config
+#: of the repo or pin being looked at, which stem-pin did not write. Emptied, not "false": before git 2.36 the value
+#: is only ever a command, and git would run one called "false".
+# For every git call: no hook, no fsmonitor, no signing, no identity guessed from the account and host name.
+GIT_BASE = ("-c", "commit.gpgsign=false", "-c", "core.fsmonitor=", "-c", "core.hooksPath=" + os.devnull,
+            "-c", "core.attributesFile=" + os.devnull, "-c", "core.excludesFile=" + os.devnull,
+            "-c", "user.useConfigOnly=true", "-c", "submodule.recurse=false",
+            # no signature is checked: git log would run gpg.program on a signed commit
+            "-c", "log.showSignature=false",
+            # no remote, no pager, no editor: an attempt fails at once and in the open, and never waits for a person
+            "-c", "core.sshCommand=false", "-c", "protocol.allow=never", "-c", "core.pager=cat", "-c", "core.editor=false")
+# The only GIT_* names a caller's environment may pass on: who commits, and when.
+GIT_KEEP = tuple("GIT_%s_%s" % (who, what) for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL", "DATE"))
+
+
+# What a repo's own config may not name, one kind a line, as git spells the key. Each can run a command, or bring in
+# config or files stem-pin has not looked at. Not here is what GIT_BASE sets for every call, so the repo's own value never
+# counts: a hooks path, fsmonitor, core.sshCommand, the pager, the editor. No signature is made or checked, so gpg.* is not here;
+# and no remote can be reached, so credential.helper is not.
+CONFIG_REFUSED = (
+    r"filter\..+",
+    r"diff\.(external|.+\.(textconv|command))",
+    r"merge\..+\.driver",
+    r"include\.path",
+    r"includeif\..+",
+    r"hook\..+",
+    r"core\.alternaterefscommand",
+    r"core\.worktree",                       # the files would be those of another directory
+    r"extensions\.partialclone",              # git fetches what is missing by itself
+    r"remote\..+\.promisor",
+)
+
+
+def _git_env(env=None):
+    """`env` (default: this process's) for a git call that looks at the named repo and nothing else. Every GIT_* but
+    GIT_KEEP is dropped: an inherited GIT_DIR, GIT_INDEX_FILE or GIT_CONFIG_* would point git elsewhere or give it
+    commands. The system's and the user's config and attributes are not read, and a replace ref cannot put other
+    content behind a commit's id. No remote can be reached, whatever a config says: "none" is no protocol's name.
+    What is left is the config of the repo itself: _check_config refuses one that can run a command.
+    GIT_OPTIONAL_LOCKS=0: a git call that only looks, `git status` above all, does not take index.lock to write a
+    refreshed index back."""
+    env = {k: v for k, v in (os.environ if env is None else env).items() if not k.startswith("GIT_") or k in GIT_KEEP}
+    return dict(env, GIT_OPTIONAL_LOCKS="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                GIT_ATTR_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1", GIT_ALLOW_PROTOCOL="none", GIT_NO_LAZY_FETCH="1")
+
+
+def _git(repo, *args, check=True, input=None, env=None):
+    r = subprocess.run(["git", "-C", repo] + list(GIT_BASE) + list(args), env=_git_env(env),
                        capture_output=True, text=True, input=input, timeout=300)
     if check and r.returncode != 0:
         raise Refused(R_GIT, "git %s: %s" % (" ".join(args[:2]), r.stderr.strip()[:300]))
     return r
+
+
+def _check_config(d, unread=R_GIT):
+    """Refused when the config of the repo `d` is in names a key of CONFIG_REFUSED: the shared config, and the config.worktree
+    of the main tree and of every linked one. The first git calls in any repo or pin: `git config` on one file follows
+    no include and runs nothing. Only names are read, and git's own words are not repeated, so no value can be printed."""
+    def names(*where):
+        r = _git(d, "config", *where, "--null", "--name-only", "--list", check=False)
+        if r.returncode != 0:
+            raise Refused(unread, "git cannot read the config of %s (%s)" % (d, where[-1]))
+        return r.stdout.split("\0")
+
+    keys = names("--local")
+    common = os.path.abspath(os.path.join(d, _git(d, "rev-parse", "--git-common-dir").stdout.rstrip("\n")))
+    linked = os.path.join(common, "worktrees")
+    for one in [common] + [os.path.join(linked, n) for n in (sorted(os.listdir(linked)) if os.path.isdir(linked) else ())]:
+        own = os.path.join(one, "config.worktree")
+        if os.path.lexists(own):
+            keys += names("--file", own)
+    bad = sorted({k for k in keys if any(re.fullmatch(p, k, re.I | re.S) for p in CONFIG_REFUSED)})
+    if bad:
+        raise Refused(R_CONFIG, "the git config of %s has %s: stem-pin runs no git where that can run a command or "
+                      "bring in other config" % (d, ", ".join(bad)))
 
 
 def _rev(repo, rev):
@@ -278,7 +384,24 @@ def _rev(repo, rev):
     return r.stdout.strip() if r.returncode == 0 else None
 
 
-def _pick_tree(repo, base, ours, theirs):
+#: The identity stem-pin commits with where neither the caller's GIT_AUTHOR_*/GIT_COMMITTER_* nor the repo's config
+#: gives one (~/.gitconfig is not read). The commits are its own: the plan's throwaway ones, and the pin's re-picks,
+#: which keep their original author.
+PICK_IDENT = ("stem-pin", "stem-pin@localhost.invalid")
+
+
+def _ident_env(repo):
+    """None when git can name both an author and a committer in `repo`; else this process's
+    environment with PICK_IDENT for each one it cannot. `git commit-tree` needs both."""
+    env = None
+    for who in ("AUTHOR", "COMMITTER"):
+        if _git(repo, "var", "GIT_%s_IDENT" % who, check=False).returncode != 0:
+            env = dict(os.environ) if env is None else env
+            env.update({"GIT_%s_NAME" % who: PICK_IDENT[0], "GIT_%s_EMAIL" % who: PICK_IDENT[1]})
+    return env
+
+
+def _pick_tree(repo, base, ours, theirs, env=None):
     """The merge that picks `theirs` (a commit whose parent is `base`) onto `ours`, as `git merge-tree
     --write-tree` over three throwaway commits: one root commit carrying base's tree, and one child of it for
     each side. Their only merge base is that root, so this is the three-way merge of (base, ours, theirs) and
@@ -286,7 +409,7 @@ def _pick_tree(repo, base, ours, theirs):
     12 ships 2.39) refuse the flag, and that refusal used to be reported as "does not apply cleanly".
     Nothing references the three commits, and git gc collects them."""
     def tree_commit(rev, *parent):
-        return _git(repo, "commit-tree", rev + "^{tree}", "-m", "stem-pin plan", *parent).stdout.strip()
+        return _git(repo, "commit-tree", rev + "^{tree}", "-m", "stem-pin plan", *parent, env=env).stdout.strip()
     root = tree_commit(base)
     return _git(repo, "merge-tree", "--write-tree", "--no-messages",
                 tree_commit(ours, "-p", root), tree_commit(theirs, "-p", root), check=False)
@@ -301,8 +424,8 @@ def _patch_id(repo, a, b):
 
 
 def _blob_sha256(repo, tree, path):
-    r = subprocess.run(["git", "-C", repo, "cat-file", "blob", "%s:%s" % (tree, path)],
-                       capture_output=True, timeout=60)
+    r = subprocess.run(["git", "-C", repo] + list(GIT_BASE) + ["cat-file", "blob", "%s:%s" % (tree, path)],
+                       env=_git_env(), capture_output=True, timeout=60)
     if r.returncode != 0:
         return None
     return hashlib.sha256(r.stdout).hexdigest()[:12]
@@ -310,6 +433,68 @@ def _blob_sha256(repo, tree, path):
 
 def _tree_has(repo, tree, path):
     return _git(repo, "cat-file", "-e", "%s:%s" % (tree, path), check=False).returncode == 0
+
+
+def tools_dir(where, rev=None):
+    """THE LAYOUT, decided here and nowhere else: which of LAYOUTS holds the tools of a pin on disk
+    (`where` is its dir) or of a commit or tree (`where` is the repo, `rev` names it). A layout is
+    there when any one of the nine tools is in it. Both, or neither, is refused: a guess would link
+    the live tools to files nobody chose."""
+    if rev is None:
+        def has(rel):
+            return os.path.lexists(os.path.join(where, rel))
+    else:
+        has = set(_git(where, "ls-tree", "-r", "-z", "--name-only", "--full-tree", rev, "--",
+                       *[d + "/" for d in LAYOUTS]).stdout.split("\0")).__contains__
+    found = [d for d in LAYOUTS if any(has(d + "/" + t) for t in LINKS)]
+    if len(found) != 1:
+        raise Refused(R_LAYOUT, "%s has the tools in %s of %s" % (
+            where if rev is None else rev[:12], "both" if found else "neither", " and ".join(LAYOUTS)))
+    return found[0]
+
+
+def _tool_files(repo, rev):
+    """{name under the tools dir: (mode, blob sha)} for every blob there in `rev` (a commit or a tree)."""
+    top, out = tools_dir(repo, rev) + "/", {}
+    for ent in _git(repo, "ls-tree", "-r", "-z", "--full-tree", rev, "--", top).stdout.split("\0"):
+        if "\t" not in ent:
+            continue
+        meta, path = ent.split("\t", 1)
+        parts = meta.split()
+        if len(parts) == 3 and parts[1] == "blob" and path.startswith(top):
+            out[path[len(top):]] = (parts[0], parts[2])
+    return out
+
+
+def _altered(repo, rev, d):
+    """The files of commit `rev` that `d` does not hold byte for byte. `git status` cannot be relied on: a line-end rule in
+    info/attributes writes other bytes at checkout, and status then trusts the index written beside them."""
+    bad = []
+    for ent in _git(repo, "ls-tree", "-r", "-z", "--full-tree", rev).stdout.split("\0"):
+        meta, _tab, name = ent.partition("\t")
+        parts = meta.split()
+        if len(parts) != 3 or parts[1] != "blob":
+            continue
+        path = os.path.join(d, name)
+        try:
+            if parts[0] == "120000":
+                data = os.fsencode(os.readlink(path))
+            elif not stat.S_ISREG(os.lstat(path).st_mode) or (parts[0] == "100755" and not os.access(path, os.X_OK)):
+                data = None
+            else:
+                with open(path, "rb") as f:
+                    data = f.read()
+        except OSError:
+            data = None
+        kind = hashlib.sha1 if len(parts[2]) == 40 else hashlib.sha256
+        if data is None or kind(b"blob %d\0" % len(data) + data).hexdigest() != parts[2]:
+            bad.append(name)
+    return bad
+
+
+def _missing_tools(files):
+    """The nine tools that `files` (a _tool_files map) does not hold as an executable file."""
+    return [t for t in LINKS if files.get(t, ("", ""))[0] != "100755"]
 
 
 def _file_build(path):
@@ -338,6 +523,9 @@ class Plan:
         self.onto = None
         self.onto_pin = None
         self.onto_dir = None
+        self.onto_longer = False
+        self.exact = False            # the pin is commits[0] itself, with no pick
+        self.tools = None             # the planned pin's tools dir, one of LAYOUTS
         self.commits = []
         self.steps = []
         self.final_tree = None
@@ -355,7 +543,7 @@ def pin_name(sha):
 
 def pin_of(path):
     """The pin dir name a link target lives in, or '' when it is not a pin."""
-    d = os.path.basename(os.path.dirname(os.path.dirname(path)))
+    d = os.path.basename(_pin_dir_of(path))
     return d if d.startswith(PIN_PREFIX) or PIN_RE.match(d) else ""
 
 
@@ -363,41 +551,130 @@ def _link_targets(env):
     return {t: os.path.realpath(os.path.join(env.bin_dir, t)) for t in LINKS}
 
 
-def _changed_tools(repo, old_tree, new_tree):
-    """The executables under bin/ the picks add or change, in LINKS order then
-    by name. A change to library code (bin/_*) reaches every one of the nine."""
-    names = _git(repo, "diff-tree", "-r", "--name-status", old_tree, new_tree,
-                 "--", "bin/").stdout.split("\n")
+def _changed_tools(old, new):
+    """The executables in the tools dir that `new` adds or changes over `old` (two _tool_files
+    maps, which may come from two repositories: a blob's sha is its content's), in LINKS order
+    then by name. A change to library code (_*.py) reaches every one of the nine."""
     tools, lib = set(), False
-    for line in names:
-        parts = line.split("\t")
-        if len(parts) < 2 or parts[0].startswith("D"):
-            continue
-        path = parts[-1]
-        rel = path[len("bin/"):]
-        if "/" in rel:
+    for rel, ent in new.items():
+        if "/" in rel or old.get(rel) == ent:
             continue
         if rel.startswith("_"):
             lib = lib or rel.endswith(".py")
             continue
-        mode = _git(repo, "ls-tree", new_tree, path).stdout.split(" ")[0]
-        if mode == "100755":
+        if ent[0] == "100755":
             tools.add(rel)
     if lib:
-        tools.update(t for t in LINKS if _tree_has(repo, new_tree, "bin/" + t))
+        tools.update(t for t in LINKS if t in new)
     return [t for t in LINKS if t in tools] + sorted(tools - set(LINKS))
 
 
-def make_plan(env, onto, commits, new_links):
+def make_plan(env, onto, commits, new_links, exact=False):
     """Everything install will check, done in the object store: no worktree,
     no ref and no link is touched. Returns a Plan; plan.reason is set when
     install would refuse."""
     p = Plan()
     try:
-        _plan(env, p, onto, commits, new_links)
+        _check_config(env.repo)
+        if exact:
+            _plan_exact(env, p, onto, commits, new_links)
+        else:
+            _plan(env, p, onto, commits, new_links)
     except Refused as r:
         p.reason, p.detail = r.reason, r.detail
     return p
+
+
+def _pin_head(pin_dir):
+    """The commit checked out in a pin dir, or '' when git cannot say."""
+    return _git(pin_dir, "rev-parse", "HEAD", check=False).stdout.strip()
+
+
+def _pin_dirty(pin_dir):
+    return bool(_git(pin_dir, "status", "--porcelain").stdout.strip())
+
+
+def _worktree_entry(d):
+    """The `<repo>/.git/worktrees/<name>` dir that `d`'s `.git` file names, or None: `d` and its `.git`
+    must be the user's own, and `.git` a small regular file. Read from the files alone; no git runs."""
+    uid, dot = getattr(os, "getuid", None), os.path.join(d, ".git")
+    if uid is None:
+        return None
+    try:
+        st = os.lstat(dot)
+        if os.lstat(d).st_uid != uid() or st.st_uid != uid() or not stat.S_ISREG(st.st_mode) or st.st_size > 4096:
+            return None
+        with open(dot, encoding="utf-8") as f:
+            m = re.fullmatch(r"gitdir: ([^\n]+)\n?", f.read())
+    except (OSError, ValueError):
+        return None
+    if not m:
+        return None
+    entry = os.path.realpath(os.path.join(d, m.group(1)))
+    return entry if os.path.isdir(entry) else None
+
+
+def _own_worktree(repo, d):
+    """True when `d` is a worktree of THIS repo and belongs to the user running stem-pin: `d` and its
+    `.git` are the user's, and `.git` is a file that names an entry of the repo's own `worktrees`.
+    Read from the files alone. No git runs in `d` before this says yes: git takes commands from the
+    config of the directory it runs in (filters, hooks), and a directory's name proves nothing."""
+    entry = _worktree_entry(d)
+    if not entry:
+        return False
+    common = _git(repo, "rev-parse", "--git-common-dir").stdout.strip()
+    return os.path.dirname(entry) == os.path.realpath(os.path.join(repo, common, "worktrees"))
+
+
+def _own_linked_worktree(d):
+    """True when `d` is this user's own worktree of SOME repo of this user, asked before any git runs in
+    `d`. An exact install cannot ask _own_worktree: the live pin may belong to another repository than
+    --repo. Here the entry `d` names must be in a `worktrees` dir, that entry, the `worktrees` dir and the
+    git dir above it must be the user's, and the entry must name `d` back (git writes both ends)."""
+    uid, entry = getattr(os, "getuid", None), _worktree_entry(d)
+    if uid is None or not entry or os.path.basename(os.path.dirname(entry)) != "worktrees":
+        return False
+    try:
+        up = os.path.dirname(entry)
+        if any(os.lstat(x).st_uid != uid() for x in (entry, up, os.path.dirname(up))):
+            return False
+        back = os.path.join(entry, "gitdir")
+        if not stat.S_ISREG(os.lstat(back).st_mode):
+            return False
+        with open(back, encoding="utf-8") as f:
+            named = f.read(4097).rstrip("\n")
+    except (OSError, ValueError):
+        return False
+    return os.path.realpath(os.path.join(entry, named)) == os.path.realpath(os.path.join(d, ".git"))
+
+
+def _longer_onto_pins(repo, pins_dir, sha):
+    """Pins of commit `sha` (the full 40-hex id) under a longer name than pin_name gives:
+    <PIN_PREFIX><the first 8 to 40 hex digits of sha>, and nothing after them. The name only
+    nominates a directory. It counts when it is a real directory (never a symlink), it is this
+    user's own worktree of `repo` (_own_worktree, asked before any git runs in it), its
+    checked-out commit is `sha` exactly, and its worktree is clean. Returns
+    (the names that count, the names set aside for being dirty), each sorted."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return [], []
+    try:
+        names = sorted(os.listdir(pins_dir))
+    except OSError:
+        return [], []
+    good, dirty = [], []
+    for name in names:
+        if not name.startswith(PIN_PREFIX):
+            continue
+        hexpart = name[len(PIN_PREFIX):]
+        if not (8 <= len(hexpart) <= 40 and sha.startswith(hexpart)):
+            continue
+        d = os.path.join(pins_dir, name)
+        if os.path.islink(d) or not os.path.isdir(d) or not _own_worktree(repo, d):
+            continue
+        if _pin_head(d) != sha:
+            continue
+        (dirty if _pin_dirty(d) else good).append(name)
+    return good, dirty
 
 
 def _plan(env, p, onto, commits, new_links):
@@ -408,19 +685,27 @@ def _plan(env, p, onto, commits, new_links):
     p.onto_pin = pin_name(p.onto)
     p.onto_dir = os.path.join(env.pins_dir, p.onto_pin)
     if not os.path.isdir(p.onto_dir):
-        raise Refused(R_ONTO_MISSING, "no pin dir %s" % p.onto_dir)
-    head = _git(p.onto_dir, "rev-parse", "HEAD", check=False).stdout.strip()
+        # The 7-digit name wins whenever anything at all has it. Only when nothing does may
+        # a pin of this same commit under a longer name stand in, and it then goes through
+        # every check below exactly as the 7-digit pin would.
+        good, dirty = ([], []) if os.path.lexists(p.onto_dir) \
+            else _longer_onto_pins(repo, env.pins_dir, p.onto)
+        if len(good) > 1:
+            raise Refused(R_ONTO_AMBIGUOUS, "no pin dir %s, and more than one pin of %s "
+                          "under a longer name: %s" % (p.onto_dir, p.onto[:12], ", ".join(good)))
+        if not good:
+            raise Refused(R_ONTO_MISSING, "no pin dir %s%s" % (
+                p.onto_dir, dirty and " (not accepted, uncommitted changes: %s)"
+                % ", ".join(dirty) or ""))
+        p.onto_pin = good[0]
+        p.onto_dir = os.path.join(env.pins_dir, p.onto_pin)
+        p.onto_longer = True
+    _check_config(p.onto_dir, R_ONTO_MISSING)        # it may be of another repo than --repo
+    head = _pin_head(p.onto_dir)
     if head != p.onto:
         raise Refused(R_ONTO_MISSING, "%s is at %s, not %s" % (p.onto_dir, head[:12], p.onto[:12]))
-    if _git(p.onto_dir, "status", "--porcelain").stdout.strip():
-        raise Refused(R_DIRTY, "%s has uncommitted changes" % p.onto_dir)
-    want = os.path.realpath(p.onto_dir)
-    off = [t for t, v in _link_targets(env).items()
-           if v != os.path.join(want, "bin", t)]
-    if off:
-        raise Refused(R_LINKS, "not on %s: %s" % (p.onto_pin, ", ".join(off)))
-
-    cur = p.onto
+    _check_onto(env, p)
+    cur, ident = p.onto, _ident_env(repo) if commits else None
     for c in commits:
         s = Step(c)
         p.steps.append(s)
@@ -435,7 +720,7 @@ def _plan(env, p, onto, commits, new_links):
             s.reason = R_MERGE_COMMIT
             raise Refused(R_MERGE_COMMIT, "%s has %d parents" % (full[:12], len(parents)))
         s.subject = _git(repo, "log", "-1", "--format=%s", full).stdout.strip()
-        m = _pick_tree(repo, parents[0], cur, full)
+        m = _pick_tree(repo, parents[0], cur, full, ident)
         if m.returncode == 1:                    # merge-tree's own "there were conflicts"
             s.reason = R_CONFLICT
             raise Refused(R_CONFLICT, "%s does not apply cleanly" % full[:12])
@@ -452,27 +737,101 @@ def _plan(env, p, onto, commits, new_links):
         s.ok = True
         # a throwaway commit object so the next pick has a commit to merge onto;
         # nothing references it, and git gc collects it
-        cur = _git(repo, "commit-tree", tree, "-p", cur, "-m", "stem-pin plan").stdout.strip()
+        cur = _git(repo, "commit-tree", tree, "-p", cur, "-m", "stem-pin plan", env=ident).stdout.strip()
         p.final_tree = tree
     if p.final_tree is None:
         p.final_tree = _git(repo, "rev-parse", p.onto + "^{tree}").stdout.strip()
 
-    onto_tree = _git(repo, "rev-parse", p.onto + "^{tree}").stdout.strip()
-    p.changed = _changed_tools(repo, onto_tree, p.final_tree)
-    p.build = _blob_sha256(repo, p.final_tree, "bin/stemd") or "unknown"
+    _plan_tools(env, p, _tool_files(repo, p.onto), new_links)
+
+
+def _check_onto(env, p):
+    """The live pin is clean, and all nine links are on it."""
+    if _pin_dirty(p.onto_dir):
+        raise Refused(R_DIRTY, "%s has uncommitted changes" % p.onto_dir)
+    want = os.path.join(os.path.realpath(p.onto_dir), tools_dir(p.onto_dir))
+    off = [t for t, v in _link_targets(env).items() if v != os.path.join(want, t)]
+    if off:
+        raise Refused(R_LINKS, "not on %s: %s" % (p.onto_pin, ", ".join(off)))
+
+
+def _plan_tools(env, p, onto_files, new_links):
+    """What the planned tree means for the tools: its layout, the changed ones, the build, the new links."""
+    repo = env.repo
+    p.tools = tools_dir(repo, p.final_tree)
+    p.changed = _changed_tools(onto_files, _tool_files(repo, p.final_tree))
+    p.build = _blob_sha256(repo, p.final_tree, p.tools + "/stemd") or "unknown"
     for n in new_links:
         if (n in LINKS or n in p.new_links or "/" in n or n.startswith(".")
-                or not _tree_has(repo, p.final_tree, "bin/" + n)
+                or not _tree_has(repo, p.final_tree, p.tools + "/" + n)
                 or os.path.lexists(os.path.join(env.bin_dir, n))):
-            raise Refused(R_NEW_LINK, "--new-link %s: must be a new bin/ file of the "
-                          "pin that is not already in %s" % (n, env.bin_dir))
+            raise Refused(R_NEW_LINK, "--new-link %s: must be a new %s/ file of the "
+                          "pin that is not already in %s" % (n, p.tools, env.bin_dir))
         p.new_links.append(n)
 
 
-def plan_cli(env, onto, commits, new_links, verified_at=None):
-    p = make_plan(env, onto, commits, new_links)
+def _plan_exact(env, p, onto, commits, new_links):
+    """--exact: the next pin is the one named commit itself, as a worktree of --repo. The live pin may
+    be of another repository, so it is not looked up in --repo: it is where the stemd link points, and
+    --onto (7 to 40 digits) must be the start of its commit."""
+    repo = env.repo
+    p.exact = True
+    if len(commits) != 1 or not re.fullmatch(r"[0-9a-f]{40}", commits[0]):
+        raise Refused(R_NOT_EXACT, "--exact takes one commit, as its full 40-digit id")
+    exact = commits[0]
+    if _rev(repo, exact) != exact:           # absent, or an object that is not itself a commit
+        raise Refused(R_UNKNOWN_COMMIT, "%s is not a commit in %s" % (exact, repo))
+    p.commits = [exact]
+
+    real = os.path.realpath(os.path.join(env.bin_dir, "stemd"))
+    live = _pin_dir_of(real)
+    if os.path.dirname(live) != os.path.realpath(env.pins_dir) or not pin_of(real):
+        raise Refused(R_LINKS, "the stemd link is not on a pin in %s" % env.pins_dir)
+    p.onto_pin = os.path.basename(live)
+    p.onto_dir = os.path.join(env.pins_dir, p.onto_pin)
+    if not _own_linked_worktree(p.onto_dir):
+        raise Refused(R_ONTO_FOREIGN, "%s is not your own git worktree" % p.onto_dir)
+    _check_config(p.onto_dir, R_ONTO_MISSING)        # it may be of another repo than --repo
+    head = _pin_head(p.onto_dir)
+    if not re.fullmatch(r"[0-9a-f]{7,40}", onto) or not head.startswith(onto):
+        raise Refused(R_ONTO_MISSING, "the live pin %s is at %s, not --onto %s"
+                      % (p.onto_pin, head[:12] or "no commit", onto))
+    p.onto = head
+    _check_onto(env, p)
+
+    p.final_tree = _git(repo, "rev-parse", exact + "^{tree}").stdout.strip()
+    missing = _missing_tools(_tool_files(repo, p.final_tree))
+    if missing:
+        raise Refused(R_TOOLS_MISSING, "%s does not have, as executable files: %s"
+                      % (exact[:12], ", ".join(missing)))
+    target = os.path.join(env.pins_dir, pin_name(exact))
+    if os.path.lexists(target):
+        # Never reused, whatever is in it. An earlier install of this commit that was reverted
+        # leaves its pin; removing that one is the operator's to do.
+        raise Refused(R_TARGET_EXISTS, "%s already exists (if it is a reverted install of this commit: "
+                      "git -C %s worktree remove %s)" % (target, repo, target))
+    _plan_tools(env, p, _tool_files(p.onto_dir, p.onto), new_links)
+
+
+def _need_record(env, p, verified_at, pin_rev):
+    """--require-selftests-record: the record proves this pin, or Refused. Without the flag a record that is not used
+    means the changed tools' selftests run on this machine, which a live one may not be able to afford."""
+    if verified_at is None:
+        raise Refused(R_RECORD, "--require-selftests-record needs --selftests-verified-at")
+    v = verify_record(env, verified_at, None if p.exact else p.onto, pin_rev, p.changed)
+    if not v.ok:
+        raise Refused(R_RECORD, "%s: %s; no selftest was run here" % (v.code, v.detail))
+
+
+def plan_cli(env, onto, commits, new_links, verified_at=None, exact=False, require=False):
+    p = make_plan(env, onto, commits, new_links, exact)
     out = env.out
     out("onto      %s  (%s)" % (p.onto_pin or "?", (p.onto or onto)[:12]))
+    if p.onto_longer:
+        out("          no %s; %s is the one pin of this commit under a longer name "
+            "(its HEAD is the commit, its worktree is clean)" % (pin_name(p.onto), p.onto_pin))
+    if p.exact and not p.reason:
+        out("exact     %s  the commit itself, no cherry-pick; tools in %s/" % (p.commits[0], p.tools))
     for s in p.steps:
         mark = "ok  " if s.ok else "FAIL"
         out("  pick %s %s %s%s" % (mark, s.commit[:12], s.subject[:60],
@@ -487,10 +846,17 @@ def plan_cli(env, onto, commits, new_links, verified_at=None):
         out("new links %s" % " ".join(p.new_links))
     out("selftests %s" % (" ".join(p.changed) or "(none: no tool changed)"))
     if verified_at is not None:
-        for row in verdict_table(verify_record(env, verified_at, p.onto, p.final_tree, p.changed)):
+        for row in verdict_table(verify_record(env, verified_at, None if p.exact else p.onto,
+                                               p.final_tree, p.changed)):
             out(row)
-    out("build     %s  (sha256[:12] of the pin's bin/stemd; the daemon-start must name it)"
-        % p.build)
+    if require:
+        try:
+            _need_record(env, p, verified_at, p.final_tree)
+        except Refused as r:
+            out("REFUSED   %s: %s" % (r.reason, r.detail))
+            return EXIT_REFUSED
+    out("build     %s  (sha256[:12] of the pin's %s/stemd; the daemon-start must name it)"
+        % (p.build, p.tools))
     out("dry run: nothing was built, linked or restarted")
     return EXIT_OK
 
@@ -697,28 +1063,22 @@ def _parse_utc(s):
 
 
 def _bin_blobs(repo, rev):
-    """{name under bin/: blob sha} for every blob under bin/ in `rev` (a commit or a tree)."""
-    out = {}
-    for ent in _git(repo, "ls-tree", "-r", "-z", rev, "--", "bin/").stdout.split("\0"):
-        if "\t" not in ent:
-            continue
-        meta, path = ent.split("\t", 1)
-        parts = meta.split()
-        if len(parts) == 3 and parts[1] == "blob" and path.startswith("bin/"):
-            out[path[len("bin/"):]] = parts[2]
-    return out
+    """{name under the tools dir: blob sha} for every blob there in `rev` (a commit or a tree)."""
+    return {name: ent[1] for name, ent in _tool_files(repo, rev).items()}
 
 
 def _changed_bin_files(repo, old, new):
-    """Every path under bin/ (as a name under bin/) that differs between `old` and `new`."""
-    out = _git(repo, "diff-tree", "-r", "-z", "--name-only", old, new, "--", "bin/").stdout
-    return sorted(p[len("bin/"):] for p in out.split("\0") if p.startswith("bin/"))
+    """Every name under the tools dir whose file differs between `old` and `new`."""
+    a, b = _tool_files(repo, old), _tool_files(repo, new)
+    return sorted(n for n in set(a) | set(b) if a.get(n) != b.get(n))
 
 
 def verify_record(env, arg, onto_rev, pin_rev, tools):
     """Check a --selftests-verified-at record against the pin `pin_rev` (the built commit, or
     the planned tree) built on `onto_rev`, whose changed tools are `tools`. Read-only. A git
-    failure is a verdict that falls back to the local selftests, never a refusal."""
+    failure is a verdict that falls back to the local selftests, never a refusal. `onto_rev` is
+    None for an exact install, whose live pin may not be in this repo: it only adds rows for the
+    files a pick deletes, and every file of the pin is required either way."""
     try:
         return _verify_record(env, arg, onto_rev, pin_rev, tools)
     except Refused:
@@ -738,7 +1098,8 @@ def _verify_record(env, arg, onto_rev, pin_rev, tools):
     v = Verdict()
     v.tools = list(tools)
     repo = env.repo
-    v.tree8 = _git(repo, "rev-parse", pin_rev + ":bin", check=False).stdout.strip()[:8]
+    top = tools_dir(repo, pin_rev)
+    v.tree8 = _git(repo, "rev-parse", pin_rev + ":" + top, check=False).stdout.strip()[:8]
     path, err = resolve_record(env, arg)
     by_id = err is None and not _is_path_arg(arg)
     if by_id:
@@ -779,15 +1140,18 @@ def _verify_record(env, arg, onto_rev, pin_rev, tools):
     elif when - now > RECORD_MAX_SKEW:
         fails.append((V_STALE, "finished_at is in the future"))
 
-    bin_tree = _git(repo, "rev-parse", pin_rev + ":bin", check=False).stdout.strip()
-    root_tree = _git(repo, "rev-parse", pin_rev + "^{tree}").stdout.strip()
+    bin_tree = _git(repo, "rev-parse", pin_rev + ":" + top, check=False).stdout.strip()
+    # the brainstem root is the dir the tools dir is in: the whole tree, or the monorepo's brainstem/
+    root = os.path.dirname(top)
+    root_tree = _git(repo, "rev-parse", pin_rev + (":" + root if root else "^{tree}")).stdout.strip()
     pin_blobs = _bin_blobs(repo, pin_rev)
     # THE WHOLE bin/ MAP, never only what the record chose to list (review M1): every file under
     # bin/ in the pin (unchanged libraries and sibling tools included: a changed tool's selftest
     # loads them), every file the picks delete, and every file the record lists. That is the
     # tree match, file by file: a missing name, a differing blob, or a record file the pin does
     # not have, and the record is not used.
-    required = (set(pin_blobs) | set(_changed_bin_files(repo, onto_rev, pin_rev)) | set(tools)
+    required = (set(pin_blobs) | set(tools)
+                | set(_changed_bin_files(repo, onto_rev, pin_rev) if onto_rev else ())
                 | set(names))
     if bin_tree and rec.get("tree") == bin_tree:
         v.matched_by = "tree"
@@ -951,10 +1315,11 @@ def selftest_regressions(env, new_dir, old_dir, tools):
     """The tools whose --selftest fails on the new pin and did not fail on
     the old one (or that the old one does not have): 0 new failures."""
     bad = []
+    new_bin, old_bin = (os.path.join(d, tools_dir(d)) for d in (new_dir, old_dir))
     for t in tools:
-        if env.selftest(os.path.join(new_dir, "bin", t)):
+        if env.selftest(os.path.join(new_bin, t)):
             continue
-        old = os.path.join(old_dir, "bin", t)
+        old = os.path.join(old_bin, t)
         if os.path.exists(old) and not env.selftest(old):
             env.err("stem-pin: %s --selftest fails on both pins: not a new failure" % t)
             continue
@@ -994,13 +1359,14 @@ def _unlock(fd):
         os.close(fd)
 
 
-def install(env, onto, commits, new_links, verified_at=None):
+def install(env, onto, commits, new_links, verified_at=None, exact=False, require=False):
     """`verified_at`: a --selftests-verified-at record (a path or a run id), or None for the
-    local selftests exactly as before."""
+    local selftests exactly as before. `exact`: the pin is the one commit itself (_plan_exact).
+    `require`: refuse when the record is not used, before anything is built."""
     fd = None
     try:
         fd = _lock(env)
-        return _install(env, onto, commits, new_links, verified_at)
+        return _install(env, onto, commits, new_links, verified_at, exact, require)
     except Refused as r:
         env.err("stem-pin: REFUSED %s: %s" % (r.reason, r.detail))
         _emit(env, EV_REFUSED, reason=r.reason)
@@ -1009,30 +1375,41 @@ def install(env, onto, commits, new_links, verified_at=None):
         _unlock(fd)
 
 
-def _install(env, onto, commits, new_links, verified_at=None):
-    p = make_plan(env, onto, commits, new_links)
+def _install(env, onto, commits, new_links, verified_at=None, exact=False, require=False):
+    p = make_plan(env, onto, commits, new_links, exact)
     if p.reason:
         raise Refused(p.reason, p.detail)
+    if require:
+        _need_record(env, p, verified_at, p.final_tree)
     stamp = _stamp(env)
     clash = [t for t in LINKS if os.path.lexists(os.path.join(env.bin_dir, t + ".bak-" + stamp))]
     if clash:
         raise Refused(R_BACKUP_EXISTS, "backups at %s already exist: %s" % (stamp, ", ".join(clash)))
 
-    # build: cherry-pick -x for real in a scratch worktree, then check it is
-    # the tree the plan computed, then give it its name
+    # build: cherry-pick -x for real in a scratch worktree (or, for an exact install, check the one
+    # commit out there), then check it is the tree the plan computed, then give it its name
     build = os.path.join(env.pins_dir, ".stem-pin-build-%d" % os.getpid())
     if os.path.lexists(build):
         _remove_worktree(env, build)
-    _git(env.repo, "worktree", "add", "-q", "--detach", build, p.onto)
+    _git(env.repo, "worktree", "add", "-q", "--detach", build, p.commits[0] if p.exact else p.onto)
     try:
-        for c in p.commits:
-            r = _git(build, "cherry-pick", "-x", c, check=False)
+        ident = _ident_env(build)
+        for c in ([] if p.exact else p.commits):
+            r = _git(build, "cherry-pick", "-x", c, check=False, env=ident)
             if r.returncode != 0:
-                _git(build, "cherry-pick", "--abort", check=False)
+                _git(build, "cherry-pick", "--abort", check=False, env=ident)
                 raise Refused(R_CONFLICT, "%s did not cherry-pick: %s" % (c[:12], r.stderr.strip()[:200]))
         if _git(build, "rev-parse", "HEAD^{tree}").stdout.strip() != p.final_tree:
             raise Refused(R_BUILD_MISMATCH, "the built tree is not the planned tree")
         sha = _git(build, "rev-parse", "HEAD").stdout.strip()
+        if tools_dir(build) != p.tools:
+            raise Refused(R_BUILD_MISMATCH, "the built files are not laid out as the planned tree")
+        if p.exact:
+            # the files on disk too: a line-end rule or a sparse checkout can leave the right commit
+            # checked out with other files, or without some
+            gone = _altered(env.repo, sha, build)
+            if sha != p.commits[0] or gone or _pin_dirty(build):
+                raise Refused(R_BUILD_MISMATCH, "the built pin is not exactly %s" % p.commits[0][:12])
         pin = pin_name(sha)
         target = os.path.join(env.pins_dir, pin)
         if os.path.lexists(target):
@@ -1041,18 +1418,22 @@ def _install(env, onto, commits, new_links, verified_at=None):
     except Refused:
         _remove_worktree(env, build)
         raise
-    build_id = _file_build(os.path.join(target, "bin", "stemd"))
+    bin_of_pin = os.path.join(target, p.tools)
+    build_id = _file_build(os.path.join(bin_of_pin, "stemd"))
 
     # a record proving the changed tools passed elsewhere ON THESE BYTES replaces the local
     # selftests; anything short of that runs them exactly as without the flag
     ver = None
     extra = {}
     if verified_at is not None:
-        ver = verify_record(env, verified_at, p.onto, sha, p.changed)
+        ver = verify_record(env, verified_at, None if p.exact else p.onto, sha, p.changed)
         if ver.ok:
             env.out(ver.line())
             extra = {"selftests": SELFTESTS_VERIFIED, "selftests_run": ver.run_id}
         else:
+            if require:              # it proved the planned tree, and does not prove the built pin
+                _remove_worktree(env, target)
+                raise Refused(R_RECORD, "%s: %s; no selftest was run here" % (ver.code, ver.detail))
             env.err(ver.fallback_line())
             extra = {"selftests": SELFTESTS_LOCAL, "selftests_fallback": ver.code}
     if ver is None or not ver.ok:
@@ -1067,9 +1448,9 @@ def _install(env, onto, commits, new_links, verified_at=None):
         link = os.path.join(env.bin_dir, t)
         os.symlink(os.readlink(link), link + ".bak-" + stamp)
     for t in LINKS:
-        _relink(os.path.join(env.bin_dir, t), os.path.join(target, "bin", t))
+        _relink(os.path.join(env.bin_dir, t), os.path.join(bin_of_pin, t))
     for n in p.new_links:
-        os.symlink(os.path.join(target, "bin", n), os.path.join(env.bin_dir, n))
+        os.symlink(os.path.join(bin_of_pin, n), os.path.join(env.bin_dir, n))
     env.out("stem-pin: links on %s (backups .bak-%s); restarting stemd" % (pin, stamp))
 
     why = _smoke(env, build_id, need_clean=True)
@@ -1204,6 +1585,10 @@ def _record_install(env, info):
              "- **Pin:** %s = live pin %s + cherry-picks (-x) of %d commit(s). All applied clean; "
              "patch-ids equal the reviewed commits %d/%d."
              % (info["pin"], info["from"], len(p.commits), len(p.steps), len(p.commits))]
+    if p.exact:
+        lines[-1] = ("- **Pin:** %s = commit %s itself, no cherry-pick; its tools are in %s/. "
+                     "The live pin before it: %s (%s)."
+                     % (info["pin"], p.commits[0], p.tools, info["from"], p.onto[:12]))
     for s in p.steps:
         lines.append("  - %s %s (patch-id %s)" % (s.commit[:12], s.subject, s.patch_id[:12]))
     ver = info.get("verified")
@@ -1226,8 +1611,8 @@ def _record_install(env, info):
     lines += ["", "## Verify"]
     if info["smoke"] is None:
         lines.append("- `systemctl --user restart stemd`; daemon-start build %s = sha256[:12] of "
-                     "%s/bin/stemd, after a clean stop; `stem-status --no-probe` answers."
-                     % (info["build"], info["pin"]))
+                     "%s/%s/stemd, after a clean stop; `stem-status --no-probe` answers."
+                     % (info["build"], info["pin"], p.tools))
     else:
         lines.append("- SMOKE FAILED (%s). stem-pin reverted the links to %s by itself; see "
                      "the Reverted section." % (info["smoke"], info["from"]))

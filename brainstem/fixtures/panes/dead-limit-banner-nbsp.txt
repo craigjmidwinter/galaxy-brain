@@ -1,0 +1,8 @@
+❯ Check the demo queue.
+  ⎿  You've hit your 5-hour limit · resets 5:50am (America/Chicago)
+     /upgrade or /usage-credits to finish what you’re working on.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

@@ -1,0 +1,42 @@
+{
+ "_source": "PROVISIONAL (EC-02). brainstem/docs/API.md GET /api/federation; stemd federation().",
+ "request": {
+  "method": "GET",
+  "path": "/api/federation"
+ },
+ "status": 200,
+ "body": {
+  "at": 1798000000,
+  "self": "fabric",
+  "runners": [
+   {
+    "runner": "greenhouse",
+    "host": "greenhouse",
+    "os": "windows",
+    "reachable": true,
+    "error": "",
+    "bearer": "pin",
+    "addr": "greenhouse:7430",
+    "sessions": [
+     {
+      "session": "demo-installer",
+      "runner": "greenhouse",
+      "live": true,
+      "harness": "claude",
+      "cwd": "demo",
+      "kind": "pinned",
+      "created": 1797996400,
+      "brief": "",
+      "state": "working",
+      "by": "hook",
+      "ts": 1797999955,
+      "msg": "",
+      "last_msg": "",
+      "recent": [],
+      "source": "gbd+bus"
+     }
+    ]
+   }
+  ]
+ }
+}

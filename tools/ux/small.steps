@@ -1,0 +1,14 @@
+# eye-go --demo at 58x20 only (tools/ux/lap.sh): a session list longer than its space says so.
+until panel
+key f
+want ↓ 3 more ✕
+shot 01-more-below
+key End
+want ↑ 3 more
+not ↓ 3 more
+shot 02-more-above
+type :fleet
+key Enter
+want home > fleet
+want ↓ 1 more
+shot 03-fleet-more-below

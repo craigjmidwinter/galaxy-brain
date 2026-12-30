@@ -1,0 +1,23 @@
+{
+ "request": {
+  "method": "GET",
+  "path": "/api/decided"
+ },
+ "status": 200,
+ "body": {
+  "available": true,
+  "at": 1798000015,
+  "count": 1,
+  "decided": [
+   {
+    "type": "ask-resolved",
+    "id": "20261201-d4e5f6",
+    "text": "Keep the old logo?",
+    "project": "demo-docs",
+    "asked_at": 1797999920,
+    "decided_at": 1797999970
+   }
+  ],
+  "total": 1
+ }
+}

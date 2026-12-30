@@ -1007,8 +1007,10 @@ def _accept_device(args):
     """`gb peer-token accept-device <name> <sha256> --scope eye-read|eye-act [--rotate]` (SC-03).
 
     Records only the digest the device printed. `eye-act` is a second accept of the same digest
-    and claims an unspent `eye-act` clearance for the device first (decision 6); `--rotate` gives
-    `eye-read` only (C3). Every outcome that writes puts one waking line on the bus."""
+    and claims an unspent `eye-act` clearance for the device first (decision 6), one that carries
+    this digest and passes `clearance.binding_refusal`, claimed beside the bus it was read from
+    (C-1); `--rotate` gives `eye-read` only (C3). Every outcome that writes puts one waking line
+    on the bus."""
     name = (args.name or "").strip()
     digest = eyedevices.normalize_digest(args.digest)
     now = int(time.time())
@@ -1029,12 +1031,20 @@ def _accept_device(args):
         if why:
             err("gb peer-token accept-device: %s; nothing written" % why)
             return 1
-        found = clearance.find("eye-act", name, now=now, need_signed=False)
+        bus_file = bus.bus_path()
+        found, why = clearance.find_bound("eye-act", name, digest, now, bus_path=bus_file)
         if not found:
             err("gb peer-token accept-device: eye-act for %s needs the operator's typed grant "
-                "(stem-grant, capability eye-act)" % name)
+                "(stem-grant, capability eye-act)%s"
+                % (name, "; the newest clearance was refused: %s" % why if why else ""))
             return 2
-        if not clearance.claim(found["id"]):
+        try:
+            claimed = clearance.claim_bound(found["id"], bus_path=bus_file)
+        except OSError as exc:
+            err("gb peer-token accept-device: the clearance could not be claimed (%s); nothing "
+                "granted" % (exc.strerror or exc))
+            return 1
+        if not claimed:
             err("gb peer-token accept-device: eye-act for %s needs the operator's typed grant "
                 "(stem-grant, capability eye-act): that clearance was already spent" % name)
             return 2

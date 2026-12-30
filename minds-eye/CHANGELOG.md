@@ -10,6 +10,17 @@ Written for the person using this, not as a commit-log dump. Format follows
 
 ### Added
 
+- **eye-go, read-only: the two-up, the fleet, the mirror, asks, runners, queue, events and session
+  detail, gated.** `eye-go` (built with `--tags readonly`) opens the two-up with the fleet on one side and a
+  mirror on the other; `:fleet`, `:asks`, `:runners`, `:queue`, `:events` and `:detail` push over it, and
+  `eye-go fleet [--all] [--json]`, `eye-go watch`, `focus` and `watchlist` work from the command line. It
+  only reads: it links no write path and sends only GET. `tools/eye_gate.sh --tags readonly` now also
+  checks the readonly symbols, the minimum loop (`tools/eye_a10_check.sh`, BLOCKED while the answer half
+  waits on the write epic), that the fake saw no request but GET across the whole test run, and that no
+  stand-in fixture is still marked provisional. `--demo` opens with both panes drawn. Undo:
+  `ROLLBACK-epic-eye-read-only.md`. The Python `eye` is unchanged and stays the default.
+- **eye-go, the Go eye, core only (not usable yet).** A new module in `eye-go/`: the stemd client, the
+  shell and the test harness, checked by `tools/eye_gate.sh`. Nothing is installed and `eye` is unchanged.
 - **CI and licence badges on the README.** The workflow has been green since it
   landed and nothing on the front page said so; a stranger's first question is
   whether the thing builds.

@@ -9,6 +9,7 @@ somewhere, so an undocumented shape is one that breaks silently.
 | `events.cursor` | **the Director alone** | read-write | a byte offset |
 | `plans/<session>.yml` | Director | read-write | `plan.schema.json` |
 | `briefs/<session>.md` | Director | rewrite | markdown; where a session left off |
+| `rotating/conductor.json` | stemd | rewrite (atomic) | `{session, set_at, ask_at}`, ints; the rotate marker, set when the Conductor's rotate brief lands, removed after the `/clear` or an abandon; every reader treats it as lapsed 600 s after `set_at`, so a stale file never mutes a wake. Read only by `stem-events --wait`, and honoured only when stemd's own `rotate-asked` / first `rotate-marker-set` lines carry its `ask_at` / `set_at` (schema/events.md); stemd's nudge uses its in-memory copy |
 | `ledger.md` | Director | append | prose. **Legacy** — superseded by the inbox |
 | `lan-token` | stemd | `0600` | opaque; its presence widens the bind (unless stemd runs `--loopback-only`) |
 | `sweep.json` | daemon + sweep | read-write | transition record, shared |
@@ -23,6 +24,7 @@ somewhere, so an undocumented shape is one that breaks silently.
 | `sends/<wid>.ts` | stemd | rewrite | last write to that pane, for send spacing |
 | `installed.json` | `stem-install` | rewrite | what was rendered and its checksums, so `--drift` is computable |
 | `director/CLAUDE.md` | `stem-install` | rendered | the charter, from `charters/`. **Hand edits are preserved and reported, never overwritten** |
+| `charter-local.md` | The operator | read | optional; the fleet's own rules, added after the shipped text of `director/CLAUDE.md`. Owner-only write (its directory too), a regular file, UTF-8, at most 64 KiB, no `@` import, else the install refuses. Spec: `docs/INSTALL.md` |
 | `stemd.sock` | stemd | socket | the daemon's control socket (`cockpitd.sock` symlinks to it) |
 | `memory.db` | `stem-memory` | **append-only rows** (SQLite) | scoped memories — project, agent, node — with an FTS5 index; a retraction is a new row, never an update. Created by the first write; absent means nothing was ever written. Spec: `docs/SKILLS-AND-MEMORY.md` |
 | `memory.json` | The operator | read | optional; names the memory backend. Absent means `local-fts5`, and a name not built here is refused, never imported |

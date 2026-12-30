@@ -49,6 +49,10 @@ per-lane deploy keys are **planned, not built**: they wait for the roadmap owner
 2. **Check:** `stem-grant check ACTOR CAPABILITY [TARGET]` prints `SIGNED <id>`, `ATTESTED <id>` or `NONE`, plus ` ADVISORY`.
 3. **Clearance:** `--emit-clearance` writes a single-use bus line, at most 1 hour (default 900 s), only for a concrete TARGET, never with `--at`.
 4. **Signed or attested:** a clearance needs `SIGNED`; only `project-wake` also accepts `ATTESTED` (anyone can record one).
+   For `eye-act` (write access for an eye device) it also needs `--digest`, the sha256 the device printed; a grant for
+   exactly that capability and that one device, whose `enforced_at` is a time between its recording and now; and a card
+   whose question is exactly `Grant eye-act to device <NAME> with token digest <64hex>?`. The
+   spender, `gb peer-token accept-device --scope eye-act`, checks the digest, the actor, the grant id and the lifetime again.
 5. **Advisory or enforced:** `ADVISORY` means the grant names no `enforced_at`, so nothing enforces it.
 
 ## Preconditions S1, S2, S3

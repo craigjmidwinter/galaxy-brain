@@ -172,8 +172,9 @@ grants less, never more.
 | `answer-keys.json` | stemd | the ed25519 keys an answer must be signed with, and `keys_url` for the daily comparison | `/respond` answers `503 answering_not_configured`; a bad key entry is dropped; no `keys_url` = no comparison, said once a day in the sweep log (`brainstem/docs/API.md`) |
 | `lease-relays` | stemd, stem-task | which lease boxes are trusted, and the host that relays each | no box trusted: every lease line is rejected `unknown-box` (`brainstem/docs/concepts/ledger.md`) |
 | `send-hosts` | stemd | which other machines may type into this one (`stem-send --host`), by the `origin` the mirror stamps | no remote typing at all: every request is refused or ignored (`brainstem/docs/REMOTE-SEND.md`) |
+| `charter-local.md` | stem-install | text in the Conductor's charter, after the shipped part: whoever can write it can steer that agent | absent: the shipped charter alone; unsafe: the install refuses and writes nothing (`brainstem/docs/INSTALL.md`) |
 
-Those four, and `runners` above, are read the same way: a regular file (opened without following a symlink) owned by the
+`operator.json`, `answer-keys.json`, `lease-relays` and `send-hosts`, and `runners` above, are read the same way: a regular file (opened without following a symlink) owned by the
 daemon's user, with no group or other write bit, at most 64 KiB (`operator.json`, `answer-keys.json` and `runners` refuse a larger file;
 `lease-relays` and `send-hosts` read its first 64 KiB and ignore the rest, as `infra-members` does); `operator.json` and `answer-keys.json` also carry
 `"version": 1`. An unsafe file trusts nothing, and the reason is said on stderr. Only `operator.json` and

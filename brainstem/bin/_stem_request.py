@@ -144,7 +144,23 @@ def _shown(v):
 
 
 def _shown_text(s):
+    """A question's text on ONE line, without its _feed_unsafe characters: how every
+    question was served before `_clean_text`. Only verified_answer's fallback uses it."""
     return _clean(_shown(_clean(s, FEED_TEXT_MAX)), FEED_TEXT_MAX)
+
+
+def _clean_text(s, n=FEED_TEXT_MAX):
+    """A question's text as it is served, with its lines kept: CRLF and CR become LF, every
+    _feed_unsafe character goes, trailing whitespace goes from each line, three or more
+    newlines become two, outer blank lines go, and n characters at most. Inner spaces stay as
+    written: a command's double space is part of the command (`HASH  /path`). Only the text
+    has lines; every other field (summaries, names, spec values, the audit lines) is one line
+    (`_clean`). What this returns is what an answer is signed over (`ask_sha256`), so a
+    change here stops earlier answers from verifying."""
+    t = str(s or "").replace("\r\n", "\n").replace("\r", "\n")
+    t = "\n".join(line.rstrip() for line in _shown(t).split("\n"))
+    t = re.sub(r"\n{3,}", "\n\n", t).strip("\n")
+    return t[:n]
 
 
 def bus_lines():
@@ -215,6 +231,30 @@ def card_spec(options=None, image=None, option_images=None):
     return spec, warns
 
 
+# ----- a visual decision with no image ---------------------------------------
+# A decision whose text links to a page and talks about pictures ("Screenshots side by side:
+# https://...") was minted as a card with no image, so the operator had to leave the card to
+# decide. Text only: no config, no network, and no notion of any client's host.
+PICTURE_WORDS_RE = re.compile(
+    r"\b(?:images?|screenshots?|pictures?|photos?|mock(?:up)?s?|renders?|thumbnails?"
+    r"|sketch(?:es)?|side[\s-]+by[\s-]+side)\b", re.I)
+LINK_HOST_RE = re.compile(r"\bhttps?://([^\s/?#<>\"'`()\[\]]+)", re.I)
+
+
+def linked_picture_host(text):
+    """The host of the first http(s) link in `text`, when the text also uses a
+    picture word; else None. Every linked host counts: stem-ask knows no
+    surface's host, so none is exempt."""
+    if not PICTURE_WORDS_RE.search(text or ""):
+        return None
+    for m in LINK_HOST_RE.finditer(text):
+        host = m.group(1).rsplit("@", 1)[-1]
+        host = host.split(":")[0].lower().rstrip(".,;!")
+        if host:
+            return host
+    return None
+
+
 # The same id the tag and Overview's flags file use (review N3): one shape.
 # \Z, not $: `$` also matches before a trailing newline, so "conductor\n" passed (review A10)
 PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
@@ -228,12 +268,14 @@ def check_project(project):
     return project
 
 
-def raise_ask_request(kind, project, text, spec=None, priority=None, by=""):
+def raise_ask_request(kind, project, text, spec=None, priority=None, by="", gated=None):
     """Mint an ask-backed request. Returns the ask id. The ONE write is the
     `ask-opened` line, exactly as `stem-ask` does it, with `kind`/`spec` added
     to the payload."""
     if kind not in ASK_KINDS:
         raise ValueError("%s is not an ask-backed kind (%s)" % (kind, ", ".join(ASK_KINDS)))
+    if gated is not None and gated not in C.GATED_CLASSES:
+        raise ValueError("%r is not a gated class (%s)" % (gated, ", ".join(C.GATED_CLASSES)))
     text = (text or "").strip()
     if not text:
         raise ValueError("a request needs the actual question — if you cannot "
@@ -266,6 +308,8 @@ def raise_ask_request(kind, project, text, spec=None, priority=None, by=""):
         # authority.
         ev["ask"]["by"] = _clean(by, 64)
     ev["ask"]["kind"] = kind
+    if gated:
+        ev["ask"]["gated"] = gated
     if spec:
         ev["ask"]["spec"] = spec
     if priority:
@@ -352,7 +396,7 @@ def collect(lines=None, board=None, asks=None, meta=None):
             media.pop("options", None)
             media.pop("option_images", None)
         item = {"id": r["id"], "kind": kind, "store": "ask",
-                "project": r["project"], "text": _shown_text(r["text"]),
+                "project": r["project"], "text": _clean_text(r["text"]),
                 "opened": r.get("opened") or 0, "state": r["state"]}
         if C.ask_snoozed(r):
             item["snoozed_until"] = r["snoozed_until"]    # NOT in item_version
@@ -374,6 +418,10 @@ def collect(lines=None, board=None, asks=None, meta=None):
         by = r.get("by")
         if isinstance(by, str) and by != r["project"] and FEED_BY_RE.match(by):
             item["by"] = by
+        if r.get("origin"):
+            item["origin"] = r["origin"]         # mirrored from that node: its answer would never travel back
+        if r.get("gated"):
+            item["gated"] = r["gated"]
         out.append(item)
     for r in C.fold_board(board).values():
         if not r["open"] or r["kind"] != C.BOARD_DECISION or r["choice"] is not None:
@@ -386,7 +434,7 @@ def collect(lines=None, board=None, asks=None, meta=None):
             # card whose own option looks like the operator's dismissal
             continue
         item = {"id": r["id"], "kind": "choose", "store": "board",
-                "project": BOARD_PROJECT, "text": _shown_text(r["text"]),
+                "project": BOARD_PROJECT, "text": _clean_text(r["text"]),
                 "opened": r.get("pinned") or 0, "state": "open",
                 "options": labels, "board_int": r.get("priority") or 0}
         if _valid_priority(r.get("priority_obj")):
@@ -399,7 +447,8 @@ def collect(lines=None, board=None, asks=None, meta=None):
 def item_version(item):
     """The request's VERSION, as shown (review A3): a short hash of what the operator
     reads and answers: id, kind, text, spec and options. The board sends it back
-    with the answer; a different value means the request changed under them."""
+    with the answer; a different value means the request changed under them. The
+    text hashed is the served one (`_clean_text`), so two reads agree."""
     import hashlib
     doc = [item["id"], item["kind"], item.get("text") or "", item.get("spec") or {},
            list(item.get("options") or [])]
@@ -407,7 +456,15 @@ def item_version(item):
         # what the operator sees includes the pictures; absent for every older item,
         # so their versions are unchanged
         doc.append([item.get("image") or "", list(item.get("option_images") or [])])
+    if item.get("gated"):
+        doc.append({"gated": item["gated"]})     # shown with the ask; absent, the version is what it was
     return hashlib.sha256(json.dumps(doc, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def _origin_label(item):
+    """The node a mirrored ask came from, as a name fit to show; "another machine" when it is not one."""
+    o = item.get("origin")
+    return o if isinstance(o, str) and FEED_BY_RE.match(o) else "another machine"
 
 
 def public_item(item):
@@ -440,6 +497,10 @@ def public_item(item):
         out["spec"] = dict(item["spec"])
     if item.get("by"):
         out["by"] = item["by"]
+    if item.get("origin"):
+        out["origin"] = _origin_label(item)
+    if item.get("gated"):
+        out["gated"] = item["gated"]
     if item.get("snoozed_until"):
         out["snoozed_until"] = int(item["snoozed_until"])
     if item.get("priority"):
@@ -505,6 +566,12 @@ def snooze_http(rid, body, lines=None, now=None, append=None):
     if not (append or C.append_event)(ev):
         return 503, {"error": "the bus could not be written"}, None
     return 200, {"ok": True, "id": rid, "snoozed_until": until}, ev
+
+
+def eye_mark(attested):
+    """What the text of an answer from the eye starts with on the bus, so whoever reads the prose alone sees it too."""
+    gated = attested.get("gated")
+    return "[eye:%s, input only, grant: no%s] " % (attested["eye_device"], ", gated: " + gated if gated else "")
 
 
 def _responded_event(item, response, now=None, resolver="", version="", attested=None):
@@ -618,6 +685,8 @@ def respond(rid, *, choice=None, text=None, decision=None, delivered=False, dism
             if not (text or "").strip():
                 raise ValueError("answer needs --text")
             resp = {"text": text, "summary": _clean(text, 120)}
+        if attested and attested.get("via") == "eye-device":
+            resp["summary"] = eye_mark(attested) + resp["summary"]
         why = resp["summary"]
         ev = C.ask_event(rid, C.ASK_RESOLVED, item["project"], why)
         if resolver:
@@ -648,6 +717,9 @@ def respond(rid, *, choice=None, text=None, decision=None, delivered=False, dism
 
 LOGIN_RE = re.compile(r"^[a-z0-9._-]{1,40}$")               # tight, or a 400
 RESOLVER_RE = re.compile(r"^board:[a-z0-9._-]{1,40}$")
+#: What an answer from the eye is stamped with, never the operator's own name: a reader that looks at the resolver
+#: alone must not take it for the operator's word. No request can claim it; the door's check names the device.
+EYE_RESOLVER = "eye:"
 
 
 def _resolver(body):
@@ -768,8 +840,9 @@ def _check_attest(item, body, kw, resolver, keys=None, now=None, op=None, eye=No
         ok, why = eye.verify_answer(pub, att, at, seq, kw)
         if not ok:
             return _bad_attest(why)
-        return {"attest": eye.recorded(att), "answered_at": at, "seq": seq, "ask_sha256": ours,
-                "class": cls if isinstance(cls, str) and A.CLASS_RE.match(cls) else "unclassified"}
+        return dict({"attest": eye.recorded(att), "answered_at": at, "seq": seq, "ask_sha256": ours,
+                     "class": cls if isinstance(cls, str) and A.CLASS_RE.match(cls) else "unclassified"},
+                    **eye.marks(item))
     ok, why = A.verify_answer(pub, att, answered_at=at, seq=seq, keys=_pin(keys), now=now,
                               for_=op["name"], resolver=want, **kw)
     if not ok:
@@ -832,7 +905,8 @@ def _eye_pin(eye_keys, keys):
 def verified_answer(rid, lines=None, now=None, keys=None, lapse=True, op=None, allow_eye=False,
                     eye_keys=None):
     """(ok, line, notes, answer): verify_resolved, plus the `ask` payload of
-    the answer line that verified (None when none did).
+    the answer line that verified (None when none did, or {input_only, eye_device, assurance} when what was found is
+    an answer from the eye that is input and no approval).
 
     `lapse=False` is for a RECORD of what the operator said (the RFC-S3 grant fold,
     `_stem_grant`), not for a GO: the signature, the key's status in the pin
@@ -873,9 +947,9 @@ def verified_answer(rid, lines=None, now=None, keys=None, lapse=True, op=None, a
     if want is None:
         return False, "%s: the operator is not configured (operator.json: %s)" % (
             rid, op.get("status")), [], None
-    keys = _pin(keys)
+    given, keys = keys, _pin(keys)       # _eye_pin asks what the CALLER pinned, not what was read here
     skip = {i for i, _ in found}
-    bad = 0
+    bad, mere = 0, None
     # CARD DISMISS (the security re-read of the follow-ups): an UNVERIFIED
     # dismissal (unsigned, or a signature that does not verify) is advisory and is
     # skipped like any line that does not verify, so a later SIGNED answer or
@@ -883,7 +957,10 @@ def verified_answer(rid, lines=None, now=None, keys=None, lapse=True, op=None, a
     # answer by dismissing first. A VERIFIED dismissal is final by the rule
     # above: it is the first line that verifies, and nothing after it is taken.
     for n, (i, a) in enumerate(found):
-        if a.get("resolver") != want:
+        silent = A.is_silent_attest(a.get("attest"))
+        eyes = silent or A.is_device_attest(a.get("attest"))
+        named = EYE_RESOLVER + str(a.get("eye_device")) if eyes else want
+        if a.get("resolver") != named:
             bad += 1
             continue
         prior = [l for j, l in enumerate(lines[:i]) if j not in skip]
@@ -904,14 +981,22 @@ def verified_answer(rid, lines=None, now=None, keys=None, lapse=True, op=None, a
         at, seq = a.get("answered_at"), a.get("seq")
         pub = public_item(item)
         via = ""
-        if A.is_device_attest(a.get("attest")):
+        if eyes:
             # an eye door answer: only for `stem-ask --verify`, never for the grant fold (a click
             # key's answer is never a typed-words grant), against the es256 device keys, and only for
             # the kinds the eye may answer (S-2: never free text, never a grant)
             if not allow_eye or type(at) is not int:
                 bad += 1
                 continue
-            pin = _eye_pin(eye_keys, keys)
+            if silent or item.get("gated"):
+                # INPUT, NEVER AN APPROVAL (the silent-answers ruling): the silent key proves no person, and a gated
+                # ask is granted in typed words only. Said by name, so nobody takes it for a bad signature.
+                name = a.get("eye_device")
+                mere = mere or {"input_only": True, "assurance": "device" if silent else "click",
+                                "eye_device": name if isinstance(name, str) and FEED_BY_RE.match(name) else "?"}
+                bad += 1
+                continue
+            pin = _eye_pin(eye_keys, given)
             ok, why = A.verify_device_answer(pub, a, kw, pin)
             if ok:
                 via = ", via eye device %s, assurance click" % pin[why]["label"]
@@ -922,6 +1007,22 @@ def verified_answer(rid, lines=None, now=None, keys=None, lapse=True, op=None, a
         if ok and "ask_sha256" in a:
             # the hash written beside it must be the one just rebuilt
             ok = a["ask_sha256"] == A.ask_sha256(pub)
+        if not ok:
+            # S1: an answer signed when questions were still served on one line was signed over
+            # `_shown_text` of the SAME stored ask. Rebuild that text and check once more, for an ask
+            # opened before the operator's `s1_fallback_before` only (operator.json; unset or invalid
+            # is 0, so never). Any other text still fails, hidden characters included, and an eye
+            # device's answer or a board decision (not in fold_asks) gets no second check.
+            raw = ""
+            if not eyes and (item.get("opened") or 0) < (op.get(O.FALLBACK_KEY) or 0):
+                raw = (C.fold_asks(prior).get(rid) or {}).get("text") or ""
+            flat = _shown_text(raw)
+            if flat and flat != pub["text"]:
+                old = dict(pub, text=flat, version=item_version(dict(item, text=flat)))
+                ok, why = A.verify_answer(old, a.get("attest"), answered_at=at, seq=seq, keys=keys,
+                                          now=now, for_=op["name"], resolver=want, **kw)
+                if ok and "ask_sha256" in a:
+                    ok = a["ask_sha256"] == A.ask_sha256(old)
         if not ok or at < (item.get("opened") or 0) - ANSWER_SKEW_S:
             bad += 1
             continue
@@ -939,8 +1040,10 @@ def verified_answer(rid, lines=None, now=None, keys=None, lapse=True, op=None, a
                 "choice %d" % a["choice"] if "choice" in kw else
                 "%s" % a["verb"] if "verb" in kw else "text")
         return True, "%s verified: %s, %s, kid %s, seq %d, answered %s, lapses %s%s" % (
-            rid, what, want, why, seq, when,
+            rid, what, named, why, seq, when,
             time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(lapses)), via), notes, a
+    if mere:
+        return False, "%s: answered through an eye device: input only, not an approval" % rid, [], mere
     if any(C.claims_dismissal(a) for _i, a in found):
         return False, ("%s: no answer line verifies (%d checked); a dismissal among them is "
                        "unverified, advisory only" % (rid, len(found))), [], None
@@ -1021,6 +1124,7 @@ def respond_http(rid, body, lines=None, board=None, keys=None, now=None, op=None
              version_changed   the request changed since it was shown; re-read it
              different_answer  it was answered on this route, with another answer
              answered          it was resolved some other way (terminal, agent)
+             asked-elsewhere   a peer machine asked it (`origin` names it); an answer here closes only this copy
       200  ok; ALSO for an exact replay of the answer already recorded (the same
            version, login and answer): a double submit is idempotent (A3)
       422  bad shape, kind mismatch, no attested login, a secret-shaped text,
@@ -1081,10 +1185,11 @@ def respond_http(rid, body, lines=None, board=None, keys=None, now=None, op=None
                      "code": "bad_resolver"}
     if not isinstance(version, str) or not version:
         return 422, {"error": "version (from GET /api/requests) is required"}
+    by = resolver if eye is None else EYE_RESOLVER + eye.device      # whom the lines name
     item = {i["id"]: i for i in collect(lines, board)}.get(rid)
     if item is None:
         prev = _last_response(rid, lines)
-        if (prev and prev.get("version") == version and prev.get("resolver") == resolver
+        if (prev and prev.get("version") == version and prev.get("resolver") == by
                 and _same_response(prev.get("response") or {}, prev.get("kind"), body)
                 and (eye is None or (isinstance(body.get("attest"), dict)
                                      and prev.get("attest") == eye.recorded(body["attest"])))):
@@ -1099,9 +1204,12 @@ def respond_http(rid, body, lines=None, board=None, keys=None, now=None, op=None
                      "code": "version_changed"}
     if body.get("kind") != item["kind"]:
         return 422, {"error": "kind does not match the request"}
-    if eye is not None and item["kind"] not in eye.kinds:
-        # S-2: a device's click never answers a free-text ask or a live-control grant
+    if eye is not None and (item["kind"] not in eye.kinds or item["store"] != "ask"):
+        # S-2: a device's click never answers a free-text ask or a live-control grant. Nor a board decision: that
+        # click is read as the operator's ruling, and its record has nowhere to say "input only"
         return 422, {"error": "this ask is not answered through the eye", "code": "kind-not-for-eye"}
+    if eye is not None and eye.signed_gated is not None and eye.signed_gated != (item.get("gated") or ""):
+        return 409, {"error": "the request changed since it was shown; re-read it", "code": "version_changed"}
     kind, kw = item["kind"], {}
     if dismissing:
         kw["dismiss"] = True             # any kind, enter-secret included: no value rides it
@@ -1126,8 +1234,15 @@ def respond_http(rid, body, lines=None, board=None, keys=None, now=None, op=None
     signed = _check_attest(item, body, kw, resolver, keys=keys, now=now, op=op, eye=eye)
     if isinstance(signed, tuple):
         return signed
+    if item.get("origin"):
+        # A MIRRORED ask, by any route: this bus is not read where it was asked, so an answer here would close it on this
+        # machine only, while its asker went on waiting. After the signature, so nothing is said before it.
+        return 409, {"error": "asked on another machine; answer it there", "code": "asked-elsewhere",
+                     "origin": _origin_label(item)}
+    if eye is not None and item.get("gated") and eye.listed(item):
+        return 403, {"error": "answer this one in its session", "code": "answer-in-session"}
     try:
-        respond(rid, lines=lines, board=board, resolver=resolver, version=version,
+        respond(rid, lines=lines, board=board, resolver=by, version=version,
                 attested=signed, **kw)
     except ValueError:
         return 409, {"error": "already resolved", "code": "answered"}

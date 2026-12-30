@@ -143,7 +143,10 @@ version means it does not arrive.
 - **Protected sessions are never a target, listed or not:** a session whose pane carries a role (`@cc_role`; the Conductor's does), the
   session named `conductor`, every session on the operator's personal list (`personal-sessions.json`, a trust file like `send-hosts`: one
   that group or other can write, or another user owns, reads as unreadable), and every name in
-  `remote-send-never` (owner-only, one per line: name your other control sessions there, or give their panes a role). An unreadable
+  `remote-send-never` (owner-only, one per line: name your other control sessions there, or give their panes a role). `$STEM_PERSONAL_SESSIONS`,
+  read once when stemd starts, names another file for the personal list. A list named that way that is not there is unreadable, not empty, and
+  so is a dangling symlink; with the variable unset, no file means nobody extra. Names are compared whole, letter case aside, and a slip
+  in the file (docs/DOOR.md lists them) makes the whole list unreadable. An unreadable
   list refuses everything. A remote line is never typed into a dead pane.
 - **Privacy:** answers carry reason codes, never the target's words or its screen; the text never travels on a bus; audit lines carry
   no text at either end.
@@ -156,7 +159,7 @@ Every refusal is a `send-request-refused` line with the request id and the reaso
 |---|---|
 | the sender is not allowed (`host-not-allowed`): not in `send-hosts` (in this build, no `send-hosts` allows no one), or not the pinned conductor over a per-node link; or the session is not allowed for it (`session-not-allowed`) | only what the operator listed may type; on a default-on build, the pinned conductor only, and `send-hosts` may narrow or replace it |
 | not signed by the pinned conductor (`unsigned`, `bad-signature`, `not-the-conductor`), no conductor pinned (`no-pinned-conductor`), or no `ssh-keygen` to check with (`no-ssh-keygen`) | only the conductor this machine pinned may type, and a machine that merely answers at its address cannot sign as it |
-| the session may never be a target (`protected-session`), or the personal or never list cannot be read (`protected-list-unreadable`) | the Conductor and the operator's control sessions are not remote targets |
+| the session may never be a target (`protected-session`), or the personal or never list cannot be read, or the personal list `$STEM_PERSONAL_SESSIONS` names is missing (`protected-list-unreadable`) | the Conductor and the operator's control sessions are not remote targets |
 | after cleaning (no ESC, CR/LF/TAB/U+2028/U+2029 become a space, no other control byte, no Unicode format character) the text is empty (`no-text`) or its first character that is not white space or a format character (a kept joiner included) is `!`, `/` or `#` (`leading-command-char`) | in Claude Code those run a shell command, a slash command or a memory write. The sender's stemd refuses a leading one before recording anything |
 | the text never arrived (`text-unavailable`) or is not the one signed (`text-mismatch`) | the text is fetched off the bus; a request whose text cannot be had is answered, not guessed at |
 | this machine's `remote-send-off`, or the conductor's kill switch as this runner recorded it (`switched-off`) | the opt-out and the kill switch beat everything else |

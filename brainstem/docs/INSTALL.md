@@ -85,6 +85,44 @@ before a fabric existed, and refusing to install without one would be inventing
 a dependency. Every host that hosts a manager does need Brainstem installed,
 because directive delivery is local by design.
 
+## Your own rules: the local charter
+
+Put your fleet's own rules in **`$CC_COCKPIT_STATE/charter-local.md`** (`~/.cockpit/charter-local.md` by default) and run
+`stem-install`. It adds that text to the Conductor's rendered charter, `director/CLAUDE.md`, so the rules live beside the
+shipped text and not in an edited copy or a branch.
+
+- **Order.** The shipped charter comes first, byte for byte. Then a heading, `# Local charter: this fleet's own rules`, says
+  that everything below it is yours. Then your text, and one closing line that repeats which part wins.
+- **Which part wins.** The shipped part. Yours adds rules and may make a shipped rule stricter; it never loosens or cancels
+  one. The rendered text tells the agent this, and tells it to report a conflict to you. That is prose: nothing in code
+  checks it. To change a shipped rule, change `charters/director.md`.
+- **No file, or a blank one:** the rendered charter is the shipped one, exactly as before.
+- **Refused:** a symbolic link, a file with a second name (a hard link), a file that group or others can write or that
+  another user owns, anything but a regular file, more than 64 KiB, or text that is not UTF-8. Also a state home or
+  `director/` that group or others can write or that another user owns: `chmod go-w` it. Also **any `@` import**: an
+  `@` right before other text, in a code block too, because whoever can write the imported file would steer the agent
+  unseen. An address like `a@b` is fine; write an option like `cc_role` without its `@`. `stem-install` names the
+  reason, exits 2 and writes nothing, so the charter you had stays whole. `--check` shows it as `local charter`, a line
+  that is there only when the file is.
+- **An upgrade.** With a local charter, `stem-install` re-renders a charter nobody edited, from the current template and
+  your file. Without one it leaves an existing `director/CLAUDE.md` alone and says `PRESERVED`.
+- **You already edited `director/CLAUDE.md`?** It is still never overwritten, so your local file is not added to it. Move
+  your rules into `charter-local.md`, move the edited file away, and run `stem-install`.
+
+**Whoever can write this file can steer the agent that reads it**, and the Conductor runs with permission prompts off by
+default. Keep it `0600`, in a directory only you can write. Any program that runs as you can still change it; `--drift` shows
+a change since the last install, but nothing stops one. **Write down the sha256 that `--drift` prints** after an install you
+checked: a changed file that was installed again reads `matches`, and only that number tells you. The text is instructions,
+not a place for a secret.
+
+A running session keeps the charter it started with. Restart it, or clear it, after an install.
+
+**Which sessions get it.** Only a Conductor whose working directory is `$CC_COCKPIT_STATE/director`, which is where `cccond`
+and `prefix` + `g` open it. **A Conductor run inside a Brainstem checkout reads that checkout's `AGENTS.md`, and cannot use
+this yet:** `stem-install` does not write that file. Move it to the state home's `director/` first, and compare the two texts
+before you do, because `AGENTS.md` and `charters/director.md` are not the same text. The manager charter has no local part
+either; a project's own rules go in its own `AGENTS.md`.
+
 ## Drift
 
 ```
@@ -100,6 +138,10 @@ governing anything.
 
 Verdicts: `matches`, `DRIFTED from the shipped template`, `template moved
 upstream — an upgrade is available`, `MISSING`, `unrecorded`.
+
+A local charter has its own row, `charter-local.md`, so your change never reads as drift in the shipped part: `matches`,
+`NOT RENDERED`, `CHANGED` since it was rendered, `REMOVED`, `EDITED` by hand in the rendered file, or `REFUSED` with the reason.
+It ends with the first 12 digits of the sha256 of your file and of the text last rendered.
 
 This is the only mechanical grip on a prose artifact. It cannot make an agent
 obey a charter; it answers "is it obeying the charter we think it is", which is

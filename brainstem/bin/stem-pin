@@ -3,7 +3,9 @@
 
   stem-pin plan    --onto <live-pin-sha> <commit>... [--new-link NAME]... [--selftests-verified-at RECORD]
   stem-pin install --onto <live-pin-sha> <commit>... [--new-link NAME]... [--no-record]
-                   [--selftests-verified-at RECORD]
+                   [--selftests-verified-at RECORD [--require-selftests-record]]
+  stem-pin --repo <repo> plan|install --onto <live-pin-sha> --exact <40-digit commit>
+                   (and the other options above)
   stem-pin revert  [--stamp YYYYmmddHHMM] [--reason manual|suite-regression|smoke] [--no-record]
   stem-pin status
   stem-pin --selftest
@@ -34,10 +36,49 @@ recipe to be a program. This is that program.
             new build and "after a clean stop", and `stem-status --no-probe`
             answers. ANY smoke failure reverts at once, restarts, and smokes the
             reverted state.
+            The --onto pin is the dir <prefix><first 7 digits of the commit>; when nothing
+            has that name, the one clean pin of the same commit under a longer name (8 to
+            40 digits) stands in, if it is your own worktree of this repo (no git runs in any
+            other directory), and two of them are refused (onto-pin-ambiguous). Where
+            git has no identity, the commits are made as stem-pin; a pick keeps its author.
   revert    moves the links back from the last install's backups (or from
             --stamp's), restarts and smokes. `--reason suite-regression` is the
             entry point for the 24-hour suite check, which is not built here.
   status    where each of the nine links points, and the last stem-pin lines.
+
+THE TWO LAYOUTS. The tools are in bin/ of the standalone brainstem repo and in brainstem/bin/ of
+the galaxy-brain monorepo (or a clone of it: give it with --repo). stem-pin finds out which from
+the tree, and links the tools where they are, <pin>/bin or <pin>/brainstem/bin. A tree with the
+tools in both places, or in neither, is refused (tools-dir-unclear). Picks onto a monorepo pin
+work as picks onto a standalone one.
+
+ONE EXACT COMMIT. `--exact` installs the one named commit itself, with no cherry-pick. It is the
+way from a pin of one repository to a commit of another, where neither has the other's commits.
+The live pin is then where the stemd link points, and --onto (7 to 40 digits) must be the start
+of its commit. The smoke, the backups, the selftest gate and `revert` are the same; the changed
+tools are the ones whose files differ between the two pins. Beside the usual refusals:
+  commit-not-exact   more than one commit, or an id that is not all 40 digits
+  unknown-commit     --repo does not have it, or it is not a commit
+  onto-pin-foreign   the live pin is not a git worktree of this user (asked before git runs in it)
+  tools-missing      the commit does not have all nine tools as executable files
+  target-pin-exists  anything at all has the new pin's name. A pin is never reused: to install a
+                     reverted commit again, remove its pin first with `git worktree remove`
+  build-tree-mismatch  a file checked out is not the commit's, byte for byte (a line-end rule in
+                     info/attributes, a sparse checkout)
+Nothing is ever fetched, and a partial clone is refused: use a full one.
+
+  stem-pin --repo ~/src/galaxy-brain install --onto <live-pin-sha> --exact <40-digit commit>
+  stem-pin revert --stamp <the stamp install printed>
+
+WHAT GIT MAY READ. Every git call looks at the named repo alone: no hook runs, no replace ref counts, the
+system's and the user's git config are not read, and of the caller's GIT_* only the author's and committer's
+name, email and date pass. An identity from ~/.gitconfig is therefore not used: set those variables, or
+user.name and user.email in the repo, else a pick is committed as stem-pin. safe.directory from there does not
+count either. A repo, or a live pin's repo, whose OWN config can run a command or bring in other config is refused
+(repo-config-refused, naming the keys): filters, diff and merge drivers, includes, configured hooks, an alternate-refs
+command, core.worktree, a partial clone, in the shared config or in any config.worktree. A hooks path, fsmonitor, core.sshCommand, the
+pager and the editor are replaced on every call, so a repo may name them. No git call can reach a remote, and
+none checks a signature.
 
 SELFTESTS VERIFIED ELSEWHERE. `--selftests-verified-at RECORD` (a path to a runner's JSON
 evidence record, or a bare run id, read as $STEM_PIN_RUNS_DIR/<id>.json, default
@@ -53,7 +94,13 @@ changed tool; and `finished_at` (UTC) is at most 24 h old. Then install prints o
 `selftests verified at <run_id> (<runner> <host>, <n> tools, tree <8hex>); local: smoke only`
 (the tree is the built pin's bin/), and puts it in INSTALLED-<pin>.md. Anything short of that
 says why on stderr in one line and runs the local selftests exactly as without the flag. `plan`
-with the flag prints the per-file match table (names and blobs only) and the verdict.
+with the flag prints the per-file match table (names and blobs only) and the verdict. For a
+monorepo pin, read `<commit>:brainstem/bin` for bin/ and `<commit>:brainstem` for the root tree;
+a blob may be listed as `x`, `bin/x` or `brainstem/bin/x`.
+
+`--require-selftests-record` turns that fallback into a refusal (selftests-record-not-used), before
+anything is built: for a live machine that must not run the selftests of every changed tool itself.
+`plan` with both flags exits 2 then too.
 
 THE BUS. Each outcome is one line, every field an id, a sha, a stamp or an
 enum: `pin-installed` {pin, from, build, commits, links, new_links,
@@ -71,6 +118,7 @@ Exit status: 0 done, 2 refused, 3 installed then reverted by its smoke,
 4 a revert whose own smoke failed (look at it now).
 """
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -100,7 +148,10 @@ EPILOG = ("--selftests-verified-at RECORD (plan, install): a runner's JSON evide
           "other-writable (the runner writes it 0600 or 0640), at most 24 h old, content-matched "
           "to the built pin (its tree, or blobs for EVERY file under bin/, nothing missing and "
           "nothing extra), and rc 0 for every changed tool, install skips the local selftests and "
-          "runs only the smoke; otherwise it says why and runs them as usual.")
+          "runs only the smoke; otherwise it says why and runs them as usual, or refuses with "
+          "--require-selftests-record. --exact (plan, "
+          "install): pin a commit itself, given as its full 40-digit id, with no cherry-pick: the "
+          "way from a standalone pin to a galaxy-brain commit.")
 
 
 def main(argv=None):
@@ -113,7 +164,8 @@ def main(argv=None):
         epilog=EPILOG)
     ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--repo", default=None,
-                    help="the brainstem repo the pins are worktrees of "
+                    help="the repo new pins are worktrees of: brainstem's own, or a "
+                         "full galaxy-brain clone, where the tools are in brainstem/bin "
                          "(default ~/workspace/brainstem)")
     ap.add_argument("--pins-dir", default=None,
                     help="default ~/.local/share/brainstem-pins")
@@ -127,6 +179,13 @@ def main(argv=None):
         sp = sub.add_parser(name, help=text, description=text)
         sp.add_argument("--onto", required=True, help="the live pin's commit")
         sp.add_argument("commits", nargs="+", help="commits to cherry-pick, in order")
+        sp.add_argument("--exact", action="store_true",
+                        help="pin the one named commit itself (all 40 digits), with no "
+                             "cherry-pick; the live pin may be of another repo, and --onto is "
+                             "then the first 7 to 40 digits of its commit")
+        sp.add_argument("--require-selftests-record", action="store_true",
+                        help="refuse when the --selftests-verified-at record is not used, "
+                             "instead of running the changed tools' selftests here")
         sp.add_argument("--new-link", action="append", default=[], metavar="NAME",
                         help="also link bin/NAME (a tool not in the nine); only when named")
         sp.add_argument("--selftests-verified-at", default=None, metavar="RECORD",
@@ -157,10 +216,12 @@ def main(argv=None):
         print(P.status_text(env))
         return 0
     if a.cmd == "plan":
-        return P.plan_cli(env, a.onto, a.commits, a.new_link, a.selftests_verified_at)
+        return P.plan_cli(env, a.onto, a.commits, a.new_link, a.selftests_verified_at, a.exact,
+                          a.require_selftests_record)
     env.write_record = not a.no_record
     if a.cmd == "install":
-        return P.install(env, a.onto, a.commits, a.new_link, a.selftests_verified_at)
+        return P.install(env, a.onto, a.commits, a.new_link, a.selftests_verified_at, a.exact,
+                          a.require_selftests_record)
     return P.revert(env, stamp=a.stamp, reason=a.reason)
 
 
@@ -319,7 +380,8 @@ class World:
         """Next minute: a fresh backup stamp and a fresh committer date."""
         self.minute += 1
         self.clock[0] += 60
-        os.environ["GIT_COMMITTER_DATE"] = "2026-11-27T13:%02d:00Z" % self.minute
+        os.environ["GIT_COMMITTER_DATE"] = "2026-11-27T%02d:%02d:00Z" % (
+            13 + self.minute // 60, self.minute % 60)
 
     def targets(self):
         return {t: os.path.realpath(os.path.join(self.bin, t)) for t in P.LINKS}
@@ -417,6 +479,49 @@ def _selftest_world(w, caught):
     assert P.live_prefix(w.bin, w.pins) == P.PIN_RE.match(live_name).group(1), live_name
     assert P.live_prefix(w.tmp, w.pins) == "", "no live link, no prefix"
     assert P.pin_of("/p/site-abcdef0/bin/stemd") == "site-abcdef0" and P.pin_of("/p/x/bin/stemd") == ""
+    #    the prefix is read off a live pin of 7 to 40 hex digits (one made by hand under a
+    #    longer name); that widening is live_prefix's alone, and a pin NAME stays exactly 7
+    lp_bin, lp_pins = os.path.join(w.tmp, "lp", "bin"), os.path.join(w.tmp, "lp", "pins")
+    os.makedirs(lp_bin)
+
+    def live_at(name):
+        os.makedirs(os.path.join(lp_pins, name, "bin"), exist_ok=True)
+        if os.path.lexists(os.path.join(lp_bin, "stemd")):
+            os.unlink(os.path.join(lp_bin, "stemd"))
+        os.symlink(os.path.join(lp_pins, name, "bin", "stemd"), os.path.join(lp_bin, "stemd"))
+        return P.live_prefix(lp_bin, lp_pins)
+
+    hx = "0123456789abcdef0123456789abcdef01234567"
+    for n in (7, 8, 40):
+        assert live_at("site-" + hx[:n]) == "site-", n
+    for name in ("site-" + hx[:6], "site-" + hx + "0", "site-" + hx[:8] + "-old",
+                 "site-" + hx[:7] + "g", "site-" + hx[:8] + "x"):
+        assert live_at(name) == "", name
+    assert P.PIN_RE.match("site-" + hx[:7]) and not P.PIN_RE.match("site-" + hx[:8]), \
+        "PIN_RE is still exactly 7"
+    saved_pfx = P.PIN_PREFIX
+    try:
+        P.PIN_PREFIX = "other-"
+        assert P.pin_of("/p/site-" + hx[:8] + "/bin/stemd") == "", "not a pin name by PIN_RE"
+        assert P.pin_of("/p/site-" + hx[:7] + "/bin/stemd") == "site-" + hx[:7]
+        P.PIN_PREFIX = "site-"
+        assert P.pin_of("/p/site-" + hx[:8] + "/bin/stemd") == "site-" + hx[:8], \
+            "under the prefix in force, as before"
+    finally:
+        P.PIN_PREFIX = saved_pfx
+    saved_var = os.environ.pop("STEM_PIN_PREFIX", None)
+    try:
+        assert live_at("site-" + hx[:8]) == "site-"
+        P.Env.default(pins_dir=lp_pins, bin_dir=lp_bin)
+        assert P.PIN_PREFIX == "site-", "nothing set: the live pin's own prefix"
+        os.environ["STEM_PIN_PREFIX"] = "host-a-"
+        P.Env.default(pins_dir=lp_pins, bin_dir=lp_bin)
+        assert P.PIN_PREFIX == "host-a-", "an explicit STEM_PIN_PREFIX wins over the derived one"
+    finally:
+        P.PIN_PREFIX = saved_pfx
+        os.environ.pop("STEM_PIN_PREFIX", None)
+        if saved_var is not None:
+            os.environ["STEM_PIN_PREFIX"] = saved_var
     saved_rec = os.environ.pop("STEM_PIN_RECORDS", None)
     saved_pfx = P.PIN_PREFIX
     try:
@@ -667,11 +772,576 @@ def _selftest_world(w, caught):
     assert P.selftest_regressions(env, xn, xo, ["stem-new"]) == ["stem-new"], \
         "a new tool has no baseline: its failure counts"
 
+    # 9. an --onto pin under a longer name: accepted on proof of its content, never its name
+    env.selftest = w.selftest_hook
+    assert w.targets() == old
+
+    def wt_add(path, commit):
+        w.git("worktree", "add", "-q", "--detach", path, commit)
+        return path
+
+    def relink(pin_dir):
+        for t in P.LINKS:
+            os.unlink(os.path.join(w.bin, t))
+            os.symlink(os.path.join(pin_dir, "bin", t), os.path.join(w.bin, t))
+
+    def named(sha, n, tail=""):
+        return os.path.join(w.pins, P.PIN_PREFIX + sha[:n] + tail)
+
+    # both names exist for P: the 7-digit one wins, as before
+    p8 = wt_add(named(w.P, 8), w.P)
+    plan = P.make_plan(env, w.P, [w.C1], [])
+    assert plan.reason is None and plan.onto_pin == live_name and not plan.onto_longer, \
+        (plan.reason, plan.onto_pin)
+    # only the 8-digit one exists, and the links are on it: the plan builds on it
+    aside = os.path.join(w.tmp, "aside7")
+    w.git("worktree", "move", w.live, aside)
+    relink(p8)
+    on8 = w.targets()
+    plan = P.make_plan(env, w.P[:7], [w.C1, w.C3], [])
+    assert plan.reason is None, (plan.reason, plan.detail)
+    assert plan.onto_pin == os.path.basename(p8) and plan.onto_dir == p8 and plan.onto_longer
+    assert plan.build == hashlib.sha256(v2).hexdigest()[:12] and plan.changed == ["stemd", "stem-sweep"]
+    said = []
+    env.out = said.append
+    assert P.plan_cli(env, w.P, [w.C1], []) == 0
+    env.out = lambda s: None
+    assert "longer name" in "\n".join(said) and os.path.basename(p8) in said[0], said
+    w.tick()
+    assert P.install(env, w.P, [w.C1], []) == P.EXIT_OK
+    ev = caught[-1]
+    assert ev["state"] == P.EV_INSTALLED and ev["from"] == os.path.basename(p8), ev
+    assert re.fullmatch(re.escape(P.PIN_PREFIX) + "[0-9a-f]{7}", ev["pin"]), \
+        "a new pin keeps its 7-digit name"
+    assert w.on_pin(os.path.join(w.pins, ev["pin"]))
+    assert P.revert(env) == P.EXIT_OK and w.targets() == on8
+    assert caught[-1]["to"] == os.path.basename(p8), caught[-1]
+    # a dirty 8-digit pin is not accepted
+    f = os.path.join(p8, "bin", "stem-ask")
+    keep = open(f).read()
+    with open(f, "a", encoding="utf-8", newline="") as fh:
+        fh.write("# hand edit\n")
+    refused(w.P, [w.C1], P.R_ONTO_MISSING)
+    with open(f, "w") as fh:
+        fh.write(keep)
+    # two clean pins of the same commit under longer names: refused, nothing is picked
+    p10 = wt_add(named(w.P, 10), w.P)
+    refused(w.P, [w.C1], P.R_ONTO_AMBIGUOUS)
+    said = []
+    env.out = said.append
+    assert P.plan_cli(env, w.P, [w.C1], []) == 2
+    env.out = lambda s: None
+    assert os.path.basename(p8) in said[-1] and os.path.basename(p10) in said[-1], said
+    w.git("worktree", "remove", p10)
+    assert P.make_plan(env, w.P, [w.C1], []).reason is None
+    # put the world back: the 7-digit live pin, the links on it
+    relink(aside)
+    w.git("worktree", "remove", p8)
+    w.git("worktree", "move", aside, w.live)
+    relink(w.live)
+    assert w.targets() == old
+    # commit A has no pin. A longer name that is a symlink to a real worktree at A, and a
+    # name with anything after the hex digits, are not candidates
+    real_a = wt_add(os.path.join(w.tmp, "real-a"), w.A)
+    os.symlink(real_a, named(w.A, 8))
+    wt_add(named(w.A, 8, "-old"), w.A)
+    refused(w.A, [w.C1], P.R_ONTO_MISSING)
+    os.unlink(named(w.A, 8))
+    # a longer name whose directory is at a DIFFERENT commit is not a candidate, alone or
+    # beside a proven one (which is then the only one, so it is the one the plan names)
+    a8 = wt_add(named(w.A, 8), w.C1)
+    refused(w.A, [w.C1], P.R_ONTO_MISSING)
+    a9 = wt_add(named(w.A, 9), w.A)
+    plan = P.make_plan(env, w.A, [w.C1], [])
+    assert plan.onto_pin == os.path.basename(a9) and plan.reason == P.R_LINKS, \
+        (plan.onto_pin, plan.reason, plan.detail)
+    for d in (a9, a8, named(w.A, 8, "-old"), real_a):
+        w.git("worktree", "remove", d)
+    # nor is a directory that is not this user's own worktree of this repo, whatever commit it is at: no git runs in it
+    clone = os.path.join(w.tmp, "clone")
+    _sh(["git", "clone", "-q", w.repo, clone])
+    _sh(["git", "-C", clone, "checkout", "-q", "--detach", w.A])
+    _sh(["git", "-C", clone, "worktree", "add", "-q", "--detach", named(w.A, 9), w.A])
+    os.rename(clone, named(w.A, 8))
+    _sh(["git", "-C", named(w.A, 8), "worktree", "repair"])
+    a10 = wt_add(named(w.A, 10), w.A)
+    real_git, real_uid, ran = P._git, os.getuid, []
+    P._git = lambda repo, *a, **k: ran.append(repo) or real_git(repo, *a, **k)
+    try:
+        plan = P.make_plan(env, w.A, [w.C1], [])
+        assert plan.onto_pin == os.path.basename(a10), ("a clone, or another repo's worktree, counted", plan.reason, plan.detail)
+        assert a10 in ran and not {named(w.A, 8), named(w.A, 9)} & set(ran), ("git ran in a directory that is not ours", ran)
+        ran[:], os.getuid = [], lambda: real_uid() + 1
+        assert P.make_plan(env, w.A, [w.C1], []).reason == P.R_ONTO_MISSING and a10 not in ran, ("another user's directory", ran)
+    finally:
+        P._git, os.getuid = real_git, real_uid
+    w.git("worktree", "remove", a10)
+    _sh(["git", "-C", named(w.A, 8), "worktree", "remove", named(w.A, 9)])
+    os.rename(named(w.A, 8), clone)
+    assert w.targets() == old and P.make_plan(env, w.P, [w.C1], []).onto_pin == live_name
+
+    _selftest_looking(w, caught, env, old)
     _selftest_verified(w, caught, env, old, re)
+    _selftest_identity(w, caught, env, old)
+    _selftest_monorepo(w, caught, old)
 
     # every line this run wrote passes the field rule
     for e in caught:
         _assert_fields(e, re)
+
+
+def _selftest_looking(w, caught, env, old):
+    """10. looking at a pin or the repo writes no index and runs no command their config names (core.fsmonitor)."""
+    assert w.targets() == old
+    env.selftest = w.selftest_hook
+    plain = {k: v for k, v in os.environ.items() if k != "GIT_OPTIONAL_LOCKS"}
+
+    def index_of(d):
+        with open(os.path.join(d, _sh(["git", "-C", d, "rev-parse", "--git-path", "index"])), "rb") as fh:
+            return fh.read()
+
+    def plain_status(d):
+        return _sh(["git", "-C", d, "status", "--porcelain"], env=plain)
+
+    looked = (w.live, w.repo)
+    for d in looked:                         # what the index remembers of f.txt is stale now, its content is not
+        f = os.path.join(d, "f.txt")
+        os.utime(f, (os.stat(f).st_atime, os.stat(f).st_mtime - 1000))
+    before = [index_of(d) for d in looked]
+    plan = P.make_plan(env, w.P, [w.C1, w.C3], [])
+    assert plan.reason is None, (plan.reason, plan.detail)
+    assert [P._pin_dirty(d) for d in looked] == [False, False] and P._pin_head(w.live) == w.P
+    assert [index_of(d) for d in looked] == before, "an index was rewritten by a look at it"
+    for d, was in zip(looked, before):
+        assert plain_status(d) == "" and index_of(d) != was, \
+            "a plain git status left the stale index alone: the check above proves nothing"
+
+    marker, hook = os.path.join(w.tmp, "fsmonitor-ran"), os.path.join(w.tmp, "fsmonitor-hook")
+    with open(hook, "w") as fh:
+        fh.write("#!/bin/sh\n: > '%s'\nexit 1\n" % marker)
+    os.chmod(hook, 0o755)
+    real_run, calls = P.subprocess.run, []
+
+    def spy(cmd, *a, **kw):
+        if cmd[0] == "git":
+            calls.append((list(cmd), (kw.get("env") or os.environ).get("GIT_OPTIONAL_LOCKS")))
+        return real_run(cmd, *a, **kw)
+
+    w.git("config", "core.fsmonitor", hook)  # in the shared config, so the repo and every pin of it name the hook
+    try:
+        for d in looked:
+            plain_status(d)
+            assert os.path.exists(marker), "this git does not run the hook: the checks below prove nothing"
+            os.unlink(marker)
+        P.subprocess.run = spy
+        try:
+            for d in looked:
+                assert P._pin_dirty(d) is False, d
+            assert not os.path.exists(marker), "a command the pin's config names ran while the pin was looked at"
+            plan = P.make_plan(env, w.P, [w.C1, w.C3], [])
+            assert plan.reason is None, (plan.reason, plan.detail)
+            assert not os.path.exists(marker), "a command the repo's config names ran during a plan"
+            w.tick()
+            assert P.install(env, w.P, [w.C1, w.C3], []) == P.EXIT_OK, caught[-1]
+            assert P.revert(env) == P.EXIT_OK
+            assert not os.path.exists(marker), "a command the repo's config names ran during an install"
+        finally:
+            P.subprocess.run = real_run
+    finally:
+        w.git("config", "--unset", "core.fsmonitor")
+    assert {"status", "cat-file", "diff-tree", "cherry-pick"} <= {a for cmd, _l in calls for a in cmd}, calls
+    for cmd, locks in calls:
+        assert "core.fsmonitor=" in cmd and locks == "0", ("a git call that can run the hook or write an index", cmd)
+    # a signed commit is planned without the repo's gpg.program, which git log runs when log.showSignature is set
+    signed = os.path.join(w.tmp, "signed-commit")
+    head, _, body = w.git("cat-file", "commit", w.C1).partition("\n\n")
+    with open(signed, "w") as fh:
+        fh.write(head + "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n c3RlbQ==\n -----END PGP SIGNATURE-----\n\n" + body + "\n")
+    signed = w.git("hash-object", "-t", "commit", "-w", signed)
+    w.git("config", "gpg.program", hook)
+    w.git("config", "log.showSignature", "true")
+    try:
+        plan = P.make_plan(env, w.P, [signed], [])
+        assert plan.reason is None, (plan.reason, plan.detail)
+        assert not os.path.exists(marker), "the repo's gpg.program ran during a plan"
+        w.git("log", "-1", "--format=%s", signed)
+        assert os.path.exists(marker), "a plain git log does not run it either: the line above proves nothing"
+        os.unlink(marker)
+    finally:
+        w.git("config", "--unset", "gpg.program")
+        w.git("config", "--unset", "log.showSignature")
+    # the user's own ignore file hides nothing from the clean check
+    xdg, stray = os.path.join(w.tmp, "xdg"), os.path.join(w.live, "stray.txt")
+    os.makedirs(os.path.join(xdg, "git"))
+    for path, text in ((os.path.join(xdg, "git", "ignore"), "stray.txt\n"), (stray, "x\n")):
+        with open(path, "w") as fh:
+            fh.write(text)
+    had = os.environ.get("XDG_CONFIG_HOME")
+    os.environ["XDG_CONFIG_HOME"] = xdg
+    try:
+        assert _sh(["git", "-C", w.live, "status", "--porcelain"], env=dict(plain, XDG_CONFIG_HOME=xdg)) == "", \
+            "git does not read this ignore file: the next line proves nothing"
+        assert P._pin_dirty(w.live), "the user's ignore file hid an untracked file"
+    finally:
+        os.unlink(stray)
+        os.environ.pop("XDG_CONFIG_HOME")
+        if had is not None:
+            os.environ["XDG_CONFIG_HOME"] = had
+    assert w.targets() == old
+
+
+def _selftest_identity(w, caught, env, old):
+    """12. a machine where git has no identity: plan and install still commit, as stem-pin, and only for the one of
+    author and committer that is missing; a configured identity wins."""
+    assert w.targets() == old
+    env.selftest = w.selftest_hook
+    people = ["GIT_%s_%s" % (a, b) for a in ("AUTHOR", "COMMITTER") for b in ("NAME", "EMAIL")]
+    keys = people + ["EMAIL", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"]
+    saved = {k: os.environ.pop(k, None) for k in keys}
+    # useConfigOnly: git may not invent an identity from the account and the host name
+    os.environ.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_COUNT": "1",
+                       "GIT_CONFIG_KEY_0": "user.useConfigOnly", "GIT_CONFIG_VALUE_0": "true"})
+    mine = {"GIT_%s_%s" % (a, b): v for a in ("AUTHOR", "COMMITTER") for b, v in zip(("NAME", "EMAIL"), P.PICK_IDENT)}
+    assert P._ident_env(w.repo) is None, "a configured identity wins"
+    w.git("config", "--unset", "user.name")
+    w.git("config", "--unset", "user.email")
+    try:
+        assert P._git(w.repo, "commit-tree", w.P + "^{tree}", "-m", "x", check=False).returncode != 0, \
+            "git still finds an identity here: the checks below prove nothing"
+        got = P._ident_env(w.repo) or {}
+        assert {k: got.get(k) for k in people} == mine, ("no identity: author and committer", got.get("GIT_AUTHOR_NAME"))
+        for has, lacks in (("AUTHOR", "COMMITTER"), ("COMMITTER", "AUTHOR")):
+            os.environ.update({"GIT_%s_NAME" % has: "someone", "GIT_%s_EMAIL" % has: "someone@example.invalid"})
+            try:
+                got = P._ident_env(w.repo) or {}
+                assert got.get("GIT_%s_NAME" % has) == "someone" and got.get("GIT_%s_NAME" % lacks) == P.PICK_IDENT[0], \
+                    ("only the missing one is filled in", has, got.get("GIT_AUTHOR_NAME"), got.get("GIT_COMMITTER_NAME"))
+            finally:
+                for k in ("GIT_%s_NAME" % has, "GIT_%s_EMAIL" % has):
+                    del os.environ[k]
+        plan = P.make_plan(env, w.P, [w.C1, w.C3], [])
+        assert plan.reason is None, ("a plan with no git identity", plan.reason, plan.detail)
+        w.tick()
+        assert P.install(env, w.P, [w.C1, w.C3], []) == P.EXIT_OK, ("an install with no git identity", caught[-1])
+        who = _sh(["git", "-C", os.path.join(w.pins, caught[-1]["pin"]), "log", "-2", "--format=%an <%ae>|%cn <%ce>"])
+        assert who.split("\n") == ["fixture <fixture@example.invalid>|%s <%s>" % P.PICK_IDENT] * 2, \
+            ("the author is kept, the committer is stem-pin", who)
+        assert P.revert(env) == P.EXIT_OK and w.targets() == old
+    finally:
+        w.git("config", "user.name", "fixture")
+        w.git("config", "user.email", "fixture@example.invalid")
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _selftest_monorepo(w, caught, old):
+    """13. the galaxy-brain layout: one exact commit of a repo that shares nothing with the live pin's,
+    back again with a plain revert, a pick onto the monorepo pin, and what an exact install refuses."""
+    assert w.targets() == old
+    m = copy.copy(w)                         # the same home, links, pins and bus; another repo
+    m.repo = w.mono = os.path.join(w.home, "src", "mono")
+    os.makedirs(m.repo)
+    m.git("init", "-q", "-b", "main")
+    m.git("config", "user.name", "fixture")
+    m.git("config", "user.email", "fixture@example.invalid")
+    for t in P.LINKS:
+        m.write("brainstem/bin/" + t, FAKE_TOOL % {"tag": t + " v1"})
+    m.write("brainstem/bin/_stem.py", "# lib v1\n", 0o644)
+    m.write("brainstem/bin/stemd", FAKE_TOOL % {"tag": "stemd mono"})
+    # a tool that runs in place: its selftest reads ../vendor beside the bin dir it is in
+    m.write("brainstem/bin/stem-events", '#!/bin/sh\ntest -f "$(dirname "$0")/../vendor/v.txt"\n')
+    m.write("brainstem/vendor/v.txt", "v\n", 0o644)
+    m.write("README.md", "mono\n", 0o644)
+    M1 = w.M1 = m.commit("mono: base")
+    m.write("README.md", "mono, later\n", 0o644)
+    m.commit("mono: not picked")
+    m.write("brainstem/bin/stem-sweep", FAKE_TOOL % {"tag": "stem-sweep mono v2"})
+    m.write("brainstem/bin/stem-extra", FAKE_TOOL % {"tag": "stem-extra v1"})
+    M2 = m.commit("mono: stem-sweep v2, stem-extra")
+
+    env = w.env()
+    env.repo = m.repo
+    live_name, pin_m = os.path.basename(w.live), os.path.join(w.pins, P.pin_name(M1))
+    assert P._rev(w.repo, M1) is None and P._rev(m.repo, w.P) is None, "the two repos share no commit"
+
+    def stamp():
+        return time.strftime("%Y%m%d%H%M", time.gmtime(w.clock[0]))
+
+    # the layout is found in one place, from what is there; a path alone names its pin
+    assert P.tools_dir(w.live) == "bin" == P.tools_dir(w.repo, w.P)
+    assert P.tools_dir(m.repo) == "brainstem/bin" == P.tools_dir(m.repo, M1)
+    assert P.pin_of("/p/site-abcdef0/brainstem/bin/stemd") == "site-abcdef0", "a monorepo pin's path"
+
+    # a dry run
+    wt = m.worktrees()
+    plan = P.make_plan(env, w.P[:7], [M1], [], exact=True)
+    assert plan.reason is None, (plan.reason, plan.detail)
+    assert plan.onto_pin == live_name and plan.onto == w.P and plan.tools == "brainstem/bin"
+    assert plan.changed == ["stemd", "stem-events"], ("changed across the two repos", plan.changed)
+    assert plan.build == hashlib.sha256((FAKE_TOOL % {"tag": "stemd mono"}).encode()).hexdigest()[:12]
+    said, k = [], len(caught)
+    env.out = said.append
+    assert P.plan_cli(env, w.P, [M1], [], exact=True) == 0
+    env.out = lambda s: None
+    assert [s for s in said if s.startswith("exact ") and M1 in s and "brainstem/bin/" in s], said
+    assert m.worktrees() == wt and w.targets() == old and len(caught) == k, "a plan changes nothing"
+    # without --exact it is refused as before: the live pin's commit is not in this repo
+    assert P.make_plan(env, w.P, [M1], []).reason == P.R_ONTO_MISSING
+    # the standalone layout has the exact install too
+    alone = P.make_plan(w.env(), w.P, [w.C1], [], exact=True)
+    assert alone.reason is None and alone.tools == "bin", (alone.reason, alone.detail)
+
+    # what an exact install refuses: one line, and nothing moved
+    def refused(commits, reason, onto=None):
+        before, r0, trees, k = w.targets(), w.restarts, m.worktrees(), len(caught)
+        w.tick()
+        rc = P.install(env, onto or w.P, commits, [], exact=True)
+        got = [(e["state"], e.get("reason")) for e in caught[k:]]
+        assert rc == P.EXIT_REFUSED and got == [(P.EV_REFUSED, reason)], ("exact must refuse", reason, rc, got)
+        assert w.targets() == before and w.restarts == r0 and m.worktrees() == trees, ("nothing moved", reason)
+
+    refused([M1[:12]], P.R_NOT_EXACT)
+    refused(["main"], P.R_NOT_EXACT)
+    refused([M1, M2], P.R_NOT_EXACT)
+    refused(["0123456789" * 4], P.R_UNKNOWN_COMMIT)
+    refused([w.C1], P.R_UNKNOWN_COMMIT)      # a commit of the other repo
+    m.git("tag", "-a", "t1", "-m", "a tag", M1)
+    refused([m.git("rev-parse", "refs/tags/t1")], P.R_UNKNOWN_COMMIT)    # 40 digits, but a tag's
+    refused([M1], P.R_ONTO_MISSING, onto=w.A)
+    refused([M1], P.R_ONTO_MISSING, onto=w.P[:6])
+    # the new pin's name is taken, by anything
+    os.makedirs(pin_m)
+    refused([M1], P.R_TARGET_EXISTS)
+    os.rmdir(pin_m)                          # and it was left alone: still there, still empty
+    # a dirty live pin; a link that is not on it
+    f = os.path.join(w.live, "bin", "stem-ask")
+    keep = open(f).read()
+    with open(f, "a", encoding="utf-8", newline="") as fh:
+        fh.write("# hand edit\n")
+    refused([M1], P.R_DIRTY)
+    with open(f, "w") as fh:
+        fh.write(keep)
+    link = os.path.join(w.bin, "stem-ask")
+    os.unlink(link)
+    os.symlink(os.path.join(w.tmp, "elsewhere", "stem-ask"), link)
+    refused([M1], P.R_LINKS)
+    os.unlink(link)
+    os.symlink(f, link)
+    # a foreign live pin: another user's, or one whose .git names an entry that does not name it back
+    real_git, real_uid, ran = P._git, os.getuid, []
+    P._git = lambda repo, *a, **kw: ran.append(repo) or real_git(repo, *a, **kw)
+    os.getuid = lambda: real_uid() + 1
+    try:
+        got = P.make_plan(env, w.P, [M1], [], exact=True).reason
+    finally:
+        P._git, os.getuid = real_git, real_uid
+    assert got == P.R_ONTO_FOREIGN and w.live not in ran, ("another user's live pin", got, ran)
+    other = os.path.join(w.tmp, "mono-other")
+    m.git("worktree", "add", "-q", "--detach", other, M1)
+    dot = os.path.join(w.live, ".git")
+    with open(dot) as fh:
+        keep = fh.read()
+    with open(os.path.join(other, ".git")) as fh:
+        theirs = fh.read()
+    with open(dot, "w") as fh:
+        fh.write(theirs)
+    try:
+        got = P.make_plan(env, w.P, [M1], [], exact=True).reason
+    finally:
+        with open(dot, "w") as fh:
+            fh.write(keep)
+    assert got == P.R_ONTO_FOREIGN, ("a live pin whose .git is another worktree's", got)
+    m.git("worktree", "remove", other)
+    # a commit without all nine tools, or with one that is not executable; both layouts, or neither
+    m.git("checkout", "-q", "--detach", M1)
+    m.git("rm", "-q", "brainstem/bin/stem-router")
+    refused([m.commit("no stem-router")], P.R_TOOLS_MISSING)
+    m.git("checkout", "-q", "--detach", M1)
+    os.chmod(os.path.join(m.repo, "brainstem", "bin", "stem-router"), 0o644)
+    refused([m.commit("stem-router is not executable")], P.R_TOOLS_MISSING)
+    m.git("checkout", "-q", "--detach", M1)
+    m.write("bin/stemd", FAKE_TOOL % {"tag": "stemd elsewhere"})
+    both = m.commit("tools in both places")
+    refused([both], P.R_LAYOUT)
+    assert P.make_plan(env, w.P, [both], [], exact=True).detail.endswith("in both of bin and brainstem/bin")
+    m.git("checkout", "-q", "--detach", M1)
+    m.git("mv", "brainstem/bin", "brainstem/tools")
+    refused([m.commit("tools in neither place")], P.R_LAYOUT)
+    m.git("checkout", "-q", "main")
+    # the right commit with other bytes on disk: an attribute outside the commit rewrites one tool's line ends as it is
+    # checked out, and git status calls such a tree clean
+    info = os.path.join(m.repo, ".git", "info", "attributes")
+    os.makedirs(os.path.dirname(info), exist_ok=True)
+    with open(info, "w") as fh:
+        fh.write("brainstem/bin/stem-router text eol=crlf\n")
+    refused([M1], P.R_BUILD_MISMATCH)
+    os.unlink(info)
+    assert not os.path.lexists(pin_m) and w.targets() == old
+    # a repo whose own config can run a command or bring in other config: refused before anything else, one case a kind
+    def config_refused(repo, key, value):
+        repo.git("config", key, value)
+        try:
+            got = P.make_plan(env, w.P, [M1], [], exact=True)
+            assert got.reason == P.R_CONFIG, ("a repo config with %s must be refused" % key, got.reason, got.detail)
+            assert key.lower() in got.detail.lower() and "s3cret" not in got.detail, ("the key and never its value", key, got.detail)
+            refused([M1], P.R_CONFIG)
+        finally:
+            repo.git("config", "--unset", key)
+
+    for key in ("filter.x.smudge", "filter.x.clean", "filter.x.process", "diff.external", "diff.x.textconv", "diff.x.command",
+                "merge.x.driver", "include.path", "includeIf.gitdir:/x/.path", "hook.x.command", "core.alternateRefsCommand",
+                "extensions.partialClone", "remote.x.promisor"):
+        config_refused(m, key, "true" if key.endswith("promisor") else "/nonexistent/s3cret")
+    elsewhere = os.path.join(w.tmp, "s3cret")            # git needs a directory that exists here
+    os.mkdir(elsewhere)
+    config_refused(m, "core.worktree", elsewhere)
+    config_refused(w, "filter.x.smudge", "cat")          # the live pin's repo is another one than --repo, and counts too
+    # a config.worktree counts as well: the main tree's, and a linked one's
+    for tree, where in (("main", os.path.join(m.repo, ".git")), ("linked", P._worktree_entry(w.live))):
+        own = os.path.join(where, "config.worktree")
+        with open(own, "w") as fh:
+            fh.write("[filter \"x\"]\n\tsmudge = s3cret\n")
+        try:
+            got = P.make_plan(env, w.P, [M1], [], exact=True)
+        finally:
+            os.unlink(own)
+        assert got.reason == P.R_CONFIG and "filter.x.smudge" in got.detail and "s3cret" not in got.detail, \
+            ("a %s config.worktree with a filter must be refused" % tree, got.reason, got.detail)
+    # what stem-pin sets for every call, or never uses, is allowed
+    ssh, ran_ssh = os.path.join(w.tmp, "ssh-command"), os.path.join(w.tmp, "ssh-ran")
+    with open(ssh, "w") as fh:
+        fh.write("#!/bin/sh\necho ran > '%s'\nexit 1\n" % ran_ssh)
+    os.chmod(ssh, 0o755)
+    m.git("config", "core.sshCommand", ssh)
+    m.git("config", "credential.helper", "store")
+    for key, value in (("protocol.allow", "always"), ("core.pager", ssh), ("core.editor", ssh), ("core.hooksPath", ssh), ("gpg.program", ssh),
+                       ("extensions.worktreeConfig", "true"), ("submodule.recurse", "true")):
+        m.git("config", key, value)
+    try:
+        got = P.make_plan(env, w.P, [M1], [], exact=True)
+        assert got.reason is None, ("what stem-pin overrides or never uses is not refused", got.reason, got.detail)
+        far = ["ls-remote", "ssh://host.invalid/repo"]
+        assert P._git(m.repo, *far, check=False).returncode != 0 and not os.path.lexists(ran_ssh), "stem-pin's git ran core.sshCommand"
+        bare = {k: v for k, v in os.environ.items() if not k.startswith("GIT_SSH")}         # they win over core.sshCommand
+        subprocess.run(["git", "-C", m.repo] + far, capture_output=True, timeout=60, env=bare)
+        assert os.path.lexists(ran_ssh), "a plain git does not run it either: the line above proves nothing"
+        for key, value in (("core.sshCommand", "false"), ("protocol.allow", "never"), ("core.pager", "cat"), ("core.editor", "false"),
+                           ("submodule.recurse", "false")):
+            assert P._git(m.repo, "config", "--get", key).stdout == value + "\n", ("the repo's own %s counts" % key)
+    finally:
+        m.git("config", "--unset", "core.sshCommand")
+        for key in ("credential.helper", "protocol.allow", "core.pager", "core.editor", "core.hooksPath", "gpg.program",
+                    "extensions.worktreeConfig", "submodule.recurse"):
+            m.git("config", "--unset", key)
+    # a replace ref does not put another commit's files behind the id
+    tree1 = m.git("rev-parse", M1 + "^{tree}")
+    m.git("replace", M1, M2)
+    assert m.git("rev-parse", M1 + "^{tree}") != tree1, "git itself follows the replace ref: the next line proves something"
+    assert P._git(m.repo, "rev-parse", M1 + "^{tree}").stdout.strip() == tree1, "stem-pin follows no replace ref"
+    m.git("replace", "-d", M1)
+    # of the caller's GIT_* only who and when pass
+    got = P._git_env({"GIT_DIR": "/x", "GIT_CONFIG_COUNT": "1", "GIT_AUTHOR_NAME": "a", "PATH": "/bin", "GIT_CONFIG_GLOBAL": "/x"})
+    assert got == {"GIT_AUTHOR_NAME": "a", "PATH": "/bin", "GIT_OPTIONAL_LOCKS": "0", "GIT_CONFIG_NOSYSTEM": "1",
+                   "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+                   "GIT_ALLOW_PROTOCOL": "none", "GIT_NO_LAZY_FETCH": "1"}, got
+    # no hook of the repo runs, by any git call of the install below
+    hook, ran_hook = os.path.join(m.repo, ".git", "hooks", "post-checkout"), os.path.join(w.tmp, "hook-ran")
+    os.makedirs(os.path.dirname(hook), exist_ok=True)
+    with open(hook, "w") as fh:
+        fh.write("#!/bin/sh\necho ran > '%s'\n" % ran_hook)
+    os.chmod(hook, 0o755)
+
+    # a record matches a monorepo pin by its brainstem/ tree, its brainstem/bin/ tree, or its blobs
+    def verdict(**what):
+        rec = {"run_id": "mono-run", "runner": "fleet-node", "host": "node-a", "finished_at": _utc(w.clock[0] - 60),
+               "selftests": {t: {"rc": 0} for t in plan.changed}}
+        path = _write_record(os.path.join(w.home, "mono-runs", "mono-run.json"), dict(rec, **what))
+        return P.verify_record(env, path, None, M1, plan.changed), path
+
+    def tree(what):
+        return m.git("rev-parse", M1 + what)
+
+    v = verdict(brainstem_tree=tree(":brainstem"))[0]
+    assert v.ok and v.matched_by == "brainstem_tree", ("a monorepo record's brainstem_tree", v.code, v.detail)
+    assert v.tree8 == tree(":brainstem/bin")[:8], v.tree8
+    v = verdict(tree=tree(":brainstem/bin"))[0]
+    assert v.ok and v.matched_by == "tree", (v.code, v.detail)
+    v = verdict(brainstem_tree=tree("^{tree}"))[0]
+    assert v.code == P.V_BLOB_MISSING, ("the whole monorepo's tree is not brainstem's", v.code, v.detail)
+    blobs = {"brainstem/bin/" + n: b for n, b in P._bin_blobs(m.repo, M1).items()}
+    assert "brainstem/bin/_stem.py" in blobs and len(blobs) == len(P.LINKS) + 1, sorted(blobs)
+    v, good = verdict(blobs=blobs)
+    assert v.ok and v.matched_by == "blobs", (v.code, v.detail)
+
+    # the install over the standalone pin
+    w.tick()
+    s1, n0, r0 = stamp(), len(w.selftests_run), w.restarts
+    os.environ.update({"GIT_DIR": os.path.join(w.tmp, "no-such-repo"), "GIT_INDEX_FILE": os.path.join(w.tmp, "no-index")})
+    try:
+        rc = P.install(env, w.P[:7], [M1], [], exact=True)
+    finally:
+        del os.environ["GIT_DIR"], os.environ["GIT_INDEX_FILE"]
+    assert rc == P.EXIT_OK, ("an install with a foreign GIT_DIR around it", caught[-1])
+    assert not os.path.lexists(ran_hook), "the repo's post-checkout hook ran"
+    os.unlink(hook)
+    ev = caught[-1]
+    assert ev["state"] == P.EV_INSTALLED and ev["smoke"] == P.SMOKE_OK and w.restarts == r0 + 1, ev
+    assert ev["pin"] == P.pin_name(M1) and ev["from"] == live_name and ev["commits"] == [M1], ev
+    assert ev["build"] == plan.build and ev["backup_stamp"] == s1, ev
+    assert _sh(["git", "-C", pin_m, "rev-parse", "HEAD"]) == M1, "the commit itself, not a copy"
+    on_mono = {t: os.path.join(os.path.realpath(pin_m), "brainstem", "bin", t) for t in P.LINKS}
+    assert w.targets() == on_mono, ("the links go to the monorepo pin's brainstem/bin", w.targets())
+    assert w.selftests_run[n0:] == [os.path.join(pin_m, "brainstem", "bin", t) for t in plan.changed], \
+        ("the changed tools, run in place", w.selftests_run[n0:])
+    assert P.status_text(env).count(ev["pin"]) >= len(P.LINKS), P.status_text(env)
+    assert P.live_prefix(w.bin, w.pins) == P.PIN_RE.match(live_name).group(1), "the prefix, off a monorepo pin"
+    # a plain revert, which needs neither the repo nor the layout
+    assert P.revert(w.env(), stamp=s1) == P.EXIT_OK
+    assert w.targets() == old and caught[-1]["to"] == live_name and caught[-1]["pin"] == ev["pin"], caught[-1]
+    # the reverted pin is still there, and is not reused
+    refused([M1], P.R_TARGET_EXISTS)
+    m.git("worktree", "remove", pin_m)
+    # again, on a runner's record this time; its INSTALLED note says what the pin is
+    recdir = os.path.join(w.tmp, "mono-records")
+    os.makedirs(recdir)
+    env.records_dir, env.write_record = recdir, True
+    w.tick()
+    s2, n0 = stamp(), len(w.selftests_run)
+    rec = _write_record(good, dict(json.load(open(good)), finished_at=_utc(w.clock[0] - 60)))
+    assert P.install(env, w.P, [M1], [], verified_at=rec, exact=True) == P.EXIT_OK, caught[-1]
+    env.records_dir, env.write_record = w.records, False
+    assert w.selftests_run[n0:] == [] and caught[-1]["selftests"] == P.SELFTESTS_VERIFIED, caught[-1]
+    with open(os.path.join(recdir, "INSTALLED-%s.md" % P.pin_name(M1)), encoding="utf-8") as fh:
+        text = fh.read()
+    assert "commit %s itself, no cherry-pick" % M1 in text and "/brainstem/bin/stemd, after" in text, text
+
+    # a later pin: a pick onto the monorepo pin, with a new link
+    w.tick()
+    n0 = len(w.selftests_run)
+    assert P.install(env, M1, [M2], ["stem-extra"]) == P.EXIT_OK, caught[-1]
+    ev = caught[-1]
+    pin2 = os.path.join(w.pins, ev["pin"])
+    assert ev["from"] == P.pin_name(M1) and ev["commits"] == [M2] and pin2 != pin_m, ev
+    assert _sh(["git", "-C", pin2, "rev-parse", "HEAD~1"]) == M1, "one pick onto the exact commit"
+    assert [os.path.basename(p) for p in w.selftests_run[n0:]] == ["stem-sweep", "stem-extra"], w.selftests_run[n0:]
+    top = os.path.join(os.path.realpath(pin2), "brainstem", "bin")
+    assert w.targets() == {t: os.path.join(top, t) for t in P.LINKS}, w.targets()
+    extra = os.path.join(w.bin, "stem-extra")
+    assert os.path.realpath(extra) == os.path.join(top, "stem-extra")
+    # back one pin, then back to the standalone one
+    assert P.revert(env) == P.EXIT_OK and w.targets() == on_mono, caught[-1]
+    assert not os.path.lexists(extra), "a revert removes the link the pick added"
+    assert caught[-1]["to"] == P.pin_name(M1), caught[-1]
+    assert P.revert(env, stamp=s2) == P.EXIT_OK and w.targets() == old, caught[-1]
+    # an exact install whose stemd never starts reverts by itself, to the other repo's pin
+    m.write("brainstem/bin/stemd", FAKE_TOOL % {"tag": "stemd CRASH"})
+    w.tick()
+    assert P.install(env, w.P, [m.commit("a stemd that never starts")], [], exact=True) == P.EXIT_REVERTED
+    assert w.targets() == old and caught[-1]["to"] == live_name, caught[-1]
+    m.git("worktree", "remove", pin_m)       # _selftest_cli installs it once more, through the CLI
 
 
 def _utc(t):
@@ -690,7 +1360,7 @@ def _write_record(path, rec, mode=0o600):
 
 
 def _selftest_verified(w, caught, env, old, re):
-    """9. --selftests-verified-at: a runner's record that the changed tools passed on THESE
+    """11. --selftests-verified-at: a runner's record that the changed tools passed on THESE
     bytes replaces the local selftests (smoke only); anything short of it falls back to them."""
     import _stem_winacl as WACL
     assert w.targets() == old
@@ -853,6 +1523,34 @@ def _selftest_verified(w, caught, env, old, re):
     fallback(nested, P.V_INVALID, "not parseable JSON")
     assert w.worktrees() == wt + 1, "the install's own new pin, nothing left half-built"
 
+    # --require-selftests-record: no fallback. Refused before anything is built, and nothing is run
+    def required(arg, needle):
+        n0, r0, k, trees, said = len(w.selftests_run), w.restarts, len(caught), w.worktrees(), []
+        w.tick()
+        env.err = said.append
+        try:
+            rc = P.install(env, w.P, commits, [], verified_at=arg, require=True)
+        finally:
+            env.err = lambda s: None
+        got = [(e["state"], e.get("reason")) for e in caught[k:]]
+        assert rc == P.EXIT_REFUSED and got == [(P.EV_REFUSED, P.R_RECORD)], ("a required record must refuse", needle, rc, got)
+        assert needle in said[-1] and len(w.selftests_run) == n0 and w.restarts == r0, ("nothing ran", said)
+        assert w.targets() == old and w.worktrees() == trees, "nothing was built or moved"
+    short = record("run-short", selftests={"stemd": {"rc": 0}})
+    required(short, "stem-sweep")
+    required(None, "needs --selftests-verified-at")
+    real, seen = P.verify_record, []           # it proves the planned tree, then does not prove the built pin
+    P.verify_record = lambda e, arg, *a: seen.append(a) or real(e, ok if len(seen) == 1 else short, *a)
+    try:
+        required(ok, "stem-sweep")
+    finally:
+        P.verify_record = real
+    assert len(seen) == 2, seen
+    said = []
+    env.out = said.append
+    assert P.plan_cli(env, w.P, commits, [], short, require=True) == P.EXIT_REFUSED, said
+    assert P.plan_cli(env, w.P, commits, [], short) == P.EXIT_OK and P.plan_cli(env, w.P, commits, [], ok, require=True) == P.EXIT_OK
+    env.out = lambda s: None
     fallback(record("run-rc", selftests={"stemd": {"rc": 0}, "stem-sweep": {"rc": 1}}),
              P.V_SELFTEST_FAILED, "stem-sweep rc 1")
     v = verdict(record("run-norc", selftests={"stemd": {"rc": 0}}))
@@ -993,6 +1691,20 @@ def _selftest_cli(w):
     assert inst["smoke"] == P.SMOKE_OK and w.on_pin(os.path.join(w.pins, inst["pin"]))
     r = run("revert", "--no-record")
     assert r.returncode == 0 and w.targets() == old, r.stdout + r.stderr
+    # one exact commit of the monorepo-shaped repo over the standalone pin, and back by its stamp
+    r = run("--repo", w.mono, "plan", "--onto", w.P[:7], "--exact", w.M1)
+    assert r.returncode == 0 and "tools in brainstem/bin/" in r.stdout, r.stdout + r.stderr
+    r = run("--repo", w.mono, "install", "--no-record", "--onto", w.P[:7], "--exact", w.M1[:12])
+    assert r.returncode == 2 and "commit-not-exact" in r.stderr and w.targets() == old, r.stdout + r.stderr
+    r = run("--repo", w.mono, "install", "--no-record", "--onto", w.P[:7], "--exact", w.M1)
+    assert r.returncode == 0, r.stdout + r.stderr
+    inst = _bus_tail(w, P.EV_INSTALLED)[-1]
+    assert inst["pin"].endswith("-" + w.M1[:7]) and inst["smoke"] == P.SMOKE_OK, inst
+    assert os.path.realpath(os.path.join(w.bin, "stemd")) == \
+        os.path.join(os.path.realpath(w.pins), inst["pin"], "brainstem", "bin", "stemd")
+    r = run("revert", "--no-record", "--stamp", inst["backup_stamp"])
+    assert r.returncode == 0 and w.targets() == old, r.stdout + r.stderr
+    assert _bus_tail(w)[-1]["to"] == os.path.basename(w.live), _bus_tail(w)[-1]
     r = run("--help")
     import re
     # the hidden --selftest flag is not shown (--selftests-verified-at, in the epilog, is a different flag)

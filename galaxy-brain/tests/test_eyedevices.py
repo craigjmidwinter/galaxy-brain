@@ -471,11 +471,16 @@ class CliCase(StoreCase):
         finally:
             sys.stdout, sys.stderr = saved
 
-    def clearance_line(self, cid=CID, target="laptop-eye", expires_at=None):
-        ev = {"ts": int(time.time()), "session": "conductor", "state": "grant-clearance", "source": "stem-grant",
+    def clearance_line(self, cid=CID, target="laptop-eye", expires_at=None, digest=D1, ts=None, drop=(), **over):
+        """One line as `stem-grant check --emit-clearance --digest` writes it, then bent by the caller."""
+        ts = int(time.time()) if ts is None else ts
+        ev = {"ts": ts, "session": "operator", "state": "grant-clearance", "source": "stem-grant",
               "clearance": {"id": cid, "capability": "eye-act", "target": target, "actor": "operator",
-                            "grant_id": "g-1", "verified": "attested",
+                            "grant_id": "g-1", "verified": "signed", "digest": digest,
                             "expires_at": expires_at or int(time.time()) + 600}}
+        ev["clearance"].update(over)
+        for key in drop:
+            (ev if key == "ts" else ev["clearance"]).pop(key)
         with open(os.environ["GB_BUS"], "a", encoding="utf-8") as f:
             f.write(json.dumps(ev) + "\n")
 
@@ -524,7 +529,7 @@ class CliTest(CliCase):
         self.assertTrue(os.path.exists(os.path.join(self.tmp, "clearances", CID)))
         # the same clearance cannot grant a second device
         self.run_cli(["peer-token", "accept-device", "tablet-eye", D3, "--scope", "eye-read"])
-        self.clearance_line(cid=CID, target="tablet-eye")
+        self.clearance_line(cid=CID, target="tablet-eye", digest=D3)
         self.assertEqual(2, self.run_cli(["peer-token", "accept-device", "tablet-eye", D3,
                                           "--scope", "eye-act"])[0])
 
@@ -534,6 +539,97 @@ class CliTest(CliCase):
         code, _, stderr = self.run_cli(["peer-token", "accept-device", "laptop-eye", D2, "--scope", "eye-act"])
         self.assertEqual(1, code)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "clearances", CID)), "not spent")
+
+    # ----- C-1: the spender checks the clearance itself -----
+
+    EYE_ACT = ["peer-token", "accept-device", "laptop-eye", D1, "--scope", "eye-act"]
+
+    def refused_unspent(self, why):
+        """`--scope eye-act` exits 2 naming `why`, with nothing claimed and nothing written."""
+        before = (self.raw(eyedevices.path()), self.raw(os.environ["GB_BUS"]))
+        code, stdout, stderr = self.run_cli(self.EYE_ACT)
+        self.assertEqual((2, ""), (code, stdout), stderr)
+        self.assertIn("the newest clearance was refused: " + why, stderr)
+        self.assertNotIn(D1, stderr)
+        self.assertEqual(before, (self.raw(eyedevices.path()), self.raw(os.environ["GB_BUS"])))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "clearances")), "nothing claimed")
+
+    def test_eye_act_refuses_a_clearance_that_is_not_bound(self):
+        now = int(time.time())
+        self.run_cli(["peer-token", "accept-device", "laptop-eye", D1, "--scope", "eye-read"])
+        for why, bent in (
+                ("it names no actor", dict(actor="")),
+                ("it names no actor", dict(actor="  ")),
+                ("it names no actor", dict(actor=7)),
+                ("it names no actor", dict(drop=("actor",))),
+                ("it names no grant_id", dict(grant_id="")),
+                ("it names no grant_id", dict(drop=("grant_id",))),
+                ("it has no usable ts", dict(drop=("ts",))),
+                ("it has no usable ts", dict(ts=str(now))),
+                ("it has no usable ts", dict(ts=now + 0.5)),
+                ("it has no usable ts", dict(ts=True)),
+                ("its ts is in the future", dict(ts=now + 600, expires_at=now + 900)),
+                ("it expires more than 3600 s after it was minted", dict(ts=now, expires_at=now + 3601)),
+                ("it expires more than 3600 s after it was minted", dict(ts=now - 3000, expires_at=now + 900)),
+                ("it carries no device digest", dict(drop=("digest",))),
+                ("it carries no device digest", dict(digest="")),
+                ("it carries no device digest", dict(digest=[D1])),
+                ("it carries no device digest", dict(digest=D1[:-1])),
+                ("it is for another device digest", dict(digest=D2)),
+                # the line anyone could write before C-1: no digest, whatever it claims
+                ("it carries no device digest", dict(verified="signed", drop=("digest",)))):
+            with self.subTest(why=why, bent=sorted(bent)):
+                with open(os.environ["GB_BUS"], "w", encoding="utf-8"):
+                    pass
+                self.clearance_line(**bent)
+                self.refused_unspent(why)
+
+    def test_eye_act_takes_the_longest_lifetime_and_the_digest_in_any_spelling(self):
+        self.run_cli(["peer-token", "accept-device", "laptop-eye", D1, "--scope", "eye-read"])
+        now = int(time.time())
+        self.clearance_line(ts=now, expires_at=now + 3600, digest="SHA256:" + D1.upper())
+        code, _, stderr = self.run_cli(self.EYE_ACT)
+        self.assertEqual(0, code, stderr)
+
+    def test_a_bad_newest_clearance_neither_hides_a_good_one_nor_is_spent(self):
+        self.run_cli(["peer-token", "accept-device", "laptop-eye", D1, "--scope", "eye-read"])
+        self.clearance_line()
+        self.clearance_line(cid=CID2, digest=D2)
+        self.clearance_line(digest=D2)                       # even one that reuses the good one's id
+        code, _, stderr = self.run_cli(self.EYE_ACT)
+        self.assertEqual(0, code, stderr)
+        self.assertEqual([CID], os.listdir(os.path.join(self.tmp, "clearances")))
+        self.assertEqual(CID, self.bus_lines()[-1]["dev"]["clearance_id"])
+
+    def test_a_clearance_is_not_spent_twice_by_changing_gb_state(self):
+        """The claim is kept beside the bus: another GB_STATE over the same bus finds it spent."""
+        self.run_cli(["peer-token", "accept-device", "laptop-eye", D1, "--scope", "eye-read"])
+        self.clearance_line()
+        self.assertEqual(0, self.run_cli(self.EYE_ACT)[0])
+        other = tempfile.mkdtemp(prefix="gb-eyedev-other-")
+        self.addCleanup(shutil.rmtree, other, True)
+        os.environ["GB_STATE"] = os.environ["FABRIC_STATE"] = other
+        self.assertEqual(0, self.run_cli(["peer-token", "accept-device", "laptop-eye", D1,
+                                          "--scope", "eye-read"])[0], "a second store, the same device")
+        self.assertEqual(2, self.run_cli(self.EYE_ACT)[0])
+        self.assertEqual(["eye-read"], [r["scopes"] for r in eyedevices.load()["live"]][0])
+        self.assertFalse(os.path.exists(os.path.join(other, "clearances")))
+        if os.name == "posix":
+            # nor through a symlink to the bus in another directory
+            link = os.path.join(other, "events.jsonl")
+            os.symlink(os.environ["GB_BUS"], link)
+            os.environ["GB_BUS"] = os.environ["FABRIC_BUS"] = link
+            self.assertEqual(2, self.run_cli(self.EYE_ACT)[0])
+
+    def test_a_claim_that_cannot_be_recorded_grants_nothing(self):
+        self.run_cli(["peer-token", "accept-device", "laptop-eye", D1, "--scope", "eye-read"])
+        self.clearance_line()
+        with open(os.path.join(self.tmp, "clearances"), "w", encoding="utf-8"):
+            pass                                             # a file stands where the directory goes
+        code, _, stderr = self.run_cli(self.EYE_ACT)
+        self.assertEqual(1, code)
+        self.assertIn("could not be claimed", stderr)
+        self.assertEqual(["eye-read"], eyedevices.load()["live"][0]["scopes"])
 
     def test_rotate_with_eye_act_is_refused(self):
         self.run_cli(["peer-token", "accept-device", "laptop-eye", D1, "--scope", "eye-read"])

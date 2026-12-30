@@ -335,6 +335,12 @@ n, door, out, _ = run([dict(req(rid="c7c7c7c7c7c7"), last_msg=None)])
 check("no kept text: refused text-unavailable", out and out[0]["reason"] == "text-unavailable", out)
 n, door, out, _ = run([req(rid="c7c7c7c7c7c8")], texts=lambda rid: "not the signed text")
 check("kept text that does not match the signed sha256: refused text-mismatch", out and out[0]["reason"] == "text-mismatch", out)
+door, out = Door(), []
+R.step([json.dumps(dict(req(rid="c7c7c7c7c7ca", last_msg="hello"), text_sha256=R.text_sha256("hello")))], HOST,
+       {"box-a": {"alpha"}}, R.Seen(os.path.join(tempfile.mkdtemp(dir=tmp), "seen")), door, out.append, now=NOW,
+       guard=ok_guard, verifier=ok_verifier, texts=lambda rid: None)
+check("a text on the line is never used: with no kept record the request is refused text-unavailable",
+      not door.calls and out and out[0]["reason"] == "text-unavailable", out)
 g = tempfile.mkdtemp(dir=tmp)
 check("the sender keeps the text owner-only", R.store_text(g, "c7c7c7c7c7c9", "Box-B", "hello", int(NOW)) == "")
 if hasattr(os, "getuid"):
@@ -343,6 +349,7 @@ if hasattr(os, "getuid"):
 check("  and reads it back while fresh", R.read_text(g, "c7c7c7c7c7c9", NOW) == "hello")
 check("  not once stale", R.read_text(g, "c7c7c7c7c7c9", NOW + R.TEXT_TTL + 1) is None)
 check("  a second write of the same id is refused (no overwrite)", R.store_text(g, "c7c7c7c7c7c9", "box-b", "x", int(NOW)) != "")
+check("  a malformed id is refused", R.store_text(g, "../x", "box-b", "x", int(NOW)) != "")
 if hasattr(os, "getuid"):
     os.chmod(R.text_path(g, "c7c7c7c7c7c9"), 0o644)
     check("  a record others can read is not used", R.read_text(g, "c7c7c7c7c7c9", NOW) is None)

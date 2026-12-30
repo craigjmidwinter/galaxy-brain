@@ -1,0 +1,14 @@
+{
+ "_source": "RO-08. outcome and by are M-02's.",
+ "request": {"method": "GET", "path": "/api/decided"},
+ "status": 200,
+ "body": {"available": true, "at": 1798027200, "count": 4, "total": 4, "decided": [
+  {"type": "ask-resolved", "id": "old-1", "text": "Use the blue theme?", "project": "demo-shop", "decided_at": 1798023600, "asked_at": 1798000000,
+   "outcome": "answered", "by": "operator", "label": "yes"},
+  {"type": "ask-resolved", "id": "old-2", "text": "Delete the branch?", "project": "demo-shop", "decided_at": 1798020000, "asked_at": 1798000000,
+   "outcome": "withdrawn", "by": "demo-build", "label": "delete it", "choice": 0, "options": ["delete it"]},
+  {"type": "ask-resolved", "id": "old-3", "text": "Rename the job?", "project": "demo-ops", "decided_at": 1798016400, "asked_at": 1798000000,
+   "label": "rename it"},
+  {"type": "ask-resolved", "id": "old-4", "text": "Yesterday's question", "project": "demo-ops", "decided_at": 1797940000, "asked_at": 1797930000}
+ ]}
+}

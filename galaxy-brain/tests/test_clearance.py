@@ -172,5 +172,65 @@ class ClaimTest(Base):
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "escape")))
 
 
+class BoundTest(Base):
+    """C-1: what `find_bound` accepts, and where `claim_bound` keeps the claim."""
+
+    DIGEST = "ab" * 32
+
+    def bound(self, cid=CID, ts=NOW, digest=DIGEST, **kw):
+        ev = line(cid=cid, ts=ts, **kw)
+        ev["clearance"]["digest"] = digest
+        return ev
+
+    def ask(self, digest=DIGEST, **kw):
+        return clearance.find_bound("evict", "proj-a", digest, NOW, **kw)
+
+    def test_a_bound_line_is_found_and_an_unbound_one_is_not(self):
+        self.assertEqual((None, ""), self.ask())
+        self.write(line(ts=NOW))
+        self.assertEqual((None, "it carries no device digest"), self.ask())
+        self.write(self.bound(cid=OTHER))
+        self.assertEqual((OTHER, ""), (self.ask()[0]["id"], self.ask()[1]))
+        self.assertEqual((None, "it is for another device digest"), self.ask(digest="cd" * 32))
+        self.assertIsNone(self.ask(digest="not a digest")[0])
+
+    def test_the_edges_of_lifetime_and_skew(self):
+        for ts, expires_at, good in (
+                (NOW, NOW + 3600, True), (NOW, NOW + 3601, False),
+                (NOW - 3599, NOW + 1, True), (NOW - 3600, NOW + 1, False),
+                (NOW + 60, NOW + 90, True), (NOW + 61, NOW + 90, False)):
+            with self.subTest(ts=ts - NOW, expires_at=expires_at - NOW):
+                ev = self.bound(ts=ts, expires_at=expires_at)
+                self.assertEqual(good, clearance.binding_refusal(ev, self.DIGEST, NOW) is None)
+
+    def test_a_refused_line_does_not_hide_an_older_good_one(self):
+        self.write(self.bound(), self.bound(cid=OTHER, digest="cd" * 32))
+        self.assertEqual(CID, self.ask()[0]["id"])
+
+    def test_the_claim_is_kept_beside_the_bus(self):
+        self.write(self.bound())
+        away = os.path.join(self.tmp, "away")
+        os.mkdir(away)
+        with mock.patch.dict(os.environ, {"GB_STATE": away, "FABRIC_STATE": away}):
+            self.assertTrue(clearance.claim_bound(CID))
+        self.assertEqual([], os.listdir(away))
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "clearances", CID)))
+        self.assertFalse(clearance.claim_bound(CID))
+        self.assertEqual((None, ""), self.ask())
+
+    def test_a_copy_of_the_bus_elsewhere_is_a_stated_limit(self):
+        """Not a control: this pins what the module's docstring says it does not stop."""
+        self.write(self.bound())
+        self.assertTrue(clearance.claim_bound(CID))
+        away = os.path.join(self.tmp, "away")
+        os.mkdir(away)
+        shutil.copy(self.bus, away)
+        self.assertEqual(CID, self.ask(bus_path=os.path.join(away, "events.jsonl"))[0]["id"])
+
+    def test_find_is_unchanged_for_the_other_consumer(self):
+        self.write(line())                                   # no ts, no digest, any lifetime
+        self.assertEqual(CID, self.find()["id"])
+
+
 if __name__ == "__main__":
     unittest.main()

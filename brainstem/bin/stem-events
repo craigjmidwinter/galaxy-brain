@@ -406,6 +406,13 @@ def main(argv=None):
 # exemption 4). Anything this cannot read wakes: ambiguity fails toward the
 # Conductor, exactly as the filter does.
 #
+# EXCEPT WHILE IT ROTATES. When stemd's `rotating` marker holds (C.marker_held: the
+# file is fresh and stemd's own rotate lines on the bus vouch for it; the brief is
+# written, the /clear not yet sent), only operator input on the bus
+# (C.operator_input) and the never-hold set (C.NEVER_HOLD_STATES) fire; everything
+# else waits, unread, until the marker is
+# cleared or C.ROTATING_MAX has passed since it was set, whichever comes first.
+#
 # IT NEVER ACKS. events.cursor is the reader's file; this only reads it. The one
 # thing it writes is its own spacing record (WAIT_STATE), so two lines are at
 # least --min-gap apart across calls, and a line is repeated only for NEW
@@ -538,6 +545,28 @@ def drain_due(now, min_gap):
         last_upto = 0                   # bus rewritten, or acked past the record
     if now - last_at < min_gap:
         return False, "spacing"
+    if C.marker_held(now, C.CONDUCTOR_NAME)[0]:
+        # THE CONDUCTOR IS ROTATING (stemd's `rotating` marker, plan part B): its
+        # brief is written and the /clear is coming, and a drain now would start the
+        # later turn that voids the brief. Only operator input wakes it (C.operator_
+        # input), on the same spacing as any line. C.marker_held honours the file
+        # only while it is fresh AND bound to stemd's own rotate lines on the bus
+        # (security review condition 1), so C.ROTATING_MAX after it was set, or for a file
+        # nothing on the bus vouches for, this falls through to the ordinary rules
+        # below (fail open) whether or not anyone removed it.
+        # What still wakes: operator input, and the never-hold set (security review condition 3,
+        # C.NEVER_HOLD_STATES), both C.marker_wakes.
+        wake = [(off, l) for off, l in rows if C.marker_wakes(C.parse_event(l))]
+        if not wake:
+            return False, "rotating"
+        if last_upto and now - last_at < WAIT_REWAKE:
+            wake = [(off, l) for off, l in wake if off >= last_upto]
+            if not wake:
+                return False, "announced; no new mail"
+        e = C.parse_event(wake[0][1])
+        _write_wait_state(now, upto)
+        return True, "%s while rotating" % (
+            "operator input" if C.operator_input(e) else C.never_hold(e))
     reason, _ = wake_reason([l for _, l in rows], start=start, now=now)
     if not reason:
         return False, "nothing that wakes"
@@ -1836,6 +1865,21 @@ def _selftest_wait(tmp, me):
         ok, why = due(T + WAIT_QUIET_MAX)
         assert ok and why.startswith("quiet line"), (ok, why)
         os.remove(os.path.join(wh, WAIT_STATE))
+        # WHO MAY WRITE, UNDER THE CONDUCTOR'S OWN NAME (C.NEVER_SKIP_OWN_STATES): each kind
+        # fires here too, and the digest never files it as quiet, even from the key ledger's
+        # own source, where the same kind under its real name is quiet.
+        import _stem_router as R
+        for st in C.NEVER_SKIP_OWN_STATES:
+            for extra in ({}, {"origin": "peer-a", "origin_offset": 3}):
+                own = line(session=C.CONDUCTOR_NAME, state=st, source=C.KEY_LEDGER_SOURCE,
+                           msg="routine", **extra)
+                assert wake_reason([own], start=0, now=T) == ("%s %s" % (C.CONDUCTOR_NAME, st), 0), \
+                    (st, extra, wake_reason([own], start=0, now=T))
+                assert R.rule_verdict(C.parse_event(own))[0] == R.ESCALATE, (st, extra)
+        for own in (line(session=C.CONDUCTOR_NAME, last_msg="drained"),
+                    line(session="key/k-0123456789ab", state="key-added", source=C.KEY_LEDGER_SOURCE)):
+            assert wake_reason([own], start=0, now=T) == ("", None), own
+
         # a MIRRORED quiet line never starts that clock (review W1)
         C.write_cursor(os.path.getsize(log))
         put(line(session="fab", state="job-done", origin="laptop", ts=int(T - 99999),
@@ -1879,6 +1923,174 @@ def _selftest_wait(tmp, me):
         put("not json at all\n", mode="w")
         assert due(T)[0] is True
 
+        # THE `rotating` MARKER (the security review's plan, part B, 2026-12-23): while stemd's marker
+        # holds, a drain line does not fire and no spacing record is written; operator
+        # input does fire; C.ROTATING_MAX after set_at the ordinary rules decide again,
+        # with the file still on disk (every reader computes expiry itself).
+        # Security review condition 1: the file is honoured only when stemd's own lines bind it.
+        def bound(ask, at):
+            """stemd's rotate-asked and rotate-marker-set lines for one marker."""
+            return (line(session=C.CONDUCTOR_NAME, state=C.ROTATE_ASKED, source="stemd",
+                         ts=ask, msg="asked", rotate={"ask_at": ask}),
+                    line(session=C.CONDUCTOR_NAME, state=C.ROTATE_MARKER_SET, source="stemd",
+                         ts=at, msg="brief written", rotate={"ask_at": ask, "set_at": at}))
+        A0, S0 = int(T) - 30, int(T)
+        wst = os.path.join(wh, WAIT_STATE)
+        os.remove(wst)
+        C.write_cursor(0)
+        put(line(session="orchard", state="done", last_msg="tests fail in parser.py"), mode="w")
+        assert due(T) == (True, "orchard done"), "control: no marker, the drain fires"
+        os.remove(wst)
+        assert C.write_rotating(C.CONDUCTOR_NAME, S0, A0)
+        assert due(T + 1) == (True, "orchard done"), "a file nothing on the bus binds: ignored"
+        os.remove(wst)
+        put(*bound(A0, S0))
+        assert due(T + 1) == (False, "rotating"), due(T + 1)
+        assert not os.path.exists(wst), "a held drain writes no spacing record"
+        put(line(session="maple", state=C.MAIL_STATE, msg="which price"))
+        assert due(T + 2) == (False, "rotating"), "lane mail is not operator input"
+        # a set_at that moved without a new ask is ignored, even with a second stemd-looking
+        # rotate-marker-set line to match it: only the FIRST one per ask binds
+        assert C.write_rotating(C.CONDUCTOR_NAME, S0 + 30, A0)
+        assert due(T + 31) == (True, "orchard done"), "a moved set_at is not honoured"
+        os.remove(wst)
+        put(bound(A0, S0 + 30)[1])
+        assert due(T + 32) == (True, "orchard done"), "a second set line binds nothing"
+        os.remove(wst)
+        assert C.write_rotating(C.CONDUCTOR_NAME, S0, A0)
+        assert due(T + 33) == (False, "rotating"), "the first binding still holds"
+        put(json.dumps(C.board_answer_event("p1", "burn tonight", "yes", 0, now=int(T))) + "\n")
+        assert due(T + 3) == (True, "operator input while rotating"), due(T + 3)
+        assert C.read_cursor() == 0, "never acks, rotating or not"
+        assert due(T + 4) == (False, "spacing")
+        assert due(T + 3 + WAIT_MIN_GAP) == (False, "announced; no new mail")
+        _ar = C.ask_event("20261223-a1b2c3", C.ASK_RESOLVED, "maple", "main", now=int(T))
+        _ar["ask"]["resolver"] = "board:zed"
+        put(json.dumps(_ar) + "\n")
+        assert due(T + 3 + 2 * WAIT_MIN_GAP) == (True, "operator input while rotating")
+        os.remove(wst)
+        assert due(T + C.ROTATING_MAX - 1) == (True, "operator input while rotating")
+        os.remove(wst)
+        ok, why = due(T + C.ROTATING_MAX)
+        assert ok and why == "orchard done", ("fail open at ROTATING_MAX", ok, why)
+        assert os.path.exists(C.rotating_path(C.CONDUCTOR_NAME)), "expired by the reader alone"
+        # a stemd line that ended the marker unbinds a file left behind
+        assert C.marker_held(T + 50) == (True, "held")
+        put(line(session=C.CONDUCTOR_NAME, state=C.ROTATE_MARKER_CLEARED, source="stemd",
+                 msg="the /clear step has run", rotate={"ask_at": A0, "set_at": S0}))
+        assert C.marker_held(T + 50) == (False, "ended")
+        # the marker's own lines are quiet from stemd under the Conductor's name only
+        C.clear_rotating(C.CONDUCTOR_NAME)
+        os.remove(wst)
+        C.write_cursor(os.path.getsize(log))
+        put(line(session=C.CONDUCTOR_NAME, state=C.ROTATE_MARKER_CLEARED, source="stemd",
+                 msg="the /clear step has run"),
+            line(session=C.CONDUCTOR_NAME, state=C.ROTATE_MARKER_SET, source="stemd",
+                 msg="brief written"))
+        assert due(T + 5) == (False, "nothing that wakes"), due(T + 5)
+        assert C.quiet_info(json.loads(line(session=C.CONDUCTOR_NAME, source="hook",
+                                            state=C.ROTATE_MARKER_SET))) == "", \
+            "the same state from another source wakes"
+        # Security review condition 4: an expired marker is a rotate that did not finish: it WAKES
+        put(line(session="", state=C.ROTATE_MARKER_EXPIRED, source="stemd",
+                 msg="held 600s without the rotate finishing"))
+        assert due(T + 6) == (True, "? rotate-marker-expired"), due(T + 6)
+        # Security review condition 2: AT MOST C.ROTATE_HOLD_CAP OF HOLD PER ROLLING HOUR, computed
+        # by this process from stemd's lines alone. A first marker ran its 600 s out; a
+        # second one in the same hour is honoured only until the total reaches the cap.
+        S1 = int(T) + 20000
+        A1, S2 = S1 - 10, S1 + 700
+        A2 = S2 - 10
+        put(*bound(A1, S1))
+        put(line(session=C.CONDUCTOR_NAME, state=C.ROTATE_MARKER_EXPIRED, source="stemd",
+                 ts=S1 + C.ROTATING_MAX, msg="held 600s", rotate={"ask_at": A1, "set_at": S1}))
+        put(*bound(A2, S2))
+        assert C.write_rotating(C.CONDUCTOR_NAME, S2, A2)
+        _left = C.ROTATE_HOLD_CAP - C.ROTATING_MAX
+        assert C.marker_held(S2 + _left - 1) == (True, "held")
+        assert C.marker_held(S2 + _left) == (False, "overheld"), C.marker_held(S2 + _left)
+        # a tail that does not reach back over the hour cannot prove the cap: not held
+        _cov, _evs = C.rotate_tail()
+        assert _cov == 0, "a small bus is read whole"
+        assert C.marker_held(S2 + 10, tail=(S2 + 10 - C.ROTATE_HOLD_WINDOW + 1, _evs))[1] \
+            .startswith("the bus tail"), "short tail: fail open"
+        assert C.marker_held(S2 + 10, tail=(S2 + 10 - C.ROTATE_HOLD_WINDOW, _evs)) \
+            == (True, "held")
+        assert C.marker_held(S2 + 10, tail=(None, _evs))[0] is False
+        # an overheld line inside the hour: no marker is honoured until it ages out
+        put(line(session="", state=C.ROTATE_MARKER_OVERHELD, source="stemd", ts=S2 + 5,
+                 msg="held", rotate={"ask_at": A1 - 99}))
+        assert C.marker_held(S2 + 10) == (False, "overheld")
+        C.clear_rotating(C.CONDUCTOR_NAME)
+        # Security review condition 3: THE NEVER-HOLD SET. Through a live, bound marker, each of
+        # its lines alone past the cursor fires the drain; lane mail alone does not.
+        S3 = int(T) + 30000
+        A3 = S3 - 10
+        put(*bound(A3, S3), mode="w")
+        assert C.write_rotating(C.CONDUCTOR_NAME, S3, A3)
+        os.remove(wst)
+        C.write_cursor(os.path.getsize(log))
+        put(line(session="maple", state=C.MAIL_STATE, msg="which price"))
+        assert due(S3 + 1) == (False, "rotating"), due(S3 + 1)
+        for i, st in enumerate(C.NEVER_HOLD_STATES):
+            if os.path.exists(wst):
+                os.remove(wst)
+            C.write_cursor(os.path.getsize(log))
+            put(line(session="lane", state=st, source="x", msg="m"))
+            assert C.marker_held(S3 + 2 + i) == (True, "held"), (st, C.marker_held(S3 + 2 + i))
+            assert due(S3 + 2 + i) == (True, "%s while rotating" % st), (st, due(S3 + 2 + i))
+        # an eye-act is held only for a send, not protected, signed without presence; then it wakes at the end
+        def act(**k):
+            if os.path.exists(wst):
+                os.remove(wst)
+            C.write_cursor(os.path.getsize(log))
+            put(line(session="", state=C.EYE_ACT, source="stemd", msg="m", eye=dict(
+                {"door": "port", "device": "laptop-eye", "verb": "send", "protected": False, "attached": True,
+                 "via": "window"}, **k)))
+        for k in ({"protected": True}, {"via": "presence"}, {"verb": "answer"}, {"verb": "unlock"}, {"via": None}):
+            act(**k)
+            assert due(S3 + 40) == (True, "eye-act while rotating"), k
+        act()
+        assert due(S3 + 40) == (False, "rotating"), "an attached target alone is held"
+        assert due(S3 + C.ROTATING_MAX)[0] is True, "and wakes when the hold runs out"
+        # HELD, NEVER LOST (security review ruling, 2026-12-24): a change of who may write under the Conductor's own
+        # name (C.NEVER_SKIP_OWN_STATES) waits while the marker holds, unless it is in the never-hold set. It stays
+        # unread on the bus, and it wakes when the hold ends: by the clock alone, and when stemd clears the marker.
+        S4 = int(T) + 40000
+        for st in C.NEVER_SKIP_OWN_STATES:
+            put(*bound(S4 - 10, S4), mode="w")
+            assert C.write_rotating(C.CONDUCTOR_NAME, S4, S4 - 10)
+            C.write_cursor(os.path.getsize(log))
+            at = C.read_cursor()
+            if os.path.exists(wst):
+                os.remove(wst)
+            put(line(session=C.CONDUCTOR_NAME, state=st, source="x", ts=S4 + 1, msg="m"))
+            if st in C.NEVER_HOLD_STATES:
+                assert due(S4 + 2) == (True, "%s while rotating" % st), (st, "goes through")
+                continue
+            assert due(S4 + 2) == (False, "rotating") == due(S4 + C.ROTATING_MAX - 1), (st, "held")
+            assert C.read_cursor() == at and not os.path.exists(wst), (st, "still unread, and not marked announced")
+            assert due(S4 + C.ROTATING_MAX) == (True, "%s %s" % (C.CONDUCTOR_NAME, st)), (st, "wakes when the hold runs out")
+            os.remove(wst)
+            put(line(session=C.CONDUCTOR_NAME, state=C.ROTATE_MARKER_CLEARED, source="stemd", ts=S4 + 20,
+                     msg="the /clear step has run", rotate={"ask_at": S4 - 10, "set_at": S4}))
+            assert due(S4 + 21) == (True, "%s %s" % (C.CONDUCTOR_NAME, st)), (st, "wakes when the marker is cleared")
+        # the writer picks every other field, so none of them may talk the line down to a quieter rule
+        for st in C.NEVER_SKIP_OWN_STATES:
+            for src in (C.KEY_LEDGER_SOURCE, "stemd", "sweep", "board", "runner/box-a", ""):
+                ev = C.parse_event(line(session=C.CONDUCTOR_NAME, state=st, source=src, msg="routine", snoozed="orchard",
+                                        viewer=True, job={"outcome": "done", "exit_code": 0}, ask={"id": "20991201-abc123"},
+                                        claude_version={"behind": 0}, env={"kind": "ack", "from": C.CONDUCTOR_NAME, "re": "x"}))
+                assert R.rule_verdict(ev, {}, C.CONDUCTOR_NAME) == (R.ESCALATE, "who-may-write:%s" % st), (st, src)
+        # ...and each gets a line of its own in the digest that wake leads to, never a place in a count
+        many = [C.parse_event(line(session=C.CONDUCTOR_NAME, state=st, source="x", msg="m%d" % n))
+                for st in C.NEVER_SKIP_OWN_STATES for n in (1, 2)]
+        got = R.digest([(e,) + tuple(R.rule_verdict(e)) for e in many])
+        got = got.split("\n") if isinstance(got, str) else list(got)
+        assert len([l for l in got if l.startswith("! " + C.CONDUCTOR_NAME)]) == len(many) \
+            and not any(" events" in l for l in got), got
+        C.clear_rotating(C.CONDUCTOR_NAME)
+
         # wait_main on a fake clock: timeout is exit 1 and prints NOTHING
         os.remove(os.path.join(wh, WAIT_STATE))
         C.write_cursor(os.path.getsize(log))
@@ -1898,6 +2110,25 @@ def _selftest_wait(tmp, me):
         buf = io.StringIO()
         assert wait_main(timeout=60, sleep=tick2, clock=lambda: clock[0], out=buf) == 0
         assert buf.getvalue() == DRAIN_LINE + "\n", repr(buf.getvalue())
+        # ...and while the `rotating` marker holds, unread mail does not return it: it
+        # keeps waiting, prints nothing, and returns the drain once the marker's
+        # ROTATING_MAX has run out from set_at, with nobody removing the file.
+        os.remove(os.path.join(wh, WAIT_STATE))
+        clock[0] = T + 10000
+        assert C.write_rotating(C.CONDUCTOR_NAME, int(clock[0]), int(clock[0]) - 30)
+        _set_at = int(clock[0])
+        put(*bound(_set_at - 30, _set_at))
+        put(line(session="lane-b", state="done", last_msg="build is up"))
+        buf = io.StringIO()
+        assert wait_main(timeout=60, sleep=tick, clock=lambda: clock[0], out=buf) == 1
+        assert buf.getvalue() == "", "held: no drain while rotating"
+        buf = io.StringIO()
+        assert wait_main(timeout=C.ROTATING_MAX + 60, sleep=tick, clock=lambda: clock[0],
+                         out=buf) == 0
+        assert buf.getvalue() == DRAIN_LINE + "\n" and clock[0] >= _set_at + C.ROTATING_MAX, \
+            (buf.getvalue(), clock[0] - _set_at)
+        assert C.read_cursor() < os.path.getsize(log), "still never acks"
+        C.clear_rotating(C.CONDUCTOR_NAME)
 
         # THROUGH THE CLI: refuses to ack; times out silent; fires exactly
         env = dict(os.environ, CC_COCKPIT_STATE=wh)

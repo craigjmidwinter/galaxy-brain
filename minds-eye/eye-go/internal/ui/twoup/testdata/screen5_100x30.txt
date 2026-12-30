@@ -1,0 +1,93 @@
+;; typed from spike/5-twoup-side.svg (b0e181f52743) and spike/render.py (639e69963be3) and spike/twoup.py (31ce57f7208d); 100x30.
+;; Screen 5: side by side, the Conductor on the work side (focused) and brainstem watched, both live.
+;; How: the body is typed (RO-17) from the spike's text with render.py's box/hcat layout at this size, its
+;; colours mapped to the skin's roles (d -> dim fg:8, c -> accent fg:6, g -> ok fg:2, y -> warning fg:3,
+;; r -> error fg:1, b -> bold, sel -> selection reverse); the pane's own SGR is kept as the pane sends it.
+;; differences from the spike:
+;; - the chrome is decision 7/11's, not the mock's (EC-08): the header lines with key hints (the shell's, as
+;;     the shell draws them and its own goldens assert), the crumb line and one status line; the mock's
+;;     title bar ("◉ eye │ two-up ... 22:31Z") and its footer of key chips are not drawn.
+;; - the spike's lane names are the demo's (EC-02b): demo-mesh, demo-game, demo-docs.
+;; - the status line counts the demo's 12 sessions; the spike says 14 but names 12.
+;; - the work side's title is RO-04's "conductor · focused (read-only build) · live", not "you type
+;;     here" (nothing is typeable in the read-only build); the watch title drops the mock's trailing "·".
+;; - the box header line is decision 6's (host · project · harness · ● class · age), dim but for the class:
+;;     no "ctx 63%" (S6: no percentage, ctx_limit is not served), no "up 3h12m", and no blank line under it.
+;; - the panes are the demo's one capture of each session (EC-02b): brainstem's carries the lines the spike
+;;     splits between its peek (screen 1) and its mirror (screens 5, 6, 8); the Conductor's ends with the
+;;     typed line as pane text, with no ▌ cursor and no "↵ send to conductor" hint (read-only build).
+;; - no mirror footer ("read-only · streaming · › = cropped, h/l pans"); a cropped row ends in a dim ›.
+;; - the panes say board-sync and stem-report where the spike says board-feed and stem-status: A10's
+;;     word rule (tools/eye_grep_gate.py) forbids those words in non-test code, fakestemd included.
+;; - at 100 columns each side is 50/49 cells, so more rows crop than at the spike's 52.
+;; - rounded corners were the view's; RO-17 made the box square, as the spike draws it.
+host  fabric                 <w> right panel    </> filter  <x> swap        <pgup> scrollback
+stemd fabric ✓               <f> session list   <:> cmd     <|> side/stack  <pgdown> toward live
+asks  3                      <tab> other panel  <z> zoom    <c> conductor   <?> more
+home
+┌► conductor (read-only build) · live ───────────┐ ┌─ ◉ watching brainstem · live ─────────────────┐
+│fabric · conductor · claude · ● waiting · 2s    │ │fabric · galaxy-brain · claude · ● working · 2s│
+│⏺ brainstem is porting the pin-line fixes;      │ │⏺ Porting the board-sync lane-name fix (cdf345›│
+│  I'll route the grade to Daisy when gates      │ │  port/pin-line-fixes-2026-12-22.              │
+│  go green on fleet-node.                       │ │                                               │
+│                                                │ │⏺ Bash(python3 bin/stem-board-sync --selftest) │
+│⏺ Bash(stem-report --work)                      │ │  ⎿ selftest: 31 checks OK                     │
+│  ⎿ 6 lanes working · 1 wedged (demo-mesh)      │ │                                               │
+│                                                │ │⏺ Edit(brainstem/bin/stem-board-sync)          │
+│⏺ demo-mesh has been wedged 14m. Restart it?    │ │  ⎿ Updated with 6 additions and 2 removals    │
+│                                                │ │                                               │
+│───────────────────────────────────────────────›│ │⏺ Drop-and-count (7a57f48): porting the privac›│
+│› yes, restart demo-mesh and tell me why        │ │  One question before the dropped line:        │
+│                                                │ │  should the hourly cap be per runner or globa›│
+│                                                │ │  ✻ Thinking… (12s · esc to interrupt)         │
+│                                                │ │──────────────────────────────────────────────›│
+│                                                │ │>                                              │
+│                                                │ │                                               │
+│                                                │ │                                               │
+│                                                │ │                                               │
+│                                                │ │                                               │
+│                                                │ │                                               │
+│                                                │ │                                               │
+└────────────────────────────────────────────────┘ └───────────────────────────────────────────────┘
+LEFT panel: f, ↑↓, enter · RIGHT panel: w, then enter · tab other panel · ? help · x swap
+stemd fabric ✓  │  12 sessions · 3 asks
+;;; attrs
+aaaaaabbbbbb.................ccc................ccc.........ccc.............cccccc
+aaaaaa.......d...............ccc................ccc.........ccc.............cccccccc
+aaaaaa.......................ccccc..............ccc.........ccc.............ccc
+eeee
+bbffffffffffffffffffffffffffffffffffffbbbbbbbbbbbb.aafffffffffffffffffffffffffffffaaaaaaaaaaaaaaaaaa
+baaaaaaaaaaaaaaaaaaaaaaaaaaaaaad........aaaaa....b.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad........aaaaaa
+bb...............................................b.ab.............................................ga
+b................................................b.a...............................................a
+b................................................b.a...............................................a
+b................................................b.ab.ffff.........................................a
+bb.ffff..........................................b.a..g.dddddddddddddddddddddd.....................a
+b..g.............................................b.a...............................................a
+b................................................b.ab.ffff.........................................a
+bb...............................................b.a..g............................................a
+b................................................b.a...............................................a
+bggggggggggggggggggggggggggggggggggggggggggggggggb.ab.............................................ga
+bb...............................................b.a...............................................a
+b................................................b.a..............................................ga
+b................................................b.a..h.gggggggggggggggggggggggggggggggggg.........a
+b................................................b.aggggggggggggggggggggggggggggggggggggggggggggggga
+b................................................b.ag..............................................a
+b................................................b.a...............................................a
+b................................................b.a...............................................a
+b................................................b.a...............................................a
+b................................................b.a...............................................a
+b................................................b.a...............................................a
+b................................................b.a...............................................a
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+............c..cc..ccccc................c.......ccccc...ccc...............c........c
+
+;;; styles
+a = fg:8
+b = fg:6
+c = bold fg:4
+d = fg:2
+e = bold fg:6
+f = bold
+g = dim
+h = fg:5

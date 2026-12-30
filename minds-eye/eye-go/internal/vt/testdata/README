@@ -1,0 +1,3 @@
+mirror.ansi: a representative agent TUI screen, 104 columns (SGR colours, wide runes, box lines),
+written for EC-05. It stands in for the spike's mirror text (spike/twoup.py:16-28) until Bosun
+supplies the spike.

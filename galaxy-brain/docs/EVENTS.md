@@ -1018,8 +1018,21 @@ it carries no `seq`, and the fold ignores it.
 
 Written on the local bus by brainstem's `stem-grant check --emit-clearance` (`source` `stem-grant`) and read by
 `galaxybrain/clearance.py`. Its payload is `clearance`: `id` (`c-` plus 12 hex), `capability`, `target`, `actor`,
-`grant_id`, `verified` (`signed` or `attested`) and `expires_at`. It is single use and never mirrored between machines.
+`grant_id`, `verified` (`signed` or `attested`), `expires_at` and, for `eye-act` only, `digest` (the sha256 of the
+device's token: not a secret). It is single use and never mirrored between machines.
 The full row is in [brainstem's schema](../../brainstem/schema/events.md).
+
+**What spending one for `eye-act` checks.** `gb peer-token accept-device --scope eye-act` skips a line that names no
+`actor` or no `grant_id`; whose `ts` is not an integer or is more than 60 s ahead; whose `expires_at` is more than
+3600 s after its `ts`; or whose `digest` is not the digest being accepted. A skipped line does not hide an older good
+one. The claim is a file in `clearances/` beside the bus file, so changing `GB_STATE` does not allow a second use.
+
+**What it does not prove.** A clearance is an interlock between cooperating tools. Whoever can append to this bus as
+this user can write a line that passes all of the above, for any digest; `verified` is the writer's claim. A caller
+that also sets `GB_BUS` (or `CC_COCKPIT_STATE` or `HOME`) chooses which bus is read and where the claim is kept, so a copy of the bus in another
+directory, or a hard link to it there, allows another use (a symlink does not). Nothing here detects either. The
+controls against a forged line are elsewhere: every clearance line and every device change should be audited, and
+each write must carry a signature the device made.
 
 ---
 

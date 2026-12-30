@@ -105,11 +105,13 @@ split. Those are the review checkpoints.
   | A stale `version` | `409`, `code: "version_changed"`: tell the operator the ask changed, re-read it |
   | An exact replay (same version, login and answer) | `200 {"replay": true}`; a double submit is idempotent |
   | A different answer to a request answered on this route | `409`, `code: "different_answer"` |
+  | A request mirrored from another machine | `409`, `code: "asked-elsewhere"` with `origin`, once the signature verified. Nothing is recorded: answer it on the machine that asked |
   | A request resolved some other way (terminal, agent) | `409`, `code: "answered"` |
   | A free-text answer that looks like it carries a secret | `422`, never echoed and never recorded |
   | No `attest`, a signature that does not verify against the pin, a resolver other than `board:<board_login>` from `operator.json`, an `answered_at` more than 301 s before the ask opened, or more than 301 s ahead of stemd's clock | `422`, `code: "bad_attest"` (N5), with a fixed reason and nothing from the body |
   | An `ask_sha256` that is not the open ask's | `409`, `code: "version_changed"` |
-- **Record.** The `ask-resolved` it writes carries `ask.resolver = "board:<login>"`, and the
+- **Record.** The `ask-resolved` it writes carries `ask.resolver = "board:<login>"` (an answer from the eye door
+  carries `eye:<device>` on both lines and is input, never an approval), and the
   `request-responded` record carries `resolver` and `version` (A4). So the board, and a session
   woken by `stem-wait`, can tell the official answer path from anything else that wrote the bus.
   The bus itself has no authenticated sender; P3 closes that.
@@ -126,6 +128,12 @@ split. Those are the review checkpoints.
   `answer_text`) and on `request-responded`. The text is stored byte for byte as signed (F4).
   `ask.text` stays the display summary, because the ask fold shows it as the record's text.
   `/api/decided` items carry `resolver` and `attest` from the first closing line (F7).
+- **The signed text keeps its lines.** A question's `text` is served with its line breaks and inner spaces, so a
+  command block can be copied as it was written. Line ends become LF, trailing spaces and extra blank lines go, and
+  control and format characters other than LF and TAB are dropped. `version` and `ask_sha256` cover that text. An
+  answer signed when the text was one line verifies only with `s1_fallback_before` set, and only for a question
+  opened before it ([API.md, Config files](API.md#config-files-operatorjson-and-answer-keysjson)).
+  That covers grants too: a grant that rests on such an older typed-words answer verifies the same way.
 - **`stem-ask --verify ID`** is what a lane runs before it acts on a board answer. It exits 3 for a
   verified dismissal ("Dismiss / not needed", below), 1 when nothing verifies, and 0
   only for the first `ask-resolved` whose signature verifies against the pin as it stands

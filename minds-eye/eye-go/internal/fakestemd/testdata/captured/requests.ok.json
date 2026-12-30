@@ -1,0 +1,35 @@
+{
+ "request": {
+  "method": "GET",
+  "path": "/api/requests"
+ },
+ "status": 200,
+ "body": {
+  "generated": "2026-12-23T04:26:55Z",
+  "requests": [
+   {
+    "id": "20261201-1a1b1c",
+    "kind": "choose",
+    "store": "board",
+    "project": "(board)",
+    "text": "Which rounding mode for totals?",
+    "opened": "2026-12-23T04:25:35Z",
+    "version": "8b0602ba7699e2fe",
+    "options": [
+     "half even",
+     "half up"
+    ]
+   },
+   {
+    "id": "20261201-a1b2c3",
+    "kind": "answer",
+    "store": "ask",
+    "project": "demo-shop",
+    "text": "Which rounding rule?",
+    "opened": "2026-12-23T04:26:00Z",
+    "version": "e12ade8851285f21",
+    "by": "demo-build"
+   }
+  ]
+ }
+}

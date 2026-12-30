@@ -156,7 +156,10 @@ $GB_STATE (default ~/.fabric, mode 0700 — the directory name predates the rena
                                the next daily run, never start one
   secrets/                     0700, `gb secret`: one secret per 0600 file, <name>.expose beside it (the projects
                                that may receive it) and .receipts.log (puts and removals, never values)
-  clearances/                  one empty 0600 file per grant clearance a consumer has claimed (single use)
+  clearances/                  one empty 0600 file per grant clearance a consumer has claimed (single use).
+                               An `eye-act` claim is kept beside the bus file instead: `clearances/` in
+                               the directory events.jsonl is in. Do not empty it: a claim file is what
+                               stops a clearance, good for at most an hour, from being used twice
   secret-known                 operator-written, optional: `<glob>  # reason` lines `gb secret drift` accepts
   secret-mirror.json           0600, operator-written, optional: where `gb secret mirror` sends ciphertext.
                                Absent = the mirror is off

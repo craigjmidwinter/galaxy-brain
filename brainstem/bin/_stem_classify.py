@@ -25,6 +25,41 @@ def strip_sgr(line):
     return _SGR.sub("", line or "")
 
 
+def _sgr_faint(params, faint):
+    """Is faint (SGR 2) still on after this escape? `\x1b[m` is `\x1b[0m`. The numbers after a 38, 48 or
+    58 are a COLOUR (`38;2;r;g;b`, `38;5;n`), so a 2 or a 0 among them says nothing about faint."""
+    ps, i = (params or "0").split(";"), 0
+    while i < len(ps):
+        p = ps[i] or "0"
+        if p in ("38", "48", "58") and i + 1 < len(ps):
+            i += {"5": 3, "2": 5}.get(ps[i + 1], 2)
+            continue
+        if p == "2":
+            faint = True
+        elif p in ("0", "22"):
+            faint = False
+        i += 1
+    return faint
+
+
+def strip_ghost(line):
+    """Dim runs dropped, then colour off. What is left is what a human typed.
+
+    An unterminated faint run swallows the rest of the line on purpose: a ghost
+    is the last thing painted on a composer row, and the terminal has no more
+    line to reset on."""
+    s = line or ""
+    out, faint, i = [], False, 0
+    for m in _SGR.finditer(s):
+        if not faint:
+            out.append(s[i:m.start()])
+        i = m.end()
+        faint = _sgr_faint(m.group(0)[2:-1], faint)
+    if not faint:
+        out.append(s[i:])
+    return "".join(out)
+
+
 # ----- footer classification -------------------------------------------------
 #
 # Deliberately conservative, in this order: dialog first (typing into a dialog
@@ -176,7 +211,7 @@ _CODEX_COMPOSER_BARE = re.compile(r"^\s*›\s*$")
 # Both used to classify `unknown`. That is FAIL-SAFE — the write gate holds on
 # unknown, so nothing was ever typed into them — and it is not good enough:
 # `unknown` carries no question, so a director cannot mint an ask from it and
-# the session simply goes quiet. bravooutsider-com and midwinter-backup sat on
+# the session simply goes quiet. Two project sessions sat on
 # the trust prompt for thirteen minutes reading `unknown`, and the empty-looking
 # panes were twice misread as a broken detector.
 #
@@ -558,6 +593,31 @@ def _composer_below_ask(rows):
     return False
 
 
+# The permission-mode line under an idle composer: "⏵⏵ auto mode on (shift+tab to cycle)", "⏵⏵ bypass
+# permissions on" (both measured), "⏸ plan mode on" (Claude Code's own wording, no capture here), or the bare hint.
+_MODE_LINE = re.compile(r"^\s*(?:(?:\u23f5\u23f5|\u23f8)\s+[a-z][a-z ]* on\b|\? for shortcuts)", re.I)
+
+
+def _ghost_idle(rows):
+    """True when the composer holds nothing but a GHOST, the faint suggestion Claude Code paints in an
+    empty composer. `rows` still carry their colours: without them a ghost reads like a typed line, and the
+    answer is no. Everything must be there: a rule, one prompt row at column 0 that is empty once its faint
+    text is dropped, a rule, and under it a mode line as the LAST row with anything on it: a slash menu paints more
+    rows there, and so does the shell that got the pane back from a Claude Code that left its last frame behind."""
+    raw = list(rows or [])[-CAPTURE_FOOTER:]
+    plain = [strip_sgr(r).rstrip() for r in raw]
+    at = [i for i, r in enumerate(plain) if _COMPOSER_ANY.match(r)]
+    if not at:
+        return False
+    i = at[-1]
+    if not (plain[i][:1] == "\u276f" and 0 < i < len(plain) - 1
+            and _RULE.match(plain[i - 1]) and _RULE.match(plain[i + 1])):
+        return False
+    under = [r for r in plain[i + 2:] if r.strip()]
+    return len(under) == 1 and bool(_MODE_LINE.match(under[0])) \
+        and bool(_COMPOSER_BARE.match(strip_ghost(raw[i])))
+
+
 def classify(lines, harness="claude"):
     """Harness-dispatched footer classification.
 
@@ -578,10 +638,13 @@ def classify(lines, harness="claude"):
 
     strip_sgr is a no-op on rows that have none, so this costs plain callers
     nothing and removes the whole class."""
-    lines = [strip_sgr(l) for l in (lines or [])]
+    raw, lines = list(lines or []), [strip_sgr(l) for l in (lines or [])]
     if harness == "codex":
         return _classify_codex(lines)
-    return _classify_claude(lines)
+    f = _classify_claude(lines)
+    if f.state == "unknown" and _ghost_idle(raw):
+        return Footer("prompt-idle", f.nudge, "\u276f")      # a dialog, a spinner or an error was ruled out first
+    return f
 
 
 def classifier_sha(full=False):
@@ -610,6 +673,45 @@ def selftest():
     shell = ["you@fabric:~$ "]
     assert classify(shell).state == "never-started", classify(shell)
     assert classify([]).state == "never-started", classify([])   # an empty pane: no agent
+    # a GHOST in the composer (captured 2026-12-24 on 2.1.357, U+00A0 after the prompt) is an empty composer...
+    mode = "\x1b[39m  \x1b[38;5;220m\u23f5\u23f5 auto mode on \x1b[38;5;248m(shift+tab to cycle)\x1b[39m"
+    ghost = "\x1b[39m\u276f\u00a0\x1b[2mTry \"edit <filepath> to\u2026\"\x1b[0m"
+    fresh = [rule, ghost, rule, mode]
+    for m in (mode, "  \u23f5\u23f5 bypass permissions on", "  \u23f8 plan mode on (shift+tab to cycle)", "  ? for shortcuts"):
+        assert classify([rule, ghost, rule, m]).state == "prompt-idle", (m, classify([rule, ghost, rule, m]))
+    # ...and never outranks a dialog, a running turn or a fatal error on the same screen
+    for above, want in ((["Do you want to proceed?", "\u276f 1. Yes", "  2. No"], "dialog"),
+                        (["\u273b Cooking\u2026 (12s \u00b7 esc to interrupt)"], "working"),
+                        (["\u23fa API Error: 500 Internal server error"], "dead")):
+        assert classify(above + fresh).state == want, (want, classify(above + fresh))
+        assert classify(above + [rule, "\u276f ", rule, mode]).state == want, want
+    assert classify([rule, ghost, rule, "  \u23f5\u23f5 auto mode on (shift+tab to cycle) \u00b7 esc to interrupt"]).state == "working"
+    assert classify(["Do you want to proceed?", "\u276f 1. Yes", "  2. No", mode]).state == "dialog"
+    # whatever is not certain stays unknown
+    typed = "\x1b[39m\u276f\u00a0"
+    for what, rows in (("no colours: a ghost and a typed line look the same", [strip_sgr(r) for r in fresh]),
+                       ("typed text", [rule, typed + "fix the parser", rule, mode]),
+                       ("typed text, then faint text", [rule, typed + "fix\x1b[2m the parser\x1b[0m", rule, mode]),
+                       ("a ghost painted in a colour", [rule, ghost.replace("[2m", "[38;5;248m"), rule, mode]),
+                       ("colour 2 is green, not faint", [rule, typed + "\x1b[38;5;2mfix it\x1b[39m", rule, mode]),
+                       ("true colour is not faint", [rule, typed + "\x1b[38;2;9;9;9mfix it\x1b[39m", rule, mode]),
+                       ("no mode line", [rule, ghost, rule]),
+                       ("another line under the composer", [rule, ghost, rule, "  something else"]),
+                       ("no rule above", ["text", ghost, rule, mode]),
+                       ("a shell under a frame Claude Code left behind", [rule, ghost, rule, mode, "user@host:~$ "]),
+                       ("a bare shell prompt under it, past a blank row", [rule, ghost, rule, mode, "", "$ "]),
+                       ("background colour 2", [rule, typed + "\x1b[48;5;2mfix it\x1b[49m", rule, mode]),
+                       ("underline colour 2", [rule, typed + "\x1b[58;5;2mfix it\x1b[59m", rule, mode]),
+                       ("the colon form is not parsed: it stays as text and holds", [rule, typed + "\x1b[38:5:2mfix it\x1b[39m", rule, mode]),
+                       ("a menu under it", [rule, ghost, rule, mode, "  \u276f /clear   Start a new session"])):
+        assert classify(rows).state == "unknown", (what, classify(rows))
+    assert classify([rule, ghost, rule, mode, "", "\x1b[39m  "]).state == "prompt-idle", "blank rows under it are nothing"
+    assert classify([rule, "\x1b[39m\u276f\u00a0\x1b[2mTry\x1b[38;5;0m this\x1b[0m", rule, mode]).state == "prompt-idle", \
+        "faint, then a separate colour: still faint"
+    assert _sgr_faint("48;5;2", False) is False and _sgr_faint("58;5;2", False) is False \
+        and _sgr_faint("38;5;0", True) is True, "background, underline, and a colour 0 that resets nothing"
+    assert _sgr_faint("2;38;5;0", False) is True and _sgr_faint("38;5;2", False) is False \
+        and _sgr_faint("38;2;0;2;0;2", False) is True and _sgr_faint("", True) is False, "colour numbers"
     with open(os.path.abspath(__file__), "rb") as f:
         body = f.read()
     assert classifier_sha() == hashlib.sha256(body.replace(b"\r\n", b"\n")).hexdigest()[:12]

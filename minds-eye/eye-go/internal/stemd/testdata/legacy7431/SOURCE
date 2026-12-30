@@ -1,0 +1,33 @@
+RO-16 legacy7431 adapter fixtures: the live pin's read shapes.
+Every fixture: pin vs main per SC-00: differs in health (lan_suppressed) and asks (overview_origin); screen, fleet,
+federation, board, bus, dialog identical.
+
+Captured (tools/eye_capture_legacy7431.py, then capture.py in this folder) on a test machine, 2026-12-23T04:23Z, from a scratch stemd started from
+this checkout's brainstem/bin/stemd (build 3c1574eb4a64, the sha256 prefix of bin/stemd that health
+reports), on a free loopback port with --loopback-only
+--no-nudge --no-watch, under a temp HOME, CC_COCKPIT_STATE, GB_STATE and TMUX_TMPDIR (a private tmux
+server, two disposable sessions alpha and beta). Never fabric.
+
+file                 status  content-type                       source
+health.json          200     application/json; charset=utf-8    captured
+fleet.json           200     application/json; charset=utf-8    captured
+federation.json      200     application/json; charset=utf-8    captured (no runners configured)
+screen-alpha.json    200     application/json; charset=utf-8    captured (GET /api/screen/alpha)
+screen-nosuch.json   404     application/json; charset=utf-8    captured (GET /api/screen/nosuch)
+asks.json            200     application/json; charset=utf-8    derived: captured from an empty store, then two
+                                                                items added by hand in open_asks' shape (_stem.py)
+asks-pin.json        200     application/json; charset=utf-8    pin-shaped per SC-00: asks.json plus overview_origin,
+                                                                on the body (where the pin serves it) and on each item
+board.json           200     application/json; charset=utf-8    captured (empty store)
+sessions-index.json  404     application/json; charset=utf-8    captured (the pin has no such route)
+events.sse           200     text/event-stream; charset=utf-8   captured (two lines appended to the bus)
+health-pin.json      200     application/json; charset=utf-8    pin-shaped per SC-00: health.json without lan_suppressed
+health-runner.json   200     application/json; charset=utf-8    derived: health.json plus federation.conductor
+                                                                "pinned" (brainstem/docs/API.md: a RUNNER's
+                                                                health adds federation.conductor)
+
+Shapes the adapter meets (measured here): fleet rows serve `created` and `pane_pid` as strings; `snoozed`
+and `last_turn` are null; no clients, window_size, mux, ctx_tokens or ctx_limit. Health has no
+eye_contract, features, door or conductor. A local screen has no cols, cursor or captured_at, carries
+`html` beside `text`, and `rows` is the number of lines captured. Its 404 is {"error":"no such session"}
+with no `code`.

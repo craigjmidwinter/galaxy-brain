@@ -51,7 +51,9 @@ Everything else is built on knowing that state:
   the whole log starts nothing twice.
 - **One record of everything.** The event log is a text file, appended to and never rewritten. `grep` works.
 
-About 205,000 lines of standard-library Python, with no third-party packages required. 4,085 tests in galaxy-brain, 485 in minds-eye and 88 suites in brainstem; CI runs on
+What you install is about 205,000 lines of standard-library Python, with no third-party packages required. The
+Go version of `eye`, still in progress and not installed, carries its dependencies in its own `vendor/` folder.
+4,100 tests in galaxy-brain, 485 in minds-eye and 88 suites in brainstem; CI runs on
 Linux under Python 3.8, 3.12 and 3.14.
 
 ## A day on the author's fleet
@@ -73,7 +75,7 @@ work lanes on cloud machines when yours are full. Here is what of that exists.
 | | where it stands |
 |---|---|
 | **Supervision:** every session on every machine and its state, the conductor, once-only jobs on the machine that fits, one log | In this release. |
-| **Agents on different machines messaging each other and working together** | The conductor can send a message to a session on a paired machine: signed, reviewed, and off by default ([REMOTE-SEND.md](brainstem/docs/REMOTE-SEND.md)). It is supported only over an SSH tunnel, until the security fix in [Status](#status-v02-one-operator) ships. Agents on different machines working together, beyond that, is designed, not built. |
+| **Agents on different machines messaging each other and working together** | The conductor can send a message to a session on a paired machine: signed, reviewed, and off by default ([REMOTE-SEND.md](brainstem/docs/REMOTE-SEND.md)). It is supported only over an SSH tunnel, until the security fix in [Status](#status-v03-one-operator) ships. Agents on different machines working together, beyond that, is designed, not built. |
 | **Extra work lanes on cloud machines** | Partly. `gb lane` starts, holds and takes down lanes on machines you already have, once you write a policy file. Code to start, cap and delete cloud machines on your own account exists, tested only against fakes; adding one to the fleet in one step doesn't work yet. A Docker lane provider is in, off by default and not proven on a real host; a container limits what a lane can reach, and it is not a sandbox. |
 
 ## Try it
@@ -103,14 +105,14 @@ back as they were before your first install, so later edits to them are lost; a 
 [Full install, and exactly what it changes](docs/INSTALL.md) · [Windows](docs/INSTALL-WINDOWS.md) ·
 [More machines](docs/INSTALL.md#more-machines)
 
-## Status: v0.2, one operator
+## Status: v0.3, one operator
 
 | | |
 |---|---|
 | **Solid** | One machine: sessions and their state, the conductor, the Inbox, jobs. macOS and Linux. |
 | **Works, with care** | Jobs across your own machines. Runners check that your conductor signed each job. Connect machines over SSH tunnels for now: a machine still sends its credential before it has checked who it is talking to ([SECURITY.md](SECURITY.md)). Don't treat the LAN as a security boundary. |
 | **Experimental** | Windows, feature by feature in [docs/WINDOWS.md](docs/WINDOWS.md). Short-lived cloud machines on your own AWS or DigitalOcean account, under a cost cap: off by default, tested against fakes, not yet on a real account. |
-| **Off by default** | Sending to a session on another machine, lanes, projects, the key and secret tools, links between machines, and signed answers from a viewer. Each needs a setup step you take yourself ([CHANGELOG.md](CHANGELOG.md)). |
+| **Off by default** | Sending to a session on another machine, lanes, projects, the key and secret tools, links between machines, signed answers from a viewer, and sends, answers and chat reading from a paired eye device (the server side; no viewer here uses it yet). Each needs a setup step you take yourself ([CHANGELOG.md](CHANGELOG.md)). |
 | **Not in this release** | Adding a cloud machine to the fleet in one step. Autoscaling. Answering a question with one click: the cockpit shows questions; you answer them with `stem-answer-sign` or [a small signed client](brainstem/examples/client/README.md). |
 | **Not what it's for** | Shared machines, other people's code, or untrusted input. Jobs and the conductor run as you, with no sandbox. |
 
@@ -176,7 +178,8 @@ Each layer has one job and does not reach into the others (`tools/boundaries.py`
 
 - [`galaxy-brain/`](galaxy-brain/README.md): the mechanism: jobs, runners, placement, the bus, federation.
 - [`brainstem/`](brainstem/README.md): orchestration: sessions, the daemon, asks, the sweep.
-- [`minds-eye/`](minds-eye/README.md): the interface: `eye`.
+- [`minds-eye/`](minds-eye/README.md): the interface: `eye`. A Go version, one static binary, is in
+  progress in [`minds-eye/eye-go/`](minds-eye/eye-go/README.md); nothing installs it yet.
 - [stemd's HTTP API](brainstem/docs/API.md) (every route, its auth and its stability) and [a client written against it](brainstem/examples/client/README.md): list sessions and asks, answer an ask. The runner's own API is [galaxy-brain/docs/API.md](galaxy-brain/docs/API.md).
 - [The cockpit](brainstem/docs/COCKPIT.md): stemd's main page at `:7431/`: every session on every machine, the conductor's
   conversation, one session's thread, and the Inbox of what is waiting on you.

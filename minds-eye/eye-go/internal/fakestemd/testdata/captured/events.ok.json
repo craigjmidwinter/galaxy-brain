@@ -1,0 +1,235 @@
+{
+ "request": {
+  "method": "GET",
+  "path": "/events"
+ },
+ "status": 200,
+ "body": [
+  {
+   "ts": 1797999910,
+   "session": "fsession/fabric/demo-build",
+   "state": "session-started",
+   "source": "session-daemon",
+   "sess": {
+    "kind": "agent",
+    "labels": {
+     "project": "demo-shop"
+    }
+   },
+   "schema": 1
+  },
+  {
+   "ts": 1797999911,
+   "session": "fsession/fabric/demo-review",
+   "state": "session-started",
+   "source": "session-daemon",
+   "sess": {
+    "kind": "agent",
+    "labels": {
+     "project": "demo-docs"
+    }
+   },
+   "schema": 1
+  },
+  {
+   "ts": 1797999940,
+   "session": "demo-build",
+   "window": "",
+   "state": "working",
+   "msg": "demo",
+   "cwd": "",
+   "ntype": "",
+   "source": "hook",
+   "last_msg": "",
+   "schema": 1
+  },
+  {
+   "ts": 1797999950,
+   "session": "demo-build",
+   "state": "session-state",
+   "source": "stemd",
+   "msg": "working",
+   "liveness": {
+    "id": "fabric/demo-build/%0@1797999910",
+    "host": "fabric",
+    "session": "demo-build",
+    "project": "demo-shop",
+    "harness": "claude",
+    "instance": "%0:4000:1797999910",
+    "state": "working",
+    "prev": "idle",
+    "since": 1797999950,
+    "observed_at": 1797999950,
+    "source": "stemd"
+   },
+   "schema": 1
+  },
+  {
+   "ts": 1797999960,
+   "session": "demo-shop",
+   "window": "",
+   "state": "ask-opened",
+   "msg": "Which rounding rule?",
+   "cwd": "",
+   "ntype": "",
+   "source": "stem-ask",
+   "last_msg": "",
+   "ask": {
+    "id": "20261201-a1b2c3",
+    "project": "demo-shop",
+    "by": "demo-build",
+    "text": "Which rounding rule?",
+    "src_offset": 0
+   },
+   "schema": 1
+  },
+  {
+   "ts": 1797999920,
+   "session": "demo-docs",
+   "window": "",
+   "state": "ask-opened",
+   "msg": "Keep the old logo?",
+   "cwd": "",
+   "ntype": "",
+   "source": "stem-ask",
+   "last_msg": "",
+   "ask": {
+    "id": "20261201-d4e5f6",
+    "project": "demo-docs",
+    "by": "demo-review",
+    "text": "Keep the old logo?"
+   },
+   "schema": 1
+  },
+  {
+   "ts": 1797999970,
+   "session": "demo-docs",
+   "window": "",
+   "state": "ask-resolved",
+   "msg": "",
+   "cwd": "",
+   "ntype": "",
+   "source": "stem-ask",
+   "last_msg": "",
+   "ask": {
+    "id": "20261201-d4e5f6",
+    "project": "demo-docs",
+    "by": "demo-review"
+   },
+   "schema": 1
+  },
+  {
+   "ts": 1798000001,
+   "session": "",
+   "window": "",
+   "state": "daemon-start",
+   "msg": "stemd started \u2014 build 0123456789ab (e9b3315e06), pid 4242, after a crash, a kill or a first start (no clean-stop mark): check @cc_role and the held sends. Anything committed before this line is live; anything after it is not, until the next restart.",
+   "cwd": "",
+   "ntype": "",
+   "source": "stemd",
+   "build": "0123456789ab",
+   "commit": "e9b3315e06",
+   "after": "unclean",
+   "classifier": "20909f1654fa1878cc7331f56c754037015387491737606ac70af54936f21b5d",
+   "schema": 1
+  },
+  {
+   "ts": 1798000001,
+   "session": "",
+   "window": "",
+   "state": "host-pass",
+   "msg": "host fabric: 2 pane(s) on the record",
+   "cwd": "",
+   "ntype": "",
+   "source": "stemd",
+   "last_msg": "",
+   "liveness": {
+    "host": "fabric",
+    "records": 2,
+    "classifier": "20909f1654fa1878cc7331f56c754037015387491737606ac70af54936f21b5d",
+    "observed_at": 1798000001,
+    "source": "stemd"
+   },
+   "schema": 1
+  },
+  {
+   "ts": 1798000003,
+   "session": "",
+   "window": "",
+   "state": "session-unowned",
+   "msg": "session fabric:demo-build %0@1797999999 has no placement: place it with its project (stem-place)",
+   "cwd": "",
+   "ntype": "",
+   "source": "stemd",
+   "last_msg": "",
+   "liveness": {
+    "id": "fabric/demo-build/%0@1797999999",
+    "host": "fabric",
+    "session": "demo-build",
+    "logical": "demo-build",
+    "project": "",
+    "harness": "claude",
+    "instance": "%0:1802489:1797999999",
+    "state": "working",
+    "prev": "working",
+    "since": 1798000001,
+    "observed_at": 1798000003,
+    "source": "stemd"
+   },
+   "schema": 1
+  },
+  {
+   "ts": 1798000003,
+   "session": "",
+   "window": "",
+   "state": "session-unowned",
+   "msg": "session fabric:demo-review %1@1798000000 has no placement: place it with its project (stem-place)",
+   "cwd": "",
+   "ntype": "",
+   "source": "stemd",
+   "last_msg": "",
+   "liveness": {
+    "id": "fabric/demo-review/%1@1798000000",
+    "host": "fabric",
+    "session": "demo-review",
+    "logical": "demo-review",
+    "project": "",
+    "harness": "claude",
+    "instance": "%1:1802494:1798000000",
+    "state": "dialog",
+    "prev": "dialog",
+    "since": 1798000001,
+    "observed_at": 1798000003,
+    "source": "stemd"
+   },
+   "schema": 1
+  },
+  {
+   "ts": 1798000008,
+   "session": "demo-build",
+   "window": "%0",
+   "state": "queued",
+   "msg": "demo: accepted, not yet typed",
+   "cwd": "",
+   "ntype": "",
+   "source": "stemd",
+   "mid": "demo00.1",
+   "last_msg": "invented",
+   "sender_how": "none",
+   "sender_why": "no peer (not the unix socket)",
+   "schema": 1
+  },
+  {
+   "ts": 1798000008,
+   "session": "demo-build",
+   "window": "@0",
+   "state": "focus",
+   "msg": "mirror focus -> demo-build",
+   "cwd": "",
+   "ntype": "",
+   "source": "stem-focus",
+   "last_msg": "",
+   "schema": 1
+  }
+ ]
+}

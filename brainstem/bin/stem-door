@@ -28,8 +28,12 @@ Verbs (a closed table):
 Config, under $CC_COCKPIT_STATE, each a regular file owned by this user with no group or other
 bits (else the door is off and every call exits 3):
   door-callers.json   {"programs": {"tmux": ABS, "stem-send": ABS},
+                       "personal_sessions": ABS,
                        CALLER: {"verbs": [...], "sessions": [fnmatch globs]}, ...}
   door-protected      optional; one session name per line: never typed into
+`type` needs "personal_sessions": the JSON list of the operator's own sessions (sshd starts the door, so it
+never sees stemd's $STEM_PERSONAL_SESSIONS); an empty list is fine. Without the key, or with a list that is missing or
+cannot be trusted, `type` exits 3 for every session; a listed session is never typed into.
 
 Rate limits per caller (door-rate.json): read verbs 30/min and 1800/h, exec verbs 10/min and 100/h,
 refused calls (exit 2, 3 or 7) 60/min and 600/h. `type` waits at most 10 s for all of stdin.
@@ -39,13 +43,15 @@ Every call appends one line (over the refusal limit: one a minute) to door.log: 
 
 Exit codes: 0 done · 1 failed (tmux, or stem-send exited other than 0/2) · 2 bad request (no
 command, bad argument, payload too big or not text) · 3 refused (door off, unknown caller, verb
-or session not allowed, protected session) · 5 stem-send refused: the pane shows a dialog ·
+or session not allowed, protected or personal session, no usable personal list) · 5 stem-send refused: the pane shows a dialog ·
 7 rate limit.
 
 docs/DOOR.md is the full contract.
 """
+import contextlib
 import fnmatch
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -100,6 +106,8 @@ OK, FAILED, BAD, REFUSED, DIALOG, RATE = 0, 1, 2, 3, 5, 7
 
 CALLERS_FILE = "door-callers.json"
 PROTECTED_FILE = "door-protected"
+# the config key that names the operator's own sessions list (never a caller: CALLER_RE has no "_")
+PERSONAL_KEY = "personal_sessions"
 RATE_FILE = "door-rate.json"
 LOG_FILE = "door.log"
 LOCK_FILE = "door.lock"
@@ -174,7 +182,8 @@ def _program(progs, name):
 
 
 def load_config(home):
-    """{"programs": {...}, "callers": {...}, "protected": set}. Done(3) for anything wrong."""
+    """{"programs": {...}, "callers": {...}, "protected": set, "personal": the PERSONAL_KEY value as it stands
+    (check_personal judges it, for `type` only)}. Done(3) for anything else wrong."""
     raw = read_private(os.path.join(home, CALLERS_FILE))
     try:
         doc = json.loads(raw.decode("utf-8"))
@@ -186,7 +195,7 @@ def load_config(home):
     programs = {"tmux": _program(progs, "tmux"), "stem-send": _program(progs, "stem-send")}
     callers = {}
     for k, v in doc.items():
-        if k == "programs" or not CALLER_RE.match(k) or not isinstance(v, dict):
+        if k in ("programs", PERSONAL_KEY) or not CALLER_RE.match(k) or not isinstance(v, dict):
             continue
         verbs, globs = v.get("verbs"), v.get("sessions")
         if (isinstance(verbs, list) and isinstance(globs, list)
@@ -200,7 +209,7 @@ def load_config(home):
         except UnicodeError:
             raise Done(REFUSED, "door is off: %s is not UTF-8" % PROTECTED_FILE)
         protected = {ln.strip() for ln in ptext.splitlines() if ln.strip() and not ln.strip().startswith("#")}
-    return {"programs": programs, "callers": callers, "protected": protected}
+    return {"programs": programs, "callers": callers, "protected": protected, "personal": doc.get(PERSONAL_KEY)}
 
 
 # ----- the request -----------------------------------------------------------
@@ -532,6 +541,34 @@ def child_env(environ, tmux):
     return env
 
 
+def check_personal(named, session, rec):
+    """Done(3) unless `session` may be typed into as far as the operator's own sessions go. `named` is the
+    config's PERSONAL_KEY: the absolute path of the list. FAIL CLOSED: sshd starts the door, so it does not
+    see stemd's $STEM_PERSONAL_SESSIONS and cannot tell "no list" from "a list it was not told about". There is
+    no word for "no list": an empty list file says that, and stemd reads the same file. The list is read fresh,
+    by the eye's own reader and trust test (_stem_eyewrite.personal_state) and matched by the one rule every
+    path shares (_stem_remote_send.listed). Nothing said here names the path or a session on the list: the
+    reader's own stderr line carries the path, so it is dropped; the audit `rule` says which case it was."""
+    if not isinstance(named, str) or not os.path.isabs(named):
+        rec["rule"] = "personal-list-unset"
+        raise Done(REFUSED, 'type is off: %s needs "%s": the absolute path of the JSON list of the operator\'s own '
+                            'sessions (an empty list is fine: docs/DOOR.md)' % (CALLERS_FILE, PERSONAL_KEY))
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            import _stem_eyewrite as EW
+            import _stem_remote_send as RSEND
+            state, what = EW.personal_state(named, named=True)
+            mine = state == "ok" and RSEND.listed(session, what)
+    except Exception:                   # noqa: BLE001 - whatever went wrong, the list was not read
+        state, mine = "unreadable", False
+    if state != "ok":
+        rec["rule"] = "personal-list-unreadable"
+        raise Done(REFUSED, "type is off: the personal session list is missing or cannot be trusted")
+    if mine:
+        rec["rule"] = "personal-session"
+        raise Done(REFUSED, "session is protected")
+
+
 def verb_type(caller, session, text, programs, out, err):
     # -I: stem-send finds its sibling modules from its own real path, so it needs nothing from PYTHON*
     argv = [sys.executable, "-I", programs["stem-send"], session, "[via door: %s] %s" % (caller, text)]
@@ -689,6 +726,7 @@ def _serve(caller, klass, environ, stdin, out, err, now, home, rec, claude, sour
         raise Done(BAD, "type SESSION (the text is stdin)")
     if session in cfg["protected"]:
         raise Done(REFUSED, "session is protected (%s)" % PROTECTED_FILE)
+    check_personal(cfg["personal"], session, rec)       # before stdin is read
     text = read_text(stdin, rec)
     return verb_type(caller, session, text, cfg["programs"], out, err)
 
@@ -1053,6 +1091,17 @@ def selftest():
         cfg_path = os.path.join(state, CALLERS_FILE)
         prot_path = os.path.join(state, PROTECTED_FILE)
         send_log = os.path.join(bindir, "send.log")
+        # the operator's own sessions: outside the state home, as on a real node; on every GOOD config below
+        plist = os.path.join(tmp, "operator-list.json")
+
+        def write_list(text, mode=0o600):
+            if os.path.lexists(plist):
+                os.unlink(plist)
+            with open(plist, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.chmod(plist, mode)
+        LIST = json.dumps({"sessions": [{"host": "any", "session": "demo-mine"}, {"host": "any", "session": "Demo-Own"}]})
+        write_list(LIST)
 
         def write_cfg(doc, mode=0o600):
             if os.path.lexists(cfg_path):
@@ -1096,6 +1145,7 @@ def selftest():
                 os.unlink(os.path.join(state, RATE_FILE))
 
         GOOD = {"programs": {"tmux": tmux_p, "stem-send": send_p},
+                "personal_sessions": plist,
                 "laptop": {"verbs": ["sessions", "pane", "panes", "type"], "sessions": ["demo", "demo-*"]},
                 "reader": {"verbs": ["sessions", "pane", "panes"], "sessions": ["*"]}}
 
@@ -1266,6 +1316,73 @@ def selftest():
         emoji = "\u2764\ufe0f \U0001f44d\U0001f3fd"
         check(door("type demo", stdin=emoji.encode("utf-8"))[0] == OK
               and sends()[-1][-1] == "[via door: laptop] " + emoji, "an emoji selector and a skin tone are typed")
+
+        # THE OPERATOR'S OWN SESSIONS (security review ruling, 2026-12-24): `type` checks the list itself, before
+        # stdin is read and before stem-send, so nothing here depends on stemd. None runs in this state home
+        # (stemd down), and the fake stem-send would type whatever it was given: it must never be started.
+        def refused(target, rule, what):
+            reset_rate()
+            n0 = len(sends())
+            rc, o, er = door("type " + target, stdin=b"hi")
+            got = last_log()
+            check(rc == REFUSED and o == "" and got.get("rule") == rule and "sha256" not in got, (what, rc, o, er, got))
+            check(len(sends()) == n0, (what, "stem-send was started"))
+            check(not any(x in er for x in (plist, os.path.basename(plist), "demo-mine", "Demo-Own")),
+                  (what, "the caller is told a listed name or the path", er))
+            return er
+
+        def typed(target, what):
+            reset_rate()
+            n0 = len(sends())
+            rc, o, er = door("type " + target, stdin=b"hi")
+            check(rc == OK and len(sends()) == n0 + 1 and "rule" not in last_log(), (what, rc, o, er))
+
+        typed("demo", "an ordinary session with a good list")
+        for target in ("demo-mine", "demo-MINE", "demo-own"):
+            reset_rate()
+            n0 = len(sends())
+            rc, o, er = door("type " + target, stdin=b"hi")
+            got = last_log()
+            check(rc == REFUSED and er == "stem-door: session is protected\n" and got["rule"] == "personal-session"
+                  and "sha256" not in got and len(sends()) == n0, ("a personal session, in any letter case", target, rc, er))
+        # the list: absent, unsafe, a link, too large, empty, not JSON, too deep, no sessions list -> nothing is typed
+        os.unlink(plist)
+        refused("demo", "personal-list-unreadable", "the named list is missing")
+        os.symlink(os.path.join(tmp, "nowhere.json"), plist)
+        refused("demo", "personal-list-unreadable", "a dangling link")
+        for text, mode, what in ((LIST, 0o620, "group-writable"), (LIST, 0o602, "other-writable"),
+                                 (LIST + " " * 65536, 0o600, "over 64 KiB"), ("", 0o600, "empty"),
+                                 ("{not json", 0o600, "not JSON"), ("[" * 60000, 0o600, "too deep"),
+                                 ("[]", 0o600, "not an object"), ('{"sessions": "demo"}', 0o600, "no sessions list"),
+                                 ('{"sessions": [{"session": "demo-mine "}]}', 0o600, "a name with a space after it"),
+                                 ('{"sessions": [{"session": "demo-mine"}], "sessions": []}', 0o600, "a key there twice")):
+            write_list(text, mode)
+            refused("demo", "personal-list-unreadable", what)
+        os.unlink(plist)
+        os.mkdir(plist)
+        refused("demo", "personal-list-unreadable", "a directory")
+        os.rmdir(plist)
+        write_list(LIST)
+        typed("demo", "the list is read fresh: good again")
+        # the key: absent, not a string, relative, or a word for "no list" -> `type` is off and says what to add
+        NOKEY = {k: v for k, v in GOOD.items() if k != "personal_sessions"}
+        for value in (None, "", 7, [plist], {"verbs": ["type"], "sessions": ["*"]}, os.path.basename(plist),
+                      "~/list.json", "none", "None"):
+            write_cfg(NOKEY if value is None else dict(NOKEY, personal_sessions=value))
+            er = refused("demo", "personal-list-unset", ("the key", value))
+            check('"personal_sessions"' in er and "absolute path" in er, ("it says what to add", er))
+        # ...and the read verbs never needed it
+        write_cfg(NOKEY)
+        reset_rate()
+        for cmd in ("sessions", "panes", "pane demo", "pane demo-mine"):
+            check(door(cmd)[0] == OK or cmd == "pane demo-mine", ("a read verb without the key", cmd))
+            check("rule" not in last_log(), ("a read verb never looks at the list", cmd))
+        check(door("sessions", caller="personal_sessions")[0] == BAD, "the key is not a caller")
+        write_cfg(GOOD)
+        # an empty list file is how to say "none of them"
+        write_list('{"sessions": []}')
+        typed("demo-mine", "an empty list is a good list")
+        write_list(LIST)
 
         # the 11th exec call in a minute
         reset_rate()

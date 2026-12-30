@@ -2781,6 +2781,21 @@ MIDTURN_TEXT_MAX = 2000         # a mid-turn note is short; paste-sized waits fo
 MIDTURN_PREFIX = "(delivered mid-turn) "
 MIDTURN_BATCH_PREFIX = "(delivered mid-turn, %d notes) "
 MIDTURN_OPTION = "@stem_midturn"
+# THE OPERATOR'S OWN SEND FROM THE EYE (2026-12-24, the operator: messages from the eye arrived far later
+# than typed ones, because they waited for the turn to end behind agents' mail). A send the eye door
+# verified (Message.operator, set only by EYEWRITE.EYE_DOOR_MARK, never from a request body) goes ahead
+# of other mail and into a running turn at once: no opt-in, no MIDTURN_AFTER, no MIDTURN_GAP, no prefix
+# (the text already says `[eye:<device>]`), and an attached tmux client does not hold it, because that
+# client is the operator too (psmux still does: it misroutes). EVERY OTHER GATE ABOVE STANDS: never a
+# dialog, never over text in the composer (read twice, then again before the first key), Claude Code
+# only, never a session on the personal list, and Enter only when exactly our text shows.
+OPERATOR_GAP = 1.5              # spacing before the operator's send, instead of C.SEND_GAP
+# A dialog, a pane with no Claude, or a line someone left in the composer holds the operator's send. Older than this, a send so held is refused with a line and
+# never typed, even once the pane is free: by then it would land in another context.
+OPERATOR_HOLD_MAX = 600.0
+# How the eye's own sends ended, for the door's GET /api/queue: this long, at most this many, memory only.
+SETTLED_SECS = 900.0
+SETTLED_MAX = 200
 # the review's fixed list of the operator's own sessions (the same file stem-sweep reads).
 # $STEM_PERSONAL_SESSIONS names it, as it does for stem-sweep and stem-place; unset, it is
 # <state home>/personal-sessions.json. Read ONCE, at import: the daemon's own service
@@ -2788,7 +2803,10 @@ MIDTURN_OPTION = "@stem_midturn"
 # process that can set the daemon's environment can already do more than empty this list).
 PERSONAL_SESSIONS = os.path.expanduser(os.environ.get("STEM_PERSONAL_SESSIONS")
                                        or os.path.join(C.state_home(), "personal-sessions.json"))
-PERSONAL_SESSIONS_MAX = 65536
+# NAMED OR DEFAULT, read once with it: a list the operator NAMED and that is not there is a lost
+# list (a typo, a moved file, an unmounted disk), so it reads as unreadable and refuses. Only the
+# unnamed default may be absent, which is a fresh install and protects nobody extra.
+PERSONAL_NAMED = bool(os.environ.get("STEM_PERSONAL_SESSIONS"))
 
 def midturn_clean(text):
     """The text as it may be typed into a RUNNING turn (review R2): no ESC
@@ -2809,19 +2827,29 @@ def personal_sessions():
     send-hosts uses (RSEND._read_trusted: O_NOFOLLOW, a regular file,
     _stem_winacl.trust_problem on the open file's fstat, at most 64 KiB). One
     that group or other can write, or another user owns, reads as None, which
-    refuses every remote send and every mid-turn send. Absent is None here too
-    (as before); the remote-send guard reads absent as an empty list."""
+    refuses every remote send and every mid-turn send. Absent is None here too:
+    only the remote-send guard reads an absent list as empty, and only the unnamed
+    default (personal_absent)."""
     try:
         text = RSEND._read_trusted(PERSONAL_SESSIONS)
-        if not text or len(text.encode("utf-8")) > PERSONAL_SESSIONS_MAX:
-            return None
-        plist = json.loads(text).get("sessions")
-        if not isinstance(plist, list):
-            return None
-        return {x["session"] for x in plist
-                if isinstance(x, dict) and isinstance(x.get("session"), str)}
-    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return RSEND.parse_personal(text)[0]        # one parser with the eye and the ssh door
+    except Exception:                               # noqa: BLE001 - whatever went wrong, the list was not read
         return None
+
+
+def personal_absent():
+    """True only when there is no personal list and none was named: the unset default does not exist
+    (a fresh install). A named one that is missing, a dangling symlink, and a path that cannot be
+    looked at are all False: the list is there or lost, and personal_sessions() says None."""
+    if PERSONAL_NAMED:
+        return False
+    try:
+        os.lstat(PERSONAL_SESSIONS)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def midturn_pane_info(target):
@@ -2933,6 +2961,30 @@ NUDGE_PANE_EVERY = 2.0
 # never comes is given up after ROTATE_PATIENCE and asked again ROTATE_GAP
 # later. Every step is a bus line under the Conductor's own name, which never
 # wakes it. The size is integers from its transcript tail (C.context_tokens).
+#
+# THE `rotating` MARKER (the security review's plan, part B, 2026-12-23). Between steps 2 and 3
+# nothing may start another Conductor turn, or the brief no longer covers every
+# turn and step 3 gives up (A2, below). A composer Conductor was safe: nothing
+# typed. A background-job Conductor is woken by a Monitor on `stem-events --wait`,
+# and that woke it right after the brief. So once the brief is newer than the ask,
+# this daemon writes C.rotating_path() (C.write_rotating) and withdraws a drain
+# nudge, and its own ROTATE_TEXT, still queued for the pane (the live 2026-12-23
+# abandon: a `--wait` Conductor read rotate-asked on the bus and wrote the brief
+# before the queued line was typed; that line's turn then voided it). If the line
+# was already typed after the brief, A2 excuses that one turn, and only while the
+# line is the sole thing this daemon typed since the brief (Queues._later_turn);
+# while the marker holds, neither this daemon's
+# nudge nor `--wait` wakes the Conductor except for C.marker_wakes on the bus
+# (operator input, and the never-hold set: C.NEVER_HOLD_STATES).
+# It is cleared when the /clear step has run (the resume thread ended) or the
+# rotate is given up, and every reader stops honouring it C.ROTATING_MAX after
+# it was set, so a stuck rotate never mutes the Conductor for longer. Its lines
+# are `rotate-marker-set` / `-cleared`, quiet (C.QUIET_ROTATE_MARKER), and
+# `rotate-marker-expired` / `-overheld`, which wake (session "", security review conditions
+# 2 and 4); at most C.ROTATE_HOLD_CAP of hold per rolling hour.
+# This daemon's nudge reads only its in-memory marker (Queues.marker_live); the
+# file exists for `--wait`, which honours it only when the bus binds it to a real
+# rotate: each rotate line carries `rotate: {ask_at, set_at}` (C.marker_verdict).
 ROTATE_TEXT = "stem-event: rotate"    # fixed and CONTENTLESS, like the nudge
 RESUME_TEXT = "stem-event: resume"
 ROTATE_KEY = "rotate"
@@ -3348,6 +3400,28 @@ def mirrored_history(e, clocks):
     return clocks.get(o, ts) - ts > MIRROR_HISTORY_AFTER
 
 
+def unread_marker_wake():
+    """True iff an unread line (past the Conductor's cursor, within NUDGE_READ_MAX)
+    still wakes a Conductor whose `rotating` marker holds (C.marker_wakes): operator
+    input, or a line in the never-hold set (security review condition 3, C.NEVER_HOLD_STATES).
+    A line that does not parse is neither: the marker's own expiry (C.ROTATING_MAX)
+    and the hour's cap (C.ROTATE_HOLD_CAP) are what bound its wait."""
+    cursor = C.read_cursor()
+    if cursor > bus_size():
+        cursor = 0
+    text, _upto = read_from(cursor, limit=NUDGE_READ_MAX)
+    for line in C.split_bus(text):
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line)
+        except Exception:
+            continue
+        if C.marker_wakes(e):
+            return True
+    return False
+
+
 def noise_key(rung):
     """What a silent gate verdict was read from: the bus file (device, inode, size,
     mtime), the Conductor's cursor, and the ring. None when the bus cannot be stat'ed,
@@ -3402,6 +3476,11 @@ def unread_all_noise(fleet=None, rung=None, pending=None, now=None, asks=None, s
     Returning True means STAY SILENT and leave the bytes unread. They are not
     lost: real traffic from any other session flips this to False on the next
     pass, and the Conductor acks them itself in some future turn.
+
+    ONE LIMIT ON THAT EXEMPTION (security review ruling, 2026-12-24): the name on a line
+    is whatever its writer put there, so a line of a kind that changes who may write,
+    send, answer or join (C.NEVER_SKIP_OWN_STATES) is mail under the Conductor's name
+    too, whatever its source or origin.
 
     THE FABRIC HEARTBEAT, the second exemption and the reason this stopped being
     called `unread_all_conductor`. `runner-health` from a `runner/*` source is a
@@ -3517,6 +3596,11 @@ def unread_all_noise(fleet=None, rung=None, pending=None, now=None, asks=None, s
         except Exception:
             return False
         if not isinstance(e, dict):
+            return False
+        if C.never_skip_own(e, CONDUCTOR):
+            # WHO MAY WRITE, UNDER THE CONDUCTOR'S OWN NAME (C.NEVER_SKIP_OWN_STATES):
+            # any writer can put any name on a line, so a grant, key, device or join
+            # change filed there is mail, ahead of the self-skip and the quiet table.
             return False
         if e.get("session") == CONDUCTOR:
             continue                                    # its own turn-end noise
@@ -3723,6 +3807,11 @@ def conductor_footer(rows, harness="claude"):
 # pane, and an age cap would drop it on a five-second restart. Down longer than
 # DOWNTIME_MAX, everything journalled is `send-lost`; REQUEUE_AGE_MAX is only a
 # backstop. Each send-lost names the limit that fired.
+# AN EYE SEND IS THE EXCEPTION: words the operator typed for that moment, and the restart took
+# its ten-minute limit away (the mark is not journalled). So it goes back in the queue only
+# within EYE_REQUEUE_AGE_MAX of being accepted, and waits there no longer than that either
+# (_expire_restored_eye). `source` is what the journal says; a caller
+# that claims "eye" only makes its own send expire sooner.
 #
 # DOWNTIME is measured from the later of two things the dead daemon left: the
 # journal's mtime, touched every JOURNAL_BEAT seconds and at a clean stop, and
@@ -3732,7 +3821,18 @@ HELD_JOURNAL = "held-sends.json"
 HELD_SCHEMA = "held-sends/1"
 DOWNTIME_MAX = 900.0          # down longer than this -> nothing is requeued
 REQUEUE_AGE_MAX = 86400.0     # held longer than this -> never requeued
+EYE_REQUEUE_AGE_MAX = 900.0    # an eye send accepted longer ago than this -> never requeued, and never typed once requeued
+EYE_AT_SLACK = 60.0            # ...nor one whose time is further ahead than this: the clock went back, so its age is unknown
 JOURNAL_BEAT = 30.0           # seconds between journal mtime touches
+
+
+def eye_send_over(msg, now):
+    """May a restored eye send no longer be typed? Too old, or accepted at a time that has not come yet."""
+    return now - msg.at > EYE_REQUEUE_AGE_MAX or msg.at > now + EYE_AT_SLACK
+
+
+def eye_send_age(msg, now):
+    return C.fmt_secs(now - msg.at) if msg.at <= now else "an unknown time (the clock went back)"
 
 
 HELD_BAD_KEEP = 3              # unreadable journals kept aside (they hold text)
@@ -4167,7 +4267,7 @@ class Message(object):
                  "born", "restored", "sender", "sender_how", "sender_why",
                  "deferred", "enter_at", "empty_between", "paste_unseen",
                  "midturn", "batch", "unentered", "batch_of", "collision",
-                 "unverified", "env", "unenveloped")
+                 "unverified", "operator", "blocked", "env", "unenveloped")
 
     def __init__(self, mid, target, session, text, source, collapse=None,
                  at=None, allow_dead=True, harness=None, actor=""):
@@ -4239,6 +4339,10 @@ class Message(object):
         # composer, and the only thing `_event` keys `verified: false` on
         # (the fabric review's follow-up on a1ff3db): a field, not a word.
         self.unverified = False
+        # THE OPERATOR'S OWN, verified by the eye door in THIS daemon (OPERATOR_GAP's block). Not
+        # journalled: after a restart it is an ordinary held send, whatever the journal says.
+        self.operator = False
+        self.blocked = None             # (when, why, let mail pass) a dialog, no Claude or a draft last held this eye send
 
     def journal_entry(self):
         return {"id": self.id, "target": self.target, "session": self.session,
@@ -4257,7 +4361,8 @@ class Message(object):
         for k in ("id", "target", "session", "text", "source"):
             if not isinstance(ent.get(k), str) or (k != "source" and not ent.get(k)):
                 raise ValueError("entry has no %s" % k)
-        if not isinstance(ent.get("at"), (int, float)) or isinstance(ent.get("at"), bool):
+        # finite and after 1970 (NaN fails both tests): with 0 the send would count as accepted just now
+        if type(ent.get("at")) not in (int, float) or not 0 < ent["at"] < 1e11:
             raise ValueError("entry has no time")
         msg = cls(ent["id"], ent["target"], ent["session"], ent["text"], ent["source"],
                   ent.get("collapse") if isinstance(ent.get("collapse"), str) else None,
@@ -4363,6 +4468,7 @@ class Queues(object):
         self.midturn_after = MIDTURN_AFTER  # None turns mid-turn delivery off
         self.midturn_gap = MIDTURN_GAP
         self._midturn_at = {}   # target -> when a mid-turn note was last typed there (R3)
+        self._wake = threading.Event()  # an operator's send does not wait for the next DRAIN_EVERY
         self._recheck = []      # [(due, target, Message)] after a send-unsubmitted
         self.asked = 0          # asks minted by that recheck
         self._append = C.append_event
@@ -4391,6 +4497,10 @@ class Queues(object):
         # so a brief written BEFORE a later turn's input is known stale (A2).
         self.rotate_hold = None
         self.typed_at = {}
+        # THIS DAEMON'S OWN ROTATE LINE IS NOT A LATER TURN (live 2026-12-23): per
+        # pane, (when ROTATE_TEXT alone was typed, typed_at just before it). A2
+        # excuses a turn only when that line is the ONE thing typed since the brief.
+        self.rotate_typed = {}
         # PER-LANE ROTATION (LANE_ROTATE_ALLOW's block): each opted-in lane's state, and the
         # resume thread that is its single-flight lock. In memory only; empty unless a lane is
         # opted in, and a restart asks again.
@@ -4403,6 +4513,11 @@ class Queues(object):
         self.lane_gap_floor = None     # no ask before this (missing or unusable state)
         self.lane_day_full_until = float("-inf")
         self._lane_save_lock = threading.Lock()
+        # THE `rotating` MARKER (plan part B): when this daemon set it (an int, the
+        # file's own set_at) and for which ask, so one ask marks at most once.
+        self.rotating_at, self.marked_for, self.marker_ask = None, None, None
+        # (start, end) of this daemon's past markers inside the cap's window (condition 2).
+        self.marker_spans = []
         # IDS ARE UNIQUE ACROSS RESTARTS. The counter resetting to m1 was the
         # visible tell that the queue had been wiped, and nobody was looking —
         # worse, a new `m7` was indistinguishable from the `m7` that was lost.
@@ -4431,6 +4546,7 @@ class Queues(object):
         # said so on the bus, but nothing the GUI reads carried it. Kept here so
         # any caller can tell "it went" from "it was never going to".
         self._refusals = []
+        self._settled = []      # (when, "eye:<device>", row) of each eye send that ended; memory only
         self.unsubmitted = 0
 
     def ctx_note(self, session, tokens):
@@ -4546,7 +4662,7 @@ class Queues(object):
         C.append_event(ev)
 
     def enqueue(self, target, session, text, source, collapse=None,
-                allow_dead=True, harness=None, actor="", sender=None, env=None, unenveloped=False):
+                allow_dead=True, harness=None, actor="", sender=None, env=None, unenveloped=False, operator=False):
         # REFUSED AT THE DOOR, NOT AMPUTATED LATER. A terminal bus line is the
         # only surviving copy of a message the daemon never typed, so "the
         # whole text survives" has to be an exact promise or it is a worse lie
@@ -4570,6 +4686,7 @@ class Queues(object):
             msg.born = born
             msg.sender, msg.sender_how, msg.sender_why = sender or ("", "none", "not given")
             msg.env, msg.unenveloped = env, bool(unenveloped)
+            msg.operator = operator is True
             q = self._q.setdefault(target, [])
             if collapse:
                 for i, existing in enumerate(q):
@@ -4579,9 +4696,9 @@ class Queues(object):
                         q[i] = msg
                         break
                 else:
-                    q.append(msg)
+                    self._place(q, msg)
             else:
-                q.append(msg)
+                self._place(q, msg)
         # THE JOURNAL FIRST (the review's condition 3): a hard kill between a
         # collapse and its bus line must not leave the withdrawn text in the
         # journal for the next daemon to type. Written before the events and
@@ -4595,7 +4712,20 @@ class Queues(object):
             self._event("send-superseded", superseded,
                         "replaced by a newer %s" % (superseded.collapse or "message"))
         self._event("queued", msg, "accepted, not yet typed")
+        if msg.operator:
+            self._wake.set()
         return msg
+
+    @staticmethod
+    def _place(q, msg, moved=False):
+        """Put `msg` into the queue `q` (the caller holds the lock). THE OPERATOR'S SENDS COME FIRST, oldest
+        first, behind only a message being typed now. Everything else keeps its FIFO: new mail at the end,
+        and mail `moved` from another pane's queue by its `at`, never ahead of an operator's send."""
+        lo = 0
+        while lo < len(q) and (q[lo].typing or q[lo].operator):
+            lo += 1
+        first, end = (0, lo) if msg.operator else (lo, len(q))
+        q.insert(next((i for i in range(first, end) if moved and not q[i].typing and q[i].at > msg.at), end), msg)
 
     def pending(self, now=None):
         with self._lock:
@@ -4622,6 +4752,21 @@ class Queues(object):
         with self._lock:
             return self._seen.setdefault(target, first_seen or time.time())
 
+    def _expire_restored_eye(self, now):
+        """An eye send that a restart put back in the queue is given up EYE_REQUEUE_AGE_MAX after it was accepted,
+        whatever holds it (a turn, a usage limit, a session with no pane) and wherever it stands in its queue:
+        one waking `send-lost` line with its text. Only a restored one: a live eye send keeps its own limit
+        (OPERATOR_HOLD_MAX), and other mail has none. One already typed has left the queue."""
+        with self._lock:
+            old = [(t, m) for t, q in self._q.items() for m in q
+                   if m.restored and m.source == "eye" and eye_send_over(m, now)]
+        for target, msg in old:
+            if self._take(target, msg, "send-lost", now):
+                self._event("send-lost", msg,
+                            "sent from the eye %s ago and still waiting after a restart of the daemon, past the %s "
+                            "limit for an eye send. It was NOT typed: re-send it if it still applies"
+                            % (eye_send_age(msg, now), C.fmt_secs(EYE_REQUEUE_AGE_MAX)), now)
+
     def drain_once(self, now=None, sleep=None):
         """Deliver at most one message per pane per pass.
 
@@ -4634,6 +4779,7 @@ class Queues(object):
         can change between enqueue and delivery, and pinning it was the second
         half of the 2026-08-19 incident."""
         now = now or time.time()
+        self._expire_restored_eye(now)
         wall = time.time()
         self._recheck_unsubmitted(now)
         if self._deferred:
@@ -4642,16 +4788,18 @@ class Queues(object):
             self._cap_later_reads(now)
         with self._lock:
             targets = [t for t, q in self._q.items() if q]
+            targets.sort(key=lambda t: not self._q[t][0].operator)     # stable: the operator's panes first
         if not targets:
             return
         # Both server-wide reads once per pass, shared by every message in it.
         wins = C.list_windows()
         panes = C.list_panes() if wins else []
         collide = bool(wins) and C.ids_collide(wins, panes)
+        passed = set()          # panes whose operator sends a dialog holds in this pass: the mail behind has its turn
         for target in targets:
             with self._lock:
                 q = self._q.get(target) or []
-                msg = q[0] if q else None
+                msg = next((m for m in q if target not in passed or not m.operator), None)
             if msg is None:
                 continue
             target = self._retarget(msg, now, wins, panes)
@@ -4682,6 +4830,11 @@ class Queues(object):
             msg.tries += 1
             msg.last_why = why
             if verdict == "hold":
+                if msg.blocked and msg.blocked[2] and msg.blocked[0] == now and target not in passed:
+                    # THE OPERATOR'S HELD SEND HOLDS NOBODY ELSE'S: what is behind it gets the verdict it would
+                    # get alone (a refusal, at a dialog), later in this same pass.
+                    passed.add(target)
+                    targets.append(target)
                 if msg.collapse == NUDGE_KEY and why != "boot grace" \
                         and not why.startswith("spacing"):
                     # (d) THE DRAIN LINE IS NEVER HELD for a busy Conductor
@@ -4691,7 +4844,7 @@ class Queues(object):
                     # pulls the drain (stem-events --wait) instead, and
                     # nudge_once offers the line again when the pane is
                     # prompt-idle. Withdrawn, never forced.
-                    if self._take(target, msg):
+                    if self._take(target, msg, "send-superseded", now):
                         self._event("send-superseded", msg, "withdrawn: the Conductor's "
                                     "pane has no free composer, and the pull carries "
                                     "the drain", now)
@@ -4702,7 +4855,7 @@ class Queues(object):
             if msg.born is not None:
                 born = session_born(msg.session)
                 if born is not None and born != msg.born:
-                    if not self._take(target, msg):
+                    if not self._take(target, msg, "send-lost", now):
                         continue
                     self._event("send-lost", msg,
                                 "the session named %r is not the one this was queued for "
@@ -4714,7 +4867,7 @@ class Queues(object):
                 # resolved): it cannot be shown to be the same reader (review on
                 # a87644f). A live daemon's own sends keep today's behaviour.
                 if born is None and msg.restored:
-                    if not self._take(target, msg):
+                    if not self._take(target, msg, "send-lost", now):
                         continue
                     self._event("send-lost", msg,
                                 "restored after a restart, and the session named %r can no "
@@ -4756,7 +4909,7 @@ class Queues(object):
             self._journal_save()
             batch = list(msg.batch)
             ok, sent_why = self._type_and_enter(target, msg, sleep)
-            if msg.midturn or msg.unentered:
+            if (msg.midturn or msg.unentered) and not msg.operator:
                 self._midturn_at[target] = now      # R3: the pane's mid-turn clock
             if not ok:
                 msg.typing = False
@@ -4773,7 +4926,16 @@ class Queues(object):
             # A2's clock is the WALL time the text went in, after the type:
             # it is compared with the brief's mtime, and the pass's `now` is
             # its start, one or more panes earlier (review T1 on 1ec344c).
-            self.typed_at[target] = time.time()
+            _typed = time.time()
+            if msg.collapse == ROTATE_KEY and msg.text == ROTATE_TEXT and not batch:
+                # ROTATE_TEXT and nothing else (no mid-turn batch rode it): A2 may
+                # excuse the turn it starts (_later_turn).
+                self.rotate_typed[target] = (_typed, self.typed_at.get(target, float("-inf")))
+            else:
+                # Anything else typed ends the excuse, by order and not by clock: a
+                # coarse clock (Windows) can give both types the same time.
+                self.rotate_typed.pop(target, None)
+            self.typed_at[target] = _typed
             state, why = self._verify_submit(target, msg, now, sleep)
             if state == "deferred":
                 msg.deferred = True
@@ -4784,12 +4946,12 @@ class Queues(object):
                                               "t0": self._cap_t0.pop(msg.id, None)}
                 self._drop(target, msg)          # out of the queue; journalled as deferred
                 continue
-            self._drop(target, msg)
+            self._drop(target, msg, state, now, why)
             self._verdict(target, msg, state, why, now)
 
     def _refuse(self, target, msg, why, now):
         """A terminal refusal: take it from the queue, remember it, one event."""
-        if not self._take(target, msg):
+        if not self._take(target, msg, "send-refused", now):
             return                    # cancelled meanwhile: its event is written
         self.refused += 1
         with self._lock:
@@ -4820,7 +4982,7 @@ class Queues(object):
         each on its own line with its own id. The head alone is rechecked: its
         text is the whole note."""
         for m in msg.batch:
-            if not self._take(target, m):
+            if not self._take(target, m, state, now):
                 continue
             m.typing, m.midturn, m.batch_of = False, True, msg.id
             m.unentered, m.collision = msg.unentered, msg.collision
@@ -4849,7 +5011,7 @@ class Queues(object):
         The send ends send-unsubmitted and is NOT rechecked by S1, whose ask
         says "press Enter", which here would submit someone's half sentence."""
         msg.batch = list(batch)
-        self._take(target, msg)
+        self._take(target, msg, "send-unsubmitted", now)
         msg.typing = False
         if msg.unentered:
             text = C.withheld_ask_text(msg.session, msg.id, why)
@@ -4965,6 +5127,7 @@ class Queues(object):
                 continue
             with self._lock:
                 self._deferred.pop(target, None)
+                self._settle(msg, verdict[0], now, verdict[1])
             if d["reads"] is not None and d["t0"] is not None:
                 self._cap_finish(target, msg, verdict[0], d["reads"], d["t0"], later=False)
             if held and (verdict[0] == "sent" or not recheck):
@@ -5006,6 +5169,7 @@ class Queues(object):
                     out[mid] = "not-yours"
                     continue
                 self._q[t] = [x for x in self._q[t] if x.id != mid]
+                self._settle(m, "send-cancelled", now)
                 out[mid] = "cancelled"
                 gone.append(m)
         if gone:
@@ -5432,7 +5596,7 @@ class Queues(object):
                 msg.last_why = ("no pane for session %r — unresolved for %s"
                                 % (msg.session, C.fmt_secs(held)))
                 return None
-            if not self._take(msg.target, msg):
+            if not self._take(msg.target, msg, "send-lost", now):
                 return None                   # cancelled meanwhile
             why = ("no pane for session %r in %s — the target it was queued "
                    "for is gone and nothing replaced it"
@@ -5477,8 +5641,7 @@ class Queues(object):
             # By `at`, not appended: this message may be older than everything
             # already waiting on the pane it just moved to, and FIFO is the
             # promise the queue makes about one session's own dispatches.
-            nq.insert(next((i for i, m in enumerate(nq) if m.at > msg.at), len(nq)),
-                      msg)
+            self._place(nq, msg, moved=True)
         msg.last_why = "re-resolved %s -> %s" % (old, found)
         return found
 
@@ -5488,10 +5651,13 @@ class Queues(object):
         # later timestamp makes `now - first` negative and holds every first
         # message forever, even with the grace set to zero.
         first = self._note(msg.target, first_seen=now)
-        if now - first < self.boot:
+        # A pane's FIRST write after a stemd restart waits out the boot grace, however old the pane is. The operator's
+        # send skips it when the session is older than the grace; a younger or unknown one waits like any other.
+        old = msg.operator and msg.born is not None and now - msg.born >= self.boot + 1     # `born` is whole seconds
+        if now - first < self.boot and not old:
             return "hold", "boot grace"
         since = C.since_last_send(msg.target, now)
-        if since is not None and since < self.gap:
+        if since is not None and since < (min(self.gap, OPERATOR_GAP) if msg.operator else self.gap):
             return "hold", "spacing (%.1fs since last write)" % since
         # ONE READ, TWO USES. The harness is resolved once here and answers
         # both questions: is this still the harness the text was composed for,
@@ -5523,12 +5689,22 @@ class Queues(object):
                     "harness changed since enqueue (%s -> %s): this text was "
                     "composed for %s and will not be typed into a %s composer"
                     % (msg.harness, now_harness, msg.harness, now_harness))
+        if msg.blocked and now - msg.at >= OPERATOR_HOLD_MAX:
+            return "refuse", self._too_old(msg, now, msg.blocked[1])
         rows = C.capture(msg.target, C.CAPTURE_FOOTER, esc=True)
         held = self._limit_hold(msg, rows, now_harness, now)
         if held:
             return "hold", held
         verdict, why = C.gate(rows, allow_dead=msg.allow_dead,
                               harness=now_harness)
+        if verdict == "refuse" and msg.operator:
+            # A dialog, or no Claude in the pane: never typed there, and THE OPERATOR'S WORDS ARE NOT LOST.
+            # They stay queued and go when the pane takes them, for OPERATOR_HOLD_MAX. Those behind wait on the same.
+            for m in list(self._q.get(msg.target) or [msg]):
+                m.blocked = (now, why, True) if m.operator else None
+            if now - msg.at >= OPERATOR_HOLD_MAX:
+                return "refuse", self._too_old(msg, now, why)
+            return "hold", why
         if verdict == "hold":
             mid = self._midturn(msg, rows, now_harness, now)
             if mid:
@@ -5537,6 +5713,16 @@ class Queues(object):
                 if msg.batch:
                     mid += ", batching %d more" % len(msg.batch)
                 return "send", mid
+            if msg.operator:
+                # SOMEBODY'S LINE IN THE COMPOSER: the same limit, for the same reason. Unlike a dialog it holds the mail
+                # behind too, and once it is gone the limit goes with it: a send that then waits for idle is not given up.
+                # The reason is fixed words: the gate's own `why` quotes the line.
+                draft = C.composer_state(rows, now_harness)[0] == "typed"
+                for m in list(self._q.get(msg.target) or [msg]):
+                    if m.operator and (draft or (m.blocked and not m.blocked[2])):
+                        m.blocked = (now, "text in the composer", False) if draft else None
+                if draft and now - msg.at >= OPERATOR_HOLD_MAX:
+                    return "refuse", self._too_old(msg, now, "text in the composer")
         if verdict != "send":
             return verdict, why
         # The echo race: a keystroke is not rendered until claude echoes it, so
@@ -5618,13 +5804,13 @@ class Queues(object):
     def _midturn_eligible(self, msg, now):
         """"" when this one message may ride a mid-turn note, else why not.
         Message-level only: the pane's gates are _midturn's."""
-        if msg.collapse is not None:
+        if msg.collapse is not None and not msg.operator:
             return "a daemon line"      # the drain and rotate lines: never
         if (msg.harness or "claude") != "claude":
             return "not Claude Code"    # R5: Codex is refused, see MIDTURN_AFTER
         if msg.text.lstrip().startswith("/"):
             return "a slash command"    # not a note to a turn
-        if now - msg.at < self.midturn_after:
+        if not msg.operator and now - msg.at < self.midturn_after:
             return "held under %ds" % int(self.midturn_after)
         body = midturn_clean(msg.text)
         if not body:
@@ -5632,6 +5818,15 @@ class Queues(object):
         if len(body) > MIDTURN_TEXT_MAX:
             return "longer than %d" % MIDTURN_TEXT_MAX
         return ""
+
+    def _too_old(self, msg, now, why):
+        return "not delivered: held %ds, over the %ds an operator's send waits for the pane to take it (%s)" % (
+            int(now - msg.at), int(OPERATOR_HOLD_MAX), why)
+
+    def delivery_rule(self, msg, now):
+        """"immediate" when `msg` may be typed into a running turn, "queued" when it waits for idle."""
+        why_not = self._midturn_eligible(msg, now)      # the reason it may NOT; "" means it may go
+        return "queued" if why_not else "immediate"
 
     def _midturn(self, msg, rows, harness, now):
         """The why-string granting a MID-TURN delivery, or "" (see MIDTURN_AFTER).
@@ -5643,7 +5838,7 @@ class Queues(object):
         if self._midturn_eligible(msg, now):
             return ""
         last = self._midturn_at.get(msg.target)
-        if last is not None and now - last < self.midturn_gap:
+        if not msg.operator and last is not None and now - last < self.midturn_gap:
             return ""                   # R3: one per pane per MIDTURN_GAP
         if not rows or C.classify([C.strip_sgr(l) for l in rows], "claude").state != "working":
             return ""                   # dead, dialog, unknown: no
@@ -5652,12 +5847,12 @@ class Queues(object):
         if C.composer_state(rows, "claude", "working")[0] != "clear":
             return ""                   # somebody's line, or a paste chip: no
         opted, attached, name = midturn_pane_info(msg.target)
-        if not opted:
+        if not opted and not msg.operator:
             return ""
-        if attached != 0:
+        if attached is None or (attached != 0 and (not msg.operator or sys.platform == "win32")):
             return ""                   # R4: attached on ANY backend, or cannot tell
         personal = personal_sessions()
-        if personal is None or msg.session in personal or (name and name in personal):
+        if personal is None or RSEND.listed(msg.session, personal) or (name and RSEND.listed(name, personal)):
             return ""                   # R4: the operator's own session, or no list to check
         # The echo race, read for the composer only: a running turn repaints
         # its spinner every second, so the gate's whole-pane comparison would
@@ -5669,6 +5864,8 @@ class Queues(object):
         if not again or C.composer_state(again, "claude", "working")[0] != "clear" \
                 or C.classify([C.strip_sgr(l) for l in again], "claude").state != "working":
             return ""
+        if msg.operator:
+            return "mid-turn: the operator's own send, a turn is running and the composer is clear"
         return ("mid-turn: held %ds, %s=1, a turn is running and the composer is clear"
                 % (int(now - msg.at), MIDTURN_OPTION))
 
@@ -5713,18 +5910,41 @@ class Queues(object):
     def _midturn_text(self, msg):
         """What a granted mid-turn note types: the head and its batch, cleaned."""
         bodies = [midturn_clean(m.text) for m in [msg] + list(msg.batch)]
+        if msg.operator:
+            return bodies[0]            # never batched (S-c), and it carries its own `[eye:<device>]`
         if len(bodies) == 1:
             return MIDTURN_PREFIX + bodies[0]
         return (MIDTURN_BATCH_PREFIX % len(bodies)) + "  ".join(
             "[%d] %s" % (i + 1, b) for i, b in enumerate(bodies))
 
-    def _drop(self, target, msg):
+    def _settle(self, msg, state, now, why=""):
+        """How one of the operator's own eye sends ended, kept for the door's GET /api/queue. The caller holds
+        the lock and takes the message out of the queue in the same step, so no read finds its id in neither."""
+        if not msg.operator:
+            return
+        end = msg.enter_at if state == "sent" and msg.enter_at is not None else now
+        self._settled.append((now, msg.actor, {
+            "id": msg.id, "state": state, "took": round(max(0.0, end - msg.at), 1),
+            "verified": state == "sent" and not (msg.unverified or UNVERIFIED in why)}))
+        del self._settled[:-SETTLED_MAX]
+
+    def settled(self, device, now=None):
+        """[{id, state, took, verified}] of the sends the eye device called `device` signed that ended in the last
+        SETTLED_SECS. No other device's rows, one since removed included."""
+        now = now or time.time()
+        with self._lock:
+            self._settled = [s for s in self._settled if now - s[0] < SETTLED_SECS]
+            return [dict(row) for _at, actor, row in self._settled if actor == "eye:" + device]
+
+    def _drop(self, target, msg, *ended):
         with self._lock:
             q = self._q.get(target) or []
             self._q[target] = [m for m in q if m.id != msg.id]
+            if ended:
+                self._settle(msg, *ended)
         self._journal_save()
 
-    def _take(self, target, msg):
+    def _take(self, target, msg, state, now):
         """Remove `msg` from its queue only if it is STILL there, in one critical
         section, and say whether it was. A cancel (`stemd --cancel`) can land
         while the drain is between reading q[0] and acting on it (review C1 on
@@ -5734,6 +5954,7 @@ class Queues(object):
             if not any(m is msg for m in q):
                 return False
             self._q[target] = [m for m in q if m is not msg]
+            self._settle(msg, state, now)
         self._journal_save()
         return True
 
@@ -5770,6 +5991,8 @@ class Queues(object):
           terminal on the bus already    dropped (the journal lagged a delivery)
           journalled as typing           send-lost: never typed a second time
           down past DOWNTIME_MAX         send-lost, all of it: never typed blind
+          an eye send accepted more than
+            EYE_REQUEUE_AGE_MAX ago      send-lost, a usage-limit hold or not
           held past REQUEUE_AGE_MAX      send-lost: the age backstop
           otherwise                      requeued: same id, original time
 
@@ -5848,6 +6071,11 @@ class Queues(object):
                             "the daemon was down %s, past the %s downtime limit for a "
                             "requeue. It was NOT typed: re-send it if it still applies"
                             % (C.fmt_secs(down), C.fmt_secs(DOWNTIME_MAX)), now)
+            elif msg.source == "eye" and eye_send_over(msg, now):
+                self._event("send-lost", msg,
+                            "sent from the eye %s before the daemon came back, past the %s limit for "
+                            "requeuing an eye send. It was NOT typed: re-send it if it still applies"
+                            % (eye_send_age(msg, now), C.fmt_secs(EYE_REQUEUE_AGE_MAX)), now)
             elif age > REQUEUE_AGE_MAX and not (
                     msg.allow_dead and now < self.limits.hold_until(msg.session) + LIMIT_SLACK):
                 self._event("send-lost", msg,
@@ -5961,6 +6189,13 @@ class Queues(object):
             return None
         if self.rotating(self.conductor_pane):
             return None                       # the /clear owns the pane (A1)
+        if self.marker_live(now) and not unread_marker_wake():
+            # THE `rotating` MARKER (plan part B): the brief is written and the /clear
+            # is coming; a nudge now would start the later turn that voids the brief.
+            # This daemon's own in-memory marker only, never the file (security review
+            # condition 1), and past C.ROTATING_MAX from its set time this falls
+            # through to the ordinary nudge (fail open).
+            return None
         # THE DAEMON ANSWERS "IS THIS ONE OF OURS?" FROM ITS OWN SNAPSHOT
         # rather than letting the gate shell out: this survey is 2s fresh and
         # already in memory, and `local_fleet`'s tmux call exists for callers
@@ -6008,10 +6243,15 @@ class Queues(object):
                             collapse=NUDGE_KEY, allow_dead=False,
                             harness=harness)
 
-    def _rotate_event(self, state, msg, now):
-        self._append({"ts": int(now), "session": CONDUCTOR, "window": "",
-                      "state": state, "msg": msg, "cwd": "", "ntype": "",
-                      "source": "stemd"})
+    def _rotate_event(self, state, msg, now, rotate=None, session=CONDUCTOR):
+        """One rotate line. `rotate` is the {ask_at, set_at} payload (integers only)
+        that binds a marker file to this daemon's own lines (C.marker_verdict)."""
+        ev = {"ts": int(now), "session": session, "window": "",
+              "state": state, "msg": msg, "cwd": "", "ntype": "",
+              "source": "stemd"}
+        if rotate is not None:
+            ev[C.ROTATE_PAYLOAD] = {k: int(v) for k, v in rotate.items() if v is not None}
+        self._append(ev)
 
     def _locate_conductor(self, *a, **k):
         """The unchanged locator, remembered so the id can be named."""
@@ -6072,9 +6312,154 @@ class Queues(object):
             return False
         return pane is None or pane == self.conductor_pane
 
+    def _set_marker(self, now):
+        """Set the `rotating` marker for the open ask (once per ask): write the
+        file, withdraw a drain nudge still queued for the pane (it would start
+        the later turn A2 refuses), and say so. A marker that cannot be written
+        is not set, and wakes stay as they were (fail open)."""
+        if self.rotating_at is not None or self.marked_for == self.rotate_asked:
+            return False
+        self.marked_for = self.rotate_asked
+        at, ask = int(now), int(self.rotate_asked)
+        if self.held_in_window(now) >= C.ROTATE_HOLD_CAP:
+            # CONDITION 2: the cap is spent already. No marker, and one line that wakes.
+            self._overheld({"ask_at": ask}, now)
+            return False
+        if not C.write_rotating(CONDUCTOR, at, ask):
+            return False
+        self.rotating_at, self.marker_ask = at, ask
+        pane = self.conductor_pane
+        # The ROTATE_TEXT still queued goes too (live 2026-12-23): the brief it asks
+        # for is in, so typing it now only starts the later turn A2 refuses. Never
+        # one already being typed: that one is delivered, and A2 excuses it.
+        withdraw = (NUDGE_KEY, ROTATE_KEY)
+        with self._lock:
+            q = self._q.get(pane) or []
+            gone = [m for m in q if getattr(m, "collapse", None) in withdraw
+                    and not getattr(m, "typing", False)]
+            if gone:
+                self._q[pane] = [m for m in q if not any(m is g for g in gone)]
+        if gone:
+            self._journal_save()
+            for m in gone:
+                if hasattr(m, "id"):
+                    self._event("send-cancelled", m, "the Conductor is rotating", now)
+        self._rotate_event(C.ROTATE_MARKER_SET, "brief written: drain wakes held for at "
+                           "most %ds, operator input and never-hold lines still wake"
+                           % C.ROTATING_MAX, now,
+                           rotate={"ask_at": ask, "set_at": at})
+        return True
+
+    def held_in_window(self, now):
+        """Seconds this daemon's markers held drain wakes in the last
+        C.ROTATE_HOLD_WINDOW, the live one included (condition 2, from memory)."""
+        spans = list(self.marker_spans)
+        if self.rotating_at is not None:
+            spans.append((self.rotating_at, min(now, self.rotating_at + C.ROTATING_MAX)))
+        return C.held_seconds(spans, now)
+
+    def marker_live(self, now):
+        """Does THIS daemon's marker hold drain wakes now? From memory only (security review
+        condition 1): the file is for `stem-events --wait`, and a file this daemon did
+        not write never holds its nudge. Past C.ROTATING_MAX from set_at, or once the
+        hour's hold reaches C.ROTATE_HOLD_CAP (condition 2): no."""
+        return self.rotating_at is not None \
+            and 0 <= now - self.rotating_at < C.ROTATING_MAX \
+            and self.held_in_window(now) < C.ROTATE_HOLD_CAP
+
+    def _end_span(self, now):
+        """Record the live marker's held span, and forget spans past the window."""
+        if self.rotating_at is not None:
+            self.marker_spans.append((self.rotating_at,
+                                      min(now, self.rotating_at + C.ROTATING_MAX)))
+        self.marker_spans = [s for s in self.marker_spans
+                             if s[1] > now - C.ROTATE_HOLD_WINDOW]
+
+    def _overheld(self, payload, now):
+        """ONE `rotate-marker-overheld` for an ask (condition 2). Not under the
+        Conductor's name and not quiet, so stemd's nudge and `--wait` both wake for it.
+        Fixed template, integers only."""
+        self._rotate_event(C.ROTATE_MARKER_OVERHELD, "the rotate marker held drain wakes "
+                           "%ds of the last %ds (cap %ds): it is ignored and wakes are back"
+                           % (self.held_in_window(now), C.ROTATE_HOLD_WINDOW,
+                              C.ROTATE_HOLD_CAP), now, rotate=payload, session="")
+
+    def _clear_marker(self, why, now):
+        """Remove the marker; one `rotate-marker-cleared` line iff there was one. Its
+        payload names the marker it ends: from memory, else from the file it removes."""
+        had = self.rotating_at is not None
+        payload = {"ask_at": self.marker_ask, "set_at": self.rotating_at} if had else None
+        if payload is None:
+            d = C.read_rotating(CONDUCTOR)
+            if d is not None:
+                payload = {"ask_at": d["ask_at"], "set_at": d["set_at"]}
+        self._end_span(now)
+        self.rotating_at = self.marker_ask = None
+        gone = C.clear_rotating(CONDUCTOR)
+        if had or gone:
+            self._rotate_event(C.ROTATE_MARKER_CLEARED, why, now, rotate=payload)
+        return had or gone
+
+    def _marker_tick(self, now):
+        """The marker's housekeeping, once per rotate_once pass, before anything else:
+        expire it past C.ROTATING_MAX (readers already ignore it by then; this
+        says so and removes the file), clear it once the /clear step has run, and
+        remove one this daemon did not set (an earlier daemon's: its rotate died
+        with it)."""
+        if self.rotating_at is None:
+            if os.path.exists(C.rotating_path(CONDUCTOR)):
+                self._clear_marker("set by an earlier daemon: its rotate is gone", now)
+            return
+        if not 0 <= now - self.rotating_at < C.ROTATING_MAX:
+            payload = {"ask_at": self.marker_ask, "set_at": self.rotating_at}
+            self._end_span(now)
+            self.rotating_at = self.marker_ask = None
+            C.clear_rotating(CONDUCTOR)
+            # CONDITION 4: this WAKES (a rotate that did not finish). Session "", since
+            # this daemon's own nudge gate skips every line under the Conductor's name.
+            self._rotate_event(C.ROTATE_MARKER_EXPIRED, "held %ds without the rotate "
+                               "finishing: drain wakes are back" % C.ROTATING_MAX, now,
+                               rotate=payload, session="")
+            return
+        if self.held_in_window(now) >= C.ROTATE_HOLD_CAP:
+            # CONDITION 2: this marker took the hour past the cap. Ignored already by
+            # every reader (marker_live, C.marker_verdict); say so once, and remove it.
+            payload = {"ask_at": self.marker_ask, "set_at": self.rotating_at}
+            self._overheld(payload, now)
+            self._end_span(now)
+            self.rotating_at = self.marker_ask = None
+            C.clear_rotating(CONDUCTOR)
+            return
+        if self.rotate_asked is None and not self.rotating():
+            self._clear_marker("the /clear step has run", now)
+
+    def _later_turn(self, pane, mtime):
+        """A2: did this daemon type into the pane after the brief (mtime)?
+
+        ONE EXCEPTION, from this daemon's own record only (live 2026-12-23): the
+        ROTATE_TEXT of the open ask, typed alone, when nothing else was typed
+        between the brief and it, and nothing after it. A `--wait` Conductor can
+        read rotate-asked on the bus, write the brief, and end its turn before the
+        queued line is typed; the turn that line then starts carries no input
+        but the line itself, so it cannot hold work the brief lacks. Any other
+        typed input (lane mail, an answer, a nudge) still counts, before or after
+        it. Input stemd does not type (a `--wait` drain, the operator's keys) was
+        never visible to A2 and is not excused here either: the marker holds it."""
+        at = self.typed_at.get(pane, float("-inf"))
+        if at <= mtime:
+            return False
+        own = self.rotate_typed.get(pane)
+        if own is not None and own[0] == at and own[1] <= mtime \
+                and self.rotate_asked is not None and at >= self.rotate_asked:
+            return False
+        return True
+
     def _abandon_rotate(self, why, now):
         """Give the ask up: say why, and withdraw a still-queued ROTATE_TEXT
-        so it is not typed after the ask stopped meaning anything."""
+        so it is not typed after the ask stopped meaning anything. The
+        `rotating` marker goes first, so wakes are back before the line."""
+        if self.rotating_at is not None:
+            self._clear_marker("the rotate was given up", now)
         self.rotate_asked = None
         pane = self.conductor_pane
         with self._lock:
@@ -6092,9 +6477,10 @@ class Queues(object):
     def rotate_once(self, now=None):
         """Fix A's three steps; see the block at ROTATE_TEXT. Returns what it
         did ('asked', 'cleared', 'abandoned') or None."""
+        now = now or time.time()
+        self._marker_tick(now)
         if not self.nudge_on or ROTATE_AT <= 0 or self.conductor_pane is None:
             return None
-        now = now or time.time()
         pane = self.conductor_pane
         if self.rotate_asked is not None:
             if now - self.rotate_asked > ROTATE_PATIENCE or now < self.rotate_asked:
@@ -6105,6 +6491,11 @@ class Queues(object):
                 fresh = st.st_mtime > self.rotate_asked
             except OSError:
                 fresh = False
+            if fresh:
+                # THE BRIEF IS IN (plan part B): from here to the /clear, no drain
+                # wakes the Conductor, so no later turn voids the brief. Set even
+                # mid-turn: the wake it holds back comes after this turn ends.
+                self._set_marker(now)
             if not fresh or self._q.get(pane):
                 return None             # no brief yet, or something still to type
             rows = C.capture(pane, C.CAPTURE_FOOTER, esc=True)
@@ -6112,7 +6503,7 @@ class Queues(object):
                 return None             # still in its turn (and maybe its chmod: A3)
             # THE CHECKS ON THE BRIEF COME AFTER THE TURN HAS ENDED (review A3):
             # the charter has it written, then chmod 600, in one turn.
-            if self.typed_at.get(pane, float("-inf")) > st.st_mtime:
+            if self._later_turn(pane, st.st_mtime):
                 # A LATER TURN (review A2): this daemon typed into the pane after
                 # the brief was written, so that turn's work is not in it.
                 return self._abandon_rotate("the brief predates a later turn: not clearing", now)
@@ -6165,8 +6556,9 @@ class Queues(object):
         if conductor_footer(rows, harness).state != "prompt-idle":
             return None
         self.rotate_last = self.rotate_asked = now
-        self._rotate_event("rotate-asked", "context %d tokens >= %d: asked the "
-                           "Conductor to write its brief" % (self.ctx, ROTATE_AT), now)
+        self._rotate_event(C.ROTATE_ASKED, "context %d tokens >= %d: asked the "
+                           "Conductor to write its brief" % (self.ctx, ROTATE_AT), now,
+                           rotate={"ask_at": int(now)})
         self.enqueue(pane, CONDUCTOR, ROTATE_TEXT, source="rotate",
                      collapse=ROTATE_KEY, allow_dead=False, harness=harness)
         return "asked"
@@ -6522,6 +6914,11 @@ class Queues(object):
                      allow_dead=False, harness=harness)
         return "asked"
 
+    def halt(self, stop):
+        """Stop loop() now: it waits on _wake, not on `stop`, so both are set, `stop` first."""
+        stop.set()
+        self._wake.set()                # or a clean stop waits out DRAIN_EVERY
+
     def loop(self, stop, every=DRAIN_EVERY):
         beat = 0.0
         while True:
@@ -6536,7 +6933,9 @@ class Queues(object):
                     self.journal_beat()
             except Exception as e:                        # never die on one pane
                 sys.stderr.write("%s: drain error: %s\n" % (PROG, e))
-            if stop.wait(every):
+            self._wake.wait(every)
+            self._wake.clear()
+            if stop.is_set():
                 self.journal_beat()                       # a clean stop, timed
                 return
 
@@ -7495,13 +7894,14 @@ def bus_size():
 
 def remote_send_guard(session, panes=None):
     """The reason code when `session` may never be a remote target (RSEND.protected), read fresh for every request: its panes'
-    @cc_role, the personal list (absent = empty; there but unreadable = refuse all) and the operator's remote-send-never file."""
+    @cc_role, the personal list (the unset default absent = empty; named but missing, or there but unreadable = refuse all) and
+    the operator's remote-send-never file."""
     if panes is None:
         panes = C.list_panes()
     roles = [p.get("cc_role") or "" for p in panes
              if p.get("session") == session or C.pane_owner(p) == session]
     personal = set()
-    if os.path.exists(PERSONAL_SESSIONS):
+    if not personal_absent():
         personal = personal_sessions()
     never = RSEND.read_never(os.path.join(C.state_home(), RSEND.NEVER_FILE))
     return RSEND.protected(session, roles, personal, never)
@@ -7816,6 +8216,8 @@ def handle(op, args, fleet, queues=None, watch=None, rig=None, peer=None):
         # client can measure its offset), and whether this machine is the conductor (a runner's
         # stemd holds a partial fleet, and an eye must not draw it as the whole one).
         out["eye_contract"] = EYE_CONTRACT
+        out["eye_send_algs"] = list(EYEWRITE.SEND_ALGS)     # what a send may be signed with
+        out["eye_answer_algs"] = list(EYEWRITE.ANSWER_ALGS)   # and an answer
         out["now"] = time.time()
         try:
             out["conductor"] = bool(SESS.is_conductor())
@@ -7918,14 +8320,20 @@ def handle(op, args, fleet, queues=None, watch=None, rig=None, peer=None):
                                  # socket peer: a caller that does not say who
                                  # it is stays unattributed.
                                  actor=(args.get("actor") or "").strip(),
-                                 env=env, unenveloped=unenveloped)
+                                 env=env, unenveloped=unenveloped,
+                                 # An object of this process: no JSON body can say it.
+                                 operator=args.get("eye_door") is EYEWRITE.EYE_DOOR_MARK)
         except TextTooLong as e:
             # Refused, and said across the socket in the caller's own terms.
             # A refusal the caller cannot see is the silent truncation again
             # with an exception in front of it.
             return {"error": "text too long", "session": session,
                     "size": e.size, "limit": e.limit, "detail": str(e)}
-        return {"queued": msg.as_dict()}
+        out = msg.as_dict()
+        if msg.operator:
+            # Which rule the eye's send goes by, for its eye-act line: into a running turn, or at idle.
+            out["delivery"] = queues.delivery_rule(msg, time.time())
+        return {"queued": out}
     if op == "remote_send":
         # A SEND INTO A SESSION ON ANOTHER HOST (H1, remote half; _stem_remote_send has the whole design). Nothing is typed
         # or queued here: one `send-requested` line on THIS bus, which the federation carries to the target's bus, where
@@ -9706,7 +10114,8 @@ def _eye_attached(session):
     be refused) or a tmux client counts; a value that cannot be read counts as attached."""
     if _attached_refusal(session):
         return True
-    rc, out = C.tmux(["display-message", "-p", "-t", "=" + session, "#{session_attached}"])
+    # "=NAME:" and not "=NAME": for a pane target tmux 3.4 answers the bare form with rc 0 and nothing
+    rc, out = C.tmux(["display-message", "-p", "-t", "=%s:" % session, "#{session_attached}"])
     try:
         return rc != 0 or int((out or "").strip() or "1") > 0
     except ValueError:
@@ -9726,7 +10135,8 @@ def _eye_roles(session, panes=None):
 
 
 EYEWRITE.HOOKS.update(respond=respond_request, node=lambda: _remote_host_name(), attached=_eye_attached,
-                      personal_path=lambda: PERSONAL_SESSIONS, roles=_eye_roles)
+                      personal_path=lambda: PERSONAL_SESSIONS, personal_named=lambda: PERSONAL_NAMED,
+                      roles=_eye_roles)
 
 
 # THE SNOOZES THIS DAEMON WROTE, and the only ones its nudge gate trusts as
@@ -11282,7 +11692,7 @@ def serve_http(fleet, bus, stop, host=None, port=HTTP_PORT, queues=None,
 # file and NO STREAM OF ANY KIND (not /events, not a /stream path): a viewer polls.
 # Its /api/health names no stream capability.
 #
-# SIGNED WRITES (docs/EYE-WRITES.md). The door's only POSTs are _stem_eyewrite's three
+# SIGNED WRITES (docs/EYE-WRITES.md). The door's only POSTs are _stem_eyewrite's
 # WRITE_ROUTES, and only while the writer may start (door_may_start: the protected-session
 # list STEM_EYE_PROTECTED_SESSIONS names a session). Then health says `writes: true`,
 # `door: "eye"`; otherwise `writes: false`, `door: "eye-read-only"`, and every POST is the
@@ -11316,9 +11726,11 @@ EYE_DOOR_PORT = 7441
 #: The ONLY routes the door answers, GET only. `<x>` is exactly one path segment.
 #: eye-contract/1's read table, less /events. Nothing else: no stream (/events, any /stream),
 #: no /api/pane/, no /api/transcript/, no /api/secret-inventory, no /, no static file, no write.
+#: A session's conversation as text (_stem_chat), only for a device whose silent key signed a read request.
+EYE_DOOR_CHAT = "/api/chat/<x>"
 EYE_DOOR_GET_ROUTES = ("/api/health", "/api/fleet", "/api/federation", "/api/asks",
                        "/api/board", "/api/requests", "/api/decided", "/api/queue",
-                       "/api/bus", "/api/dialog/<x>", "/api/screen/<x>")
+                       "/api/bus", "/api/dialog/<x>", "/api/screen/<x>", EYE_DOOR_CHAT)
 #: Top-level /api/health keys the door drops: anything naming a stream or an event feed, so a
 #: viewer reading the door's health never learns of a stream capability (today: `streams`).
 EYE_DOOR_HEALTH_DROP = re.compile(r"stream|event", re.I)
@@ -11418,7 +11830,7 @@ def eye_door_write_route(raw):
     query, no fragment, one clean request id. Anything else is not a write route."""
     if not isinstance(raw, str) or "?" in raw or "#" in raw:
         return False
-    if raw in ("/api/eye/unlock", "/api/send"):
+    if raw in ("/api/eye/unlock", "/api/eye/read", "/api/send"):
         return True
     return bool(EYEWRITE.RESPOND_RE.match(raw))
 
@@ -11679,6 +12091,7 @@ def eye_door_flush_loop(tally, stop, every=EYE_DOOR_COALESCE_SECS / 4):
             tally.flush()
             if EYEWRITE.WRITER is not None:
                 EYEWRITE.WRITER.flush_refused()     # the signed writes' held refusal counts (S-b)
+                EYEWRITE.WRITER.flush_reads()       # chat windows whose time is over
         except Exception as e:             # never take the daemon down over a count
             sys.stderr.write("%s: eye door flush: %s\n" % (PROG, e))
 
@@ -11898,8 +12311,13 @@ class EyeDoorHandler(Handler):
             live = eye_door_writes_live()
             out["writes"] = live
             out["door"] = "eye" if live else "eye-read-only"
+            out["chat"] = live              # GET /api/chat/<x>, for a signed read request
         elif op == "queue":
             out = eye_door_queue(out)
+            device = EYEWRITE.writer().only_device()
+            if device and queues is not None and isinstance(out, dict):
+                # read AFTER the queue: a send that left it in between has its row by now
+                out["settled"] = queues.settled(device)
         elif op == "federation":
             out = eye_door_federation(out)
         return out
@@ -11919,6 +12337,8 @@ class EyeDoorHandler(Handler):
         shape = eye_door_route(path)
         if shape is None:
             return self._door_refuse("segment" if eye_door_bad_segment(path) else "route")
+        if shape == EYE_DOOR_CHAT:
+            return self._door_chat(path, query)
         query = eye_door_query(shape, query)
         self.path = path + ("?" + query if query else "")
         if shape not in ("/api/screen/<x>", "/api/dialog/<x>"):
@@ -11944,9 +12364,23 @@ class EyeDoorHandler(Handler):
             return None
         return self._door_refuse("method")
 
+    def _door_chat(self, path, query):
+        """One page of a session's chat (_stem_eyewrite.chat_page), for the holder of the pass its signed read
+        request got. The pass is in a header, so it is in no path and no line. Never reaches Handler.do_GET:
+        7431 has no such route. While the signed routes are closed this one is not served either."""
+        from urllib.parse import parse_qs, unquote
+        if not eye_door_writes_live():
+            return self._door_refuse("route")
+        if not self._from_loopback():
+            return self._door_refuse("peer")
+        before = (parse_qs(query or "").get("before") or [None])[0]
+        code, out = EYEWRITE.writer().chat_page(unquote(path.rsplit("/", 1)[1]), self.headers.get("X-Eye-Read"), before)
+        wait = out.get("retry_after")
+        return Handler._json(self, out, code, headers=(("Retry-After", str(wait)),) if wait else ())
+
     def _door_signed_write(self):
         """False (the caller's `method` refusal) while the write routes are closed
-        (eye_door_writes_live). Open: a POST off the three write routes, from a peer that is
+        (eye_door_writes_live). Open: a POST off the signed routes, from a peer that is
         not loopback, with a Host that is not this machine's, or from a browser is refused
         here with its line; a write route goes to _stem_eyewrite.eye_write_post, where the
         assertion is the authentication. True whenever this method answered."""
@@ -12242,7 +12676,7 @@ def main(argv=None):
     ap.add_argument("--eye-door", action="store_true",
                     help="also serve the eye door on 127.0.0.1 (an allowlist of GET "
                          "routes, and the signed write routes while "
-                         "STEM_EYE_PROTECTED_SESSIONS names a session; every other "
+                         "STEM_EYE_PROTECTED_SESSIONS is set properly; every other "
                          "request is refused and logged to the bus)")
     ap.add_argument("--eye-door-port", type=eye_door_port_arg, default=EYE_DOOR_PORT,
                     metavar="PORT",
@@ -12608,8 +13042,8 @@ def main(argv=None):
     EYEDEV.WATCH = EYEDEV.Watch()
     threading.Thread(target=EYEDEV.WATCH.loop, args=(stop,), daemon=True,
                      name="eyedevices").start()
-    # The eye's signed writes: made at start, so its nonce cache's warm-up (no send or unlock for
-    # NONCE_TTL_S) runs from the daemon's start, not from the first request.
+    # The eye's signed writes: made at start, because without a saved time of its key a send or unlock
+    # waits from the daemon's start (_stem_eyewrite FUTURE_S), not from the first request.
     EYEWRITE.writer()
     _ew_ok, _ew_why = EYEWRITE.door_may_start()
     if not _ew_ok:
@@ -12639,7 +13073,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         pass
     finally:
-        stop.set()
+        queues.halt(stop)
         tails.close()
         if http:
             http.shutdown()
@@ -13120,7 +13554,8 @@ def _selftest_remote_send(tmp):
     gbs = os.path.join(d, "gbstate")                       # galaxy-brain's state here: the fleet switch lives in it (condition 6)
     os.makedirs(gbs)
     os.environ["GB_STATE"] = gbs
-    real_personal = globals()["PERSONAL_SESSIONS"]
+    real_personal, real_named = globals()["PERSONAL_SESSIONS"], globals()["PERSONAL_NAMED"]
+    globals()["PERSONAL_NAMED"] = False                       # the unnamed default, whatever this shell exports
     globals()["PERSONAL_SESSIONS"] = os.path.join(d, "personal-sessions.json")    # absent: nobody extra is protected
     host = "box-b"
     now = int(time.time())
@@ -13229,7 +13664,64 @@ def _selftest_remote_send(tmp):
         with open(globals()["PERSONAL_SESSIONS"], "w") as f:
             f.write("{not json")
         assert remote_send_guard("alpha", panes=[]) == "protected-list-unreadable", "an unreadable personal list refuses all"
+        for _bad in ("mine", {"name": "mine"}, {"session": ""}):
+            with open(globals()["PERSONAL_SESSIONS"], "w") as f:
+                json.dump({"sessions": [{"session": "other"}, _bad]}, f)
+            assert personal_sessions() is None and remote_send_guard("alpha", panes=[]) == "protected-list-unreadable", _bad
+        with open(globals()["PERSONAL_SESSIONS"], "w") as f:
+            json.dump({"sessions": []}, f)
+        assert personal_sessions() == set() and remote_send_guard("alpha", panes=[]) == "", "an empty list is a good list"
+        # ONE PARSER, ONE MATCH RULE (security review ruling, 2026-12-24, addendum 5): each of these reads as unreadable, never as short
+        for _raw, _why in (("[" * 60000, "too-deep"), ('{"sessions": ' + "[" * 5000 + "]" * 5000 + "}", "too-deep"),
+                           ('{"sessions": [{"session": "mine"}], "sessions": []}', "duplicate-key"),
+                           ('{"sessions": [{"session": "mine", "session": "x"}]}', "duplicate-key"),
+                           ('{"sessions": [{"session": " mine"}]}', "bad-entry"), ('{"sessions": [{"session": "mine\\t"}]}', "bad-entry"),
+                           ('{"sessions": [{"session": "mi\\u0000ne"}]}', "bad-entry"), ('{"sessions": [{"session": "mi\\u200bne"}]}', "bad-entry")):
+            with open(globals()["PERSONAL_SESSIONS"], "w") as f:
+                f.write(_raw)
+            assert RSEND.parse_personal(_raw) == (None, _why), (_raw[:60], RSEND.parse_personal(_raw))
+            assert personal_sessions() is None and remote_send_guard("alpha", panes=[]) == "protected-list-unreadable", _raw[:60]
+        # ...and a request that meets the too-deep one is answered with its refusal line, not dropped without a word
+        with open(globals()["PERSONAL_SESSIONS"], "w") as f:
+            f.write("[" * 60000)
+        del evs[:]
+        _off_d, _dep = bus_size(), q.depth()
+        with open(C.events_path(), "a", encoding="utf-8", newline="") as f:
+            f.write(line("8" * 12) + "\n")
+        remote_send_pass(_off_d, q, ALLOW, RSEND.Seen(os.path.join(d, "seen-deep")), host, verifier=lambda ev: "",
+                         texts=lambda rid: "remote hello", off="")
+        assert [(e["state"], e.get("reason")) for e in evs if e.get("rid") == "8" * 12] \
+            == [(RSEND.REFUSED, "protected-list-unreadable")] and q.depth() == _dep, evs
+        with open(globals()["PERSONAL_SESSIONS"], "w") as f:
+            json.dump({"sessions": [{"session": "Mine"}]}, f)
+        assert remote_send_guard("mine", panes=[]) == remote_send_guard("MINE", panes=[]) == "protected-session" \
+            and remote_send_guard("mine2", panes=[]) == "", "letter case aside, the whole name"
         os.unlink(globals()["PERSONAL_SESSIONS"])
+        # NAMED BUT MISSING IS LOST, NOT EMPTY (security review ruling, 2026-12-24): with the variable set and the file absent
+        # every remote send is refused; with it unset an absent default protects nobody extra, as on a fresh install
+        assert not os.path.lexists(globals()["PERSONAL_SESSIONS"])
+        assert personal_absent() and remote_send_guard("alpha", panes=[]) == "", "unset and absent: as before"
+        globals()["PERSONAL_NAMED"] = True
+        assert remote_send_guard("alpha", panes=[]) == "protected-list-unreadable", "named and missing refuses"
+        assert remote_send_guard("conductor", panes=[]) == "protected-session", "and says no less about the Conductor"
+        del evs[:]
+        off_n = bus_size()
+        with open(C.events_path(), "a", encoding="utf-8", newline="") as f:
+            f.write(line("7" * 12) + "\n")
+        remote_send_pass(off_n, q, ALLOW, RSEND.Seen(os.path.join(d, "seen-named")), host, verifier=lambda ev: "",
+                         texts=lambda rid: "remote hello", off="")
+        assert [(e["state"], e.get("reason")) for e in evs if e.get("rid") == "7" * 12] \
+            == [(RSEND.REFUSED, "protected-list-unreadable")], evs
+        assert q.depth() == 1, "nothing more was queued"
+        globals()["PERSONAL_NAMED"] = False
+        if os.name != "nt":
+            # a DANGLING SYMLINK is there and cannot be read, variable set or not (os.path.exists called it absent)
+            os.symlink(os.path.join(d, "nowhere.json"), globals()["PERSONAL_SESSIONS"])
+            for _named in (False, True):
+                globals()["PERSONAL_NAMED"] = _named
+                assert remote_send_guard("alpha", panes=[]) == "protected-list-unreadable", ("dangling", _named)
+            globals()["PERSONAL_NAMED"] = False
+            os.unlink(globals()["PERSONAL_SESSIONS"])
         del evs[:]
         off_c = bus_size()                                # only the new line: the earlier requests are not re-read
         with open(C.events_path(), "a", encoding="utf-8", newline="") as f:
@@ -13296,11 +13788,16 @@ def _selftest_remote_send(tmp):
         real_known = globals()["_known_send_hosts"]
         globals()["_known_send_hosts"] = lambda: {"box-a", "box-c"}
         del evs[:]
-        # THE OPT-OUT (and, on the conductor, the kill switch): with remote-send-off in either state dir nothing is recorded
+        # THE OPT-OUT (and, on the conductor, the kill switch): with remote-send-off in either state dir nothing is recorded,
+        # and no text is kept on disk
+        kept_dir = os.path.join(gbs, RSEND.TEXT_DIR)
+        kept_now = lambda: sorted(os.listdir(kept_dir)) if os.path.isdir(kept_dir) else []
+        kept_before = kept_now()
         for where in (d, gbs):
             open(os.path.join(where, RSEND.OFF_FILE), "w").close()
             r = handle("remote_send", {"host": "box-c", "session": "alpha", "text": "x"}, None, q, peer={"pid": 9})
-            assert r.get("reason") == "switched-off" and not evs, (where, r)
+            assert r.get("reason") == "switched-off" and RSEND.OFF_FILE in r.get("error", "") and not evs, (where, r)
+            assert kept_now() == kept_before, ("no text is kept while remote send is off", where)
             os.unlink(os.path.join(where, RSEND.OFF_FILE))
         # CONDITION 2 at the sender: with no galaxy-brain identity to sign with, nothing is recorded
         r = handle("remote_send", {"host": "box-c", "session": "alpha", "text": "x"}, None, q, peer={"pid": 9})
@@ -13428,7 +13925,7 @@ def _selftest_remote_send(tmp):
             {"error": "the bus could not be written"}
     finally:
         C.append_event = real_append
-        globals()["PERSONAL_SESSIONS"] = real_personal
+        globals()["PERSONAL_SESSIONS"], globals()["PERSONAL_NAMED"] = real_personal, real_named
         if "real_known" in locals():
             globals()["_known_send_hosts"] = real_known
         for k, v in saved.items():
@@ -14166,8 +14663,63 @@ def _selftest_lane_rotate(tmp):
             assert q.lane_rotate_once(now=T0 + 30) == {"lane-a": "halted"} and q.resumed == []
         finally:
             C.conductor_pane = lambda: "%c"
+        # t) THE CONDUCTOR'S `rotating` MARKER AND A LANE ROTATION NEVER TOUCH EACH OTHER (C.ROTATING_MAX).
+        mk = C.rotating_path(CONDUCTOR)
+
+        def marker_lines(q):
+            return [e["state"] for e in q.evs if e["state"].startswith("rotate-marker")]
+        # no marker: a whole lane rotation, ask to /clear, sets none and spends none of the hour's hold
+        q = lq()
+        q.conductor_pane = "%c"
+        put(brief, BRIEF_TEXT, mtime=T0 - 10)
+        assert q.lane_rotate_once(now=T0) == {"lane-a": "asked"}
+        put(brief, BRIEF_TEXT, mtime=T0 + 20)
+        assert q.lane_rotate_once(now=T0 + 30) == {"lane-a": "cleared"}
+        assert q.rotating_at is None and q.held_in_window(T0 + 31) == 0 and marker_lines(q) == [] \
+            and not os.path.lexists(mk), "a lane rotation sets no marker"
+        # a live marker: setting it leaves a lane's queued rotate line alone, and the lane is asked and cleared
+        # as ever while it holds, with the marker the same in memory, on disk and to `--wait`
+        q = lq()
+        q.conductor_pane, q.rotate_asked = "%c", T0 - 20
+        q._rotate_event(C.ROTATE_ASKED, "asked", T0 - 20, rotate={"ask_at": int(T0 - 20)})
+        q._q["%a"] = [types.SimpleNamespace(collapse=ROTATE_KEY)]
+        assert q._set_marker(T0 - 10) and len(q._q["%a"]) == 1, "only the Conductor's own queue is withdrawn from"
+        q._q["%a"] = []
+        with open(mk, encoding="utf-8") as f:
+            body = f.read()
+        put(brief, BRIEF_TEXT, mtime=T0 - 30)
+        assert q.lane_rotate_once(now=T0) == {"lane-a": "asked"} and q.typed[-1][0] == "%a", \
+            "the marker does not hold a lane's ask"
+        put(brief, BRIEF_TEXT, mtime=T0 + 20)
+        W["alive"] = True
+        assert q.lane_rotate_once(now=T0 + 30) == {"lane-a": "cleared"} and q.resumed, \
+            "nor a lane's /clear and resume"
+        q._marker_tick(T0 + 31)
+        with open(mk, encoding="utf-8") as f:
+            assert f.read() == body and q.marker_live(T0 + 31) and marker_lines(q) == [C.ROTATE_MARKER_SET], \
+                "a lane's rotation neither clears nor moves the marker"
+        assert C.marker_verdict(C.read_rotating(CONDUCTOR), q.evs, T0 + 31) == (True, "held")
+        # ...and a lane's message is typed while it holds, through the real queue and its real gate
+        sent = []
+        d = Queues(Fleet(), gap=0, boot=0, tag="lrmk")
+        d.evs = []
+        d._append = d.evs.append
+        d.conductor_pane, d.rotating_at, d.marker_ask = "%c", int(T0), int(T0) - 10
+        d._retarget = lambda msg, now, wins, panes: msg.target
+        d._type_and_enter = lambda t, m, sl=None: (sent.append((t, m.text)) or (True, "typed"))
+        d._verify_submit = lambda t, m, n, sl=None: ("sent", "test")
+        d.enqueue("%b", "lane-b", "the next task", source="gui")
+        assert d.marker_live(T0 + 32)
+        d.drain_once(now=T0 + 32, sleep=lambda *_: None)
+        assert sent == [("%b", "the next task")], (sent, d._q)
+        # the marker ends on the CONDUCTOR'S resume thread alone, though the lane's is still running
+        q.rotate_asked = None
+        assert q.lane_clearing("%a") and not q.rotating()
+        q._marker_tick(T0 + 33)
+        assert marker_lines(q) == [C.ROTATE_MARKER_SET, C.ROTATE_MARKER_CLEARED] and not os.path.lexists(mk)
+        W["alive"] = False
         print("lane rotation: default-off, opt-in only, brief checks, busy deferred, kill switch, lock, rate limit, "
-              "abandon/retry, one escalation, codex skipped ok")
+              "abandon/retry, one escalation, codex skipped, independent of the Conductor marker ok")
     finally:
         for k, v in saved.items():
             setattr(C, k, v)
@@ -14342,6 +14894,84 @@ def _selftest_limit_reset(tmp):
     qj._append = lambda ev: True
     qj.restore_held(now=now, lines=[])
     assert "mtlimj.1" in qj.requeued and ("send-lost", "mtlimj.2") in _lost, (qj.requeued, _lost)
+
+    # 6) AN EYE SEND is requeued only within EYE_REQUEUE_AGE_MAX of being accepted, however short the restart, and a
+    #    usage-limit hold does not stretch that; anyone else's mail of the same age goes back as before
+    jp6 = os.path.join(tmp, "eye-held.json")
+    ages = (("eyeold.1", "z", "eye", 1), ("eyeold.2", "w", "eye", 1), ("eyenew.1", "z", "eye", -1), ("lane.1", "z", "test", 1))
+    write_held_journal(jp6, [Message(i, "@%d" % n, s, "words " + i, src, at=now - EYE_REQUEUE_AGE_MAX - over).journal_entry()
+                             for n, (i, s, src, over) in enumerate(ages)], now=now)
+    os.utime(jp6, (now, now))                 # down for no time at all
+    q6 = Queues(Fleet(), gap=0, boot=0, tag="eyeheld", journal=jp6, limits=LimitClock(lp2, clock=lambda: now))
+    said, real = [], C.append_event
+    q6._append = C.append_event = lambda ev, *_a, **_k: said.append(ev) or True      # both ways a line is written
+    try:
+        back = q6.restore_held(now=now, lines=[])
+    finally:
+        C.append_event = real
+    assert back == {i for i, _s, _src, _over in ages}, "every one is decided"
+    assert q6.requeued == {"eyenew.1", "lane.1"}, ("which sends went back in the queue", q6.requeued)
+    assert sorted(m["id"] for m in q6.pending()) == ["eyenew.1", "lane.1"], q6.pending()
+    gone = [e for e in said if e["state"] == "send-lost"]
+    assert sorted(e.get("mid") for e in gone) == ["eyeold.1", "eyeold.2"], ("one line for each old eye send", said)
+    for e in gone:
+        assert C.quiet_info(e) == "" and "limit for requeuing an eye send" in e["msg"] and "NOT typed" in e["msg"], e
+        assert e["last_msg"] == "words " + e["mid"], ("the line keeps the text, the last copy of it", e)
+    assert sorted(m["id"] for m in read_held_journal(jp6)) == ["eyenew.1", "lane.1"], "a second restart brings neither back"
+
+    # 7) ...AND ONCE REQUEUED IT WAITS NO LONGER THAN THAT: over the limit it is given up with one line, whether a turn or a
+    #    session with no pane held it until then, and also when the pane is free at last. Other mail of
+    #    that age is typed, and an eye send this daemon took itself is not under this limit
+    shut = Message("eyenew.2", "@8", "gone", "words eyenew.2", "eye", at=now - EYE_REQUEUE_AGE_MAX + 1)
+    shut.restored = True
+    live = Message("live.1", "@9", "gone", "words live.1", "eye", at=now - EYE_REQUEUE_AGE_MAX - 60)
+    live.operator = True
+    q6._q.update({"@8": [shut], "@9": [live]})
+    panes = os.path.join(os.path.dirname(fx), "")
+    said[:], C.append_event = [], q6._append
+    try:
+        for name, when in (("working-tool-call.txt", now), ("prompt-idle-orchard.txt", now + 2)):
+            d6 = os.path.join(tmp, "eye-age-" + name[:4])
+            env = C.fake_tmux(d6, [("z", 1, "@1", "agent", "", 1700000000)], {"@1": open(panes + name, encoding="utf-8").read()})
+            for k in ("COCKPIT_TMUX", "COCKPIT_FAKE_DIR", "COCKPIT_FAKE_FAIL"):
+                os.environ[k] = env[k]
+            q6.drain_once(now=when, sleep=lambda *_: None)
+            if when == now:
+                assert not said and len(q6.pending()) == 4, ("within the limit it waits like any other", said, q6.pending())
+    finally:
+        C.append_event = real
+    keys = json.dumps([c for c in C.fake_log(d6) if c and c[0] == "send-keys"])
+    assert "eyenew" not in keys, ("an eye send over the limit was typed after all", keys)
+    assert "words lane.1" in keys, ("other mail of the same age is still typed", keys, q6.pending())
+    gone = {e.get("mid"): e for e in said if e["state"] == "send-lost"}
+    assert sorted(gone) == ["eyenew.1", "eyenew.2"], ("one line for each eye send over the limit, no other", said)
+    for e in gone.values():
+        assert C.quiet_info(e) == "" and "limit for an eye send" in e["msg"] and "NOT typed" in e["msg"], e
+        assert e["last_msg"] == "words " + e["mid"] and e.get("restored") is True, ("the line keeps the text", e)
+    assert [m["id"] for m in q6.pending() if m["id"] != "lane.1"] == ["live.1"], ("a live eye send has its own limit", q6.pending())
+    assert not [m for m in read_held_journal(jp6) if m["id"].startswith("eyenew")], "the journal does not bring it back"
+
+    # 8) A TIME THAT SAYS NOTHING ABOUT THE AGE is no fresh start: an eye send accepted further ahead than EYE_AT_SLACK is
+    #    given up, at the restart and in the queue; an entry with no usable time is not restored at all (reconcile_sends
+    #    reports it lost); other mail from a little ahead goes back as before
+    jp8 = os.path.join(tmp, "eye-clock.json")
+    ahead = (("ahead.1", "eye", EYE_AT_SLACK + 5), ("near.1", "eye", EYE_AT_SLACK - 5), ("lane.2", "test", EYE_AT_SLACK + 5))
+    ents = [Message(i, "@1", "gone", "words " + i, src, at=now + plus).journal_entry() for i, src, plus in ahead]
+    ents += [dict(ents[0], id="notime.%d" % n, at=bad) for n, bad in enumerate((0, 0.0, -5, 1e12, float("nan"), float("inf"), 10 ** 400, True))]
+    write_held_journal(jp8, ents, now=now)
+    os.utime(jp8, (now, now))
+    q8 = Queues(Fleet(), gap=0, boot=0, tag="eyeclock", journal=jp8, limits=LimitClock(lp2, clock=lambda: now))
+    said[:], q8._append, C.append_event = [], q6._append, q6._append
+    try:
+        back = q8.restore_held(now=now, lines=[])
+        assert back == {"ahead.1", "near.1", "lane.2"}, ("an entry with no usable time is not decided here", back)
+        assert q8.requeued == {"near.1", "lane.2"}, ("a time ahead of the clock is no fresh start", q8.requeued)
+        q8._expire_restored_eye(now - 30)              # the clock goes back once more
+        assert [m["id"] for m in q8.pending()] == ["lane.2"], ("nor in the queue", q8.pending())
+    finally:
+        C.append_event = real
+    gone = [e for e in said if e["state"] == "send-lost"]
+    assert [e.get("mid") for e in gone] == ["ahead.1", "near.1"] and all("clock went back" in e["msg"] for e in gone), gone
 
 
 def _selftest_limit_account(tmp):
@@ -14538,7 +15168,8 @@ def _selftest_midturn(tmp):
 
     def _mt(pane, text="lap note from the operator: keep the arena small", age=700.0,
             collapse=None, info=(True, 0, "scroller"), echo=0, harness="claude",
-            msg_harness=None, fleet=None, qm=None, extra=(), now=T, enqueue=True, source="test"):
+            msg_harness=None, fleet=None, qm=None, extra=(), now=T, enqueue=True, source="test",
+            operator=False, actor=""):
         """(bus lines, pane, queue, message) after one drain pass. `extra` is
         more (text, age, kwargs) queued behind the first."""
         caught = []
@@ -14554,14 +15185,16 @@ def _selftest_midturn(tmp):
         m = None
         if enqueue:
             m = qm.enqueue("@7", "scroller", text, source, collapse=collapse,
-                           harness=(None if msg_harness == "unseen" else msg_harness) or harness)
+                           harness=(None if msg_harness == "unseen" else msg_harness) or harness,
+                           operator=operator, actor=actor)
             m.at = now - age
             if msg_harness == "unseen":
                 m.harness = None            # nobody observed one at enqueue
             for t2, a2, kw in extra:
                 m2 = qm.enqueue("@7", kw.get("session", "scroller"), t2, kw.get("source", "test"),
                                 collapse=kw.get("collapse"),
-                                harness=kw.get("harness") or harness)
+                                harness=kw.get("harness") or harness,
+                                operator=kw.get("operator", False))
                 m2.at = now - a2
         del caught[:]
         with _selftest_detached("scroller", *(kw.get("session", "scroller") for _t, _a, kw in extra)):
@@ -14657,7 +15290,11 @@ def _selftest_midturn(tmp):
         _personal(["operator-notes"])
         _held(_mt(_Loop(), info=(True, 0, "operator-notes")), "on the personal list (pane)")
         os.remove(plist)
-        _held(_mt(_Loop()), "no personal list: cannot check, so no")
+        _named0 = g["PERSONAL_NAMED"]
+        for _named in (False, True):       # an absent default, and a named list that is not there
+            g["PERSONAL_NAMED"] = _named
+            _held(_mt(_Loop()), "no personal list (named: %s): cannot check, so no" % _named)
+        g["PERSONAL_NAMED"] = _named0
         with open(plist, "w", encoding="utf-8") as f:
             f.write("{not json")
         _held(_mt(_Loop()), "corrupt personal list")
@@ -14715,6 +15352,9 @@ def _selftest_midturn(tmp):
         assert typed == MIDTURN_PREFIX + "stopnow then go on2J red ok next line", typed
         assert not [c for c in typed if ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f], typed
         assert midturn_clean("\x1b") == "" and midturn_clean("a\r\n\r\nb") == "a b"
+        # invisible format characters go too (a zero-width space, a bidi override); a joiner is text and stays
+        assert midturn_clean("a\u200bb\u202ec\u200dd") == "abc\u200dd", ascii(midturn_clean("a\u200bb\u202ec\u200dd"))
+        assert midturn_clean("x\u2028y") == RSEND.clean("x\u2028y") == "x y", "one rule set with RSEND.clean"
         _held(_mt(_Loop(), text="\x1b\x1b[A\x07\r\n"), "nothing printable left")
 
         # R1: AFTER TYPING, BEFORE ENTER. A dialog that comes up after the text
@@ -14806,6 +15446,218 @@ def _selftest_midturn(tmp):
         caught, pane, qm, m = _went(_mt(_Loop(), text="one", extra=[
             ("y" * MIDTURN_TEXT_MAX, 700.0, {})]), "a batch past the cap")
         assert pane.calls[0] == ("type", MIDTURN_PREFIX + "one"), pane.calls
+        # THE OPERATOR'S OWN SEND (OPERATOR_GAP's block): into the running turn at once, exactly as it is,
+        # with no opt-in, no wait and a client attached; it spends no agent's mid-turn slot
+        op_text = "[eye:laptop-eye] ship it"
+
+        def _op(pane, **kw):
+            kw = dict({"text": op_text, "age": 0.0, "info": (False, 1, "scroller"), "source": "eye",
+                       "operator": True, "actor": "eye:one"}, **kw)
+            return _mt(pane, **kw)
+        caught, pane, qm, m = _went(_op(_Loop()), "the operator's send")
+        assert pane.calls[0] == ("type", op_text), pane.calls
+        sent = [e for e in caught if e.get("state") == "sent"]
+        assert len(sent) == 1 and sent[0].get("midturn") is True and sent[0]["verified"] is True, caught
+        assert "@7" not in qm._midturn_at and qm._wake.is_set(), "no agent's slot spent, and the drain woken"
+        _went(_op(_Loop(), qm=qm, text=op_text + " now", now=T + 5), "a second one, no MIDTURN_GAP")
+        # a stop does not wait out the drain's interval: halt() wakes the loop
+        import types
+        _ran, _stop = threading.Event(), threading.Event()
+        _lq = types.SimpleNamespace(_wake=threading.Event(), drain_once=_ran.set, journal_beat=lambda: None,
+                                    **{k: (lambda: None) for k in ("sweep_stuck", "nudge_once", "rotate_once",
+                                                                   "lane_rotate_once")})
+        _lt = threading.Thread(target=Queues.loop, args=(_lq, _stop, 60.0), daemon=True)
+        _lt.start()
+        assert _ran.wait(20), "the loop ran"
+        Queues.halt(_lq, _stop)
+        _lt.join(20)
+        assert not _lt.is_alive(), "a stopped drain loop still waits out its interval"
+        # the eye-act line's `attached` is measured. tmux 3.4 answers "=NAME" with rc 0 and nothing
+        _tm = C.tmux
+        try:
+            C.tmux = lambda args, *a, **k: (
+                (0, "lane-a\t0\nlane-b\t1\n") if args[0] == "list-sessions" else
+                (0, {"=lane-a:": "0\n", "=lane-b:": "1\n"}.get(args[args.index("-t") + 1], "\n")))
+            _ATTACHED.clear()
+            assert [_eye_attached(s) for s in ("lane-a", "lane-b", "lane-c")] == [False, True, True], "attached"
+        finally:
+            C.tmux = _tm
+            _ATTACHED.clear()
+        # a CLAIMED eye source is an ordinary send: only the door's mark makes it the operator's
+        _held(_op(_Loop(), operator=False), "source eye without the mark")
+        # every other gate stands
+        _held(_op(_Loop(typed="half a sentence")), "operator: text in the composer")
+        _held(_op(_Loop(frames=[list(_idle_busy), list(_filled)])), "operator: filled between the reads")
+        _held(_op(_Loop(), info=(False, None, "")), "operator: the pane cannot be read")
+        _held(_op(_Loop(), info=(False, 0, "operator-notes")), "operator: the personal list")
+        _held(_op(_Loop(), harness="codex"), "operator: Codex waits for idle")
+        _held(_op(_Loop(), fleet=_FakeFleet([{"window": "@7", "pane": "stalled"}])), "operator: stalled")
+        _held(_op(_Loop(), text="x" * (MIDTURN_TEXT_MAX + 1)), "operator: longer than the cap")
+        # NOT LOST: a dialog, a shell, or half a line in the composer keeps it queued, first in line, with no
+        # terminal event, and it goes once the pane takes it. An agent's send to a dialog is refused as ever
+        _blocked = [("a dialog", [[" Do you want to proceed?", " ❯ 1. Yes", "   2. No"]] * 4),
+                    ("a shell", [["$ "]] * 4), ("half a line", [list(_filled)] * 4)]
+        for _what, _frames in _blocked:
+            _res = _op(_Loop(frames=[list(f) for f in _frames]))
+            _held(_res, "operator: " + _what)
+            assert not [e for e in _res[0] if e["state"].startswith("send-")], (_what, _res[0])
+            caught, pane, qm, m = _went(_mt(_Loop(), qm=_res[2], enqueue=False, now=T + 5), "after " + _what)
+            assert pane.calls[0] == ("type", op_text) and not qm._q["@7"], (_what, pane.calls)
+        # ...for OPERATOR_HOLD_MAX and no longer: then refused with a line and never typed, the pane free or not, and
+        # so is one that waited behind it. The line quotes nothing of what somebody left in the composer
+        for _what, _frames in _blocked:
+            for _free in (True, False):
+                _res = _op(_Loop(frames=[list(f) for f in _frames]), extra=[(op_text + " too", 0.0, {
+                    "source": "eye", "operator": True})])
+                _q = _res[2]
+                _ids = [x.id for x in _q._q["@7"]]
+                _mt(_Loop(frames=[list(f) for f in _frames]), qm=_q, enqueue=False, now=T + OPERATOR_HOLD_MAX - 1)
+                assert len(_q._q["@7"]) == 2, (_what, "still held a second before")
+                _lines = []
+                for _n in range(2):
+                    caught, pane, _x, _y = _mt(_Loop() if _free else _Loop(frames=[list(f) for f in _frames]), qm=_q,
+                                               enqueue=False, now=T + OPERATOR_HOLD_MAX + _n)
+                    assert not pane.calls, (_what, _free, pane.calls)
+                    _lines += [e for e in caught if e["state"] == "send-refused"]
+                assert len(_lines) == 2 and not _q._q.get("@7"), (_what, _free, _lines)
+                assert [e["mid"] for e in _lines] == _ids and all(
+                    "not delivered: held 60" in e["msg"] and op_text not in e["msg"] and C.quiet_info(e) == ""
+                    and (_what != "half a line" or e["msg"].endswith("(text in the composer)"))
+                    for e in _lines), ("one waking line each, with the mid", _lines)
+        # the draft gone before the limit: the limit is gone too, for a send that then waits for idle
+        _res = _op(_Loop(frames=[list(_filled)] * 4), text="x" * (MIDTURN_TEXT_MAX + 1))
+        assert _res[3].blocked and _res[3].blocked[2] is False, _res[3].blocked
+        for _late in (5, OPERATOR_HOLD_MAX + 60):
+            caught, pane, _x, _y = _mt(_Loop(), qm=_res[2], enqueue=False, now=T + _late)
+            assert not pane.calls and _res[2]._q["@7"] == [_res[3]] and not _res[3].blocked, (_late, caught)
+        # a held operator's send holds nobody else's: an agent's behind it is refused in the same pass, as it would be
+        # alone, and the operator's stays. Held for another cause, the order is kept: nothing overtakes it
+        for _what, _frames in _blocked:
+            caught, pane, qm, m = _op(_Loop(frames=[list(f) for f in _frames]), extra=[("agent one", 0.0, {})])
+            _dlg = _what != "half a line"
+            assert not pane.calls and [x.text for x in qm._q["@7"]] == [op_text] + ([] if _dlg else ["agent one"]), \
+                (_what, pane.calls, qm._q)
+            assert [e["last_msg"] for e in caught if e["state"] == "send-refused"] == (["agent one"] if _dlg else []), caught
+        # HOW THE EYE'S SENDS ENDED, for the door. At every release of the queue's lock, an accepted eye send is in the
+        # queue (or awaits its verdict) or has its row, whatever way it ends
+        class _Watch(object):
+            def __init__(self, qm):
+                self.qm, self.real, self.mids = qm, threading.Lock(), set()
+
+            def __enter__(self):
+                self.real.acquire()
+
+            def __exit__(self, *_a):
+                qm = self.qm
+                live = {m.id for q in qm._q.values() for m in q} | {d["msg"].id for d in qm._deferred.values()}
+                self.mids |= {m.id for q in qm._q.values() for m in q if m.operator}
+                lost = self.mids - live - {row["id"] for _at, _dev, row in qm._settled}
+                self.real.release()
+                assert not lost, ("in neither list", lost)
+
+        def _watched():
+            qm = Queues(Fleet(), gap=0, boot=0, tag="settle")
+            qm._retarget = lambda msg, now, wins, panes: msg.target
+            qm._lock = _Watch(qm)
+            return qm
+        _dialog = [" Do you want to proceed?", " ❯ 1. Yes", "   2. No"]
+        for _end, _pane, _kw in (("sent", _Loop(), {}), ("send-unsubmitted", _Loop(after_type=list(_dialog)), {}),
+                                 ("send-refused", _Loop(frames=[list(_dialog)] * 4), {"age": OPERATOR_HOLD_MAX + 1})):
+            caught, pane, qm, m = _op(_pane, qm=_watched(), extra=[("agent mail", 700.0, {})], **_kw)
+            _rows = qm.settled("one", T + 1)
+            assert [(r["id"], r["state"], r["verified"]) for r in _rows] == [(m.id, _end, _end == "sent")], (_end, _rows)
+            assert set(_rows[0]) == {"id", "state", "took", "verified"} and _rows[0]["took"] >= 0.0, _rows
+            assert not any(x.id == m.id for x in qm._q.get("@7", [])), _end
+        # agents' mail, ended the same three ways, never has a row; nor does a claimed eye source
+        for _pane in (_Loop(), _Loop(after_type=list(_dialog)), _Loop(frames=[list(_dialog)] * 4)):
+            caught, pane, qm, m = _op(_pane, operator=False, age=700.0, info=(True, 0, "scroller"))
+            assert [e for e in caught if e.get("mid") == m.id and e["state"] in TERMINAL], caught
+            assert qm.settled("one", T + 1) == [], qm._settled
+        # a verdict that comes later: held as undecided until then, and one row at the end
+        qm = _watched()
+        qm._verify_submit = lambda *_a, **_k: ("deferred", "")
+        caught, pane, qm, m = _op(_Loop(), qm=qm)
+        assert m.id in [r["id"] for r in qm.pending(T)] and qm.settled("one", T) == [], (qm._deferred, qm._settled)
+        for _after in DEFER_READS + (HOLD_READ,):
+            _mt(pane, qm=qm, enqueue=False, now=m.enter_at + _after + 0.5)
+        assert not qm._deferred and [r["id"] for r in qm.settled("one", m.enter_at + HOLD_READ)] == [m.id], qm._settled
+        # withdrawn, and gone with its session
+        qm = _watched()
+        m = qm.enqueue("@7", "scroller", op_text, "eye", harness="claude", actor="eye:one", operator=True, sender=("p", "peer", ""))
+        assert qm.cancel([m.id], ("p", "peer", "")) == {m.id: "cancelled"}
+        assert [(r["state"], r["verified"]) for r in qm.settled("one")] == [("send-cancelled", False)], qm._settled
+        qm = _watched()
+        del qm._retarget
+        qm._resolve = lambda *_a: None
+        m = qm.enqueue("@7", "scroller", op_text, "eye", harness="claude", actor="eye:one", operator=True)
+        qm._retarget(m, T, [], [])
+        qm._retarget(m, T + LOST_AFTER + 1, [], [])
+        assert [(r["state"], r["verified"]) for r in qm.settled("one", T + LOST_AFTER + 2)] == [("send-lost", False)], qm._settled
+        # not confirmed, by the flag or by the words; the time to the Enter; the age, the size, the second device
+        qm = Queues(Fleet(), gap=0, boot=0, tag="settl2")
+        for _n, (_flag, _why, _ok) in enumerate(((True, "", False), (False, UNVERIFIED, False), (False, "", True))):
+            m = Message("s%d" % _n, "@7", "scroller", op_text, "eye", at=T, actor="eye:one")
+            m.operator, m.unverified, m.enter_at = True, _flag, T + 1.23
+            qm._settle(m, "sent", T + 9, _why)
+            assert qm._settled[-1][2] == {"id": m.id, "state": "sent", "took": 1.2, "verified": _ok}, qm._settled
+        assert len(qm.settled("one", T + 9 + SETTLED_SECS - 1)) == 3 and qm.settled("one", T + 9 + SETTLED_SECS) == [], qm._settled
+        for _n in range(SETTLED_MAX + 5):
+            m = Message("n%d" % _n, "@7", "scroller", op_text, "eye", at=T, actor="eye:one")
+            m.operator = True
+            qm._settle(m, "send-refused", T)
+        _rows = qm.settled("one", T)
+        assert (SETTLED_SECS, SETTLED_MAX) == (900.0, 200) and len(_rows) == 200 and _rows[-1]["id"] == m.id, len(_rows)
+        m.actor = "eye:two"
+        qm._settle(m, "send-refused", T)
+        assert [r["id"] for r in qm.settled("two", T)] == [m.id] and len(qm.settled("one", T)) == 199, "its own rows, nobody else's"
+        assert qm.settled("thr", T) == qm.settled("", T) == [], "a name that signed nothing"
+        # the eye-act line's `delivery` says what a running turn then does: typed into now, or left for idle
+        for _want, _kw in (("immediate", {}), ("queued", {"text": "x" * (MIDTURN_TEXT_MAX + 1)}),
+                           ("queued", {"harness": "codex"})):
+            caught, pane, qm, m = _op(_Loop(), **_kw)
+            assert qm.delivery_rule(m, T) == _want, (_want, _kw)
+            assert (_want == "immediate") == any(c[0] == "type" for c in pane.calls), (_want, pane.calls)
+        caught, pane, qm, m = _op(_Loop(frames=[list(f) for f in _blocked[0][1]]), operator=False)
+        assert [e["state"] for e in caught] == ["send-refused"] and not qm._q.get("@7"), caught
+        caught, pane, qm, m = _op(_Loop(after_type=[" Do you want to proceed?", " ❯ 1. Yes", "   2. No"]))
+        assert [c[0] for c in pane.calls] == ["type"], "a dialog after typing: no Enter: %r" % (pane.calls,)
+        _plat = sys.platform
+        try:
+            sys.platform = "win32"
+            _held(_op(_Loop()), "operator: an attached psmux session misroutes")
+        finally:
+            sys.platform = _plat
+        # AHEAD OF AGENTS' MAIL, which stays queued in its order
+        caught, pane, qm, m = _went(_mt(_Loop(), text="agent one", age=30.0, info=(False, 1, "scroller"), extra=[
+            ("agent two", 20.0, {}), (op_text, 0.0, {"source": "eye", "operator": True})]), "ahead of agents' mail")
+        assert pane.calls[0] == ("type", op_text), pane.calls
+        assert [x.text for x in qm._q["@7"]] == ["agent one", "agent two"], qm._q
+        # ...and _place alone, new and moved between panes: never ahead of a message being typed
+        _pq = []
+        for _id, _at, _oper, _typing, _moved in (("typing", 10, False, True, False), ("b", 20, False, False, False),
+                                                 ("e1", 30, True, False, False), ("e2", 40, True, False, False),
+                                                 ("e0", 25, True, False, True), ("c", 15, False, False, True),
+                                                 ("d", 5, False, False, False)):
+            _pm = Message(_id, "@7", "scroller", "t", "test", at=T + _at)
+            _pm.operator, _pm.typing = _oper, _typing
+            Queues._place(_pq, _pm, moved=_moved)
+        assert [x.id for x in _pq] == ["typing", "e0", "e1", "e2", "c", "b", "d"], [x.id for x in _pq]
+        # a journal cannot say it: a restored send is an ordinary one
+        _pj = Message("j", "@7", "scroller", op_text, "eye", at=T)
+        _pj.operator = True
+        assert Message.from_journal(dict(_pj.journal_entry(), operator=True)).operator is False
+        # the spacing: OPERATOR_GAP for the operator, SEND_GAP for the rest
+        _since = C.since_last_send
+        try:
+            for _ago, _oper, _goes in ((OPERATOR_GAP + 0.1, True, True), (OPERATOR_GAP - 0.1, True, False),
+                                       (OPERATOR_GAP + 0.1, False, False)):
+                C.since_last_send = lambda *a, **k: _ago
+                _qg = Queues(Fleet(), gap=C.SEND_GAP, boot=0, tag="opgap")
+                _qg._retarget = lambda msg, now, wins, panes: msg.target
+                (_went if _goes else _held)(_op(_Loop(), qm=_qg, operator=_oper, age=700.0,
+                                                info=(True, 0, "scroller")), "spacing %s %s" % (_ago, _oper))
+        finally:
+            C.since_last_send = _since
         # a batch whose Enter is withheld (R1): every member unsubmitted, ONE ask
         _bd = _Loop(after_type=[" Do you want to proceed?", " ❯ 1. Yes", "   2. No"])
         caught, pane, qm, m = _mt(_bd, text="one", extra=[("two", 700.0, {})])
@@ -18849,7 +19701,10 @@ def _selftest_part_http():
                 tsrv.close()
                 # wait for the loop itself: it sees `stop` up to 0.5 s late, then may wait for the lock
                 t_t.join(CTL_LOCK_TIMEOUT_S + 2)
-            assert not t_t.is_alive(), "the loop ended"
+            if t_t.is_alive():      # where it waits, so a red says why
+                import traceback
+                raise AssertionError("the loop ended: no, it is at\n" + "".join(
+                    traceback.format_stack(sys._current_frames().get(t_t.ident))))
             assert not os.path.exists(pf) and not os.path.exists(kf), \
                 "the endpoint files are removed when the daemon stops"
             # AN OVERLAPPING RESTART: the old server is told to stop, the new one
@@ -19020,6 +19875,10 @@ def _selftest_part_http():
                                       + "[22m someone typed this"),
             ("ghost then draft, 0m",  "❯ " + E + "[2mghost" + E
                                       + "[0m someone typed this"),
+            # A 2 (or a 0) INSIDE A COLOUR IS A COLOUR NUMBER, not faint: read as
+            # faint, a line typed in one of these vanished and the row read bare.
+            ("typed in colour 2",     "❯ " + E + "[38;5;2msomeone typed this" + E + "[39m"),
+            ("typed in true colour",  "❯ " + E + "[38;2;9;9;9msomeone typed this" + E + "[39m"),
         ]
         for name, row in GHOSTS:
             assert C._COMPOSER_BARE.match(C.strip_ghost(row)), \
@@ -19030,6 +19889,13 @@ def _selftest_part_http():
             assert not C._COMPOSER_BARE.match(C.strip_ghost(row)), \
                 "draft (%s) must read OCCUPIED, or a send fuses onto it: %r" \
                 % (name, C.strip_ghost(row))
+        #      The same two through the gate every queued send asks: held, with the ghost beside them sent.
+        for _sgr, _wantc, _wantg in (("38;5;2", "typed", "hold"), ("38;2;9;9;9", "typed", "hold"),
+                                     ("2", "clear", "send"), ("2;38;5;0", "clear", "send")):
+            _rows = ["─" * 20, E + "[39m❯\xa0" + E + "[" + _sgr + "mfix the parser" + E + "[0m",
+                     "─" * 20, "  ⏵⏵ auto mode on (shift+tab to cycle)"]
+            assert (C.composer_state(_rows)[0], C.gate(_rows)[0]) == (_wantc, _wantg), \
+                (_sgr, C.composer_state(_rows), C.gate(_rows))
         #      AND THE PREDICATE HOLDS ON A BUSY PANE, which is the one case
         #      gate() can never reach: its turn clause answers `hold` before the
         #      composer is ever looked at, so nothing here proved the composer
@@ -19566,6 +20432,11 @@ def _selftest_part_http():
             "dead-limit-banner-scheduled-task.txt": ("clear", "refuse"),
             # its non-limit twin: a scheduled-task line above a finished turn and a bare composer is idle, so it SENDS
             "scheduled-task-line-above-idle-composer.txt": ("clear", "send"),
+            # three screen details the frames above leave out: a no-break space in the limit banner, "· done <time>" on
+            # a finished turn's line, and a ⧉ label ending the mode line (see the check below the tables)
+            "dead-limit-banner-nbsp.txt":        ("clear", "refuse"),
+            "prompt-idle-done-at.txt":           ("clear", "send"),
+            "prompt-idle-footer-label.txt":      ("clear", "send"),
             "dialog-trust-folder.txt":           ("typed", "refuse"),
             "dialog-trust-folder-allowlist.txt":             ("typed", "refuse"),
             # THE TWO CODEX FIRST-RUN DIALOGS, pinned 2026-08-31. Both read
@@ -19608,8 +20479,8 @@ def _selftest_part_http():
             "codex-draft-live-esc.txt":          ("typed", "hold"),
             # Claude Code 2.1.357: "/clear" typed with its menu open, and a fresh composer holding only a ghost
             "slash-clear-menu-live-esc.txt":     ("typed", "hold"),
-            "unknown-auto-mode-ghost-live-esc.txt": ("clear", "send"),
-            # an unsent paste: its chip is normal text, so the composer is typed
+            "prompt-idle-ghost-live-esc.txt":    ("clear", "send"),
+            # an unsent paste: its chip is normal text, so the composer is typed (and see the test below the tables)
             "unknown-pasted-unsent-live-esc.txt": ("typed", "hold"),
         }
         if os.path.isdir(_fixdir):
@@ -19647,6 +20518,9 @@ def _selftest_part_http():
             "dead-composed-orchard-frame.txt": ("refuse", "refuse", "refuse"),
             "dead-limit-banner-scheduled-task.txt": ("refuse", "refuse", "refuse"),
             "scheduled-task-line-above-idle-composer.txt": ("refuse", "refuse", "refuse"),   # idle: text, not keys
+            "dead-limit-banner-nbsp.txt":        ("refuse", "refuse", "refuse"),
+            "prompt-idle-done-at.txt":           ("refuse", "refuse", "refuse"),
+            "prompt-idle-footer-label.txt":      ("refuse", "refuse", "refuse"),
             "dialog-trust-folder.txt":           ("press", "press", "press"),
             "dialog-trust-folder-allowlist.txt":             ("press", "press", "press"),
             "never-started-shell.txt": ("refuse", "refuse", "refuse"),
@@ -19667,7 +20541,7 @@ def _selftest_part_http():
             "codex-idle-live-esc.txt":           ("refuse", "refuse", "refuse"),
             "codex-draft-live-esc.txt":          ("refuse", "refuse", "refuse"),
             "slash-clear-menu-live-esc.txt":     ("refuse", "refuse", "refuse"),
-            "unknown-auto-mode-ghost-live-esc.txt": ("refuse", "refuse", "refuse"),
+            "prompt-idle-ghost-live-esc.txt":    ("refuse", "refuse", "refuse"),
             "unknown-pasted-unsent-live-esc.txt": ("refuse", "refuse", "refuse"),
             # The Codex first-run dialogs take keys exactly as the Claude ones
             # do, which is the correct polarity and the point of classifying
@@ -19693,6 +20567,26 @@ def _selftest_part_http():
                 _wg = C.gate(_rows, harness=_h)[0]
                 assert not (_wg == "send" and "press" in _got), \
                     "%s: both channels opened (%s / %r)" % (_fn, _wg, _got)
+            # The unsent paste is not idle even over a mode line, where a ghost would be: only faint text is a ghost.
+            with open(os.path.join(_fixdir, "unknown-pasted-unsent-live-esc.txt"), encoding="utf-8") as _f:
+                _paste_rows = _f.read().splitlines()
+            _mode_row = "\x1b[39m  \x1b[38;5;220m\u23f5\u23f5 auto mode on \x1b[38;5;248m(shift+tab to cycle)\x1b[39m"
+            assert C.classify(_paste_rows).state == "unknown" and "paste again" in _paste_rows[-1]
+            assert C.classify(_paste_rows[:-1] + [_mode_row]).state == "unknown", "a paste chip is not a ghost"
+            assert C.classify([r.replace("[Pasted text #1 +4 lines]", "\x1b[2m[Pasted text #1 +4 lines]\x1b[0m")
+                               for r in _paste_rows[:-1]] + [_mode_row]).state == "prompt-idle", "the colour decides, not the words"
+            # Each of these frames exists for one detail: it must be in the bytes, and it must not change the class.
+            for _fn, _detail, _st in (("dead-limit-banner-nbsp.txt", "  \u23bf \u00a0You've hit your 5-hour limit", "dead"),
+                                      ("prompt-idle-done-at.txt", "\u273b Churned for 5s \u00b7 done 12:25 AM", "prompt-idle"),
+                                      ("prompt-idle-footer-label.txt", "(shift+tab to cycle) \u00b7 \u29c9 ", "prompt-idle")):
+                with open(os.path.join(_fixdir, _fn), encoding="utf-8") as _f:
+                    _rows = _f.read().splitlines()
+                assert any(_detail in _r for _r in _rows), ("the fixture lost its detail", _fn, _detail)
+                _cl = C.classify(_rows)
+                assert _cl.state == _st, ("a screen detail changed the class", _fn, _cl)
+                if _st == "dead":
+                    assert "You've hit your 5-hour limit" in _cl.why and C.limit_reset(_cl.why, 1795946400), \
+                        ("the banner is the why, and its reset time reads", _cl)
             # The Codex dialogs' options, selected row included: `›` is Codex's
             # selector, and without it "› 1. Yes, continue" was dropped (review).
             for _fn, _first in (("codex-trust-prompt.txt", "Yes, continue"),
@@ -22667,6 +23561,14 @@ def _selftest_part_watch():
         why1 = qb0._may_send(m_boot, T0 + BOOT_GRACE + 1)[1]
         assert why1 != "boot grace", \
             "the boot grace never elapses: still %r" % (why1,)
+        #    ...and the operator's own send skips it, only in a session older than the grace
+        for _oper, _born, _waits in ((True, T0 - BOOT_GRACE - 1, False), (True, T0 - BOOT_GRACE, True), (True, None, True),
+                                    (True, T0 + 60, True), (False, T0 - 86400, True)):
+            qb1 = Queues(Fleet(), gap=0, tag="bootop")
+            m_boot = qb1.enqueue("@boot-2", "t", "hello", "eye", operator=_oper)
+            m_boot.born = _born
+            why1 = qb1._may_send(m_boot, T0)[1]
+            assert (why1 == "boot grace") is _waits, (_oper, _born, why1)
 
 
 
@@ -23322,6 +24224,44 @@ def _selftest_part_nudge():
                 "a quiet line with no ts counts as old"
             import _stem_router as _R
             assert not set(C.QUIET_STATES) & _R.FLOOR_STATES, "a floor state is never quiet"
+            # A GRANT CLEARANCE ALWAYS WAKES (security review, 2026-12-23): anyone who can write the bus can
+            # forge one, so no source, and no `origin` or lack of one, makes it quiet. Ahead of the allowlist
+            # below, so putting the state back in a quiet set fails HERE, on the behaviour.
+            for _src in ("stem-grant", "stemd", "gb-fabric", "gb-keys", "sweep", "runner/box-a", "", None):
+                for _extra in ({}, {"origin": "peer-a", "origin_offset": 3}):
+                    _gc = bus_line("lane", state="grant-clearance", source=_src, msg="cleared for one hour",
+                                   clearance={"id": "c-0123456789ab", "capability": "project-wake",
+                                              "target": "lane", "actor": "lane", "grant_id": "g-1",
+                                              "verified": "signed", "expires_at": T + 900}, **_extra)
+                    assert C.quiet_info(json.loads(_gc)) == "", ("a clearance is never quiet", _src, _extra)
+                    assert quiet_verdict(_gc) is False, ("a clearance wakes", _src, _extra)
+            # WHO MAY WRITE, FILED UNDER THE CONDUCTOR'S OWN NAME, WAKES (security review ruling, 2026-12-24):
+            # any writer can put any session on a line, so the self-skip must not hide a grant, key, device
+            # or join change. Every kind in the tuple, local and mirrored, from the key ledger's own source
+            # (quiet elsewhere) and from others. The set is EXACT: a kind added or dropped is a visible change.
+            assert C.NEVER_SKIP_OWN_STATES == (
+                "grant-clearance", "grant-recorded", "grant-revoked", "lane-grant-instantiated",
+                "answer-key-changed", "answer-key-removed", "eye-device-changed",
+                "eye-device-store-unavailable", "eye-protected-list",
+                "device-accepted", "device-rotated", "device-scope-granted", "device-revoked",
+                "key-added", "key-revoked", "key-revoke-failed", "key-orphan",
+                "peer-admitted", "peer-revoked", "peer-token-created", "peer-token-accepted",
+                "legacy-switch", "loopback-trusted", "join-invited", "join-accepted"), C.NEVER_SKIP_OWN_STATES
+            for _st in C.NEVER_SKIP_OWN_STATES:
+                for _src in (C.KEY_LEDGER_SOURCE, "stemd", "stem-grant", "", None):
+                    for _extra in ({}, {"origin": "peer-a", "origin_offset": 3}):
+                        _own = bus_line(CONDUCTOR, state=_st, source=_src, msg="routine", **_extra)
+                        assert quiet_verdict(_own) is False, ("wakes under the Conductor's name", _st, _src, _extra)
+                        assert C.quiet_info(json.loads(_own)) == "", ("no quiet rule holds it", _st, _src, _extra)
+            # ...and nothing else under that name does: a turn end with prose, a failed send, a quiet kind
+            assert quiet_verdict(bus_line(CONDUCTOR, last_msg="drained the bus")) is True, "its own turn end"
+            for _st in ("send-refused", "dead", "ruling-recorded", "auth-refused", "link-up", "board-answer"):
+                assert _st not in C.NEVER_SKIP_OWN_STATES
+                assert quiet_verdict(bus_line(CONDUCTOR, state=_st, source="stemd")) is True, ("skipped as before", _st)
+            # under any OTHER name the quiet table decides as before
+            assert quiet_verdict(bus_line("key/k-0123456789ab", state="key-added",
+                                          source=C.KEY_LEDGER_SOURCE)) is True, "the genuine ledger line"
+            assert quiet_verdict(bus_line("link/peer-a", state="join-invited", source="gb-fabric")) is True
             # REVIEW B1: the allowlist is EXACT, pinned here, so widening it is
             # a visible test change; every state not in it keeps its old verdict.
             assert set(C.QUIET_STATES) == {
@@ -23351,10 +24291,12 @@ def _selftest_part_nudge():
                 # bookkeeping; join-accepted and every unnamed new kind still wake
                 "lane-observed", "lane-requested", "lane-up", "lane-hold", "lane-unhold",
                 "lane-down-requested", "lane-reaped", "project-registered", "project-opened",
-                "project-evicted", "link-up", "join-invited", "grant-clearance", "hooks-present",
+                "project-evicted", "link-up", "join-invited", "hooks-present",
                 "tell-requested", "tell-relayed", "lane-grant-instantiated",
                 # the key ledger (security review ruling L2 (2026-12-22)): quiet only from gb-keys, unmirrored
                 "key-added", "key-revoked",
+                # a session's Claude Code version (2026-12-22): quiet at most one release behind
+                "claude-version",
                 # the board feed's privacy-filter drop count (2026-12-22): from board-feed only
                 "board-feed-dropped",
                 # the eye door (2026-12-23): only stemd's own local GET `route` repeat inside
@@ -23362,7 +24304,13 @@ def _selftest_part_nudge():
                 "eye-door-refused",
                 # a worker VM not read, then read again (2026-12-23): one line each per host, from
                 # the worker-panes adapter only, unmirrored; host-unreachable still wakes
-                "host-not-read", "host-read-again"}, \
+                "host-not-read", "host-read-again",
+                # the Conductor's own `rotating` marker toggling (plan part B, 2026-12-23):
+                # from stemd under the Conductor's name only; -expired and -overheld wake
+                # (security review conditions 2 and 4)
+                "rotate-marker-set", "rotate-marker-cleared",
+                # a chat opened to a paired eye, and its end (2026-12-25): stemd's own two forms only
+                "eye-read"}, \
                 sorted(C.QUIET_STATES)
             _bf = {"ts": T, "session": "conductor", "window": "", "state": "board-feed-dropped",
                    "msg": "board-feed: 1 session dropped by privacy filter on falcon", "cwd": "",
@@ -23403,6 +24351,26 @@ def _selftest_part_nudge():
             assert C.quiet_info(dict(_kl, msg="decision needed: revoke it?")) == "", "an ask wakes"
             assert C.quiet_info(dict(_kl, state="lane-up")) == "fabric-ops"
             assert C.quiet_info(dict(_kl, state="join-accepted")) == ""
+            # A SESSION'S CLAUDE CODE VERSION (C.CLAUDE_VERSION_STATE): quiet only with its
+            # claude_version payload and `behind` an int (never a bool) of 0 or 1; anything else wakes.
+            _cv = {"ts": T, "session": "orchard", "window": "", "state": C.CLAUDE_VERSION_STATE,
+                   "msg": "x", "cwd": "", "ntype": "", "source": "stemd", "last_msg": "",
+                   "claude_version": {"node": "box-a", "session": "orchard", "running": "2.1.0",
+                                      "installed": "2.1.1", "behind": 0}}
+            assert C.CLAUDE_VERSION_STATE == "claude-version"
+            for _b in (0, 1):
+                assert C.quiet_info(dict(_cv, claude_version=dict(_cv["claude_version"], behind=_b))) \
+                    == "claude-version-current", _b
+            for _b in (2, 7, -1, True, False, 1.0, "1", None):
+                assert C.quiet_info(dict(_cv, claude_version=dict(_cv["claude_version"], behind=_b))) \
+                    == "", ("wakes", _b)
+            _nb = {f: v for f, v in _cv["claude_version"].items() if f != "behind"}
+            assert C.quiet_info(dict(_cv, claude_version=_nb)) == "", "no behind count wakes"
+            for _p in (None, "behind 0", [0], 0):
+                assert C.quiet_info(dict(_cv, claude_version=_p)) == "", ("malformed payload wakes", _p)
+            assert C.quiet_info({f: v for f, v in _cv.items() if f != "claude_version"}) == "", \
+                "no payload wakes"
+            assert C.quiet_info(dict(_cv, msg="decision needed: upgrade it?")) == "", "an ask wakes"
             _tl = {"ts": T, "session": "brainstem", "window": "", "state": "task-late", "msg": "x",
                    "cwd": "", "ntype": "", "source": "stem-sweep", "last_msg": "",
                    "task": {"id": "T-host-a-20261129-000001", "rung": 3, "reason": "missed-beat",
@@ -23432,19 +24400,42 @@ def _selftest_part_nudge():
             for st in ("lane-observed", "lane-requested", "lane-up", "lane-hold", "lane-unhold",
                        "lane-down-requested", "lane-reaped", "project-registered", "project-opened",
                        "project-evicted", "link-up", "join-invited",
-                       "grant-clearance", "hooks-present"):
+                       "hooks-present"):
                 ev = {"ts": T, "session": "lane", "window": "", "state": st, "msg": "m",
                       "cwd": "", "ntype": "", "source": "stemd", "last_msg": ""}
                 assert C.quiet_info(ev) != "", (st, C.quiet_info(ev))
+            # every one of the 16 by its rule name, from any source and mirrored too
+            assert len(C.QUIET_FABRIC_OPS) == 16, C.QUIET_FABRIC_OPS
+            for st in C.QUIET_FABRIC_OPS:
+                for _extra in ({}, {"source": "gb-fabric"}, {"origin": "peer-a"}):
+                    ev = dict({"ts": T, "session": "lane", "window": "", "state": st, "msg": "m",
+                               "cwd": "", "ntype": "", "source": "stemd", "last_msg": ""}, **_extra)
+                    assert C.quiet_info(ev) == "fabric-ops", (st, _extra, C.quiet_info(ev))
             for st in ("lane-up-failed", "lane-down-failed", "lane-held", "lane-drift",
                        "lane-reap-candidate", "project-open-refused", "project-evict-refused",
                        "project-state-changed", "key-requested", "key-added", "key-in-use",
                        "key-revoke-pending", "key-revoked", "key-revoke-failed", "key-orphan", "link-down",
-                       "link-stale", "join-refused", "join-accepted", "hooks-absent",
+                       "link-stale", "join-refused", "join-accepted", "hooks-absent", "grant-clearance",
                        "session-end-refused"):
                 ev = {"ts": T, "session": "lane", "window": "", "state": st, "msg": "m",
                       "cwd": "", "ntype": "", "source": "stemd", "last_msg": ""}
                 assert C.quiet_info(ev) == "", (st, C.quiet_info(ev))
+            # Through this daemon's own gate (C.quiet_info is the only test it applies to these): a routine
+            # fabric op and gb-keys' own key-added do not wake; join-accepted and a mirrored key line do.
+            assert quiet_verdict(bus_line("lane", state="lane-up", source="stemd")) is True
+            assert quiet_verdict(bus_line("lane", state="join-accepted", source="stemd")) is False
+            assert quiet_verdict(bus_line("key/k1", state="key-added", source="gb-keys")) is True
+            assert quiet_verdict(bus_line("key/k1", state="key-added", source="gb-keys",
+                                          origin="peer-a", origin_offset=3)) is False
+            # ...and through this daemon's own gate, as `stem-grant check --emit-clearance` writes it
+            assert quiet_verdict(bus_line("lane", state="grant-clearance", source="stem-grant")) is False
+            # ...and through this daemon's own gate: a current version does not wake, two releases behind does.
+            assert quiet_verdict(bus_line("orchard", state=C.CLAUDE_VERSION_STATE, source="stemd",
+                                          claude_version=_cv["claude_version"])) is True
+            assert quiet_verdict(bus_line("orchard", state=C.CLAUDE_VERSION_STATE, source="stemd",
+                                          claude_version=dict(_cv["claude_version"], behind=2))) \
+                is False, "two releases behind wakes"
+            C.write_cursor(bus_size())
             # REVIEW B2: these ALWAYS wake, pinned by name, and so does every
             # floor state (the router's ESCALATE-on-evidence set).
             must = {"send-refused", "send-stuck", "send-lost", "send-unsubmitted",
@@ -23759,6 +24750,119 @@ def _selftest_part_nudge():
                 os.utime(brief, (T0 + 3305, T0 + 3305))
                 q.typed_at["%1"] = T0 + 3301           # the ask itself, before the brief
                 assert q.rotate_once(now=T0 + 3310) == "cleared", q.evs[-1]
+                q._clear_marker("selftest", T0 + 3311)
+                # A2 AND STEMD'S OWN ROTATE LINE (live 2026-12-23). A `--wait` Conductor
+                # read rotate-asked on the bus, wrote the brief and ended its turn; THEN
+                # the queued ROTATE_TEXT was typed, and the turn it started was taken
+                # for a later turn: rotate-abandoned. Driven through the real drain, so
+                # typed_at / rotate_typed are the wall clock and the times here are
+                # relative to it. Every bus line is captured (q.evs, _cap): no bus.
+                _cap = []
+                _prev_ae = C.append_event
+                C.append_event = _cap.append
+                _lw, _lp = C.list_windows, C.list_panes
+                C.list_windows, C.list_panes = (lambda: _fake_wins("@1")), (lambda: [])
+                try:
+                    def _rq_typing():
+                        q = rq()
+                        q._retarget = lambda msg, now, wins, panes: "%1"
+                        q._may_send = lambda m, n: ("send", "test")
+                        q._type_and_enter = lambda t, m, sl=None: (True, "typed")
+                        q._verify_submit = lambda t, m, n, sl=None: ("sent", "test")
+                        return q
+
+                    def _put(q, text, collapse, n):
+                        m = Message("r0r0r0.%d" % n, "%1", CONDUCTOR, text,
+                                    "rotate" if collapse == ROTATE_KEY else "send",
+                                    collapse, allow_dead=False)
+                        q._q.setdefault("%1", []).append(m)
+                        return m
+
+                    def _type_one(q):
+                        q.drain_once(now=time.time(), sleep=lambda *_: None)
+
+                    _W = time.time()
+                    _A = _W - 60
+                    # (1) THE LIVE SEQUENCE: ask -> brief -> rotate line typed after the
+                    #     brief (before any pass could withdraw it) -> its turn ends.
+                    q = _rq_typing()
+                    q.ctx_at = -ROTATE_CHECK
+                    assert q.rotate_once(now=_A) == "asked"
+                    _rl = _put(q, ROTATE_TEXT, ROTATE_KEY, 1)
+                    os.utime(brief, (_A + 5, _A + 5))
+                    _type_one(q)
+                    assert q._q["%1"] == [] and q.typed_at["%1"] > _A + 5 and \
+                        q.rotate_typed["%1"][0] == q.typed_at["%1"], q.rotate_typed
+                    assert [e["state"] for e in _cap if e.get("mid") == _rl.id] == ["sent"], _cap
+                    _rs["footer"] = "working"                  # the turn the line started
+                    assert q.rotate_once(now=_W) is None and q.rotating_at == int(_W)
+                    _rs["footer"] = "prompt-idle"              # ...has ended
+                    assert q.rotate_once(now=_W + 1) == "cleared" and q.resumed == [1], q.evs[-1]
+                    assert "rotate-abandoned" not in [e["state"] for e in q.evs], q.evs
+                    q._clear_marker("selftest", _W + 2)
+                    # (2) LANE MAIL TYPED AFTER THE BRIEF STILL ABANDONS, whether it
+                    #     came after the rotate line or before it.
+                    for _order in ((ROTATE_KEY, None), (None, ROTATE_KEY)):
+                        q = _rq_typing()
+                        q.ctx_at = -ROTATE_CHECK
+                        assert q.rotate_once(now=_A) == "asked"
+                        os.utime(brief, (_A + 5, _A + 5))
+                        for _i, _c in enumerate(_order):
+                            _put(q, ROTATE_TEXT if _c == ROTATE_KEY else
+                                 "maple: shipped 1.4, review it", _c, 10 + _i)
+                            _type_one(q)
+                        assert q.rotate_once(now=_W + 3) == "abandoned" and q.resumed == [] \
+                            and "predates" in q.evs[-1]["msg"], (_order, q.evs[-1])
+                        assert not os.path.exists(C.rotating_path(CONDUCTOR)), _order
+                    # ...and so does a rotate line that carried a mid-turn batch.
+                    q = _rq_typing()
+                    q.ctx_at = -ROTATE_CHECK
+                    assert q.rotate_once(now=_A) == "asked"
+                    os.utime(brief, (_A + 5, _A + 5))
+                    _rl = _put(q, ROTATE_TEXT, ROTATE_KEY, 20)
+                    _rl.batch = [_put(q, "maple: one more", None, 21)]
+                    _type_one(q)
+                    assert "%1" not in q.rotate_typed, q.rotate_typed
+                    q._q["%1"] = []
+                    assert q.rotate_once(now=_W + 4) == "abandoned", q.evs[-1]
+                    # (3) THE MARKER WITHDRAWS A ROTATE LINE STILL QUEUED, with the same
+                    #     send-cancelled line as the drain nudge; other mail stays, and
+                    #     one already being typed is never taken.
+                    _cap[:] = []
+                    q = _rq_typing()
+                    q.ctx_at = -ROTATE_CHECK
+                    assert q.rotate_once(now=_A) == "asked"
+                    _rl = _put(q, ROTATE_TEXT, ROTATE_KEY, 30)
+                    _ml = _put(q, "maple: shipped", None, 31)
+                    os.utime(brief, (_A + 5, _A + 5))
+                    _rs["footer"] = "working"
+                    assert q.rotate_once(now=_A + 6) is None and q.rotating_at == int(_A + 6)
+                    assert q._q["%1"] == [_ml], [m.id for m in q._q["%1"]]
+                    _cn = [e for e in _cap if e.get("mid") == _rl.id]
+                    assert [e["state"] for e in _cn] == ["send-cancelled"] and \
+                        "rotating" in _cn[0]["msg"], _cn
+                    assert not [e for e in _cap if e.get("mid") == _ml.id], _cap
+                    q._q["%1"] = []
+                    _rs["footer"] = "prompt-idle"
+                    assert q.rotate_once(now=_A + 7) == "cleared", q.evs[-1]
+                    assert "%1" not in q.typed_at, "nothing was typed: the line never went"
+                    q._clear_marker("selftest", _A + 8)
+                    q = _rq_typing()
+                    q.ctx_at = -ROTATE_CHECK
+                    assert q.rotate_once(now=_A) == "asked"
+                    _rl = _put(q, ROTATE_TEXT, ROTATE_KEY, 40)
+                    _rl.typing = True
+                    _rs["footer"] = "working"
+                    assert q.rotate_once(now=_A + 6) is None and q.rotating_at == int(_A + 6)
+                    assert q._q["%1"] == [_rl], "a line mid-type is not withdrawn"
+                    q._q["%1"] = []
+                    q._clear_marker("selftest", _A + 7)
+                    q.rotate_asked = None
+                    _rs["footer"] = "prompt-idle"
+                finally:
+                    C.append_event = _prev_ae
+                    C.list_windows, C.list_panes = _lw, _lp
+                    _rs["footer"] = "prompt-idle"
                 # An empty brief is not cleared on (design A3).
                 q = rq()
                 assert q.rotate_once(now=T0 + 3400) == "asked"
@@ -23800,7 +24904,7 @@ def _selftest_part_nudge():
                 q.conductor_at = T0 + 6001
                 _saved_rt, _saved_ms = q._retarget, q._may_send
                 q.rotate_hold = types.SimpleNamespace(is_alive=lambda: True)
-                q._q["%1"] = [types.SimpleNamespace(collapse=None, last_why="", id="x")]
+                q._q["%1"] = [types.SimpleNamespace(collapse=None, last_why="", id="x", operator=False, restored=False)]
                 q._retarget = lambda msg, now, wins, panes: "%1"
 
                 def _no_send(*a, **k):
@@ -23814,6 +24918,358 @@ def _selftest_part_nudge():
                     C.list_windows, C.list_panes = _lw, _lp
                 assert "in progress" in q._q["%1"][0].last_why, q._q["%1"][0].last_why
                 q._q["%1"] = []
+                # THE `rotating` MARKER (the security review's plan, part B, 2026-12-23). Every write
+                # here is to this selftest's own state dir; every bus line goes to q.evs.
+                _prev_mk = (globals()["unread_marker_wake"], globals()["unconsumed_bytes"])
+                _op = {"in": False}
+                globals()["unread_marker_wake"] = lambda: _op["in"]
+                globals()["unconsumed_bytes"] = lambda: 1          # mail is waiting
+                try:
+                    def _nudge(q, at):
+                        q.typed[:] = []
+                        q.nudge_last, q.conductor_at = -10 ** 9, at   # no pane re-lookup
+                        _rs["noise"], _rs["footer"] = False, "prompt-idle"
+                        try:
+                            got = q.nudge_once(now=at)
+                        finally:
+                            _rs["noise"] = True
+                        return got is not None or bool(q.typed)
+
+                    def _states(q):
+                        return [e["state"] for e in q.evs]
+                    mk = C.rotating_path(CONDUCTOR)
+                    T1 = T0 + 7000
+                    q = rq()
+                    assert q.rotate_once(now=T1) == "asked"
+                    assert _nudge(q, T1 + 1), "control: before the brief, a drain nudges"
+                    assert not os.path.exists(mk) and C.rotating_since(CONDUCTOR, T1 + 1) is None
+                    # 1. THE BRIEF IS WRITTEN -> THE MARKER IS SET (mid-turn too), once per
+                    #    ask, and a drain nudge still queued for the pane is withdrawn.
+                    q._q["%1"] = [types.SimpleNamespace(collapse=NUDGE_KEY),
+                                  types.SimpleNamespace(collapse=None)]
+                    os.utime(brief, (T1 + 5, T1 + 5))
+                    _rs["footer"] = "working"
+                    assert q.rotate_once(now=T1 + 6) is None
+                    assert q.rotating_at == int(T1 + 6) and \
+                        C.rotating_since(CONDUCTOR, T1 + 6) == int(T1 + 6), q.rotating_at
+                    with open(mk, encoding="utf-8") as f:
+                        assert json.load(f) == {"session": CONDUCTOR, "set_at": int(T1 + 6),
+                                                "ask_at": int(T1)}
+                    assert [m.collapse for m in q._q["%1"]] == [None], \
+                        "the queued drain nudge is withdrawn, and only it"
+                    q._q["%1"] = []
+                    assert _states(q)[-1] == C.ROTATE_MARKER_SET, q.evs[-1]
+                    _set = q.evs[-1]
+                    assert _set["session"] == CONDUCTOR and _set["source"] == "stemd" \
+                        and C.quiet_info(_set) == "rotate-marker", _set
+                    # CONDITION 1: the lines carry the binding, integers only, and the
+                    # file is honoured (C.marker_verdict, what --wait runs) only as bound.
+                    _mk1 = {"session": CONDUCTOR, "ask_at": int(T1), "set_at": int(T1 + 6)}
+                    assert _set[C.ROTATE_PAYLOAD] == {"ask_at": int(T1), "set_at": int(T1 + 6)}
+                    _ask_ev = [e for e in q.evs if e["state"] == C.ROTATE_ASKED][0]
+                    assert _ask_ev[C.ROTATE_PAYLOAD] == {"ask_at": int(T1)}, _ask_ev
+                    assert C.marker_verdict(_mk1, q.evs, T1 + 8) == (True, "held")
+                    assert not C.marker_verdict(dict(_mk1, set_at=int(T1 + 60)), q.evs,
+                                                T1 + 61)[0], "a set_at that moved is ignored"
+                    assert not C.marker_verdict(dict(_mk1, ask_at=int(T1 - 5)), q.evs,
+                                                T1 + 8)[0], "an ask_at stemd never asked"
+                    _forged = dict(_set, ts=int(T1 + 60))
+                    _forged[C.ROTATE_PAYLOAD] = {"ask_at": int(T1), "set_at": int(T1 + 60)}
+                    assert not C.marker_verdict(dict(_mk1, set_at=int(T1 + 60)),
+                                                q.evs + [_forged], T1 + 61)[0], \
+                        "only the FIRST rotate-marker-set per ask binds"
+                    assert not C.marker_verdict(_mk1, [e for e in q.evs
+                                                       if e["state"] != C.ROTATE_ASKED],
+                                                T1 + 8)[0], "no rotate-asked: unbound"
+                    assert not C.marker_verdict(_mk1, [dict(e, source="hook") for e in q.evs],
+                                                T1 + 8)[0], "only stemd's lines bind"
+                    assert q.rotate_once(now=T1 + 7) is None and \
+                        _states(q).count(C.ROTATE_MARKER_SET) == 1, "set once per ask"
+                    # 2. A DRAIN EVENT ARRIVES -> NO WAKE: nothing is typed or queued.
+                    assert not _nudge(q, T1 + 8) and q.typed == [], \
+                        "no drain nudge while the marker holds"
+                    # 5. ...BUT OPERATOR INPUT STILL WAKES.
+                    _op["in"] = True
+                    assert _nudge(q, T1 + 9), "operator input wakes through the marker"
+                    _op["in"] = False
+                    # 3. THE ROTATE COMPLETES -> THE MARKER CLEARS, once the /clear step
+                    #    (the resume thread) has run, not when it starts.
+                    _hold = {"alive": True}
+                    q._resume = lambda: types.SimpleNamespace(is_alive=lambda: _hold["alive"])
+                    _rs["footer"] = "prompt-idle"
+                    assert q.rotate_once(now=T1 + 10) == "cleared", q.evs[-1]
+                    assert q.rotate_once(now=T1 + 11) is None and q.rotating_at is not None \
+                        and C.rotating_since(CONDUCTOR, T1 + 11) is not None, \
+                        "held while the /clear step runs"
+                    _hold["alive"] = False
+                    q.rotate_once(now=T1 + 12)
+                    assert q.rotating_at is None and not os.path.exists(mk) \
+                        and C.rotating_since(CONDUCTOR, T1 + 12) is None
+                    _clr = [e for e in q.evs if e["state"] == C.ROTATE_MARKER_CLEARED]
+                    assert len(_clr) == 1 and "/clear" in _clr[0]["msg"] \
+                        and C.quiet_info(_clr[0]) == "rotate-marker", _clr
+                    assert _clr[0][C.ROTATE_PAYLOAD] == {"ask_at": int(T1), "set_at": int(T1 + 6)}
+                    assert C.marker_verdict(_mk1, q.evs, T1 + 12) == (False, "ended"), \
+                        "a file left behind after the clear is not honoured"
+                    q.rotate_hold = None
+                    assert _nudge(q, T1 + 13), "cleared: the drain nudges again"
+                    # An abandoned rotate clears it too, BEFORE its rotate-abandoned line.
+                    q = rq()
+                    assert q.rotate_once(now=T1 + 2000) == "asked"
+                    os.utime(brief, (T1 + 2005, T1 + 2005))
+                    q.typed_at["%1"] = T1 + 2007
+                    assert q.rotate_once(now=T1 + 2010) == "abandoned"
+                    assert _states(q)[-3:] == [C.ROTATE_MARKER_SET, C.ROTATE_MARKER_CLEARED,
+                                               "rotate-abandoned"], _states(q)
+                    assert not os.path.exists(mk)
+                    # 4. FAIL OPEN: past C.ROTATING_MAX from set_at every reader ignores
+                    #    it, before any cleanup; then the tick says `expired` once, and
+                    #    the same ask never marks again.
+                    q = rq()
+                    T2 = T1 + 4000
+                    assert q.rotate_once(now=T2) == "asked"
+                    os.utime(brief, (T2 + 4, T2 + 4))
+                    _rs["footer"] = "working"
+                    assert q.rotate_once(now=T2 + 5) is None and q.rotating_at == int(T2 + 5)
+                    _end = int(T2 + 5) + C.ROTATING_MAX
+                    assert not _nudge(q, _end - 1), "inside the window: held"
+                    assert C.rotating_since(CONDUCTOR, _end) is None
+                    assert _nudge(q, _end), "at ROTATING_MAX from set_at: the drain wakes"
+                    assert os.path.exists(mk), "no cleanup ran: expiry is the readers' own"
+                    _rs["footer"] = "working"
+                    assert q.rotate_once(now=_end) is None
+                    assert _states(q).count(C.ROTATE_MARKER_EXPIRED) == 1 and \
+                        _states(q).count(C.ROTATE_MARKER_SET) == 1 and q.rotating_at is None \
+                        and not os.path.exists(mk), _states(q)
+                    # CONDITION 4: expired WAKES: not quiet, not under the Conductor's name
+                    # (which stemd's gate skips), and mail to that gate.
+                    _exp0 = [e for e in q.evs if e["state"] == C.ROTATE_MARKER_EXPIRED][0]
+                    assert C.quiet_info(_exp0) == "" and _exp0["session"] == "" \
+                        and _exp0["source"] == "stemd", _exp0
+                    assert C.quiet_info(dict(_exp0, session=CONDUCTOR)) == "", \
+                        "not quiet under any name"
+                    assert q.rotate_once(now=_end + 1) is None and \
+                        _states(q).count(C.ROTATE_MARKER_SET) == 1, "one mark per ask"
+                    _exp = [e for e in q.evs if e["state"] == C.ROTATE_MARKER_EXPIRED][0]
+                    assert _exp[C.ROTATE_PAYLOAD] == {"ask_at": int(T2), "set_at": int(T2 + 5)}
+                    _rs["footer"] = "prompt-idle"
+                    # A clock stepped back past set_at is not a marker either.
+                    assert C.write_rotating(CONDUCTOR, T2, T2)
+                    assert C.rotating_since(CONDUCTOR, T2 - 1) is None
+                    assert C.rotating_since(CONDUCTOR, T2) == int(T2)
+                    # CONDITION 1: a fresh file this daemon did not write never holds its
+                    # own nudge (memory only)...
+                    q = rq()
+                    assert _nudge(q, T2 + 1) and os.path.exists(mk), \
+                        "stemd's nudge never trusts the file"
+                    # ...and a marker this daemon did not set (an earlier daemon's) is
+                    # cleared, its line naming the file's own ask and set time.
+                    q.rotate_once(now=T2 + 1)
+                    assert not os.path.exists(mk) and \
+                        _states(q)[0] == C.ROTATE_MARKER_CLEARED, _states(q)
+                    assert q.evs[0][C.ROTATE_PAYLOAD] == {"ask_at": int(T2), "set_at": int(T2)}
+                    # Malformed, another session's, a bool time, no ask_at, or an ask_at
+                    # after set_at: not rotating.
+                    os.makedirs(os.path.dirname(mk), exist_ok=True)
+                    for _body in ("not json", "[]", '{"session": "maple", "set_at": %d}' % T2,
+                                  '{"session": "conductor", "set_at": true}',
+                                  '{"session": "conductor", "set_at": "%d"}' % T2,
+                                  '{"session": "conductor", "set_at": %d}' % T2,
+                                  '{"session": "conductor", "set_at": %d, "ask_at": %d}'
+                                  % (T2, T2 + 1)):
+                        with open(mk, "w", encoding="utf-8", newline="") as f:
+                            f.write(_body)
+                        assert C.rotating_since(CONDUCTOR, T2 + 1) is None, _body
+                    os.remove(mk)
+                    # CONDITION 2: AT MOST C.ROTATE_HOLD_CAP OF HOLD PER ROLLING HOUR. A
+                    # first marker runs its 600 s out; a second, inside the same hour,
+                    # holds until the hour's total reaches the cap, then every reader
+                    # ignores it and ONE `rotate-marker-overheld` wakes (not quiet, and not
+                    # under the Conductor's name, which stemd's own gate skips).
+                    q = rq()
+                    T3 = T2 + 5000
+                    assert q.rotate_once(now=T3) == "asked"
+                    os.utime(brief, (T3 + 4, T3 + 4))
+                    _rs["footer"] = "working"
+                    assert q.rotate_once(now=T3 + 5) is None and q.rotating_at == int(T3 + 5)
+                    q.rotate_once(now=int(T3 + 5) + C.ROTATING_MAX)        # expired: 600 s held
+                    assert q.rotating_at is None and q.held_in_window(T3 + 700) == C.ROTATING_MAX
+                    _a2 = T3 + 700                                         # a second ask, in the hour
+                    q.rotate_asked = _a2
+                    q._rotate_event(C.ROTATE_ASKED, "asked", _a2, rotate={"ask_at": int(_a2)})
+                    os.utime(brief, (_a2 + 5, _a2 + 5))
+                    _rs["footer"] = "working"
+                    assert q.rotate_once(now=_a2 + 6) is None and q.rotating_at == int(_a2 + 6)
+                    _s2 = int(_a2 + 6)
+                    _left = C.ROTATE_HOLD_CAP - C.ROTATING_MAX              # 300 s of cap left
+                    _mk2 = {"session": CONDUCTOR, "ask_at": int(_a2), "set_at": _s2}
+                    assert C.marker_verdict(_mk2, q.evs, _s2 + _left - 1) == (True, "held")
+                    assert not _nudge(q, _s2 + _left - 1), "under the cap: held"
+                    assert C.marker_verdict(_mk2, q.evs, _s2 + _left) == (False, "overheld"), \
+                        "--wait computes the cap from the bus alone"
+                    assert _nudge(q, _s2 + _left), "at the cap: stemd's own nudge goes"
+                    _rs["footer"] = "working"
+                    q.rotate_once(now=_s2 + _left)
+                    _oh = [e for e in q.evs if e["state"] == C.ROTATE_MARKER_OVERHELD]
+                    assert len(_oh) == 1 and _oh[0]["session"] != CONDUCTOR \
+                        and _oh[0]["source"] == "stemd" and C.quiet_info(_oh[0]) == "" \
+                        and _oh[0][C.ROTATE_PAYLOAD] == {"ask_at": int(_a2), "set_at": _s2}, _oh
+                    assert q.rotating_at is None and not os.path.exists(mk)
+                    q.rotate_once(now=_s2 + _left + 1)
+                    assert len([e for e in q.evs
+                                if e["state"] == C.ROTATE_MARKER_OVERHELD]) == 1, "ONE line"
+                    # a third ask inside the window: no marker at all, and its one line
+                    _a3 = _s2 + _left + 50
+                    q.rotate_asked = _a3
+                    os.utime(brief, (_a3 + 5, _a3 + 5))
+                    assert q.rotate_once(now=_a3 + 6) is None and q.rotating_at is None \
+                        and not os.path.exists(mk)
+                    _oh = [e for e in q.evs if e["state"] == C.ROTATE_MARKER_OVERHELD]
+                    assert len(_oh) == 2 and _oh[1][C.ROTATE_PAYLOAD] == {"ask_at": int(_a3)}, _oh
+                    # once the hour has rolled past those spans, a marker is allowed again
+                    _a4 = T3 + 6000
+                    q.rotate_asked = _a4
+                    os.utime(brief, (_a4 + 5, _a4 + 5))
+                    assert q.rotate_once(now=_a4 + 6) is None and q.rotating_at == int(_a4 + 6)
+                    assert q.marker_live(_a4 + 7)
+                    q._clear_marker("selftest", _a4 + 7)
+                    assert all(e > _a4 + 7 - C.ROTATE_HOLD_WINDOW for _s, e in q.marker_spans), \
+                        "spans past the window are forgotten"
+                    _rs["footer"] = "prompt-idle"
+                    # A marker line from anything but stemd, or not the Conductor's: wakes.
+                    for _bad in (dict(_set, source="hook"), dict(_set, session="maple")):
+                        assert C.quiet_info(_bad) == "", _bad
+                    # WHAT COUNTS AS OPERATOR INPUT (C.operator_input), and the mirrored
+                    # request names pinned to _stem_request's own.
+                    import _stem_request as _RQ
+                    assert (C.OPERATOR_REQUEST_STATE, C.OPERATOR_REQUEST_SOURCE) == \
+                        (_RQ.RESPONDED, _RQ.SOURCE)
+                    _ba = C.board_answer_event("p1", "burn tonight", "yes", 0, now=T2)
+                    _rr = {"state": "request-responded", "source": "stem-request",
+                           "session": "maple", "request": {"id": "x"}}
+                    _ar = C.ask_event("20261223-a1b2c3", C.ASK_RESOLVED, "maple", "main", now=T2)
+                    _ar["ask"]["resolver"] = "board:zed"
+                    assert C.operator_input(_ba) == "board-answer"
+                    assert C.operator_input(_rr) == "request-responded"
+                    assert C.operator_input(_ar) == "ask-answered"
+                    _ar_lane = C.ask_event("20261223-a1b2c3", C.ASK_RESOLVED, "maple", "x", now=T2)
+                    for _no in (dict(_ba, source="hook"), dict(_rr, source="stemd"), _ar_lane,
+                                dict(_ar, ask=dict(_ar["ask"], resolver="board:")),
+                                dict(_ar, ask=dict(_ar["ask"], resolver="maple")),
+                                {"state": C.MAIL_STATE, "session": "maple", "msg": "hi"},
+                                {"state": "done", "session": "maple", "last_msg": "shipped"},
+                                None, "x"):
+                        assert C.operator_input(_no) == "", _no
+                    # unread_marker_wake reads past the cursor only, on a bus of its own
+                    # (written with open(), never append_event).
+                    globals()["unread_marker_wake"] = _prev_mk[0]
+                    _oh = os.environ["CC_COCKPIT_STATE"]
+                    _od = os.path.join(_oh, "operator-input-bus")
+                    os.makedirs(_od, exist_ok=True)
+                    os.environ["CC_COCKPIT_STATE"] = _od
+                    try:
+                        with open(C.events_path(), "w", encoding="utf-8", newline="") as f:
+                            f.write(json.dumps(_ba) + "\n")
+                        C.write_cursor(0)
+                        assert unread_marker_wake()
+                        C.write_cursor(bus_size())
+                        with open(C.events_path(), "a", encoding="utf-8", newline="") as f:
+                            f.write("not json\n" + json.dumps(_ar_lane) + "\n")
+                        assert not unread_marker_wake(), "read: nothing past the cursor"
+                        with open(C.events_path(), "a", encoding="utf-8", newline="") as f:
+                            f.write(json.dumps(_ar) + "\n")
+                        assert unread_marker_wake()
+                        # CONDITION 3: THE NEVER-HOLD SET, pinned exactly, and each of its
+                        # lines, alone past the cursor, wakes stemd's nudge through a live
+                        # marker; a lane's mail, alone, does not.
+                        assert set(C.NEVER_HOLD_STATES) == {
+                            "key-revoke-failed", "key-orphan", "auth-refused",
+                            "legacy-auth-refused", "address-report-refused", "join-refused",
+                            "send-request-refused", "rotate-marker-overheld", "ask-opened",
+                            "board-feed-refused", "eye-act-refused", "eye-auth-refused",
+                            "answer-rate-exceeded"}, sorted(C.NEVER_HOLD_STATES)
+                        q = rq()
+                        _Tn = int(T2) + 9000
+                        q.rotating_at, q.marker_ask = _Tn, _Tn - 10
+                        assert q.marker_live(_Tn + 1)
+
+                        def _alone(ev):
+                            with open(C.events_path(), "w", encoding="utf-8", newline="") as f:
+                                f.write(json.dumps(ev) + "\n")
+                            C.write_cursor(0)
+                        _alone({"ts": _Tn, "session": "maple", "window": "", "state": C.MAIL_STATE,
+                                "msg": "which price", "cwd": "", "ntype": "", "source": "stemd"})
+                        assert not _nudge(q, _Tn + 1), "control: lane mail is held"
+                        for _st in C.NEVER_HOLD_STATES:
+                            _ev = {"ts": _Tn, "session": "lane", "window": "", "state": _st,
+                                   "msg": "m", "cwd": "", "ntype": "", "source": "x"}
+                            assert C.never_hold(_ev) == _st and C.marker_wakes(_ev) == _st
+                            _alone(_ev)
+                            assert _nudge(q, _Tn + 1), ("a never-hold line wakes", _st)
+                        # and by its real shape: the per-device caps (a silent key's sends, its answers) are never held
+                        for _sc, _lim in (("device-60s", 20), ("device-3600s", 300), ("answers-600s", 10)):
+                            _ev = {"ts": _Tn, "session": "", "window": "", "state": EYEWRITE.RATE_EXCEEDED, "msg": "m", "cwd": "",
+                                   "ntype": "", "source": "stemd", "eye": {"kid": "0" * 16, "device": "laptop-eye", "verb": "send",
+                                                                            "door": "port", "limit": _lim, "scope": _sc}}
+                            _alone(_ev)
+                            assert C.never_hold(_ev) == "answer-rate-exceeded" and _nudge(q, _Tn + 1), ("a device cap wakes", _sc)
+                        _alone(C.ask_event("20261223-c0ffee", C.ASK_OPEN, "maple", "ship it",
+                                           now=_Tn))
+                        assert _nudge(q, _Tn + 1), "a real ask-opened line wakes"
+                        # an eye-act: held only for a send, not protected, signed without presence (attached or not);
+                        # then unread until the hold ends, and it wakes. Any other, or a malformed one, goes through
+                        _act = lambda verb="send", **k: C.eye_act_event("laptop-eye", verb, session="maple", now=_Tn, **k)
+                        for _ev in (_act(via="window", protected=True), _act(via="presence"), _act(), _act("answer"),
+                                    _act("unlock"), _act(via="window", door="other"), dict(_act(), eye=None),
+                                    _act(via="device", protected=True), _act("answer", via="device"), _act("unlock", via="device"),
+                                    _act(via="device", door="other"),
+                                    dict(_act(), eye=dict(_act(via="window")["eye"], protected="no"))):
+                            _alone(_ev)
+                            assert C.never_hold(_ev) == C.EYE_ACT and _nudge(q, _Tn + 1), ("goes through", _ev)
+                        for _via, _att in ((v, a) for v in ("window", "device") for a in (True, False)):
+                            q.rotating_at, q.marker_ask, q.marker_spans = _Tn, _Tn - 10, []
+                            _alone(_act(via=_via, attached=_att))
+                            assert not _nudge(q, _Tn + 1) and C.read_cursor() == 0 and bus_size() > 0, ("held", _via, _att)
+                            assert _prev_r[4](fleet=set(), now=_Tn + 1) is False, "it is mail"
+                            assert _nudge(q, _Tn + C.ROTATING_MAX), ("wakes when the hold runs out", _via, _att)
+                        q.rotating_at, q.marker_ask, q.marker_spans = _Tn, _Tn - 10, []
+                        for _no in ("key-added", "key-revoked", "ask-resolved", "lane-mail",
+                                    "rotate-marker-set", "board-feed-dropped"):
+                            assert C.never_hold({"state": _no}) == "", _no
+                        # CONDITION 4 (and 2), through stemd's REAL wake gate (the original
+                        # unread_all_noise, stubbed above): an expired or overheld line
+                        # alone is mail; a cleared line under the Conductor's name is not.
+                        _real_noise = _prev_r[4]
+                        for _st, _sess, _mail in ((C.ROTATE_MARKER_EXPIRED, "", True),
+                                                  (C.ROTATE_MARKER_OVERHELD, "", True),
+                                                  (C.ROTATE_MARKER_CLEARED, CONDUCTOR, False)):
+                            _alone({"ts": _Tn, "session": _sess, "window": "", "state": _st,
+                                    "msg": "m", "cwd": "", "ntype": "", "source": "stemd",
+                                    C.ROTATE_PAYLOAD: {"ask_at": _Tn - 10, "set_at": _Tn}})
+                            assert _real_noise(fleet=set(), now=_Tn) is (not _mail), (_st, _mail)
+                        # HELD, NEVER LOST (security review ruling, 2026-12-24): a change of who may write under
+                        # the Conductor's own name waits while the marker holds (but for the never-hold set),
+                        # stays unread, is mail to the real gate, and is nudged when the hold ends: by the
+                        # clock alone, and when the marker is cleared.
+                        assert {s for s in C.NEVER_SKIP_OWN_STATES if s in C.NEVER_HOLD_STATES} \
+                            == {"key-revoke-failed", "key-orphan"}, "the two that go through"
+                        for _st in C.NEVER_SKIP_OWN_STATES:
+                            q.rotating_at, q.marker_ask, q.marker_spans = _Tn, _Tn - 10, []
+                            _alone({"ts": _Tn, "session": CONDUCTOR, "window": "", "state": _st,
+                                    "msg": "m", "cwd": "", "ntype": "", "source": "x"})
+                            _thru = _st in ("key-revoke-failed", "key-orphan")
+                            assert _nudge(q, _Tn + 1) is _thru, ("held, or goes through", _st)
+                            assert C.read_cursor() == 0 and bus_size() > 0, ("still unread", _st)
+                            assert _real_noise(fleet=set(), now=_Tn + 1) is False, ("it is mail", _st)
+                            assert _nudge(q, _Tn + C.ROTATING_MAX), ("wakes when the hold runs out", _st)
+                            q._clear_marker("selftest", _Tn + 20)
+                            assert _nudge(q, _Tn + 21), ("wakes when the marker is cleared", _st)
+                    finally:
+                        os.environ["CC_COCKPIT_STATE"] = _oh
+                finally:
+                    (globals()["unread_marker_wake"], globals()["unconsumed_bytes"]) = _prev_mk
+                    _rs["noise"], _rs["footer"] = True, "prompt-idle"
+                    C.clear_rotating(CONDUCTOR)
                 # F1: rotate-failed carries the rc and a fixed code, never stderr.
                 import subprocess as _sp
                 _run = _sp.run
@@ -23907,6 +25363,7 @@ def _selftest_part_nudge():
                  globals()["conductor_footer"], globals()["unread_all_noise"], C.tmux) = _prev_r
                 if os.path.exists(conductor_brief_path()):
                     os.remove(conductor_brief_path())
+                C.clear_rotating(CONDUCTOR)
 
             # (a3) A MIRRORED BACKLOG RINGS ONCE (cross-host R1-d, review W1):
             #      age is judged against the ORIGIN's clock (its newest line,
@@ -24610,21 +26067,27 @@ def _selftest_part_rest():
     scenes, the fallback signal, --status, --once, and the Windows terminal backends."""
     with _selftest_home() as tmp:
         # the personal-sessions list: $STEM_PERSONAL_SESSIONS, else <state home>/personal-sessions.json,
-        # read at import (a fresh interpreter per case, so nothing here leaks into this process)
+        # read at import (a fresh interpreter per case, so nothing here leaks into this process). The probe
+        # prints the path, then whether it was NAMED as the eye's hook says it, and what the remote-send
+        # guard answers for an ordinary session: named and missing refuses, the absent default does not.
         import subprocess
         _probe = ("import importlib.machinery as M, importlib.util as U, sys; sys.path.insert(0, %r); "
                   "L = M.SourceFileLoader('stemd_probe', %r); m = U.module_from_spec(U.spec_from_loader("
-                  "'stemd_probe', L)); L.exec_module(m); print(m.PERSONAL_SESSIONS)"
+                  "'stemd_probe', L)); L.exec_module(m); print(m.PERSONAL_SESSIONS); "
+                  "print(m.EYEWRITE.HOOKS['personal_named'](), repr(m.remote_send_guard('alpha', panes=[])))"
                   % (os.path.dirname(os.path.realpath(__file__)), os.path.realpath(__file__)))
         _env = {k: v for k, v in os.environ.items() if k != "STEM_PERSONAL_SESSIONS"}
         _env["CC_COCKPIT_STATE"] = C.state_home()
-        _got = subprocess.run([sys.executable, "-I", "-c", _probe], env=_env, capture_output=True,
-                              text=True, timeout=60).stdout.strip()
-        assert _got == os.path.join(C.state_home(), "personal-sessions.json"), _got
-        _env["STEM_PERSONAL_SESSIONS"] = os.path.join(tmp, "elsewhere.json")
-        _got = subprocess.run([sys.executable, "-I", "-c", _probe], env=_env, capture_output=True,
-                              text=True, timeout=60).stdout.strip()
-        assert _got == os.path.join(tmp, "elsewhere.json"), _got
+        _absent = os.path.join(C.state_home(), "personal-sessions.json")
+        assert not os.path.lexists(_absent) and not os.path.lexists(os.path.join(tmp, "elsewhere.json"))
+        for _set, _want in ((None, [_absent, "False ''"]), ("", [_absent, "False ''"]),
+                            (os.path.join(tmp, "elsewhere.json"),
+                             [os.path.join(tmp, "elsewhere.json"), "True 'protected-list-unreadable'"])):
+            if _set is not None:
+                _env["STEM_PERSONAL_SESSIONS"] = _set
+            _got = subprocess.run([sys.executable, "-I", "-c", _probe], env=_env, capture_output=True,
+                                  text=True, timeout=60).stdout.split("\n")
+            assert [x.strip() for x in _got if x.strip()] == _want, (_set, _got)
         _, idle, _, _, _, _, shell, spin, _ = _selftest_panes()
         # sections 7-8 survey section 1's three sessions (`work` is the same frame as `spin`)
         _selftest_fleet(tmp, idle, spin)
@@ -26527,11 +27990,47 @@ def _selftest_part_eye_door_get():
                 "X-Stem-Client": "selftest", "Content-Type": "application/json"},
                 body=json.dumps({"session": "free", "text": _qtext}).encode("utf-8"))
             assert st == 200, (st, data)
+            _ek, _dk = {"k1": {"label": "laptop-eye"}}, {"k2": {"label": "laptop-eye"}}     # one device, both its keys
+            EYEWRITE.WRITER = EYEWRITE.Writer(env=None, keys=lambda: _ek, device_keys=lambda: _dk)
             q31, q41 = req(p31, "GET", "/api/queue")[2], req(p41, "GET", "/api/queue")[2]
             assert _qtext.encode() in q31 and _qtext.encode() not in q41, (q31, q41)
-            assert json.loads(q41) == eye_door_scrub(eye_door_queue(json.loads(q31))), (q31, q41)
+            assert b"settled" not in q31 and json.loads(q41) == dict(          # empty, and never missing
+                eye_door_scrub(eye_door_queue(json.loads(q31))), settled=[]), (q31, q41)
             assert json.loads(q41)["queue"] and all(
                 r["text"] == "" and "why" not in r for r in json.loads(q41)["queue"]), q41
+            # the eye's own send that ended: its row and nothing more; one that only claims to be the eye's has none
+            _es = [queues.enqueue("@none", "free", MARK, "eye", actor=_who, operator=_oper)
+                   for _who, _oper in (("eye:laptop-eye", True), ("eye:laptop-eye", False))]
+            for _m in _es:
+                queues._refuse("@none", _m, MARK, time.time())
+            q41 = req(p41, "GET", "/api/queue")[2]
+            _rows = json.loads(q41)["settled"]
+            assert len(_rows) == 1 and MARK.encode() not in q41 and b"laptop-eye" not in q41, q41
+            assert _rows[0] == {"id": _es[0].id, "state": "send-refused", "took": _rows[0]["took"], "verified": False}, q41
+            assert "settled" not in json.loads(req(p31, "GET", "/api/queue")[2]), "7431 is unchanged"
+            # ONLY WHILE THE KEY STORE NAMES EXACTLY ONE DEVICE: a second one enrolled, with a click key or a silent one,
+            # in force or revoked, that sent nothing yet, must not read the first one's rows; nor when nobody can say
+            def _shown():
+                return json.loads(req(p41, "GET", "/api/queue")[2]).get("settled")
+            assert _shown() == _rows
+            for _held in (_ek, _dk):
+                for _st in ("active", "revoked"):
+                    _held["k3"] = {"label": "other-eye", "status": _st}
+                    assert _shown() is None, (_held, "two devices")
+                    del _held["k3"]
+            _dk["k2"]["label"] = _ek["k1"]["label"] = "other-eye"
+            assert _shown() == [], "the first one removed, another enrolled: not the first one's rows"
+            _ek.clear()
+            _dk.clear()
+            assert _shown() is None, "no device"
+
+            def _unread():
+                raise OSError("no key store")
+            _ek["k1"] = {"label": "laptop-eye"}
+            EYEWRITE.WRITER = EYEWRITE.Writer(env=None, keys=lambda: _ek, device_keys=_unread)
+            assert _shown() is None, "the store cannot be read"
+            EYEWRITE.WRITER = EYEWRITE.Writer(env=None)
+            del queues._settled[:]
             # the same bodies as 7431, less last_msg and brief (cwd stays), the query trimmed
             same = (("/api/asks", None), ("/api/board", None), ("/api/decided", None),
                     ("/api/decided?limit=1", None), ("/api/decided?limit=1&x=" + MARK, "/api/decided?limit=1"),
@@ -26557,14 +28056,14 @@ def _selftest_part_eye_door_get():
                 k31, k41 = set(json.loads(b31)), set(json.loads(b41))
                 if p == "/api/health":
                     assert "streams" in k31, "7431's health still reports its stream count"
-                    assert k41 == {k for k in k31 if not EYE_DOOR_HEALTH_DROP.search(k)} | {"door"}, \
+                    assert k41 == {k for k in k31 if not EYE_DOOR_HEALTH_DROP.search(k)} | {"door", "chat"}, \
                         (k31, k41)
                     low = b41.decode("utf-8").lower()
                     assert "stream" not in low and "/events" not in low and "event" not in low, \
                         ("the door's health names no stream or events capability", b41)
                     h = json.loads(b41)
                     assert json.loads(b31)["writes"] is True and h["writes"] is False, h   # S3
-                    assert h["door"] == "eye-read-only", h
+                    assert h["door"] == "eye-read-only" and h["chat"] is False, h
                     assert h["pid"] == os.getpid() and h["build"] == _SRC_BUILD, h       # S6
                 else:
                     assert k31 == k41, (p, b31, b41)
@@ -26577,6 +28076,9 @@ def _selftest_part_eye_door_get():
             assert len(lines) == 1 and lines[0]["door"] == {
                 "method": "GET", "route": "/events", "reason": "route", "count": 1}, lines
             assert not bus._subs, "the door never subscribes to the bus"
+            # a chat is served only with the signed routes: closed, it is a route the door does not have
+            assert req(p41, "GET", "/api/chat/free", headers={"X-Eye-Read": "x" * 43})[0] == 404
+            assert lines.pop()["door"] == {"method": "GET", "route": "/api/chat/<x>", "reason": "route", "count": 1}, lines
             assert req(p31, "GET", "/api/health")[0] == 200
             # -- 5) every write route, under every method, and every other GET: refused ----------
             planted = {"X-Mark": MARK, "Cookie": "stem_session=" + MARK,
@@ -27093,6 +28595,18 @@ def _selftest_part_eye_write():
                              enqueue=enqueue)
             assert (st, out.get("code")) == (400, "no-such-session"), (st, out)
             assert len([e for e in evs if e.get("state") == C.EYE_ACT]) == 1, "a refused send writes no act"
+            for size, rule in ((10, "immediate"), (MIDTURN_TEXT_MAX + 1, "queued")):
+                got_ = handle("enqueue", {"session": "alpha", "text": "y" * size, "source": "eye",
+                                          "eye_door": EYEWRITE.EYE_DOOR_MARK}, Fleet(), queues=qu)
+                assert got_["queued"]["delivery"] == rule, (size, got_["queued"])
+            assert "delivery" not in handle("enqueue", {"session": "alpha", "text": "y"}, Fleet(), queues=qu)["queued"]
+            # THE OPERATOR'S FAST PATH IS THE DOOR'S TO GIVE: a body that claims everything JSON can claim
+            # (7431's /api/send and the socket pass the body on as it is) is an ordinary send
+            claim = json.loads(json.dumps({"session": "alpha", "text": "[eye:laptop-eye] x", "source": "eye",
+                                           "actor": "eye:laptop-eye", "eye_door": True, "operator": True}))
+            for forged in (claim, dict(claim, eye_door="EYE_DOOR_MARK"), dict(claim, eye_door=None)):
+                fid = handle("enqueue", forged, Fleet(), queues=qu)["queued"]["id"]
+                assert [m.operator for q in qu._q.values() for m in q if m.id == fid] == [False], forged
         finally:
             C.append_event = _real_append
         # 7431 IS UNCHANGED: no eye write route on it, and a device assertion posted to its respond
@@ -27185,7 +28699,58 @@ def _selftest_eye_door_writes():
                 h41 = json.loads(req(p41, "GET", "/api/health")[1])
                 h31 = json.loads(req(p31, "GET", "/api/health")[1])
                 assert h41["writes"] is True and h41["door"] == "eye", h41
+                # what an eye checks before it sends: the contract number, the clock, the conductor's machine
+                assert h41["eye_contract"] == EYE_CONTRACT == 1 and type(h41["eye_contract"]) is int, h41
+                assert h41.get("eye_send_algs") == ["webauthn-es256", "window-ed25519", "device-es256"], h41
+                assert h41.get("eye_answer_algs") == ["webauthn-es256", "device-es256"], h41
+                assert isinstance(h41["now"], float) and abs(h41["now"] - time.time()) < 60, h41
+                real_isc = SESS.is_conductor
+                try:
+                    for said, want in ((lambda: True, True), (lambda: False, False), (lambda: 1 // 0, False)):
+                        SESS.is_conductor = said
+                        assert json.loads(req(p41, "GET", "/api/health")[1])["conductor"] is want, want
+                finally:
+                    SESS.is_conductor = real_isc
                 assert h31["writes"] is True and "door" not in h31, h31
+                # a chat page: 401 without the pass a signed read request got, and never on 7431
+                assert h41["chat"] is True and "chat" not in h31, h41
+                chat = os.path.join(tmp, "door-chat.jsonl")
+                with open(chat, "w", encoding="utf-8") as f:
+                    for rec in ({"type": "user", "message": {"role": "user", "content": "zq-chat-typed"}},
+                                {"type": "user", "message": {"role": "user", "content": [
+                                    {"type": "tool_result", "content": "zq-never-result"}]}}):
+                        f.write(json.dumps(rec) + "\n")
+                w41, dk, keys41 = EYEWRITE.WRITER, TK.KEY_D + 11, EYEWRITE.WRITER._device_keys
+                dpub = TK.pub_raw(dk)
+                dkid = EYEWRITE.kid_of(dpub)
+                w41.hooks["chat_file"] = lambda s: chat if s == "free" else ""
+                w41._device_keys = lambda: {dkid: {"alg": "es256", "status": "active", "pub": EYEWRITE.b64u(dpub),
+                                                   "label": "laptop-eye", "assurance": "device"}}
+                n0 = len(door_lines)
+                bare = [req(p41, "GET", "/api/chat/" + x)[::2] for x in ("free", "no-such-lane", "name@runner")]
+                assert [b[0] for b in bare] == [401] * 3 and len(door_lines) == n0, (bare, door_lines[n0:])
+                ro = EYEWRITE.read_object("laptop-eye", "free", "node-1", "c" * 20, T)
+                rb = {"session": "free", "device": "laptop-eye", "nonce": "c" * 20, "ts": T, "attest": {
+                    "alg": EYEWRITE.DEVICE_ALG, "kid": dkid, "signature": EYEWRITE.b64u(TK.sign(dk, EYEWRITE.challenge(ro)))}}
+                st, data = req(p41, "POST", "/api/eye/read", JS, json.dumps(rb).encode("utf-8"))
+                assert st == 200, (st, data)
+                pas = {"X-Eye-Read": json.loads(data)["pass"]}
+                st, data = req(p41, "GET", "/api/chat/free", pas)[:2]
+                assert st == 200 and b"zq-chat-typed" in data and b"zq-never" not in data and tmp.encode() not in data, (st, data)
+                st, data = req(p41, "GET", "/api/chat/free?before=00000000.9&lines=5", pas)[:2]
+                assert (st, json.loads(data)["code"]) == (409, "chat-changed"), (st, data)
+                assert req(p41, "GET", "/api/chat/lane-b", pas)[0] == 401, "a pass is for one session"
+                # the door's own rules come before the chat route, a good pass or not
+                for hdr, why in (({"Origin": "http://free.example"}, "origin"), ({"Sec-Fetch-Site": "cross-site"}, "origin"),
+                                 ({"Host": "free.example"}, "host")):
+                    assert req(p41, "GET", "/api/chat/free", dict(pas, **hdr))[0] == 404, hdr
+                    assert ("/api/chat/<x>", why) in {(e["door"]["route"], e["door"]["reason"]) for e in door_lines}, (hdr, door_lines)
+                for path in ("/api/chat/free", "/api/eye/read"):
+                    assert req(p31, "GET", path, pas)[0] == 404, path
+                assert req(p31, "POST", "/api/eye/read", dict(JS, **{"X-Stem-Client": "selftest"}), json.dumps(rb).encode())[0] == 404
+                n0 = len(door_lines)
+                assert req(p41, "GET", "/api/transcript/free", pas)[0] == 404 and len(door_lines) == n0 + 1, "still refused"
+                w41._device_keys = keys41
                 # a signed send, through the socket, into the real queue
                 text = "zq-door-send-7713"
                 o = EYEWRITE.send_object("laptop-eye", "free", "node-1", text, None, "s" * 20, T)
@@ -27197,6 +28762,9 @@ def _selftest_eye_door_writes():
                 held = [m for m in queues.pending() if m["id"] == mid]
                 assert (len(held) == 1 and held[0]["source"] == "eye"
                         and held[0]["text"] == "[eye:laptop-eye] " + text), held
+                assert [m.operator for q in queues._q.values() for m in q if m.id == mid] == [True], \
+                    "the real door marks its verified send as the operator's"
+                assert [e["eye"].get("delivery") for e in evs if e.get("state") == C.EYE_ACT] == ["immediate"], evs
                 # B1 through the socket: a signed 'x\r!cmd' is 400 bad-field and nothing is queued
                 # (a backslash then a zero-width joiner is still a trailing backslash)
                 for i, bad in enumerate(("x\r!cmd", "x\x15", "x\x1b[2K", "x\u2028y", "a\u202eb", "\nx", "x\\",

@@ -551,6 +551,20 @@
       "sha256": "bb76104f90eb38307d05c5246fe953049c735f9f652cf3faf4a0394181e855f6",
       "type": "pane"
     },
+    "panes/prompt-idle-ghost-live-esc.txt": {
+      "bytes": 1520,
+      "captured_at": "2026-12-24T02:40:01-0500",
+      "escapes": true,
+      "expect_state": "prompt-idle",
+      "harness": "claude",
+      "kind": "capture",
+      "note": "Claude Code 2.1.357, a fresh throwaway pane, nothing typed. The composer holds only a ghost suggestion, painted faint (SGR 2). The character after the prompt is U+00A0, not a space, here and in slash-clear-menu-live-esc. Read with its colours it is an idle pane; without them the ghost looks like a typed line and the band is unknown. Trailing blank rows dropped, as capture.py does; the capture before that was sha256 df6e6eb861c3430a098360a5a1ff41df5bc47bf292e0b518c646f5af5f57d5ab.",
+      "provenance": "tmux capture-pane -p -e -S -40 on a throwaway pane",
+      "session": "throwaway",
+      "sha256": "24601001cfe2fef1e1d5398d053edfd40d61afc385e5821826ae8334811f9263",
+      "type": "pane",
+      "window": "throwaway"
+    },
     "panes/prompt-idle-orchard.txt": {
       "bytes": 1849,
       "captured_at": "2026-12-07T00:00:00Z",
@@ -573,20 +587,6 @@
       "provenance": "tmux capture-pane -p -e -S -40 on a throwaway pane",
       "session": "throwaway",
       "sha256": "56a3634e0f7cf055e3a302b6238193809bd4dffc9cbbc7e381efb776b5813ada",
-      "type": "pane",
-      "window": "throwaway"
-    },
-    "panes/unknown-auto-mode-ghost-live-esc.txt": {
-      "bytes": 1520,
-      "captured_at": "2026-12-24T02:40:01-0500",
-      "escapes": true,
-      "expect_state": "unknown",
-      "harness": "claude",
-      "kind": "capture",
-      "note": "Claude Code 2.1.357, a fresh throwaway pane, nothing typed. The composer holds only a ghost suggestion, painted faint (SGR 2). The character after the prompt is U+00A0, not a space, here and in slash-clear-menu-live-esc. The footer says only auto mode on, which classify() does not know as an idle footer, so the band is unknown; the composer still reads clear and the send gate says send. Trailing blank rows dropped, as capture.py does; the capture before that was sha256 df6e6eb861c3430a098360a5a1ff41df5bc47bf292e0b518c646f5af5f57d5ab.",
-      "provenance": "tmux capture-pane -p -e -S -40 on a throwaway pane",
-      "session": "throwaway",
-      "sha256": "24601001cfe2fef1e1d5398d053edfd40d61afc385e5821826ae8334811f9263",
       "type": "pane",
       "window": "throwaway"
     },
@@ -738,6 +738,39 @@
       "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
       "session": "demo",
       "sha256": "fdaa74ace1b5e1cf150d2b461621bdc5a8a599d4e222e3205083ba938b46c5ec",
+      "type": "pane"
+    },
+    "panes/dead-limit-banner-nbsp.txt": {
+      "bytes": 827,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "dead",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. The usage limit banner as Claude Code paints it, with a no-break space (U+00A0) after '⎿ '. Must classify dead with the banner as the why, and the gate must refuse.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "970f26857379e15e7e8e67e9d69b2083c668683454e2ee23be82173368608b4c",
+      "type": "pane"
+    },
+    "panes/prompt-idle-done-at.txt": {
+      "bytes": 744,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "prompt-idle",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. A finished turn whose summary line says when it ended ('✻ Churned for 5s · done 12:25 AM') over a bare composer. Must classify prompt-idle and the gate must send.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "a40786f8e488573af894c3a9f6c954691dc73faaf9151fa789fe88bc71f10ea8",
+      "type": "pane"
+    },
+    "panes/prompt-idle-footer-label.txt": {
+      "bytes": 760,
+      "captured_at": "2026-12-07T00:00:00Z",
+      "expect_state": "prompt-idle",
+      "kind": "synthetic",
+      "note": "SYNTHETIC: written by tools/synth_brainstem_fixtures.py from its own templates (seed 20261207), not captured and not derived from any capture. Only the agent UI's own furniture is modelled; every other word is placeholder prose. A finished turn whose mode line ends in a '⧉' label. Must classify prompt-idle and the gate must send.",
+      "provenance": "tools/synth_brainstem_fixtures.py (synthetic, seed 20261207); regenerate with `python3 tools/synth_brainstem_fixtures.py`",
+      "session": "demo",
+      "sha256": "acfc8ae5294323abfb2254d0dc3b37bf7a61f82621d3e855cf5fbdabdd3c9440",
       "type": "pane"
     }
   }

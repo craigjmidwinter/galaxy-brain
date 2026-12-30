@@ -1,0 +1,84 @@
+;; typed from spike/1-fleet.svg (bd12b8d8e484) and spike/render.py (639e69963be3) and spike/twoup.py (31ce57f7208d); 80x24.
+;; Screen 1: the fleet view at the top of the stack, brainstem selected as in the mock.
+;; How: the body is typed (RO-17) from the spike's text with render.py's box/hcat layout at this size, its
+;; colours mapped to the skin's roles (d -> dim fg:8, c -> accent fg:6, g -> ok fg:2, y -> warning fg:3,
+;; r -> error fg:1, b -> bold, sel -> selection reverse); the pane's own SGR is kept as the pane sends it.
+;; differences from the spike:
+;; - the chrome is decision 7/11's, not the mock's (EC-08): the header lines with key hints (the shell's, as
+;;     the shell draws them and its own goldens assert), the crumb line and one status line; the mock's
+;;     title bar ("◉ eye │ two-up ... 22:31Z") and its footer of key chips are not drawn.
+;; - the spike's lane names are the demo's (EC-02b): demo-mesh, demo-game, demo-docs.
+;; - the status line counts the demo's 12 sessions; the spike says 14 but names 12.
+;; - spike screen 1's sessions box, drawn as RO-01's full table: STATE (PRODUCT's words), SESSION, ASKS, CTX,
+;;     AGE (and PROJECT at 100 columns or more, accepted); the mock packs glyph, name, "1 ask", ctx and age.
+;; - rows are in the view's order: hosts sorted after this host (fabric, greenhouse, laptop, maple), the
+;;     pinned conductor first, then by name; the mock orders by hand (brainstem, daisy, bosun ...).
+;; - CTX is ctx_tokens (82k), never a percentage (S6); runners serve none, so "-".
+;; - AGE is a duration ("2s"), never "now".
+;; - kit-loop is drawn live ("● waiting"): the demo serves it live; the mock dims it ○.
+;; - demo-docs is "⏸ limit" with no reset time: no contract field serves it (for SC-01).
+;; - gb-branch-lead (screen 7's) is listed; maple is "maple (darwin)" (RO-01: a host that is not Linux).
+;; - demo-mesh reads "✕ wedged 14m" from its index entry's pane class (RO-17's fix: it was "● working").
+;; - the peek box (right) is not drawn: `p` peek is gone (decision 4); detail is `d`.
+;; - under 100 columns there is no PROJECT column.
+;; - readonly build (typed from the default file, never -update): the fleet lists no `s`, so the header's key
+;;     chips close up; the rest is the default frame. The RO header mark is cmd/eye-go's and is not drawn here.
+host  fabric                 <enter> focus  <esc> back  <a> hidden
+stemd fabric ✓               <w> watch      </> filter  <g> group
+asks  3                      <d> detail     <:> cmd     <?> more
+twoup > fleet  12 sessions ─────────────────────────────────────────────────────
+  STATE          SESSION                                  ASKS  CTX   AGE
+fabric
+  ● waiting      conductor                                -     82k   2s
+  ● working      bosun                                    -     110k  2s
+  ● working      brainstem                                -     126k  2s
+  ◐ waiting      daisy                                    1     56k   2m
+  ● waiting      kit-loop                                 -     24k   3h
+greenhouse (windows)
+  ⏸ limit        demo-docs                                -     -     1h
+  ◐ waiting      demo-game                                2     -     6m
+  ● working      katra-n1                                 -     -     2s
+laptop
+  ● working      eye-dev                                  -     -     1m
+maple (darwin)
+  ✕ wedged 14m   demo-mesh                                -     -     14m
+  ● working      gb-branch-lead                           -     -     2m
+  ● working      gb-lanes-lead                            -     -     2s
+
+
+stemd fabric ✓  │  12 sessions · 3 asks
+;;; attrs
+aaaaaabbbbbb.................ccccccc........ccccc.......ccc
+aaaaaa.......d...............ccc............ccc.........ccc
+aaaaaa.......................ccc............ccc.........ccc
+aaaaaaaaeeeee..............aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+..ffffffffffffff.ffffffffffffffffffffffffffffffffffffffff.fffff.fffff.fffff
+ffffff
+..d
+..d
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+..h
+..d
+ffffffffffffffffffff
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+..h
+..d
+ffffff
+..d
+ffffffffffffff
+..iiiiiiiiiiii
+..d
+..d
+
+
+
+;;; styles
+a = fg:8
+b = fg:6
+c = bold fg:4
+d = fg:2
+e = bold fg:6
+f = bold
+g = reverse
+h = fg:3
+i = fg:1

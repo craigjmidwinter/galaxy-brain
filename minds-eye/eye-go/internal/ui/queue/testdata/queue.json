@@ -1,0 +1,9 @@
+{"queue": [
+ {"id": "demo-msg-1", "session": "demo-docs", "target": "demo-docs:0", "text": "SECRET-TEXT-1", "source": "stem-send", "waiting": 42, "tries": 1, "why": "pane is busy", "collapse": "", "harness": "claude", "stuck": false},
+ {"id": "demo-msg-2", "session": "demo-build", "target": "demo-build:0", "text": "SECRET-TEXT-2", "source": "ask-wake", "waiting": 960, "tries": 3, "why": "a dialog is open", "collapse": "wake", "harness": "claude", "stuck": true},
+ {"id": "demo-msg-3", "session": "demo-review", "target": "demo-review:1", "text": "SECRET-TEXT-3", "source": "operator", "waiting": 5, "tries": 0, "why": "", "collapse": "", "harness": "claude", "stuck": false}
+],
+"refused": [
+ {"id": "demo-msg-0", "session": "demo-tests", "text": "SECRET-TEXT-0", "source": "stem-send", "why": "no pane for this session", "at": 1797999000, "waited": 30, "age": 1000},
+ {"id": "demo-msg-x", "session": "demo-bench", "text": "SECRET-TEXT-X", "source": "bridge", "why": "envelope refused: unknown verb", "at": 1797998000, "waited": 1, "age": 2000}
+]}

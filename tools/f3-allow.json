@@ -221,10 +221,31 @@
  ],
  "pinned": [
   {
-   "path": "brainstem/bin/_stem_classify.py",
-   "reason": "one comment line in a file pinned by its own sha256 (watchers refuse a classifier with another hash): the line changes with the next classifier change, and this pin goes with it",
+   "path": "minds-eye/eye-go/vendor/github.com/charmbracelet/x/ansi/notification.go",
+   "reason": "third-party source, vendored and never edited: a comment links to a page of the kitty manual, ordinary words that match the Windows default hostname shape (Bosun, 2026-12-24)",
    "lines": [
-    "a75b47c1262bdf39acd673ae9d830aa6af609da2159d2cde1d32e58e37ae7aa7"
+    "bc5b585f6b1c7ea0fbd123ff1793e984aae74166e9e4e4468814ea0895a283ae"
+   ]
+  },
+  {
+   "path": "minds-eye/eye-go/vendor/github.com/rivo/uniseg/emojipresentation.go",
+   "reason": "third-party source, vendored and never edited: the Unicode name of an emoji, in a generated table, holds ordinary words that match the fleet-host check",
+   "lines": [
+    "8dc302454d837b236918f59ebcd42cb1ca50e4ca9b63c81d8fada1ea4397c255"
+   ]
+  },
+  {
+   "path": "minds-eye/eye-go/vendor/github.com/rivo/uniseg/graphemeproperties.go",
+   "reason": "third-party source, vendored and never edited: the Unicode name of an emoji, in a generated table, holds ordinary words that match the fleet-host check",
+   "lines": [
+    "555d48fbd03fd32e4e9b89fb17a6bf8d7e07db9c344190833129c918bdd34346"
+   ]
+  },
+  {
+   "path": "minds-eye/eye-go/vendor/github.com/rivo/uniseg/wordproperties.go",
+   "reason": "third-party source, vendored and never edited: the Unicode name of an emoji, in a generated table, holds ordinary words that match the fleet-host check",
+   "lines": [
+    "555d48fbd03fd32e4e9b89fb17a6bf8d7e07db9c344190833129c918bdd34346"
    ]
   }
  ]

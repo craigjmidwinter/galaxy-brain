@@ -11,6 +11,8 @@ chat mention and never the ask. Direct ledger prose-surgery for NEW asks stops.
            [--option-image URL|- ...]            # a DECISION CARD on Overview
   stem-ask <session> --for NAME "Q" --free-text   # an open question, still a card
   stem-ask <session> --for NAME "Q" --no-card "<why>"    # outage escape; flagged
+  stem-ask <session> --for NAME "Q" --option A --option B --no-image "<why>"
+                                                 # linked pictures, not on the card; flagged
   stem-ask --list                                # what is open, oldest first
   stem-ask --list --all                          # resolved ones too
   stem-ask --json                                # the same, machine-readable
@@ -37,6 +39,12 @@ which mints it anyway and appends `ask-no-card` (identifiers only) so the gap is
 flagged. Images: https on Overview's media allowlist, no query or fragment. A
 plain `stem-ask` with no `--for` still mints as before and prints a reminder
 (v1: a warning, not a refusal).
+
+A DECISION THAT POINTS AT PICTURES BEHIND A LINK with no image on the card is
+refused, exit 2: its text links to any http(s) site and says image, screenshot,
+picture, photo, mock, mockup, render, thumbnail, sketch or "side by side". Put
+the pictures on the card (--image URL / --option-image URL).
+`--no-image "<why>"` mints it anyway and appends `ask-no-image` (identifiers only).
 
 A CARD ANSWER IS INPUT, AS STRONG AS THE BUS (review N2). Gated items — access,
 credentials, new agents, crons, spend, anything with its own approval rule —
@@ -113,6 +121,8 @@ def show(rec):
                                            age(rec.get("opened")))]
     if rec.get("by") and rec.get("by") != rec.get("project"):
         lines.append("asked by: %s" % rec["by"])
+    if rec.get("gated"):
+        lines.append("gated: %s (only typed words grant it; an answer from the eye is a preference)" % rec["gated"])
     if woke:
         lines.append("snoozed until %s" % snooze_time(woke))
     if rec.get("why") == C.DISMISS_WHY:
@@ -194,6 +204,12 @@ def main(argv=None):
                          "the positional session is recorded as who minted it")
     ap.add_argument("--no-card", metavar="WHY",
                     help="with --for: mint without a card (outage); flagged as ask-no-card")
+    ap.add_argument("--no-image", metavar="WHY",
+                    help="with --option: why to mint, flagged as ask-no-image, a decision that "
+                         "points at linked pictures it does not show")
+    ap.add_argument("--gated", choices=C.GATED_CLASSES, metavar="CLASS",
+                    help="this ask decides something only the operator's typed words grant: " + ", ".join(C.GATED_CLASSES) +
+                         ". Whoever shows it says so, and an answer from the eye is a preference")
     ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
     # INTERMIXED, not parse_args: an optional positional followed by a `*`
     # one cannot take an option between them on Python 3.12 — the documented
@@ -247,7 +263,9 @@ def main(argv=None):
                    "dismissed": bool(ok and R.is_dismissal(ans))}
             if ok and ans and ans.get("eye_device"):
                 # S-2: an answer a device clicked through the eye is marked as such, never as typed words
-                rec["via"] = {"eye_device": ans["eye_device"], "assurance": "click"}
+                rec["via"] = {"eye_device": ans["eye_device"], "assurance": "click", "grant": "no"}
+            elif ans and ans.get("input_only"):
+                rec["via"] = {"eye_device": ans["eye_device"], "assurance": ans["assurance"], "grant": "no"}
             print(json.dumps(rec))
         else:
             for n in notes:
@@ -307,7 +325,7 @@ def main(argv=None):
         sys.stderr.write("%s: refused: %r is an ask id, not a question — nothing minted. "
                          "To view it: stem-ask --show %s\n" % (PROG, text[:80], ids[0]))
         return 2
-    card = (a.option, a.image, a.option_image, a.free_text, a.no_card)
+    card = (a.option, a.image, a.option_image, a.free_text, a.no_card, a.no_image)
     if a.project is not None:
         import _stem_request as R
         try:
@@ -317,7 +335,8 @@ def main(argv=None):
     if a.for_ is not None:                  # argparse took only operator.json's name
         return _mint_card(a, text)
     if any(card):
-        C.die(PROG, "--option/--image/--option-image/--free-text/--no-card go with --for %s" % me_name)
+        C.die(PROG, "--option/--image/--option-image/--free-text/--no-card/--no-image go with "
+                    "--for %s" % me_name)
     sys.stderr.write("%s: note: a question for the operator should be a card: --for %s with "
                      "--option ... (a decision) or --free-text (plan E2)\n" % (PROG, me_name))
     aid = C.new_ask_id()
@@ -333,6 +352,7 @@ def main(argv=None):
 
 
 NO_CARD = "ask-no-card"
+NO_IMAGE = "ask-no-image"
 
 
 def _open_event(a, aid, text):
@@ -341,6 +361,8 @@ def _open_event(a, aid, text):
     ev = C.ask_event(aid, C.ASK_OPEN, a.project or a.session, text, a.src_offset)
     if a.project and a.project != a.session:
         ev["ask"]["by"] = a.session
+    if a.gated:
+        ev["ask"]["gated"] = a.gated
     return ev
 
 
@@ -358,14 +380,31 @@ def _mint_card(a, text):
         C.die(PROG, "--option-image needs --option")
     if a.no_card is not None and (a.image or a.option_image):
         C.die(PROG, "--no-card mints no card, so it takes no image")
+    has_image = bool(a.image) or any(x not in ("", "-") for x in (a.option_image or []))
+    if a.no_image is not None:
+        if not a.option:
+            C.die(PROG, "--no-image goes with --option: it is for a decision card")
+        if not a.no_image.strip():
+            C.die(PROG, "--no-image needs the reason the pictures are not on the card")
+        if has_image:
+            C.die(PROG, "--no-image is for a decision with no image; drop it or the images")
+    elif a.option and not has_image:
+        # A VISUAL DECISION WITH NO IMAGE: the text links to a
+        # site and talks about pictures, so the operator would have to leave the
+        # card to decide. Refused, exit 2, nothing minted; --no-image overrides.
+        host = R.linked_picture_host(text)
+        if host:
+            C.die(PROG, "refused: this decision points at pictures behind %s; put them on the "
+                        "card (--image URL / --option-image URL). Nothing minted. "
+                        "(--no-image \"<why>\" mints it anyway, flagged.)" % host, 2)
     try:
         project = a.project or a.session
         if a.option:
             spec, warns = R.card_spec(a.option, a.image, a.option_image)
-            aid = R.raise_ask_request("choose", project, text, spec, by=a.session)
+            aid = R.raise_ask_request("choose", project, text, spec, by=a.session, gated=a.gated)
         elif a.free_text:
             spec, warns = R.card_spec(image=a.image)
-            aid = R.raise_ask_request("answer", project, text, spec, by=a.session)
+            aid = R.raise_ask_request("answer", project, text, spec, by=a.session, gated=a.gated)
         else:
             warns = []
             aid = C.new_ask_id()
@@ -377,14 +416,17 @@ def _mint_card(a, text):
         C.die(PROG, "could not write the bus — the ask was NOT minted")
     for w in warns:
         sys.stderr.write("%s: warning: %s\n" % (PROG, w))
-    if a.no_card is not None:
+    for flag, on, what in ((NO_CARD, a.no_card is not None, "without a card"),
+                           (NO_IMAGE, a.no_image is not None, "without its linked pictures")):
+        if not on:
+            continue
         # The gap is FLAGGED, with identifiers only: never the reason text,
         # which is the lane's prose (the rule for tool-authored events).
-        ev = {"ts": int(time.time()), "session": a.project or a.session, "window": "", "state": NO_CARD,
-              "msg": "ask %s minted without a card" % aid, "cwd": "", "ntype": "",
+        ev = {"ts": int(time.time()), "session": a.project or a.session, "window": "", "state": flag,
+              "msg": "ask %s minted %s" % (aid, what), "cwd": "", "ntype": "",
               "source": PROG, "last_msg": "", "ask": {"id": aid}}
         if not C.append_event(ev):
-            sys.stderr.write("%s: minted, but could not flag it as %s\n" % (PROG, NO_CARD))
+            sys.stderr.write("%s: minted, but could not flag it as %s\n" % (PROG, flag))
     print("[ask:%s]" % aid)
     return 0
 
@@ -398,12 +440,12 @@ def _opn():
 _OPN = None
 
 
-def _write_config(home, keys=None):
+def _write_config(home, keys=None, extra=None):
     """operator.json (the vectors' operator) and, given `keys`, answer-keys.json
-    in a selftest's OWN temp state home, for its subprocesses."""
+    in a selftest's OWN temp state home, for its subprocesses. `extra` is added to operator.json."""
     import _stem_answersig_testkit as TK
     os.makedirs(home, exist_ok=True)
-    docs = [("operator.json", dict(TK.OPERATOR, version=1))]
+    docs = [("operator.json", dict(TK.OPERATOR, version=1, **(extra or {})))]
     if keys is not None:
         docs.append(("answer-keys.json", {"version": 1, "keys": keys}))
     for name, doc in docs:
@@ -433,6 +475,7 @@ def _selftest_verify(tmp, me):
     import _stem_request as R
     import _stem_answersig as A
     import _stem_answersig_testkit as TK
+    import _stem_operator as O
     home = os.path.join(tmp, "verify")
     os.makedirs(home)
     _write_config(home)
@@ -625,10 +668,147 @@ def _selftest_verify(tmp, me):
     skewed = resolved(tid, tit, at=t_open - 100, text="yes, deploy")
     assert R.verify_resolved(tid, base + [json.dumps(skewed)], keys=TP, now=T)[0]
 
+    # f2) THE TEXT AN ANSWER IS SIGNED OVER keeps its line breaks and inner spaces. `served` is written out here, not
+    #     asked of the tool: it is what a machine that already keeps the lines signed over, and those answers verify
+    #     with no setting at all
+    mid = mint("run these?\r\n\r\n\r\n\r\n```\nsha256sum  /x  \nsudo\u200b y\n```\n", "--free-text")
+    served = "run these?\n\n```\nsha256sum  /x\nsudo y\n```"
+    mit = item(mid)
+    assert mit["text"] == served, ("the served text keeps its lines", mit["text"])
+    mbase = lines()
+    m_open = C.fold_asks(mbase)[mid]["opened"]
+    probe = {"id": mid, "kind": "answer", "text": served, "spec": {}, "options": []}
+    wire = dict(mit, text=served, version=R.item_version(probe))
+    new_ans = resolved(mid, wire, text="done")
+    op = lambda cut=None: dict(O.fixed(**TK.OPERATOR), **({} if cut is None else {"s1_fallback_before": cut}))   # noqa: E731
+
+    def takes(ans, cut=None):
+        return R.verify_resolved(mid, mbase + [json.dumps(ans)], keys=TP, now=T, op=op(cut))[0]
+    assert takes(new_ans), "an answer signed over the kept lines verifies with no setting"
+
+    # f3) AN ANSWER SIGNED OVER THE OLD ONE-LINE TEXT verifies only for an ask opened before the operator's cutoff, and
+    #     over that one line only
+    flat = dict(mit, text="run these? ``` sha256sum /x sudo y ```")
+    flat["version"] = R.item_version(dict(probe, text=flat["text"]))
+    old_ans = resolved(mid, flat, text="done")
+    assert takes(old_ans, m_open + 1), "a one-line answer to an ask opened before the cutoff"
+    for cut in (None, 0, m_open, m_open - 60):
+        assert not takes(old_ans, cut), ("a one-line answer at or after the cutoff, or with none set", cut)
+        assert takes(new_ans, cut), ("the cutoff touched an answer over the kept lines", cut)
+    for what, text in (("another text", "run these? something else"), ("a hidden character", "run these? ``` sha256sum /x sudo\u200b y ```"),
+                       ("no text", "")):
+        bad = dict(mit, text=text)
+        bad["version"] = R.item_version(dict(probe, text=text))
+        assert not takes(resolved(mid, bad, text="done"), m_open + 1), ("the fallback took a signature over", what)
+    wrong_hash = dict(old_ans, ask=dict(old_ans["ask"], ask_sha256=A.ask_sha256(wire)))
+    assert not takes(wrong_hash, m_open + 1), "the hash beside a one-line answer is the one-line text's"
+    # through operator.json and the CLI: unset refuses, a cutoff verifies, a bad value refuses and says so once
+    append(old_ans)
+    stamp = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))   # noqa: E731
+    while time.time() < m_open + 1:          # a cutoff counts only once it is past
+        time.sleep(0.05)
+    ahead = stamp(time.time() + 3600)
+    for value, want in ((None, 1), (stamp(m_open + 1), 0), (stamp(m_open), 1), ("not a date", 1), (ahead, 1)):
+        _write_config(home, TP, dict({} if value is None else {"s1_fallback_before": value}))
+        rc, out, err = run("--verify", mid)
+        assert rc == want, ("--verify with s1_fallback_before", value, rc, out, err)
+        assert err.count("s1_fallback_before is not a UTC time") == (value == "not a date"), (value, err)
+        assert err.count("s1_fallback_before is later than now") == (value == ahead), (value, err)
+    _write_config(home)
+    os.unlink(os.path.join(home, "answer-keys.json"))
+
     # g) no answer at all, and nothing written by any of it
     n = len(lines())
     assert R.verify_resolved("20991231-ffffff", lines(), keys=TP)[0] is False
     assert run("--verify", tid)[0] == 1 and len(lines()) == n, "--verify is read-only"
+
+
+def _selftest_verify_eye(tmp):
+    """`stem-ask --verify` as a lane runs it, on an answer a device clicked with its Hello: against the es256 key this
+    state home's own answer-keys.json holds. It is input. An ordinary ask verifies and says so (grant no); a gated one
+    never does; the grant fold counts neither; and neither is ever checked against a question's old one-line text."""
+    import io
+    import contextlib
+    import _stem_answersig as A
+    import _stem_answersig_testkit as TK
+    import _stem_eyewrite as EW
+    import _stem_eyewrite_testkit as EK
+    import _stem_operator as O
+    import _stem_request as R
+    import _stem_winacl as WACL
+    home = os.path.join(tmp, "verify-eye")
+    d, T = EK.KEY_D, int(time.time())
+    kid = EW.kid_of(EK.pub_raw(d))
+    _write_config(home, keys={kid: {"alg": "es256", "status": "active", "pub": EW.b64u(EK.pub_raw(d)), "label": "laptop-eye",
+                                    "credential_id": EW.b64u(b"cred-1"), "rp_id": EW.RP_ID, "assurance": "click"}})
+    WACL.fixture_owner_only(os.path.join(home, "answer-keys.json"))
+    saved = os.environ.get("CC_COCKPIT_STATE"), O.OVERRIDE_DEVICE_STATE
+    os.environ["CC_COCKPIT_STATE"], O.OVERRIDE_DEVICE_STATE = home, (lambda label, now: "live-act")
+
+    def answered(aid, gated=None):
+        """The ask and its Hello answer, on this home's bus; then (exit, --json record, the plain line, the grant fold)."""
+        opened = C.ask_event(aid, C.ASK_OPEN, "harbor", "ship it?", now=T - 60)
+        opened["ask"].update(kind="choose", spec={"options": ["yes", "no"]}, **({"gated": gated} if gated else {}))
+        item = R.public_item({i["id"]: i for i in R.collect([json.dumps(opened)], board=[])}[aid])
+        att = dict(EK.assertion(d, EW.challenge(EW.answer_object(kid, "laptop-eye", item, T, 1, choice=0))), kid=kid)
+        done = C.ask_event(aid, C.ASK_RESOLVED, "harbor", "[eye:laptop-eye, input only, grant: no] yes", now=T)
+        done["ask"].update(resolver="eye:laptop-eye", via="eye-device", eye_device="laptop-eye", assurance="click",
+                           grant="no", choice=0, answered_at=T, seq=1, attest=EW.recorded(att))
+        with open(C.events_path(), "a", encoding="utf-8", newline="") as f:
+            f.write(json.dumps(opened) + "\n" + json.dumps(done) + "\n")
+        said = []
+        for more in (["--json"], []):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = main(["--verify", aid] + more)
+            said.append((rc, out.getvalue()))
+        assert said[0][0] == said[1][0], said
+        return said[0][0], json.loads(said[0][1]), said[1][1], R.verified_answer(aid, _bus_lines(), lapse=False)
+
+    try:
+        # 1) an ordinary ask: the key is found and the answer verifies, marked as the device's, and as no grant
+        rc, rec, line, fold = answered("20991126-c1c1c1")
+        assert rc == 0 and rec["verified"] is True, ("the eye's key is not read", rc, rec)
+        assert rec.get("via") == {"eye_device": "laptop-eye", "assurance": "click", "grant": "no"}, rec
+        assert "eye:laptop-eye" in line and "board:" not in line and "via eye device laptop-eye" in line, line
+        assert fold[0] is False and fold[3] is None, ("a Hello answer in the grant fold", fold)
+        # 2) a gated one: the same signature, and it is never an approval
+        rc, rec, line, fold = answered("20991126-c2c2c2", gated="access")
+        assert rc == 1 and rec["verified"] is False, ("a gated ask passed on a Hello answer", rc, rec)
+        assert rec.get("via") == {"eye_device": "laptop-eye", "assurance": "click", "grant": "no"}, rec
+        assert line.startswith("NOT VERIFIED") and "input only, not an approval" in line, line
+        assert fold[0] is False and fold[3] is None, ("a gated Hello answer in the grant fold", fold)
+        # 3) signed over the OLD ONE-LINE text of a question with lines, asked before the operator's s1_fallback_before:
+        #    that second check is for the operator's own old signatures, so an eye device's answer is refused and the
+        #    check is not even tried. The same answer over the served lines verifies, so it is the text that is refused
+        aid, tries, real = "20991126-c3c3c3", [], A.verify_answer
+        opened = C.ask_event(aid, C.ASK_OPEN, "harbor", "ship it?\nboth halves", now=T - 60)
+        opened["ask"].update(kind="choose", spec={"options": ["yes", "no"]})
+        raw = {i["id"]: i for i in R.collect([json.dumps(opened)], board=[])}[aid]
+        served = R.public_item(raw)
+        flat = dict(served, text="ship it? both halves", version=R.item_version(dict(raw, text="ship it? both halves")))
+        assert served["text"] == "ship it?\nboth halves", served["text"]
+        op = dict(O.fixed(**TK.OPERATOR), s1_fallback_before=T - 30)
+
+        def hello_over(item):
+            att = dict(EK.assertion(d, EW.challenge(EW.answer_object(kid, "laptop-eye", item, T, 1, choice=0))), kid=kid)
+            done = C.ask_event(aid, C.ASK_RESOLVED, "harbor", "[eye:laptop-eye, input only, grant: no] yes", now=T)
+            done["ask"].update(resolver="eye:laptop-eye", via="eye-device", eye_device="laptop-eye", assurance="click",
+                               grant="no", choice=0, answered_at=T, seq=1, attest=EW.recorded(att))
+            return R.verified_answer(aid, [json.dumps(opened), json.dumps(done)], lapse=False, op=op, allow_eye=True)
+        A.verify_answer = lambda *a, **k: (tries.append(1), real(*a, **k))[1]
+        try:
+            assert hello_over(served)[0] is True, "a Hello answer over the served lines"
+            assert hello_over(flat)[0] is False, "a Hello answer over the one-line text verified"
+            assert tries == [], "the one-line check was tried for an eye device's answer"
+        finally:
+            A.verify_answer = real
+    finally:
+        O.OVERRIDE_DEVICE_STATE = saved[1]
+        if saved[0] is None:
+            os.environ.pop("CC_COCKPIT_STATE", None)
+        else:
+            os.environ["CC_COCKPIT_STATE"] = saved[0]
 
 
 def _selftest_dismiss(tmp, me):
@@ -1072,6 +1252,63 @@ def _selftest_cards(tmp, me):
     assert "SECRET-ish" not in "".join(lines()[n:]), "the reason reached the bus"
     assert C.event_noise(flag) is None, "a no-card ask must wake the Conductor"
 
+    # 6a) A DECISION THAT POINTS AT PICTURES BEHIND A LINK, with no image, is
+    #     REFUSED: exit 2, the host named, nothing minted
+    VIS = "Which layout? Screenshots side by side: https://gallery.example.invalid/x1"
+    n = len(lines())
+    for q in (VIS, "Pick a cover (mockups at https://Docs.Example.invalid:8080/p).",
+              "thumbnail options: see http://u@pics.example.invalid/a, then decide",
+              # no exemption for any host: stem-ask knows no operator surface's host
+              "screenshots on https://surface.example.invalid/p/harbor"):
+        rc, out, err = mint("harbor", "--for", _OPN, q, "--option", "a", "--option", "b")
+        assert rc == 2 and not out and "points at pictures behind" in err \
+            and "--image URL / --option-image URL" in err and "Nothing minted" in err, (q, rc, err)
+    rc, out, err = mint("harbor", "--for", _OPN, VIS, "--option", "a", "--option", "b",
+                        "--option-image", "-", "--option-image", "-")
+    assert rc == 2 and "behind gallery.example.invalid" in err, ("'-' slots are no image", rc, err)
+    assert len(lines()) == n, "a refused visual decision wrote the bus"
+    # not refused: an image attached, no picture word, no link, or a free-text card
+    for args in (["--option", "a", "--option", "b", "--image", IMG],
+                 ["--option", "a", "--option", "b", "--option-image", OIMG]):
+        rc, out, err = mint("harbor", "--for", _OPN, VIS, *args)
+        assert rc == 0 and out.startswith("[ask:"), (args, rc, err)
+    for q, args in (("Which branch? https://git.example.invalid/x", ["--option", "a", "--option", "b"]),
+                    ("Which screenshot do you like better?", ["--option", "a", "--option", "b"]),
+                    ("Rendering is slow; ship? https://ci.example.invalid/1", ["--option", "a", "--option", "b"]),
+                    (VIS, ["--free-text"])):
+        rc, out, err = mint("harbor", "--for", _OPN, q, *args)
+        assert rc == 0 and out.startswith("[ask:"), (q, rc, err)
+    # --no-image "<why>" mints it and flags it, identifiers only
+    n = len(lines())
+    rc, out, err = mint("harbor", "--for", _OPN, VIS, "--option", "a", "--option", "b",
+                        "--no-image", "SECRET-ish: the pictures are interactive")
+    assert rc == 0 and out.startswith("[ask:"), (rc, err)
+    vid = out.strip()[5:-1]
+    new = [json.loads(x) for x in lines()[n:]]
+    assert [e["state"] for e in new] == [C.ASK_OPEN, NO_IMAGE], new
+    assert new[0]["ask"]["kind"] == "choose" and "image" not in new[0]["ask"].get("spec", {}), new[0]
+    assert new[1]["ask"] == {"id": vid} and new[1]["session"] == "harbor", new[1]
+    assert set(new[1]) == {"ts", "session", "window", "state", "msg", "cwd", "ntype",
+                           "source", "last_msg", "ask", "schema"}, sorted(new[1])
+    assert "SECRET-ish" not in "".join(lines()[n:]), "the reason reached the bus"
+    assert C.event_noise(new[1]) is None, "a no-image ask must wake the Conductor"
+    # --no-image is for a decision with no image, and needs its reason
+    n = len(lines())
+    for args in (["--free-text", "--no-image", "why"],
+                 ["--option", "a", "--option", "b", "--no-image", "  "],
+                 ["--option", "a", "--option", "b", "--no-image", "why", "--image", IMG]):
+        rc, out, err = mint("harbor", "--for", _OPN, VIS, *args)
+        assert rc != 0 and not out, ("--no-image misused, and minted", args, rc, err)
+    rc, out, err = mint("harbor", VIS, "--no-image", "why")
+    assert rc != 0 and ("--for " + _OPN) in err, (rc, err)
+    assert len(lines()) == n
+    # the test itself, in process: text only, no config and no network
+    assert R.linked_picture_host("photos: https://a.example.invalid/x") == "a.example.invalid"
+    assert R.linked_picture_host("SIDE-BY-SIDE https://b.example.invalid") == "b.example.invalid"
+    assert R.linked_picture_host("photos are attached") is None
+    assert R.linked_picture_host("see https://a.example.invalid/x") is None
+    assert R.linked_picture_host("mockery: https://a.example.invalid/x") is None
+
     # 6b) --project FILES IT UNDER THE PROJECT, recording who minted it
     rc, out, err = mint("conductor", "--project", "timesheets", "month-end sheets: which template?")
     pid = out.strip()[5:-1]
@@ -1126,6 +1363,46 @@ def _selftest_cards(tmp, me):
     lid = out.strip()[5:-1]
     it = {i["id"]: i for i in R.collect(lines=lines(), board=[])}[lid]
     assert it["text"] == long_q and R.public_item(it)["text"] == long_q, len(it["text"])
+
+    # 6d2) THE FEED KEEPS LINE BREAKS AND INNER SPACES: a fenced command block arrives byte for byte, and two reads of
+    #      one bus give one version
+    fenced = "Lead:\n\n```\na  b\nsudo x\n```"
+    rc, out, err = mint("harbor", "--for", _OPN, fenced, "--free-text")
+    mid = out.strip()[5:-1]
+    reads = [{i["id"]: R.public_item(i) for i in R.collect(lines=lines(), board=[])}[mid] for _ in range(2)]
+    assert rc == 0 and reads[0]["text"] == fenced, ("the feed changed a fenced command", rc, err, reads[0]["text"])
+    assert reads[0]["version"] == reads[1]["version"], "the version moved between two reads"
+    rc, out, err = mint("harbor", "--for", _OPN, "one\r\ntwo\rthree   \n\n\n\n\n\nfour\x07\t.\n\n", "--free-text")
+    it = {i["id"]: i for i in R.collect(lines=lines(), board=[])}[out.strip()[5:-1]]
+    assert it["text"] == "one\ntwo\nthree\n\nfour\t.", ("line ends and blank lines", it["text"])
+    assert R._clean_text("\n\n  x  \n") == "  x", "leading spaces on a line are kept"
+    assert R._clean_text("a" * 3000) == "a" * R.FEED_TEXT_MAX, "still capped"
+    assert R._clean("a\n\nb  c") == "a b c", "every other field stays one line"
+    # what the operator copies is what they read: only LF and TAB survive of the control and format characters
+    for name, chars in (("C0", "\x00\x01\x07\x08\x0b\x0c\x1b\x1f"), ("DEL", "\x7f"), ("C1 incl. CSI", "\x80\x85\x9b\x9f"),
+                        ("bidi embeddings/overrides", "\u202a\u202b\u202c\u202d\u202e"),
+                        ("bidi isolates", "\u2066\u2067\u2068\u2069"), ("zero-width and marks", "\u200b\u200c\u200d\u200e\u200f"),
+                        ("BOM", "\ufeff"), ("soft hyphen", "\u00ad"), ("line/paragraph separators", "\u2028\u2029")):
+        got = R._clean_text("```\nrm -rf ./bu" + chars + "ild\n```")
+        assert got == "```\nrm -rf ./build\n```", ("a hidden character in a served command", name, got)
+    kept = "caf\u00e9 \u2014 \u65e5\u672c \U0001f600\tx"
+    assert R._clean_text(kept) == kept, "printable text, emoji and TAB are kept"
+    # a board decision's text goes the same way
+    pin = json.dumps(C.board_decide_op("20990101-eeeeee", "one\ntwo  three\u200b", ["a", "b"]))
+    it = {i["id"]: i for i in R.collect(lines=[], board=[pin])}["20990101-eeeeee"]
+    assert it["text"] == "one\ntwo  three", ("a board decision's text", it["text"])
+
+    # 6d) --gated: stored on the opening line of every way to mint, served, shown, and never taken off by a later line
+    for how in (["harbor", "may I?"], ["harbor", "--for", _OPN, "may I?", "--free-text"],
+                ["harbor", "--for", _OPN, "may I?", "--option", "yes", "--option", "no"]):
+        rc, out, err = mint(*(how + ["--gated", "access"]))
+        gid = out.strip()[5:-1]
+        assert rc == 0 and {i["id"]: R.public_item(i) for i in R.collect(lines=lines(), board=[])}[gid].get("gated") == "access", (how, err)
+        again = C.ask_event(gid, C.ASK_OPEN, "harbor", "may I?")
+        assert C.fold_asks(lines() + [json.dumps(again)])[gid]["gated"] == "access", "a later line ungated it"
+        assert "gated: access" in show(C.fold_asks(lines())[gid])
+    n = len(lines())
+    assert mint("harbor", "may I?", "--gated", "anything")[0] == 2 and len(lines()) == n, "an unknown class mints nothing"
 
     # 6e) THE FEED SAYS WHO ASKED when the filed project is someone else (review,
     #     ask 20261111-ad47bb: a tagged Conductor ask's answer went to the tag's
@@ -1423,6 +1700,7 @@ def _selftest():
         try:
             _selftest_cards(tmp, me)
             _selftest_verify(tmp, me)
+            _selftest_verify_eye(tmp)
             _selftest_dismiss(tmp, me)
         finally:
             O.OVERRIDE_OPERATOR = None

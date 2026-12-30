@@ -45,3 +45,4 @@ brainstem/fixtures/** -text
 /galaxy-brain/docs/notes/LEAD-NOTES* export-ignore
 /galaxy-brain/docs/notes/ROLLBACK-* export-ignore
 /galaxy-brain/docs/notes/IN-90-* export-ignore
+/minds-eye/eye-go/docs/PREVIEW.md export-ignore

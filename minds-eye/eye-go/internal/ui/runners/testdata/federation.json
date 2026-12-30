@@ -1,0 +1,13 @@
+{"at": 1798000000, "self": "fabric", "runners": [
+ {"runner": "demo-alpha", "host": "demo-alpha", "os": "linux", "reachable": true, "error": "", "bearer": "pin", "addr": "demo-alpha:7430", "sessions": [
+   {"session": "demo-build", "runner": "demo-alpha", "live": true},
+   {"session": "demo-tests", "runner": "demo-alpha", "live": true},
+   {"session": "demo-old", "runner": "demo-alpha", "live": false}]},
+ {"runner": "demo-win", "host": "demo-win", "os": "windows", "reachable": true, "error": "", "bearer": "tailnet-http", "addr": "demo-win:7430", "sessions": [
+   {"session": "demo-installer", "runner": "demo-win", "live": true}]},
+ {"runner": "demo-held", "host": "demo-held", "os": "linux", "reachable": false, "error": "no pinned certificate for this runner: run gb peer-token accept", "bearer": "withheld", "addr": "demo-held:7430", "sessions": []},
+ {"runner": "demo-down", "host": "demo-down", "os": "darwin", "reachable": false, "error": "connection refused", "bearer": "pin", "addr": "demo-down:7430", "sessions": [
+   {"session": "demo-ghost", "runner": "demo-down", "live": null}]},
+ {"runner": "demo-vm", "host": "", "os": "", "reachable": true, "error": "", "bearer": "", "addr": "", "observed": true, "sessions": [
+   {"session": "demo-worker", "runner": "demo-vm", "live": true, "source": "observed"}]}
+]}

@@ -11,7 +11,7 @@
                     [--expires-at ISO] [--record PATH] [--recorded-by WHO]
   stem-grant revoke GRANT_ID --by WHO --reason TEXT
   stem-grant check ACTOR CAPABILITY [TARGET] [--at ISO] [--json]
-                   [--emit-clearance] [--ttl SECS]
+                   [--emit-clearance] [--ttl SECS] [--digest SHA256]
                                             does a live grant cover this? SIGNED|ATTESTED <id>
                                             [ADVISORY], or NONE; TARGET defaults to '*'
 
@@ -54,6 +54,16 @@ must then be a concrete name ([A-Za-z0-9._/@-], at most 128). An ATTESTED
 grant clears only project-wake; anything else needs SIGNED, else
 `clearance refused: <capability> needs a signed grant`, exit 1, nothing
 written.
+
+eye-act (write access for an eye device) asks for more: --digest, the sha256
+the device printed, goes on the line; the grant must name exactly this one
+TARGET and be enforced, with an enforced_at that is a time between its recording
+and now (`record --enforced-at now`); and the question on its card, which the
+operator's signature covers, must be exactly:
+  Grant eye-act to device TARGET with token digest SHA256?
+--digest is refused for any other capability. A clearance is an
+interlock between cooperating tools: anyone who can append to the bus can
+write one.
 
 Exit: 0 ok (check: signed or attested), 1 validate found refused lines not
 voided (check: none, or a clearance refused), 2 refused or unreadable.
@@ -222,11 +232,13 @@ def write(ev, path, append=None, lock_path=None):
 
 
 def cmd_record(a, out, append=None):
+    now = time.time()                          # one clock: enforced_at "now" equals recorded_at
     ev = G.build_record(principal=a.principal, capability=a.capability, targets=a.target,
                         scope=a.scope, words=a.words, source_ref=a.source,
                         verified_by=a.verified_by, at=a.at, granted_by=a.granted_by,
                         recorded_by=a.recorded_by or C.actor() or "unattributed",
-                        conditions=a.conditions, enforced_at=a.enforced_at,
+                        conditions=a.conditions, now=now,
+                        enforced_at=G.now_iso(now) if a.enforced_at == "now" else a.enforced_at,
                         requires=a.requires, expires_at=a.expires_at, record=a.record)
     write(ev, C.events_path(), append)
     out.write("recorded %s\n" % ev["id"])
@@ -246,6 +258,8 @@ def _check_args(a):
     if not a.emit_clearance:
         if a.ttl is not None:
             raise G.GrantError("--ttl needs --emit-clearance")
+        if a.digest is not None:
+            raise G.GrantError("--digest needs --emit-clearance")
         return
     if a.bus or a.file:
         raise G.GrantError("refused: --emit-clearance reads and writes this machine's own bus only, "
@@ -259,6 +273,14 @@ def _check_args(a):
         raise G.GrantError("a clearance needs a concrete TARGET matching ^[A-Za-z0-9._/@-]{1,128}$")
     if not G.NAME_RE.match(a.actor) or not G.CAP_RE.match(a.capability):
         raise G.GrantError("a clearance needs ACTOR and CAPABILITY in id shape")
+    if a.capability == G.EYE_ACT:
+        if a.digest is None:
+            raise G.GrantError("a clearance for %s needs --digest, the sha256 the device printed" % G.EYE_ACT)
+        a.digest = G.normalize_digest(a.digest)
+        if not a.digest:
+            raise G.GrantError("--digest must be the 64-hex sha256 the device printed")
+    elif a.digest is not None:
+        raise G.GrantError("--digest is only for a clearance for %s" % G.EYE_ACT)
     a.ttl = ttl
 
 
@@ -302,12 +324,14 @@ def cmd_check(a, out, append=None, keys=None, now=None, path=None):
             return rc
         note = out if not a.json else sys.stderr
         why = G.clearance_refusal(r["verdict"], a.capability)
+        if not why and a.capability == G.EYE_ACT:
+            why = G.eye_act_refusal(v, r["grant_id"], a.target, a.digest, asks, keys, t)
         if why:
             note.write(why + "\n")
             return 1
         try:
             line = G.build_clearance(a.actor, a.capability, a.target, r["grant_id"], a.ttl, t,
-                                     r["verdict"])
+                                     r["verdict"], digest=a.digest)
         except ValueError as e:
             raise G.GrantError("refused: %s" % e)
         G.encode_line(line)
@@ -369,7 +393,8 @@ def parser():
     r.add_argument("--granted-by", default=None)
     r.add_argument("--recorded-by", help="default: this session's identity")
     r.add_argument("--conditions")
-    r.add_argument("--enforced-at", help="key fingerprint, token id or gate path; omit = advisory")
+    r.add_argument("--enforced-at", help="key fingerprint, token id or gate path; omit = advisory. "
+                                          "For eye-act it must be a time: 'now' is the moment of recording")
     r.add_argument("--requires", action="append", help="a precondition still unmet (BLOCKED)")
     r.add_argument("--expires-at")
     r.add_argument("--record", help="path of the file that quotes the words")
@@ -391,6 +416,9 @@ def parser():
                     help="on exit 0, append one short-lived grant-clearance line to this machine's bus")
     ck.add_argument("--ttl", type=int, default=None,
                     help="clearance lifetime in seconds (default 900, 60..3600)")
+    ck.add_argument("--digest", default=None, metavar="SHA256",
+                    help="eye-act only, and required for it: the sha256 the device printed; the "
+                         "clearance is good for that digest alone")
     ck.set_defaults(fn=cmd_check)
     return p
 
@@ -1461,6 +1489,176 @@ def _t_check(ctx, tmp, me):
     os.rmdir(lock)
 
 
+def _t_eye_act(ctx, tmp, me):
+    """C-2: an eye-act clearance is cut only from a signed, enforced grant for
+    exactly eye-act on exactly one device, whose card's own question (the text
+    the signature covers) is the fixed one for that device and token. In
+    process every append is injected; the bus is a temp file."""
+    import io
+    answer, TP, grant = ctx["answer"], ctx["TP"], ctx["grant"]
+    dig = "ab" * 32
+    words = "yes, this device may write"
+    ask_q = "Grant eye-act to device laptop-eye with token digest %s?" % dig
+    rid = "20261127-e7eac7"
+    bus = os.path.join(tmp, "eye-act.jsonl")
+
+    def ask(text, kind="answer", state=C.ASK_OPEN, at=T - 600):
+        q = C.ask_event(rid, state, "orchard", text, now=at)
+        q["ask"].update(kind=kind, text=text)            # in full: ask_event caps it
+        return json.dumps(q)
+
+    def eye(**kw):
+        return grant("card:e7eac7", **dict(dict(words=words, gid="g-20261127-ea000001", capability="eye-act",
+                                                principal="orchard", targets=["laptop-eye"],
+                                                enforced_at=G.now_iso(T - 30), recorded_at=G.now_iso(T - 30)), **kw))
+
+    def emit(lines, *args, target="laptop-eye", cap="eye-act", digest=dig):
+        with open(bus, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        caught, buf = [], io.StringIO()
+        argv = ["check", "orchard", cap, target, "--emit-clearance"] + (["--digest", digest] if digest else [])
+        a = parser().parse_args(argv + list(args))
+        try:
+            rc = cmd_check(a, buf, append=lambda line: caught.append(line) or True, keys=TP, now=T, path=bus)
+        except G.GrantError as e:
+            return 2, str(e), caught
+        return rc, buf.getvalue(), caught
+
+    def card(text=ask_q, **kw):
+        q = ask(text, **kw)
+        return [q, answer(rid, [q], text=words)]
+
+    def refused(lines, why, **kw):
+        rc, out, caught = emit(lines, **kw)
+        assert rc == 1 and not caught and out.splitlines()[-1] == "clearance refused: " + why, (why, rc, out)
+        assert words not in out and "token digest" not in out, "no card text in a refusal"
+
+    # the good one: one line, bound to the digest, whatever its spelling on the command line
+    for spelled in (dig, "sha256:" + dig.upper()):
+        rc, out, caught = emit(card() + [_bus_line(eye())], digest=spelled)
+        assert rc == 0 and len(caught) == 1, (rc, out)
+        cl = caught[0]["clearance"]
+        assert set(cl) == {"id", "capability", "target", "actor", "grant_id", "expires_at", "verified", "digest"}, cl
+        assert (cl["digest"], cl["target"], cl["actor"], cl["grant_id"], cl["verified"]) == \
+            (dig, "laptop-eye", "orchard", "g-20261127-ea000001", "signed"), cl
+    # --digest: required here, 64 hex, and for nothing else
+    good = card() + [_bus_line(eye())]
+    assert emit(good, digest=None)[::2] == (2, []), "eye-act needs --digest"
+    for bad in ("ab" * 31, "zz" * 32, dig + "0", "md5:" + dig):
+        rc, out, caught = emit(good, digest=bad)
+        assert (rc, caught) == (2, []) and bad not in out, (bad, out)
+    pane = [_bus_line(grant("card:e7eac7", words=words, principal="orchard", targets=["laptop-eye"]))]
+    rc, out, caught = emit(card() + pane, cap="pane-gate")
+    assert (rc, caught) == (2, []) and "--digest is only for" in out, "no --digest for another capability"
+    rc, out, caught = emit(card() + pane, cap="pane-gate", digest=None)
+    assert rc == 0 and "digest" not in caught[0]["clearance"], "other capabilities are as they were"
+    a = parser().parse_args(["check", "orchard", "eye-act", "laptop-eye", "--digest", dig])
+    try:
+        cmd_check(a, io.StringIO(), keys=TP, now=T, path=bus)
+        raise AssertionError("--digest without --emit-clearance")
+    except G.GrantError:
+        pass
+    for cap, d in (("eye-act", None), ("eye-act", dig.upper()), ("pane-gate", dig)):
+        try:
+            G.build_clearance("orchard", cap, "laptop-eye", "g-1", 900, T, "signed", digest=d)
+            raise AssertionError((cap, d))
+        except ValueError:
+            pass
+
+    # the grant: signed, enforced, this capability, this one target
+    refused(card() + [_bus_line(eye(source_ref="attested:/home/you/x.md"))], "eye-act needs a signed grant")
+    refused(card() + [_bus_line(eye(words="yes to something else"))], "eye-act needs a signed grant")
+    for enforced in (None, "", "  "):
+        refused(card() + [_bus_line(eye(enforced_at=enforced, advisory=False))],
+                "eye-act: the grant is advisory (it names no enforced_at)")
+    for targets in (["*"], ["laptop-*"], ["laptop-eye", "tablet-eye"], ["laptop-eye", "*"], ["Laptop-Eye"]):
+        refused(card() + [_bus_line(eye(targets=targets))],
+                "eye-act: the grant does not name exactly this one target")
+    v = G.view(G.fold(G.parse([_bus_line(eye())] + card(), bus=True), card(), keys=TP, now=T), G.now_iso(T))
+    judge = lambda view, target="laptop-eye": G.eye_act_refusal(view, "g-20261127-ea000001", target, dig, card(),
+                                                                keys=TP, now=T)
+    assert judge(v) is None
+    for key, val, why in (("verified", "attested", "not signed"), ("capability", "eye-ac?", "exactly the capability"),
+                          ("state", "revoked", "no live grant"), ("advisory", True, "advisory")):
+        assert why in judge({"grants": [dict(v["grants"][0], **{key: val})]}), key
+    assert "not a device name" in judge(v, "laptop.eye")
+    refused(card("may eye-act write?") + [_bus_line(eye(targets=["eye-act"]))],
+            "eye-act: the target is not a device name (3 to 32 of a-z, 0-9 and -)", target="eye-act")
+
+    # enforced_at: a UTC time from the recording to now (ISO times are `at` seconds from T)
+    in_time = "eye-act: enforced_at is not a time between the grant's recording and now"
+    iso = lambda at: G.now_iso(T + at)
+    for enforced in ("farm-a", "SHA256:" + "Ab1+" * 10 + "xyz", "now", "2026-11-27", "2026-13-45T00:00:00Z",
+                     iso(-31), iso(-86400), iso(1), iso(86400), iso(-30) + " "):
+        refused(card() + [_bus_line(eye(enforced_at=enforced))], in_time)
+    for recorded in (None, "", "soon", iso(-29), iso(60)):
+        refused(card() + [_bus_line(eye(recorded_at=recorded))], in_time)
+    for enforced in (iso(-30), iso(-1), iso(0)):
+        assert emit(card() + [_bus_line(eye(enforced_at=enforced))])[0] == 0, enforced
+
+    # the question: exactly the fixed one, for this device and this token
+    no_match = "eye-act: the card's question is not the fixed question for this device and token"
+    other = "cd" * 32
+    assert ask_q == G.EYE_ACT_QUESTION % ("laptop-eye", dig)
+    for text in ("may the laptop panes use the key?", "Grant eye-act to device laptop-eye?",
+                 "Grant eye-act to device laptop-eye and tablet-eye with token digest %s?" % dig,      # two devices
+                 "Grant eye-act to device tablet-eye with token digest %s?" % dig,
+                 "Do not grant eye-act to device laptop-eye with token digest %s?" % dig,              # negated
+                 "Do not: " + ask_q, ask_q + " No.", "Never. " + ask_q, ask_q + "\n" + ask_q,
+                 ask_q[:-1], ask_q + "?", ask_q.replace("eye-act", "eye-read"), ask_q.lower(),
+                 ask_q.replace("eye-act", "eye - act"), ask_q.replace("laptop-eye", "laptop-eye2"),
+                 ask_q.replace("laptop-eye", "Laptop-eye"), ask_q.replace("laptop-eye", "laptop\u2011eye"),
+                 ask_q.replace(dig, dig.upper()), ask_q.replace(dig, other), ask_q.replace(dig, dig[:-1]),
+                 ask_q.replace(dig, dig + "0"), ask_q.replace(dig, "sha256:" + dig),
+                 ask_q.replace(dig, dig[:12])):
+        refused(card(text) + [_bus_line(eye())], no_match)
+    refused(card() + [_bus_line(eye())], no_match, digest=other)       # a live grant, another token
+    # the text judged is the text served and signed, not the raw line: a final line break is never shown
+    assert emit(card(ask_q + "\n") + [_bus_line(eye())])[0] == 0
+    for bad in (None, "", dig.upper(), dig[:-1]):
+        assert "no usable device digest" in G.eye_act_refusal(v, "g-20261127-ea000001", "laptop-eye", bad, card(),
+                                                              keys=TP, now=T), bad
+
+    # the question judged is the one the signature covers
+    plain, named = ask("may the laptop panes use the key?"), ask(ask_q)
+    signed_plain, signed_named = answer(rid, [plain], text=words), answer(rid, [named], text=words)
+    g = [_bus_line(eye())]
+    refused([plain, signed_plain, named] + g, no_match)                  # opened again after the answer
+    refused([plain, signed_plain, ask(ask_q, state=C.ASK_ACK)] + g, no_match)
+    for edit in (named, ask(ask_q, state=C.ASK_ACK)):                  # edited before it: nothing verifies
+        refused([plain, edit, signed_plain] + g, "eye-act needs a signed grant")
+    refused([named, plain, signed_named] + g, "eye-act needs a signed grant")
+    assert emit([named, signed_named, plain] + g)[0] == 0, "a later edit does not unmake a good card"
+    f_note = json.loads(signed_plain)                                  # the hash beside it, rewritten
+    f_note["ask"]["ask_sha256"] = json.loads(signed_named)["ask"]["ask_sha256"]
+    refused([plain, json.dumps(f_note)] + g, "eye-act needs a signed grant")
+    refused([named, json.dumps(f_note)] + g, "eye-act needs a signed grant")
+    # words past the served length were never shown or signed, so they are not in the question
+    refused(card("x " * 1200 + ask_q) + g, no_match)
+    assert G.signed_question(eye(), [plain, signed_plain], keys=TP, now=T) == "may the laptop panes use the key?"
+    assert G.signed_question(eye(), [plain], keys=TP, now=T) is None
+    assert G.signed_question(eye(), card(), keys={}, now=T) is None, "no trusted key, no question"
+
+    # through the CLI: refused in shape before the bus is read, and nothing written
+    home = os.path.join(tmp, "eye-act-cli")
+    os.makedirs(home)
+    live = os.path.join(home, "events.jsonl")
+    with open(live, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(card() + g) + "\n")
+    before = open(live, encoding="utf-8").read()
+    env = {k: val for k, val in os.environ.items()
+           if k not in ("GB_BUS", "FABRIC_BUS", "GB_STATE", "FABRIC_STATE", "TMUX", "TMUX_PANE")}
+    env.update(C.scratch_home(home))
+    env.update(CC_COCKPIT_STATE=home, TMUX_TMPDIR=home)
+    _write_operator(home)
+    base = ["check", "orchard", "eye-act", "laptop-eye", "--emit-clearance"]
+    rc, out, err = C.run_tool(me, base, env)
+    assert rc == 2 and "needs --digest" in err, (rc, out, err)
+    rc, out, err = C.run_tool(me, base + ["--digest", dig], env)       # no pinned key here: not signed
+    assert rc == 1 and "eye-act needs a signed grant" in out, (rc, out, err)
+    assert open(live, encoding="utf-8").read() == before
+
+
 def _opn():
     """The selftest's operator name: the shared N5 vectors' (testkit), never a real person."""
     import _stem_answersig_testkit as TK
@@ -1560,10 +1758,11 @@ def _selftest():
         _t_write(tmp)
         _t_cli(tmp, me)
         _t_check(ctx, tmp, me)
+        _t_eye_act(ctx, tmp, me)
     print("selftest ok — %d frozen v2 cases (file and bus), kind filter, registry seed, "
           "answersig hook, one card one grant, mirrored, caps, secretish, single write, "
           "NEG-1 signed only via answersig, NEG-2 exact answer bytes, NEG-3 revoke never grants, "
-          "record/revoke, CLI, check and clearance" % n)
+          "record/revoke, CLI, check and clearance, eye-act bound to its card and digest" % n)
     return 0
 
 

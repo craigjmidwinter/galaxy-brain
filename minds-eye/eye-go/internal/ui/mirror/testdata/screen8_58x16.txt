@@ -1,0 +1,60 @@
+;; typed from spike/8-narrow.svg (7c25359dd906) and spike/render.py (639e69963be3) and spike/twoup.py (31ce57f7208d); 58x16.
+;; Screen 8's box at 58x20 (tabs): brainstem, live, 58 by 16; the pane is bottom-anchored.
+;; How: the body is typed (RO-17) from the spike's text with render.py's box/hcat layout at this size, its
+;; colours mapped to the skin's roles (d -> dim fg:8, c -> accent fg:6, g -> ok fg:2, y -> warning fg:3,
+;; r -> error fg:1, b -> bold, sel -> selection reverse); the pane's own SGR is kept as the pane sends it.
+;; differences from the spike:
+;; - the box header line is decision 6's (host · project · harness · ● class · age), dim but for the class:
+;;     no "ctx 63%" (S6: no percentage, ctx_limit is not served), no "up 3h12m", and no blank line under it.
+;; - the panes are the demo's one capture of each session (EC-02b): brainstem's carries the lines the spike
+;;     splits between its peek (screen 1) and its mirror (screens 5, 6, 8); the Conductor's ends with the
+;;     typed line as pane text, with no ▌ cursor and no "↵ send to conductor" hint (read-only build).
+;; - no mirror footer ("read-only · streaming · › = cropped, h/l pans"); a cropped row ends in a dim ›.
+;; - the panes say board-sync and stem-report where the spike says board-feed and stem-status: A10's
+;;     word rule (tools/eye_grep_gate.py) forbids those words in non-test code, fakestemd included.
+;; - the border is the mirror's own watch-side role (pane.watch, fg:4); inside the two-up the box is the
+;;     two-up's (dim, or accent when focused), as the mock draws it and the two-up's goldens assert.
+;; - the frame's cursor (column 2 of the last row) is a dim block (RO-02); the mock draws none.
+;; - the pane (15 rows) is taller than the box (13 under the header line): its first two lines are cut.
+┌─ ◉ watching brainstem · live ──────────────────────────┐
+│fabric · galaxy-brain · claude · ● working · 2s         │
+│                                                        │
+│⏺ Bash(python3 bin/stem-board-sync --selftest)          │
+│  ⎿ selftest: 31 checks OK                              │
+│                                                        │
+│⏺ Edit(brainstem/bin/stem-board-sync)                   │
+│  ⎿ Updated with 6 additions and 2 removals             │
+│                                                        │
+│⏺ Drop-and-count (7a57f48): porting the privacy-rule dr›│
+│  One question before the dropped line:                 │
+│  should the hourly cap be per runner or global?        │
+│  ✻ Thinking… (12s · esc to interrupt)                  │
+│───────────────────────────────────────────────────────›│
+│>                                                       │
+└────────────────────────────────────────────────────────┘
+;;; attrs
+aabbbbbbbbbbbbbbbbbbbbbbbbbbbbbaaaaaaaaaaaaaaaaaaaaaaaaaaa
+acccccccccccccccccccccccccccccccccd........ccccc.........a
+a........................................................a
+ae.bbbb..................................................a
+a..f.dddddddddddddddddddddd..............................a
+a........................................................a
+ae.bbbb..................................................a
+a..f.....................................................a
+a........................................................a
+ae......................................................fa
+a........................................................a
+a........................................................a
+a..g.ffffffffffffffffffffffffffffffffff..................a
+affffffffffffffffffffffffffffffffffffffffffffffffffffffffa
+af.h.....................................................a
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+;;; styles
+a = fg:4
+b = bold
+c = fg:8
+d = fg:2
+e = fg:6
+f = dim
+g = fg:5
+h = dim reverse

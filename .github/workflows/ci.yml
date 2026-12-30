@@ -366,3 +366,36 @@ jobs:
         run: cd minds-eye && python3 branding/contrast.py --check
       - name: derived rasters against the mark
         run: cd minds-eye && python3 branding/build.py --check
+
+  # THE GO EYE (minds-eye/eye-go), as shipped and as the read-only build. Offline once Go is there:
+  # dependencies are vendored. go-version is go.mod's toolchain line. tools/eye_gate.sh is NOT
+  # run here yet: it reads BLOCKED (exit 3) while parts of the plan wait, and BLOCKED is not a pass.
+  eye-go:
+    if: github.event.repository.private == false || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        tags: ["", "readonly"]
+    env:
+      CGO_ENABLED: "0"
+      GOFLAGS: -mod=vendor
+      GOPROXY: "off"
+      GOTOOLCHAIN: local
+      GOSUMDB: "off"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: gofmt
+        run: cd minds-eye/eye-go && test -z "$(gofmt -l cmd internal | tee /dev/stderr)"
+      - name: vet
+        run: cd minds-eye/eye-go && go vet -tags "${{ matrix.tags }}" ./...
+      - name: tests, golden frames included
+        run: cd minds-eye/eye-go && go test -count=1 -tags "${{ matrix.tags }}" ./...
+      - name: the four builds
+        run: sh tools/eye_build.sh --all --tags "${{ matrix.tags }}"

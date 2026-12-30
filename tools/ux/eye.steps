@@ -1,0 +1,321 @@
+# eye-go --demo, driven as a newcomer would (tools/ux/lap.sh runs this at four sizes).
+until panel
+shot 01-home
+want ● waiting
+not prompt-idle
+80x24? want asks  3  type :asks
+80x24? want <f> session list
+80x24? want <tab> other panel
+# The left panel: get the list, choose a session.
+key f
+want panel
+shot 02-list-in-left-panel
+100x30? want AGE
+160x48? want CTX
+want ┌► session list ─
+want kit-loop
+80x24? want gb-lanes-lead
+100x30? want <enter> left panel
+100x30? want <w> right panel
+key x
+100x30? want stays in the left panel
+type /brain
+key Enter
+want esc clears
+want session list /brain · 1 of 12
+key Escape
+not esc clears
+want shift+F: show
+key Home
+key Down Down Enter
+shot 03-left-panel-switched
+not needs you
+not shift+F: show
+# The right panel: the picker.
+key w
+want choose with
+want filter: none
+want in other panel
+80x24? want <+> watch list
+shot 04-picker
+not sessions not read from
+not <3>
+160x48? want <1> fabric
+key ?
+want watch list: add or remove
+key Escape
+want choose with
+key /
+not filter: none
+want type a name
+type daisy
+want filter: daisy
+80x24? want <enter> keep filter
+80x24? want <esc> clear filter
+80x24? not <enter> bottom panel
+not ? keys
+shot 04b-picker-filtering
+key Enter Escape
+want filter: none
+type /zzz
+want no sessions match /zzz
+want esc: clear filter
+shot 04c-picker-no-match
+key Enter Escape
+want filter: none
+key Home
+key Down Enter
+shot 05-right-panel-switched
+key Tab
+want panel
+shot 06-other-panel
+# Help opens, and esc closes it.
+key ?
+want HOW TO SWITCH PANELS
+160x48? want f          session list
+160x48? want Conductor in the left panel
+160x48? want pick for the right panel
+want esc
+not read-only: moves focus
+80x24? want details (in the session list)
+160x48? want d          in this panel, same as tab
+shot 07-help
+160x48? not page 1 of
+key Down
+not read-only: moves focus
+80x24? want in this panel, same as tab
+shot 07b-help-next-page
+key Escape
+not HOW TO SWITCH PANELS
+want panel
+type :sess
+want :sess█ions  tab: sessions
+key Tab Enter
+want home > fleet  12 sessions
+shot 07c-sessions
+key Escape
+not home >
+# Every other view.
+type :
+want fleet
+shot 08-palette
+type f
+want :f█leet  tab: fleet · also focus
+80x24? want <enter> run
+80x24? want <tab> complete
+80x24? want <esc> cancel
+80x24? not <w>
+80x24? not <?>
+not ? keys
+not tab flips
+shot 08b-palette-ahead
+key Tab
+want :fleet█  tab: focus
+key Enter
+want enter
+want back
+want home > fleet
+want home > fleet  12 sessions ───
+80x24? want panel: ↑↓ then enter
+80x24? want panel: ↑↓ then w
+100x30? want LEFT panel: ↑↓ then enter · RIGHT panel: ↑↓ then w
+80x24? want <a> hidden
+80x24? want <1> fabric
+100x30? want <0> all hosts
+100x30? want <enter> left panel
+100x30? want <w> right panel
+80x24? not <t> attach
+shot 09-fleet
+not sessions not read from
+type /brain
+key Enter
+want fleet  1 of 12 sessions
+want /brain
+want esc clears
+80x24? want <esc> clear filter
+not panel: ↑↓
+shot 09b-fleet-filtered
+key Escape
+not esc clears
+type /zzz
+key Enter
+want no sessions match /zzz
+want fleet  0 of 12 sessions
+want esc: clear filter
+shot 09d-fleet-no-match
+key Escape
+not no sessions match
+key 1
+want only host fabric
+want fleet  5 of 12 sessions
+want 0 shows all hosts
+shot 09c-fleet-one-host
+key 0
+not only host fabric
+want fleet  12 sessions
+key ?
+100x30? not page 1 of
+want show in the
+want group by host, or flat
+100x30? want show in the left panel
+100x30? want show in the right panel
+want marks: ● working or waiting · ◐ open asks · ! needs you
+want ✕ stuck or dead
+want ⏸ limit, snoozed · ○ ended · ? unknown
+shot 10-fleet-help
+key Escape
+type :home
+key Enter
+not home >
+want panel
+type :fl
+key Enter
+want unknown command: fl (did you mean fleet?)
+80x24? want stemd demo (in-process) ✓
+100x30? want 3 asks  │  unknown command: fl
+shot 08c-unknown-command
+key Escape
+not unknown command
+want stemd demo (in-process) ✓  │  12 sessions · 3 asks
+type :asks
+key Enter
+not waiting for stemd
+want demo-game
+not type :asks
+80x24? want panel: ↑↓ then w
+not then enter
+80x24? not <s> send
+want Ship the new lobby to the public
+100x30? want public build tonight?
+not SNZ
+not PROJECT
+shot 11-asks
+key P
+want PROJECT↑
+shot 11g-asks-sorted
+key Enter
+want from demo-game
+want panel
+80x24? want panel: enter
+100x30? want LEFT panel: enter · RIGHT panel: w
+80x24? want cannot be answered here (read-only build)
+shot 11b-ask-detail
+key ?
+want show its session in the
+key Escape
+want from demo-game
+key Enter
+want demo-game is in the
+100x30? want demo-game is in the left panel
+not 20261222
+not home >
+want demo-game
+shot 11c-asker-opened
+type :asks
+key Enter
+want home > asks
+want asks  3 open asks
+key Down Down
+key w
+80x24? want daisy is in the
+100x30? want daisy is in the right panel
+not 20261222
+not home >
+want daisy
+80x24? want watching daisy
+shot 11d-asker-watched
+# One panel at full size (tabs at 58): filling the other one is said, with the key that shows it.
+80x24? key z
+80x24? not watching daisy
+key ]
+want panel: tab shows brainstem
+100x30? want right panel: tab shows brainstem
+shot 11e-other-panel-filled
+key f Home w
+want panel: tab shows
+shot 11f-watched-at-full-size
+key Tab
+not panel: tab shows
+want ◉ watching
+key Tab
+80x24? key z
+want session list
+80x24? want ◉ watching
+type :events
+key Enter
+want latest events
+shot 12-events
+key Escape
+type :runners
+key Enter
+want runners  3 runners
+want reachable
+80x24? want <enter> sessions
+not panel: ↑↓
+shot 13-runners
+key d
+want address
+want auth
+wait 3
+not gone from stemd
+shot 13b-runner-detail
+key Escape
+key Escape
+type :queue
+key Enter
+want queue  1 message
+want queued
+80x24? want panel: ↑↓ then enter
+shot 14-queue
+type /zzz
+key Enter
+want no messages match /zzz
+shot 14c-queue-no-match
+key Escape
+not no messages match
+key d
+want not shown
+not no longer in the queue
+shot 14b-queue-detail
+key Escape
+key Escape
+type :host maple
+key Enter
+want host maple  3 sessions
+shot 14d-one-host
+key Escape
+type :detail
+want space, then a name
+key Space
+want :detail █  bosun
+type b
+want :detail b█osun  tab: bosun · also brainstem
+shot 15a-palette-names
+type r
+key Tab
+want :detail brainstem█
+key Enter
+not why:
+100x30? want LEFT panel: enter · RIGHT panel: w
+shot 15-detail
+key Escape
+type :detail demo-mesh@maple
+key Enter
+want state ✕ wedged
+want (pane stalled)
+want why: not known for a session on another machine
+want open asks: none
+want queue: none here
+want last events
+want project demo-mesh
+want claude · ✕ wedged
+not ● stalled
+shot 15b-wedged-detail
+key Down Down
+want not known: clients, window-size
+key Escape
+not last read
+not trying again by itself
+type :q
+key Enter
+exits

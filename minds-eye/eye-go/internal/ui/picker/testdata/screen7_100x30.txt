@@ -1,0 +1,97 @@
+;; typed from spike/7-twoup-picker.svg (d31ef0ab908c) and spike/render.py (639e69963be3) and spike/twoup.py (31ce57f7208d); 100x30.
+;; Screen 7: the watch picker over the Conductor, "bra" typed; watch list brainstem, bosun, demo-game.
+;; How: the body is typed (RO-17) from the spike's text with render.py's box/hcat layout at this size, its
+;; colours mapped to the skin's roles (d -> dim fg:8, c -> accent fg:6, g -> ok fg:2, y -> warning fg:3,
+;; r -> error fg:1, b -> bold, sel -> selection reverse); the pane's own SGR is kept as the pane sends it.
+;; differences from the spike:
+;; - the chrome is decision 7/11's, not the mock's (EC-08): the header lines with key hints (the shell's, as
+;;     the shell draws them and its own goldens assert), the crumb line and one status line; the mock's
+;;     title bar ("◉ eye │ two-up ... 22:31Z") and its footer of key chips are not drawn.
+;; - the spike's lane names are the demo's (EC-02b): demo-mesh, demo-game, demo-docs.
+;; - the status line counts the demo's 12 sessions; the spike says 14 but names 12.
+;; - the work side's title is RO-04's "conductor · focused (read-only build) · live", not "you type
+;;     here" (nothing is typeable in the read-only build); the watch title drops the mock's trailing "·".
+;; - the box header line is decision 6's (host · project · harness · ● class · age), dim but for the class:
+;;     no "ctx 63%" (S6: no percentage, ctx_limit is not served), no "up 3h12m", and no blank line under it.
+;; - the panes are the demo's one capture of each session (EC-02b): brainstem's carries the lines the spike
+;;     splits between its peek (screen 1) and its mirror (screens 5, 6, 8); the Conductor's ends with the
+;;     typed line as pane text, with no ▌ cursor and no "↵ send to conductor" hint (read-only build).
+;; - the panes say board-sync and stem-report where the spike says board-feed and stem-status: A10's
+;;     word rule (tools/eye_grep_gate.py) forbids those words in non-test code, fakestemd included.
+;; - the picker is RO-05's, as accepted (LEAD-AMENDMENTS "RO-05"): the filter line reads "filter: bra▏"
+;;     (the mock: "› bra▌"); the rows are the fleet's table, watch-list entries first and marked ★, then
+;;     "other sessions"; there is no separate "watch list ( ] [ cycles )" section and no key line at the
+;;     bottom (the keys are the header's). bosun and demo-game, in the watch list, do not match "bra".
+;; - the matched text is bold in an unselected row (gb-branch-lead), as the mock; the selected row is
+;;     reversed whole.
+;; - at 100 columns the table drops ASKS, CTX and AGE.
+host  fabric                 <enter> right panel  <esc> clear filter  <down> down         <?> more
+stemd fabric ✓               <+> watch list       </> filter          <pgup> page up
+asks  3                      <up> up              <:> cmd             <pgdown> page down
+home > pick
+┌─ conductor (read-only build) · live ───────────┐ ┌► pick a session to watch ─────────────────────┐
+│fabric · conductor · claude · ● waiting · 2s    │ │filter: bra▏  enter picks · esc clears         │
+│⏺ brainstem is porting the pin-line fixes;      │ │  STATE         SESSION             HOST       │
+│  I'll route the grade to Daisy when gates      │ │★ ● working     brainstem           fabric     │
+│  go green on fleet-node.                       │ │  other sessions                               │
+│                                                │ │  ● working     gb-branch-lead      maple      │
+│⏺ Bash(stem-report --work)                      │ │                                               │
+│  ⎿ 6 lanes working · 1 wedged (demo-mesh)      │ │                                               │
+│                                                │ │                                               │
+│⏺ demo-mesh has been wedged 14m. Restart it?    │ │                                               │
+│                                                │ │                                               │
+│───────────────────────────────────────────────›│ │                                               │
+│› yes, restart demo-mesh and tell me why        │ │                                               │
+│                                                │ │                                               │
+│                                                │ │                                               │
+│                                                │ │                                               │
+│                                                │ │                                               │
+│                                                │ │                                               │
+│                                                │ │                                               │
+│                                                │ │                                               │
+│                                                │ │                                               │
+│                                                │ │                                               │
+│                                                │ │                                               │
+└────────────────────────────────────────────────┘ └───────────────────────────────────────────────┘
+/bra  esc clears                                                                             (regex)
+stemd fabric ✓  │  12 sessions · 3 asks
+;;; attrs
+aaaaaabbbbbb.................ccccccc..............ccccc...............cccccc..............ccc
+aaaaaa.......d...............ccc..................ccc.................cccccc
+aaaaaa.......................cccc.................ccc.................cccccccc
+aaaaaaaeeee
+aaffffffffffffffffffffffffffffffffffffaaaaaaaaaaaa.bbfffffffffffffffffffffffffbbbbbbbbbbbbbbbbbbbbbb
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad........aaaaa....a.b...............................................b
+ab...............................................a.bffffffffffffffffffffffffffffffffffffffff.......b
+a................................................a.bgggggggggggggggggggggggggggggggggggggggggggggggb
+a................................................a.baaaaaaaaaaaaaaaa...............................b
+a................................................a.b..d................fff.........................b
+ab.ffff..........................................a.b...............................................b
+a..h.............................................a.b...............................................b
+a................................................a.b...............................................b
+ab...............................................a.b...............................................b
+a................................................a.b...............................................b
+ahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhha.b...............................................b
+ab...............................................a.b...............................................b
+a................................................a.b...............................................b
+a................................................a.b...............................................b
+a................................................a.b...............................................b
+a................................................a.b...............................................b
+a................................................a.b...............................................b
+a................................................a.b...............................................b
+a................................................a.b...............................................b
+a................................................a.b...............................................b
+a................................................a.b...............................................b
+a................................................a.b...............................................b
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+ffffaaaaaaaaaaaa.............................................................................aaaaaaa
+
+;;; styles
+a = fg:8
+b = fg:6
+c = bold fg:4
+d = fg:2
+e = bold fg:6
+f = bold
+g = reverse
+h = dim

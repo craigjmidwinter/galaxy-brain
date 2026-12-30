@@ -67,7 +67,7 @@
           presses Enter. If a permission dialog is open, nothing is typed and the question stays yours
           (the conductor itself runs with prompts off).</li>
         <li>On the author's own fleet since August 2026: 10,354 jobs run, 41,816 messages
-          delivered to agents, 956 questions sent to one person's inbox. It is early (v0.2) and says so.</li>
+          delivered to agents, 956 questions sent to one person's inbox. It is early (v0.3) and says so.</li>
         <li><strong>Being built:</strong> typing into a session on another machine (the
           code is in this release, off by default, and not to be turned on until the security fix,
           see <a href="https://github.com/craigjmidwinter/galaxy-brain/blob/main/brainstem/docs/REMOTE-SEND.md">REMOTE-SEND.md</a>;
@@ -215,8 +215,8 @@ PASS tmux             /opt/homebrew/bin/tmux — attachable sessions available
     <div class="wrap">
       <p class="section-kicker">Status</p>
       <h2 id="status-heading">Pre-1.0, and honest about it</h2>
-      <p class="section-lede"><span style="color:var(--signal); font-family:var(--font-mono)">4086
-        tests</span> in the galaxy-brain layer pass on a clean checkout (a 6-core VM under Python 3.12.3 on 2026-12-24, 8 skips). The first cross-machine proof went green with a job
+      <p class="section-lede"><span style="color:var(--signal); font-family:var(--font-mono)">4100
+        tests</span> in the galaxy-brain layer pass on a clean checkout (a 6-core VM under Python 3.12.3 on 2026-12-25, 8 skips). The first cross-machine proof went green with a job
         posted on a laptop, claimed and run on a separate Proxmox VM, artifact hash verified
         independently. A third live runner — a real Windows 10 desktop — ran a 77-test suite end
         to end. No package is published anywhere yet: install is clone + shell script only, and

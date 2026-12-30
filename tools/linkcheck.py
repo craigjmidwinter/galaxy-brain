@@ -17,6 +17,8 @@ tools/monorepo/root/, whose links point where they will land. Dated history is s
 (the roadmap's records), `receipts/` and `history/` directories, and READINESS reports. They
 record what was true on their date, and rewriting their links to the present would stop them
 being evidence (a maintainer: "dated receipts and katra tasks, which are history, so they stay").
+The Go eye's vendor/ tree is skipped as well: other projects' READMEs, copied without the images and
+examples they link to, and never edited here.
 
 Stdlib only, Python 3.8.
 """
@@ -31,6 +33,9 @@ HISTORY_NAMES = ("READINESS-REPORT.md",)
 # Templates the monorepo assembler copies to the repository root: their links are written
 # relative to where they land, not to where they are stored (tools/monorepo/assemble.py).
 TEMPLATE_DIRS = ("tools/monorepo/root/", "brainstem/tools/monorepo/root/")
+
+# Third-party source copied in by `go mod vendor`. Only this one tree: a vendor/ elsewhere is checked.
+VENDOR_DIRS = ("minds-eye/eye-go/vendor/",)
 
 _FENCE = re.compile(r"^\s*(```|~~~)")
 _CODE_SPAN = re.compile(r"`+[^`]*`+")
@@ -47,6 +52,10 @@ def is_history(rel):
         return True
     parts = rel.split("/")
     return any(p in HISTORY_PARTS for p in parts[:-1]) or parts[-1] in HISTORY_NAMES
+
+
+def is_vendored(rel):
+    return rel.replace("\\", "/").startswith(VENDOR_DIRS)
 
 
 def tracked_markdown(root):
@@ -118,7 +127,7 @@ def check(root):
     root = os.path.abspath(root)
     problems, cache = [], {}
     for rel in tracked_markdown(root):
-        if is_history(rel):
+        if is_history(rel) or is_vendored(rel):
             continue
         path = os.path.join(root, rel)
         try:
@@ -158,12 +167,17 @@ def selftest():
         w("katra/tasks/old.md", "[dead](nowhere.md)\n")
         w("x/receipts/r.md", "[dead](nowhere.md)\n")
         w("x/READINESS-REPORT.md", "[dead](nowhere.md)\n")
+        w("minds-eye/eye-go/vendor/example.com/m/README.md", "[dead](nowhere.md)\n")
+        w("minds-eye/eye-go/README.md", "[dead](vendor/nowhere.md)\n")
+        w("x/vendor/README.md", "[dead](nowhere.md)\n")
         got = check(d)
         w("tools/monorepo/root/README.md", "[lands at the root](galaxy-brain/README.md)\n")
         want = ["README.md:12: docs/missing.md (no such file)",
                 "README.md:13: docs/A.md#nowhere (no heading #nowhere)",
                 "README.md:14: docs/gone.md (no such file)",
-                "README.md:16: docs/nope.svg (no such file)"]
+                "README.md:16: docs/nope.svg (no such file)",
+                "minds-eye/eye-go/README.md:1: vendor/nowhere.md (no such file)",
+                "x/vendor/README.md:1: nowhere.md (no such file)"]
         assert got == want, got
     assert slug("What runs `where`, today?") == "what-runs-where-today"
     assert slug("F1 + F2") == "f1--f2"

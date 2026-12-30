@@ -73,6 +73,7 @@ Three categories:
 | Fabric-scope skills are not stageable or admissible while gated | `_stem_skill.py` `_require_key()` — `fabric scope — ` | refused until the roadmap's fabric gate clears; when it does, the design needs the operator's line in `admitted-skills` per node |
 | A project layer is declared by the repository, never inferred | `_stem_scope.py` `declared_layers()` — `is not a plain relative path` | `.stem/projects` lines that are absolute or contain `..` are refused and reported; a directory not declared keys the repository, whatever it is named (added 2026-09-27, monorepo M1) |
 | Where there is no unix socket (Windows), only this user can reach stemd's control port | `stemd` `_serve_conn()` — `hmac.compare_digest` | loopback TCP carries a per-start random key from a 0600 file in the state home; a missing or wrong key gets `unauthorised` and nothing runs. On Windows the file's protection is the state home's ACL, not mode bits (added 2026-09-27) |
+| An unsafe local charter is never rendered | `stem-install` `read_local()` — `a symbolic link (not followed)` | a link, a file or its directory that group or others can write or another user owns, a non-regular, oversized or non-UTF-8 file, or an `@` import in it, stops the install before it writes anything. Any program running as the operator can still write a file that passes |
 
 ## Detectors — violated freely, reported afterwards
 
@@ -81,7 +82,7 @@ Three categories:
 | A Director must not rank a project's roadmap | `stem-metrics --ranking` | reports every `plans/*.yml` carrying `on_deck` and when it was last written. **DETECTOR, not code, until the nine files migrate** — the daemon's dispatch loop reads `on_deck`, so deleting its support today breaks dispatch for nine projects before one session has migrated. Deletion is the LAST step |
 | Asks are minted, not written by hand | `stem-ask --audit` | `ask-audit-fail` on the bus for ask-shaped prose with no `[ask:` |
 | The bus is append-only | `Watch.bus_guard` | `bus-rewritten`, with sizes, checksums and bytes lost |
-| A charter is the one that was shipped | `stem-install --drift` | per-charter `DRIFTED` / `template moved upstream` |
+| A charter is the one that was shipped | `stem-install --drift` | per-charter `DRIFTED` / `template moved upstream`; the operator's `charter-local.md` has a row of its own |
 | A silent class stopped being true | `recovered` events | how long it held, so a blip reads as a blip |
 | A harness skill nobody admitted | `stem-skill check`, and `stem-sweep` every run | `skill-unadmitted`, once per finding. **The escape hatch**: any process can write straight into `~/.claude/skills`, `~/.agents/skills`, `~/.codex/skills` or a repo's `.claude/skills` / `.agents/skills` / `.codex/skills` (all watched); nothing can intercept a harness's own loader. Runs only where the sweep is scheduled |
 | A second event bus growing on this host | `stem-sweep`, every run, on a host whose sweep is scheduled | `bus-split`, once per growth episode. Candidates are compared by resolved path, so a symlinked alias is one bus. Built after galaxy-brain's `bus_path()` split fabric's bus for 12 days unseen |
@@ -109,6 +110,7 @@ Three categories:
 | Managers carry ask_ids, never prose | Not implemented; there is no manager tier yet. |
 | Envelope admission | **Designed, not built.** `envelope.schema.json` exists; no code reads it. |
 | Agent-scope memory keeps one agent's memories from another | **Weaker than charter: a retrieval filter.** Every agent on a host is the same uid and can open `memory.db` directly or set `KATRA_AUTHOR` to another name. It stops accidental retrieval, not a process that wants the rows. Isolation needs separate OS users (`docs/SKILLS-AND-MEMORY.md`) |
+| The shipped charter wins over the local one | The rendered text says so, and nothing checks it. An agent may follow the local line instead. |
 | Who admitted a skill | The `actor` on `skill-admitted` is `KATRA_AUTHOR`, an environment variable any process can set, and every agent on a host is the same uid. At agent scope author and admitter are the same agent two commands apart: admission buys a hash-pinned record and a detector, not a second pair of eyes |
 | What an admitted skill may do | **Nothing bounds it.** An admitted skill can instruct an agent to do anything that agent can already do. The envelope is read by nothing (above), and this design does not lean on it |
 

@@ -1,0 +1,23 @@
+;; Typed from the text of EPIC-read-only RO-12 (columns time, state, session, host, source, msg; newest at the
+;; bottom; a resync is one dim line). The spike's frames are not on the build host. Text only: no attributes.
+TIME[A]  STATE         SESSION          HOST      SOURCE  MSG
+12:00:01 working       demo-build       -         -
+12:00:02 send-lost     demo-docs        -         stemd   the pane never took it
+(stream resynced: lines may be missing)
+12:00:03 done          demo-signer      greenhou… hook    built and signed
+12:00:09 done          demo-esc         -         hook    a?[31mred?
+
+
+;;; attrs
+aaaaaaaa.aaaaaaaaaaaaa.aaaaaaaaaaaaaaaa.aaaaaaaaa.aaaaaaa.aaa
+
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+
+
+;;; styles
+a = bold
+b = fg:8
+c = reverse

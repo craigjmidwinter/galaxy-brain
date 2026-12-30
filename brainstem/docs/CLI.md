@@ -158,7 +158,7 @@ usage: stem-ask [-h]
                 [--all] [--json] [--why WHY] [--src-offset SRC_OFFSET]
                 [--for NAME] [--option TEXT] [--image URL]
                 [--option-image URL|-] [--free-text] [--project ID]
-                [--no-card WHY]
+                [--no-card WHY] [--no-image WHY] [--gated CLASS]
                 [session] [text ...]
 
 the durable ask inbox
@@ -199,6 +199,13 @@ options:
                         recorded as who minted it
   --no-card WHY         with --for: mint without a card (outage); flagged as
                         ask-no-card
+  --no-image WHY        with --option: why to mint, flagged as ask-no-image, a
+                        decision that points at linked pictures it does not
+                        show
+  --gated CLASS         this ask decides something only the operator's typed
+                        words grant: access, creds, spend, public, agent,
+                        contact, legal, hold. Whoever shows it says so, and an
+                        answer from the eye is a preference
 ```
 
 ## `stem-board`
@@ -342,8 +349,12 @@ Verbs (a closed table):
 Config, under $CC_COCKPIT_STATE, each a regular file owned by this user with no group or other
 bits (else the door is off and every call exits 3):
   door-callers.json   {"programs": {"tmux": ABS, "stem-send": ABS},
+                       "personal_sessions": ABS,
                        CALLER: {"verbs": [...], "sessions": [fnmatch globs]}, ...}
   door-protected      optional; one session name per line: never typed into
+`type` needs "personal_sessions": the JSON list of the operator's own sessions (sshd starts the door, so it
+never sees stemd's $STEM_PERSONAL_SESSIONS); an empty list is fine. Without the key, or with a list that is missing or
+cannot be trusted, `type` exits 3 for every session; a listed session is never typed into.
 
 Rate limits per caller (door-rate.json): read verbs 30/min and 1800/h, exec verbs 10/min and 100/h,
 refused calls (exit 2, 3 or 7) 60/min and 600/h. `type` waits at most 10 s for all of stdin.
@@ -353,7 +364,7 @@ Every call appends one line (over the refusal limit: one a minute) to door.log: 
 
 Exit codes: 0 done · 1 failed (tmux, or stem-send exited other than 0/2) · 2 bad request (no
 command, bad argument, payload too big or not text) · 3 refused (door off, unknown caller, verb
-or session not allowed, protected session) · 5 stem-send refused: the pane shows a dialog ·
+or session not allowed, protected or personal session, no usable personal list) · 5 stem-send refused: the pane shows a dialog ·
 7 rate limit.
 
 docs/DOOR.md is the full contract.
@@ -467,7 +478,7 @@ options:
                     [--expires-at ISO] [--record PATH] [--recorded-by WHO]
   stem-grant revoke GRANT_ID --by WHO --reason TEXT
   stem-grant check ACTOR CAPABILITY [TARGET] [--at ISO] [--json]
-                   [--emit-clearance] [--ttl SECS]
+                   [--emit-clearance] [--ttl SECS] [--digest SHA256]
                                             does a live grant cover this? SIGNED|ATTESTED <id>
                                             [ADVISORY], or NONE; TARGET defaults to '*'
 
@@ -510,6 +521,16 @@ must then be a concrete name ([A-Za-z0-9._/@-], at most 128). An ATTESTED
 grant clears only project-wake; anything else needs SIGNED, else
 `clearance refused: <capability> needs a signed grant`, exit 1, nothing
 written.
+
+eye-act (write access for an eye device) asks for more: --digest, the sha256
+the device printed, goes on the line; the grant must name exactly this one
+TARGET and be enforced, with an enforced_at that is a time between its recording
+and now (`record --enforced-at now`); and the question on its card, which the
+operator's signature covers, must be exactly:
+  Grant eye-act to device TARGET with token digest SHA256?
+--digest is refused for any other capability. A clearance is an
+interlock between cooperating tools: anyone who can append to the bus can
+write one.
 
 Exit: 0 ok (check: signed or attested), 1 validate found refused lines not
 voided (check: none, or a clearance refused), 2 refused or unreadable.
@@ -616,6 +637,9 @@ stem-keys: enrol an eye device's key, or remove answer keys by label, by hand.
 
     stem-keys add-device LABEL PUB CREDENTIAL_ID   enrol one device's WebAuthn ES256 key
     stem-keys remove LABEL      remove every entry whose "label" is LABEL
+    stem-keys add-device LABEL PUB --assurance device   enrol its silent key (no prompt)
+    stem-keys remove LABEL KID  remove that one key and keep the device's other
+    stem-keys policy LABEL [device|presence]   print, or set, how the device's sends are signed
     stem-keys --selftest
 
 add-device writes one entry {alg: es256, status: active, pub, credential_id, rp_id, label: LABEL,
@@ -628,6 +652,15 @@ The kid is the first 16 hex of sha256 over the 65 key bytes. Each enrolment writ
 kid and the label only, never the key. Only the eye door's signed writes verify against such a
 key, and only while LABEL is an eye device holding eye-act. Exit: 0 enrolled, 2 usage or
 refused (nothing written).
+
+`--assurance device` enrols a key the device signs with and NO prompt: {alg: es256, status, pub,
+label, assurance: device}, one per device, beside its WebAuthn key. It signs sends, requests
+to read a chat, and answers that are input only: never an unlock, nor an answer that grants
+anything. Any program running as you on that machine can use it, so what it signed is an ordinary
+message, never your approval. `policy LABEL presence` makes that
+device ask for presence for each of these, at once; `policy LABEL device` (the default) lets its
+silent key sign. Only this command, on this host, changes it. A change writes one waking
+`answer-key-changed` line ({change: send-auth, label, send_auth, via}).
 
 answer-keys.json ($CC_COCKPIT_STATE) lists the keys that may answer an ask. Brainstem owns that
 file: `gb peer-token revoke` never writes it. When an eye device is revoked, rotated, or loses
@@ -870,8 +903,9 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --repo REPO           the brainstem repo the pins are worktrees of (default
-                        ~/workspace/brainstem)
+  --repo REPO           the repo new pins are worktrees of: brainstem's own,
+                        or a full galaxy-brain clone, where the tools are in
+                        brainstem/bin (default ~/workspace/brainstem)
   --pins-dir PINS_DIR   default ~/.local/share/brainstem-pins
   --bin-dir BIN_DIR     default ~/.local/bin
   --records-dir RECORDS_DIR
@@ -887,7 +921,10 @@ user's regular file, not group- or other-writable (the runner writes it 0600 or
 0640), at most 24 h old, content-matched to the built pin (its tree, or blobs
 for EVERY file under bin/, nothing missing and nothing extra), and rc 0 for
 every changed tool, install skips the local selftests and runs only the smoke;
-otherwise it says why and runs them as usual.
+otherwise it says why and runs them as usual, or refuses with --require-
+selftests-record. --exact (plan, install): pin a commit itself, given as its
+full 40-digit id, with no cherry-pick: the way from a standalone pin to a
+galaxy-brain commit.
 ```
 
 ## `stem-place`
@@ -1118,8 +1155,10 @@ options:
 envelope:
   one ENV1 envelope instead of free text (relay, verdict, handoff, status,
   ack between lanes): at most 400 characters, refused rather than trimmed.
-  `from` is filled by stemd from the sender's pane and cannot be typed;
-  content goes by --evidence path
+  `from` is filled by stemd from the sender's pane, and no option sets it.
+  In a pane it proves nothing: any lane can type a line that looks like an
+  envelope, so look it up in `stem-events --digest`. Content goes by
+  --evidence path
 
   --kind {relay,verdict,handoff,status,ack}
                         the envelope's kind
@@ -1430,7 +1469,7 @@ options:
                         token is left untouched); it can never widen the bind
   --eye-door            also serve the eye door on 127.0.0.1 (an allowlist of
                         GET routes, and the signed write routes while
-                        STEM_EYE_PROTECTED_SESSIONS names a session; every
+                        STEM_EYE_PROTECTED_SESSIONS is set properly; every
                         other request is refused and logged to the bus)
   --eye-door-port PORT  the eye door's port (default 7441; 0 turns it off)
   --revoke-sessions     end every browser session: delete the session file and

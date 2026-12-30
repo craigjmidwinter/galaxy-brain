@@ -238,8 +238,8 @@ the list of what is not built.
 ## The part worth reading first
 
 [`docs/ENFORCEMENT.md`](docs/ENFORCEMENT.md) — **which rules refuse, and which
-merely ask.** Forty are enforced by code with file:line. Nine are detectors
-that report a violation after the fact. Fifteen are charter-only, meaning an agent
+merely ask.** Forty-one are enforced by code with file:line. Nine are detectors
+that report a violation after the fact. Sixteen are charter-only, meaning an agent
 that ignores them succeeds and nothing notices — including "RFC1918 only", which
 is a property of the network this runs on and not of any code in here.
 

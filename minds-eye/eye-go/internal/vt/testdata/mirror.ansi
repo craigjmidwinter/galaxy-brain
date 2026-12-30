@@ -1,0 +1,16 @@
+[1;36m● [0m[1mbrainstem[0m[2m · story/EC-05 · working for 4m12s[0m
+
+I'll read the sanitiser first, then write the cell grid so a wide rune is never split at a crop edge.
+
+[32m● [0m[1mRead[0m(internal/sanitize/sanitize.go)
+  [2m⎿  Read 71 lines[0m
+[32m● [0m[1mUpdate[0m(internal/vt/grid.go)
+  ⎿  [48;5;22;97m+ type Cell struct { Text string; Width int; Style Style }[0m  [38;2;255;135;0m(true colour)[0m
+     [48;2;80;0;0m- type Cell struct { Rune rune }[0m  [3mitalic[0m [4munderline[0m [7mreverse[0m
+
+Wide runes: 界面 mirror 漢字 ✅ and an SGR run [33mthat crosses column fifty-two without a break in it[0m.
+
+[38;5;240m╭──────────────────────────────────────────────────────────────────────────────────────────────────────╮[0m
+[38;5;240m│[0m > [2mTry "run the tests"[0m                                                                                [38;5;240m│[0m
+[38;5;240m╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯[0m
+[90m  ? for shortcuts[0m                                                                      [93m⏵⏵ accept edits[0m

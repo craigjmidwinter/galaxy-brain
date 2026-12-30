@@ -21,6 +21,8 @@ server's contract.
    call on a line whose forced command carries no `FROM` (below).
 3. **`door-callers.json`** on this node lists, per caller, the verbs it may use and the sessions
    it may name. It, and `door-protected`, must be owner-only (below), or the door is off.
+   It also names the list of the operator's own sessions, which `type` never types into
+   ([below](#the-operators-own-sessions)).
 4. **Rate limits** per caller, on allowed and on refused calls.
 5. **Typing goes only through local `stem-send`**, so its dialog gate is still the guard: a pane
    showing a permission or choice prompt is never typed into (exit 5).
@@ -37,6 +39,7 @@ cat > "$CC_COCKPIT_STATE/door-callers.json" <<'EOF'
 {
   "programs": {"tmux": "/opt/homebrew/bin/tmux",
                "stem-send": "/Users/you/workspace/galaxy-brain/brainstem/bin/stem-send"},
+  "personal_sessions": "/Users/you/.cockpit/personal-sessions.json",
   "conductor": {"verbs": ["sessions", "pane", "panes", "type"], "sessions": ["loop-*", "demo"]},
   "watcher":   {"verbs": ["sessions", "panes"], "sessions": ["*"]}
 }
@@ -107,7 +110,7 @@ allow-list.
 
 | file | written by | content |
 |---|---|---|
-| `door-callers.json` | the node's operator | `{"programs": {"tmux": ABS, "stem-send": ABS}, CALLER: {"verbs": [...], "sessions": [globs]}}` |
+| `door-callers.json` | the node's operator | `{"programs": {"tmux": ABS, "stem-send": ABS}, "personal_sessions": ABS, CALLER: {"verbs": [...], "sessions": [globs]}}` |
 | `door-protected` | the node's operator (optional) | one session name per line; blank lines and `#` lines ignored. Never typed into |
 | `door-rate.json` | the door | `{CALLER: {"read": [t...], "exec": [t...], "refused": [t...], "over": [t...]}}`, the counted calls still inside a window |
 | `door.log` | the door | the audit log, one JSON line per call |
@@ -130,10 +133,31 @@ Python script itself, not a shell wrapper, and its shebang is not used. It, `tmu
 The door cannot undo what the account's shell did before it started: keep sshd from accepting
 `PYTHON*` and `LD_*` from the client too.
 
-**Callers.** A top-level key other than `programs` that matches the caller pattern and holds
+**Callers.** A top-level key other than `programs` and `personal_sessions` that matches the caller pattern and holds
 `verbs` (list of strings) and `sessions` (list of `fnmatch` globs, case-sensitive) is a caller.
 An entry of any other shape is ignored, so that caller is refused. A verb listed that is not in
-the table below is ignored. `programs` can never be a caller's name.
+the table below is ignored. `programs` and `personal_sessions` can never be a caller's name.
+
+### The operator's own sessions
+
+`type` never types into a session on the operator's personal list, and types into nothing at all when it cannot read
+that list. The key `personal_sessions` in `door-callers.json` is the absolute path of the list: the same JSON file stemd reads,
+`{"sessions": [{"host": ..., "session": ...}]}`. When there is nothing to protect, name a file that says `{"sessions": []}`:
+there is no word for "no list".
+
+The entries of every host count, and names are compared whole, without regard to letter case. Every `type` is refused when the
+file is missing, a symlink, another user's, writable by group or other, over 64 KiB, not JSON or nested too deep, when it has no
+`sessions` list or names one key twice, and when an entry names no session or has a name with a space around it or a character
+that cannot be seen in it. Remote send, mid-turn sends and the eye read the list by the same rules.
+
+Without the key, or with any other value, every `type` is refused (exit 3) and the message says what to add. It has to be
+said here because sshd starts the door: `$STEM_PERSONAL_SESSIONS` in stemd's service is not in the door's environment, so
+the door could not tell "no list" from "a list nobody told it about". Name the file stemd uses, so that the two never
+disagree.
+
+The list is read on every call, before stdin is, and does not depend on stemd running. The caller is told neither the path
+nor any name on the list; the audit line's `rule` says which case it was. `sessions`, `pane` and `panes` neither need the
+key nor look at the list: what a caller may read is its `sessions` globs.
 
 ## The request
 
@@ -218,7 +242,7 @@ elsewhere (`_stem_hostrecords.agent_under`'s walk, capped at 200 processes).
 6. The rate limit, else 7. A call refused before this point, or by this limit, is not counted in the
    verb's bucket; every refused call is counted in the refusal bucket (below).
 7. The verb's arguments, else 2; a named session matches one of the caller's globs, else 3; for
-   `type`, the session is not in `door-protected`, else 3.
+   `type`, the session is not in `door-protected`, and the personal list was read and does not hold it, else 3.
 8. For `type`, the text (above), else 2. Then `stem-send`.
 
 ## Rate limits
@@ -288,7 +312,7 @@ The copy polls; `type` needs the checkout.
 | 0 | done |
 | 1 | failed: tmux failed (no server, no such session), a `panes` pass was incomplete, or `stem-send` exited with anything but 0 or 2 (its 3, "queued, not yet confirmed", is a 1 here: the text is not confirmed in the pane) |
 | 2 | bad request: no `SSH_ORIGINAL_COMMAND`, a malformed command or argument, a bad session name, a payload over 16384 bytes, not complete within 10 s, not UTF-8, empty, or carrying a control, format, private-use, unassigned or line-separator character; `--print-key-line`: a bad `FROM` or a `PUBKEYFILE` that is not exactly one key |
-| 3 | refused: the key line's forced command has no `FROM` (re-print it), its `FROM` is malformed, there is no client address or it is outside `FROM`, the door is off, the caller is unknown, the verb is not allowed (or needs class `exec`), the session does not match, or the session is protected |
+| 3 | refused: the key line's forced command has no `FROM` (re-print it), its `FROM` is malformed, there is no client address or it is outside `FROM`, the door is off, the caller is unknown, the verb is not allowed (or needs class `exec`), the session does not match, the session is protected or on the personal list, or (`type` only) the personal list is not named, missing or not trusted |
 | 5 | `stem-send` refused: the pane is unsafe to type into (a dialog, or no agent in it) |
 | 7 | rate limit (a verb bucket, or the refusal limit) |
 
@@ -303,7 +327,8 @@ past the refusal limit, one a minute), in one write under the lock:
 
 `verb` is the verb when it is in the table, else `"unknown"` (the caller's string is not
 recorded). `session` is set only once it has passed the name check. `rule` (`no-from`, `bad-from`,
-`no-client-address`, `not-from`) appears on a call refused by the `FROM` check. `sha256` and `bytes` are of
+`no-client-address`, `not-from`) appears on a call refused by the `FROM` check, and `personal-session`, `personal-list-unset`,
+or `personal-list-unreadable` on a `type` refused by the personal list. `sha256` and `bytes` are of
 the `type` text as received and appear only for `type` calls that got that far. **Never the text,
 never pane content.**
 

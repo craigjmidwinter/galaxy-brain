@@ -106,6 +106,7 @@ from _stem_classify import (  # noqa: E402,F401
     _SPIN,
     _SPIN_PROSE,
     _TURN_MARK,
+    _sgr_faint,
     _WORKING_SPINNER,
     _YN,
     _classify_claude,
@@ -117,6 +118,7 @@ from _stem_classify import (  # noqa: E402,F401
     _has_cc_frame,
     classifier_sha,
     classify,
+    strip_ghost,
     strip_sgr,
 )
 
@@ -1979,18 +1981,26 @@ QUIET_LANE_ROTATE = ("lane-rotate-asked", "lane-rotate-deferred", "lane-rotate-c
                      "lane-rotate-abandoned", "lane-rotate-halted", "lane-rotate-refused",
                      "lane-rotate-failed", "lane-rotate-skipped")
 # FABRIC OPERATIONS (2026-12-22): the routine lane, project, link, hook, tell and grant
-# lines. NOT here: `join-accepted` (the Conductor audits every join), and every other new kind,
+# lines. NOT here: `join-accepted` (the Conductor audits every join), `grant-clearance` (a clearance
+# can be forged by anyone who can write the bus, so each one is seen), and every other new kind,
 # so they wake.
 QUIET_FABRIC_OPS = ("lane-observed", "lane-requested", "lane-up", "lane-hold", "lane-unhold",
                     "lane-down-requested", "lane-reaped", "project-registered", "project-opened",
                     "project-evicted", "link-up", "join-invited",
-                    "grant-clearance", "hooks-present", "tell-requested", "tell-relayed",
+                    "hooks-present", "tell-requested", "tell-relayed",
                     "lane-grant-instantiated")
 # THE KEY LEDGER (security review ruling L2 (2026-12-22)): key-added and key-revoked are quiet ONLY from this
 # machine's keys-access ledger: source exactly KEY_LEDGER_SOURCE and no `origin` key at all (a
 # mirrored line carries its peer's node name there). Every other key-* line wakes.
 KEY_LEDGER_SOURCE = "gb-keys"
 QUIET_KEY_LEDGER = ("key-added", "key-revoked")
+# A SESSION'S CLAUDE CODE VERSION (2026-12-22): one line per session carrying its
+# `claude_version` payload {node, session, running, installed, behind}, where `behind` counts
+# releases between the running build and the newest one. Quiet while a session is at most one
+# release behind (`behind` an int, not a bool, equal to 0 or 1). Two or more behind, a negative
+# or non-int count, or no payload at all wakes, so a malformed line fails toward nudging.
+CLAUDE_VERSION_STATE = "claude-version"
+CLAUDE_VERSION_QUIET_BEHIND = (0, 1)
 # THE BOARD FEED'S DROP COUNT (security review ruling, 2026-12-22): `board-feed-dropped` says how
 # many sessions the privacy filter left off the board, count and runner only. It is news for the
 # record, not a Conductor turn, so it is quiet from source board-feed only. Its sibling
@@ -2029,15 +2039,76 @@ EYE_DOOR_QUIET_COUNT_MAX = 120
 # a failed-pass count. A failure that persists is `host-unreachable`, which wakes, once.
 WORKER_PANES_SOURCE = "adapter:worker-panes"
 QUIET_HOST_READ = ("host-not-read", "host-read-again")
+# THE ROTATE MARKER'S OWN LINES (the security review's plan, part B, 2026-12-23): stemd says when it set,
+# cleared or let expire the Conductor's `rotating` marker (see ROTATING_MAX). Telling the
+# Conductor that its own marker toggled is noise, so they are quiet, and only from source
+# stemd under the Conductor's own name; the same state from anything else wakes. stemd's
+# nudge gate never wakes on them anyway (they are under the Conductor's name); this is for
+# `stem-events --wait`, which has no such exemption. A rotate that FAILS still says so on
+# its own line (`rotate-abandoned`, `rotate-failed`), which is not here and still wakes.
+# `rotate-marker-expired` is NOT quiet (security review condition 4): a marker that ran
+# its 600 s out is a rotate that did not finish, so it WAKES, and stemd writes it with
+# session "" rather than the Conductor's, which stemd's own nudge gate would skip.
+ROTATE_MARKER_SET = "rotate-marker-set"
+ROTATE_MARKER_CLEARED = "rotate-marker-cleared"
+ROTATE_MARKER_EXPIRED = "rotate-marker-expired"
+QUIET_ROTATE_MARKER = (ROTATE_MARKER_SET, ROTATE_MARKER_CLEARED)
+# THE HOLD IS CAPPED (security review condition 2): at most ROTATE_HOLD_CAP seconds of
+# marker-held time in any rolling ROTATE_HOLD_WINDOW. Past it the marker is ignored by every
+# reader and stemd writes ONE `rotate-marker-overheld` per ask, which is NOT quiet and is not
+# under the Conductor's name (stemd's nudge gate skips the Conductor's own lines), so it wakes.
+ROTATE_MARKER_OVERHELD = "rotate-marker-overheld"
+ROTATE_HOLD_CAP = 900
+ROTATE_HOLD_WINDOW = 3600
+# The stemd lines that END a marker, matched by their `rotate.ask_at` (see marker_verdict).
+ROTATE_MARKER_ENDS = (ROTATE_MARKER_CLEARED, ROTATE_MARKER_EXPIRED, ROTATE_MARKER_OVERHELD)
+# A CHAT OPENED TO A PAIRED EYE, AND ITS END (the scrollback ruling, 2026-12-25): the audit line of a read that was
+# signed for, so it is quiet, and only from this machine's stemd in exactly these two forms (eye_read_quiet). Its third
+# form, `many` (a device that opened a great many in an hour), wakes, and so does every refusal and cap line.
+EYE_READ = "eye-read"
 QUIET_STATES = QUIET_JOB_PROGRESS + QUIET_JOB_CANCELS + QUIET_SELF_REPORTS + (
     "job-done", DAEMON_START, FYI_STATE) + QUIET_GATE_RUNS + QUIET_LIVENESS + QUIET_SUPERSEDED + QUIET_PLACEMENT \
     + QUIET_LEDGER \
     + QUIET_LANE_ROTATE \
     + QUIET_FABRIC_OPS \
     + QUIET_KEY_LEDGER \
+    + (CLAUDE_VERSION_STATE,) \
     + QUIET_BOARD_FEED \
     + QUIET_EYE_DOOR \
-    + QUIET_HOST_READ
+    + QUIET_HOST_READ \
+    + QUIET_ROTATE_MARKER \
+    + (EYE_READ,)
+# NEVER SKIPPED UNDER THE CONDUCTOR'S OWN NAME (security review ruling, 2026-12-24). Two readers
+# drop or hold what the Conductor itself caused: stemd's nudge gate (unread_all_noise) skips every
+# line whose `session` is the Conductor's, and quiet_info holds back the routine kinds. The `session`
+# on a line is whatever its writer put there, so anyone who can append to the bus could file a
+# change of WHO MAY WRITE, SEND, ANSWER OR JOIN under that name and nobody would be told. A line of
+# one of these kinds under that name is mail and wakes at once, whatever its `source` or `origin`
+# (never_skip_own). Under any other name nothing changes here: quiet_info decides as before.
+# Pinned exactly by stemd's selftest (part nudge). Not here, on purpose: a use of access that
+# already stands, a request, a refusal, a heartbeat, connectivity.
+NEVER_SKIP_OWN_STATES = (
+    # grants (stem-grant): the standing record, its revocation, a cut clearance, a lane's grant
+    "grant-clearance", "grant-recorded", "grant-revoked", "lane-grant-instantiated",
+    # who may answer or send through the eye door
+    "answer-key-changed", "answer-key-removed", "eye-device-changed",
+    "eye-device-store-unavailable", "eye-protected-list",
+    # device credentials (galaxy-brain, 7c)
+    "device-accepted", "device-rotated", "device-scope-granted", "device-revoked",
+    # deploy keys: added, gone, and still able to write when they should not be
+    "key-added", "key-revoked", "key-revoke-failed", "key-orphan",
+    # who is a peer, by which credential, and who was let in
+    "peer-admitted", "peer-revoked", "peer-token-created", "peer-token-accepted",
+    "legacy-switch", "loopback-trusted", "join-invited", "join-accepted")
+
+
+def never_skip_own(e, conductor=CONDUCTOR_NAME):
+    """True for a line under the Conductor's own name whose kind changes who may write
+    (NEVER_SKIP_OWN_STATES): no self-skip and no quiet rule may hold it back."""
+    return (isinstance(e, dict) and e.get("session") == conductor
+            and e.get("state") in NEVER_SKIP_OWN_STATES)
+
+
 # THE ONE FABRIC STATE THE FLEET WRITES ABOUT ITSELF. Every other `job-*` line
 # on this bus comes from a `runner/*` source with no requester at all — that is
 # the fabric TALKING BACK, and it is news by definition. `job-queued` is the
@@ -2512,6 +2583,9 @@ ASK_RANK = {ASK_OPEN: 0, ASK_ACK: 1, ASK_RESOLVED: 2}
 ASK_SNOOZED = "ask-snoozed"
 SNOOZE_MAX = 14 * 86400
 ASK_ID_RE = re.compile(r"\[ask:([0-9]{8}-[0-9a-f]{6})\]")
+#: What an ask decides that only the operator's own typed words may grant (`stem-ask --gated`). A mark for whoever
+#: shows or answers it; the receivers' own rule is what enforces it, so an ask without the mark grants nothing either.
+GATED_CLASSES = ("access", "creds", "spend", "public", "agent", "contact", "legal", "hold")
 
 
 def new_ask_id(now=None):
@@ -3023,6 +3097,9 @@ def fold_asks(lines, out=None):
             origin = ev.get("origin")
             if isinstance(origin, str) and origin:
                 rec["origin"] = origin
+            # The gated class, from the same first line, so no later line takes it off. One nobody knows still gates.
+            if payload.get("gated"):
+                rec["gated"] = payload["gated"] if payload["gated"] in GATED_CLASSES else "hold"
         tagged = ask_tag_project(payload.get("text"))
         if tagged:
             # the tag wins over the minting session, and later lines (an ack
@@ -3389,12 +3466,14 @@ EYE_ACT_QUIET_ALLOWED = False
 
 
 def eye_act_event(device, verb, session="", host="", mid="", request="", protected=False, attached=False,
-                  via=None, door="port", now=None):
+                  via=None, door="port", now=None, kid=None, delivery=None, gated=None):
     """One eye-act line: {door, device, verb, protected, attached} and, when given, session, host,
-    mid, request and via. No session at the top: the act is the device's, not the target's turn."""
+    mid, request, via, kid (the key that signed it), delivery (a send's: immediate or queued) and gated (an ask's).
+    No session at the top: the act is the device's, not the target's turn."""
     eye = {"door": door, "device": device, "verb": verb, "protected": bool(protected),
            "attached": bool(attached)}
-    for k, v in (("session", session), ("host", host), ("mid", mid), ("request", request), ("via", via)):
+    for k, v in (("session", session), ("host", host), ("mid", mid), ("request", request), ("via", via),
+                 ("kid", kid), ("delivery", delivery), ("gated", gated)):
         if v:
             eye[k] = v
     what = mid or request or session or "-"
@@ -3417,6 +3496,18 @@ def eye_act_quiet(e, allowed=None):
     return ""
 
 
+def eye_read_quiet(e):
+    """"eye-read" for stemd's own line that a chat was opened to a device or that this ended, else ""."""
+    eye = e.get("eye")
+    if e.get("source") != "stemd" or "origin" in e or e.get("session") or not isinstance(eye, dict):
+        return ""
+    if eye.get("door") != "port" or eye.get("verb") != "read":
+        return ""
+    n = {"opened": eye.get("until"), "ended": eye.get("pages")}.get(eye.get("change")) \
+        if isinstance(eye.get("change"), str) else None
+    return EYE_READ if type(n) is int and n >= 0 else ""
+
+
 def quiet_info(e, conductor=CONDUCTOR_NAME):
     """The QUIET_STATES rule a bus line matches, or "" when it is not quiet.
 
@@ -3430,6 +3521,8 @@ def quiet_info(e, conductor=CONDUCTOR_NAME):
     state = e.get("state")
     if state == EYE_ACT:
         return eye_act_quiet(e)
+    if never_skip_own(e, conductor):
+        return ""                       # who may write, under the Conductor's own name: never quiet
     if state not in QUIET_STATES:
         return ""
     prose = "%s %s" % (e.get("last_msg") or "", e.get("msg") or "")
@@ -3447,8 +3540,18 @@ def quiet_info(e, conductor=CONDUCTOR_NAME):
         return "lane-rotate" if e.get("source") == "stemd" else ""
     if state in QUIET_BOARD_FEED:
         return "board-feed-dropped" if e.get("source") == BOARD_FEED_SOURCE else ""
+    if state in QUIET_ROTATE_MARKER:
+        return "rotate-marker" if e.get("source") == "stemd" \
+            and e.get("session") == conductor else ""
     if state in QUIET_KEY_LEDGER:
         return "key-ledger" if e.get("source") == KEY_LEDGER_SOURCE and "origin" not in e else ""
+    if state == CLAUDE_VERSION_STATE:
+        cv = e.get("claude_version")
+        if not isinstance(cv, dict):
+            return ""
+        b = cv.get("behind")
+        ok = isinstance(b, int) and not isinstance(b, bool) and b in CLAUDE_VERSION_QUIET_BEHIND
+        return "claude-version-current" if ok else ""
     if state in QUIET_HOST_READ:
         lv = e.get("liveness")
         if e.get("source") != WORKER_PANES_SOURCE or "origin" in e or not isinstance(lv, dict):
@@ -3481,6 +3584,8 @@ def quiet_info(e, conductor=CONDUCTOR_NAME):
         return "ledger"
     if state in QUIET_FABRIC_OPS:
         return "fabric-ops"
+    if state == EYE_READ:
+        return eye_read_quiet(e)
     if state in QUIET_EYE_DOOR:
         return eye_door_route_repeat(e)
     job = e.get("job") if isinstance(e.get("job"), dict) else {}
@@ -3915,6 +4020,286 @@ def board_answer_event(pin_id, question, label, choice=None, now=None):
             "last_msg": "", "board": payload}
 
 
+# ----- the Conductor's `rotating` marker (the security review's plan, part B, 2026-12-23) ----
+#
+# A Conductor that runs as a background Claude Code job is woken by a Monitor on
+# `stem-events --wait`, not by stemd typing into a composer. So the moment it wrote
+# its rotate brief, the next bus line woke it, a new turn ran, and stemd gave the
+# rotate up because the brief no longer covered every turn. The marker closes that
+# window: stemd sets it when it sees the brief (newer than its rotate ask), and while
+# it stands neither stemd's drain nudge nor `--wait` wakes the Conductor, except for
+# operator input on the bus (`operator_input`). stemd clears it once the /clear and
+# the resume line are sent, or the rotate is given up.
+#
+# IT FAILS OPEN, AND EVERY READER WORKS THAT OUT ITSELF. The file holds the time it
+# was set; a reader counts the marker only while `0 <= now - set_at < ROTATING_MAX`,
+# so a stuck rotate, a dead daemon or a clock step backwards mutes the Conductor for
+# at most ROTATING_MAX and never longer. Missing, unreadable, malformed, another
+# session's, or out of that window: not rotating. Nothing here waits for a cleanup
+# loop to delete the file.
+#
+# THE FILE IS ONLY FOR `--wait`, AND IT IS BOUND TO A REAL ROTATE (the security review,
+# condition 1). Any process running as this user can write the file, so a
+# file alone proves nothing: an agent rewriting `set_at` every few minutes would mute
+# the Conductor for good. `marker_held` therefore honours it only when the bus agrees:
+# a stemd `rotate-asked` line carries the same `ask_at`, the FIRST stemd
+# `rotate-marker-set` line for that ask carries the same `set_at` (a set_at that moved
+# without a new ask is ignored), and no stemd line has ended that ask's marker yet.
+# stemd never reads the file for its own nudge; it trusts only its in-memory copy.
+ROTATING_DIR = "rotating"            # <state>/rotating/<session>.json
+ROTATING_MAX = 600                   # seconds; fail open past this
+ROTATE_ASKED = "rotate-asked"        # stemd's rotate ask; its `rotate.ask_at` binds a marker
+ROTATE_PAYLOAD = "rotate"            # {ask_at, set_at}: integers, identifiers only
+ROTATE_TAIL = 4 * 1024 * 1024        # bytes of bus tail `marker_held` reads for the binding
+
+
+def rotating_path(session=CONDUCTOR_NAME):
+    return os.path.join(state_home(), ROTATING_DIR, session + ".json")
+
+
+def _int_field(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def write_rotating(session, set_at, ask_at):
+    """Write the marker: {"session", "set_at", "ask_at"}, integers, by atomic
+    replace. True when written; False leaves wakes as they were (fail open)."""
+    path = rotating_path(session)
+    body = {"session": session, "set_at": int(set_at), "ask_at": int(ask_at)}
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            json.dump(body, f)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def clear_rotating(session=CONDUCTOR_NAME):
+    """Remove the marker. True iff a file was removed."""
+    try:
+        os.remove(rotating_path(session))
+        return True
+    except OSError:
+        return False
+
+
+def read_rotating(session=CONDUCTOR_NAME):
+    """The marker file as {"session", "set_at", "ask_at"} (both ints, ask_at <= set_at),
+    or None when it is missing, unreadable, malformed or another session's."""
+    try:
+        with open(rotating_path(session), encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) or d.get("session") != session:
+        return None
+    at, ask = _int_field(d.get("set_at")), _int_field(d.get("ask_at"))
+    if at is None or ask is None or ask > at:
+        return None
+    return {"session": session, "set_at": at, "ask_at": ask}
+
+
+def rotating_since(session=CONDUCTOR_NAME, now=None):
+    """The marker's set time (int) while the FILE is fresh, else None. Computed here
+    from `set_at`, by every reader, so expiry never depends on anyone deleting it.
+    Freshness only: `marker_held` is what decides whether `--wait` honours it."""
+    now = time.time() if now is None else now
+    d = read_rotating(session)
+    if d is None or not 0 <= now - d["set_at"] < ROTATING_MAX:
+        return None
+    return d["set_at"]
+
+
+def rotate_payload(e):
+    """(ask_at, set_at) from a line's `rotate` payload, each an int or None."""
+    r = e.get(ROTATE_PAYLOAD) if isinstance(e, dict) else None
+    if not isinstance(r, dict):
+        return None, None
+    return _int_field(r.get("ask_at")), _int_field(r.get("set_at"))
+
+
+def rotate_tail(limit=ROTATE_TAIL):
+    """(covers_from, [event]) for the bus's last `limit` bytes: only stemd's rotate
+    lines are parsed (a substring test first, so 4 MB costs one read). `covers_from`
+    is 0 when the whole bus was read, else the ts of the first LOCAL line in the tail
+    (a mirrored line carries its origin's clock), or None when none was found."""
+    path = events_path()
+    try:
+        size = os.path.getsize(path)
+        start = max(0, size - limit)
+        with open(path, "rb") as f:
+            f.seek(start)
+            raw = f.read(size - start)
+    except OSError:
+        return None, []
+    if start:
+        cut = raw.find(b"\n")
+        raw = raw[cut + 1:] if cut >= 0 else b""
+    covers = 0 if start == 0 else None
+    out = []
+    for chunk in raw.split(b"\n"):
+        if covers is None and chunk.strip():
+            e = parse_event(chunk.decode("utf-8", "replace"))
+            if isinstance(e, dict) and "origin" not in e and _int_field(e.get("ts")) is not None:
+                covers = e["ts"]
+        if b'"rotate-' not in chunk:
+            continue
+        e = parse_event(chunk.decode("utf-8", "replace"))
+        if isinstance(e, dict) and e.get("source") == "stemd":
+            out.append(e)
+    return covers, out
+
+
+def held_seconds(spans, now, window=ROTATE_HOLD_WINDOW):
+    """Seconds of [(start, end)] inside the rolling window ending at `now`. Pure."""
+    lo = now - window
+    return sum(max(0, min(end, now) - max(start, lo)) for start, end in spans)
+
+
+def marker_verdict(marker, events, now, session=CONDUCTOR_NAME, covers=0):
+    """(held, why) for one marker against stemd's rotate lines, in bus order. Pure.
+    Held only if the file is fresh, a stemd `rotate-asked` under `session` carries its
+    ask_at, the FIRST stemd `rotate-marker-set` for that ask_at carries its set_at, no
+    stemd line has ended that marker, and (condition 2) the markers those lines show
+    held less than ROTATE_HOLD_CAP of the last ROTATE_HOLD_WINDOW, with no
+    `rotate-marker-overheld` inside it. `covers` is where the lines start (0: the
+    whole bus); a tail that does not reach back over the window cannot prove the cap
+    and is not held. Anything else is not held (fail open)."""
+    if marker is None:
+        return False, "no marker"
+    ask, at = marker["ask_at"], marker["set_at"]
+    if not 0 <= now - at < ROTATING_MAX:
+        return False, "lapsed"
+    if covers is None or (covers and covers > now - ROTATE_HOLD_WINDOW):
+        return False, "the bus tail is shorter than the cap's window"
+    asked, first_set, ended, overheld = False, {}, {}, False
+    for e in events:
+        if not isinstance(e, dict) or e.get("source") != "stemd":
+            continue
+        state = e.get("state")
+        a, s = rotate_payload(e)
+        if a is None:
+            continue
+        if state == ROTATE_ASKED and e.get("session") == session:
+            asked = asked or a == ask
+        elif state == ROTATE_MARKER_SET and e.get("session") == session:
+            if s is not None:
+                first_set.setdefault(a, s)
+        elif state in ROTATE_MARKER_ENDS:
+            ts = _int_field(e.get("ts"))
+            ended.setdefault(a, ts if ts is not None else now)
+            if state == ROTATE_MARKER_OVERHELD and ts is not None \
+                    and now - ROTATE_HOLD_WINDOW <= ts <= now:
+                overheld = True
+    if not asked:
+        return False, "unbound: no rotate-asked for its ask"
+    if first_set.get(ask) != at:
+        return False, "unbound: set_at is not the first rotate-marker-set for its ask"
+    if ask in ended:
+        return False, "ended"
+    if overheld:
+        return False, "overheld"
+    spans = [(s, min(ended.get(a, now), s + ROTATING_MAX)) for a, s in first_set.items()]
+    if held_seconds(spans, now) >= ROTATE_HOLD_CAP:
+        return False, "overheld"
+    return True, "held"
+
+
+def marker_held(now=None, session=CONDUCTOR_NAME, tail=None):
+    """(held, why) for `stem-events --wait`: the marker file, bound to the bus. The
+    tail is read only when the file is fresh, so a Conductor that is not rotating
+    pays one stat. `tail` is (covers_from, events), for a selftest."""
+    now = time.time() if now is None else now
+    d = read_rotating(session)
+    if d is None or not 0 <= now - d["set_at"] < ROTATING_MAX:
+        return False, "no marker"
+    covers, events = rotate_tail() if tail is None else tail
+    return marker_verdict(d, events, now, session, covers=covers)
+
+
+# OPERATOR INPUT ON THE BUS: what still wakes a rotating Conductor. The bus has no
+# authenticated sender, so this is the narrowest set of lines that only the operator's
+# own answering paths write, by their own markers:
+#   * `board-answer` from source `board` (a board decision clicked: board_answer_event);
+#   * `request-responded` from source `stem-request` (an answer through the requests
+#     route: _stem_request.RESPONDED / SOURCE, mirrored here and pinned by stemd's selftest);
+#   * `ask-resolved` whose `ask.resolver` is `board:<login>` (an ask answered on a card).
+# What the operator TYPES (the popup, Remote Control) never passes through the bus or
+# stemd's nudge, so the marker cannot hold it back. A forged line here costs only what the
+# marker exists to save (the rotate may be given up), so the rule may be wide on that side;
+# it is narrow so that lane traffic, which is not the operator's, does not break a rotate.
+OPERATOR_REQUEST_STATE = "request-responded"
+OPERATOR_REQUEST_SOURCE = "stem-request"
+OPERATOR_RESOLVER_PREFIX = "board:"
+
+
+def operator_input(e):
+    """A short rule name when this bus line is operator input, else ""."""
+    if not isinstance(e, dict):
+        return ""
+    state, src = e.get("state"), e.get("source")
+    if state == BOARD_ANSWER_STATE and src == BOARD_SOURCE:
+        return "board-answer"
+    if state == OPERATOR_REQUEST_STATE and src == OPERATOR_REQUEST_SOURCE:
+        return "request-responded"
+    if state == ASK_RESOLVED:
+        a = e.get("ask")
+        r = a.get("resolver") if isinstance(a, dict) else None
+        if isinstance(r, str) and r.startswith(OPERATOR_RESOLVER_PREFIX) \
+                and len(r) > len(OPERATOR_RESOLVER_PREFIX):
+            return "ask-answered"
+    return ""
+
+
+# NEVER HELD (security review condition 3): security and operator-facing lines a rotating
+# marker must never sit on. Matched on the state alone, from any source and any origin, so a
+# forged or mirrored one wakes too: waking is the safe side. The review's names, mapped to
+# the states the code and the fabric actually write:
+#   key-revoke-failed, key-orphan     -> the same states (galaxy-brain's key ledger, gb-keys)
+#   any auth-refused / unauthorized   -> auth-refused, legacy-auth-refused (a runner's 401s),
+#                                        address-report-refused (a caller naming another
+#                                        node's fingerprint), join-refused, and
+#                                        send-request-refused (unsigned, bad-signature,
+#                                        not-the-conductor, protected-session, ...)
+#   a refused eye write or eye read   -> eye-act-refused, eye-auth-refused, answer-rate-exceeded
+#   an accepted eye write             -> eye-act, unless EYE_ACT_HELD_VIA's block below says it may wait
+#   rotate-marker-overheld            -> the same state
+#   ask-raised for the operator       -> ask-opened (every ask is for the operator's hands)
+#   board-feed-refused                -> the same state
+NEVER_HOLD_STATES = ("key-revoke-failed", "key-orphan",
+                     "auth-refused", "legacy-auth-refused", "address-report-refused",
+                     "join-refused", "send-request-refused",
+                     ROTATE_MARKER_OVERHELD, ASK_OPEN, "board-feed-refused",
+                     "eye-act-refused", "eye-auth-refused", "answer-rate-exceeded")
+# The one eye-act a marker may hold: a send through the port door to a session that is not protected, signed
+# without a presence check, by an open window or by the device's silent key. It is ordinary traffic, whether or
+# not a client is attached (security ruling, 2026-12-24). An answer or an unlock is never held, whatever signed it,
+# and anything unreadable goes through.
+EYE_ACT_HELD_VIA = ("window", "device")
+
+
+def never_hold(e):
+    """The state when this bus line may never be held by a rotating marker, else ""."""
+    if not isinstance(e, dict):
+        return ""
+    state = e.get("state")
+    if state == EYE_ACT:
+        eye = e.get("eye")
+        held = isinstance(eye, dict) and eye.get("door") == "port" and eye.get("verb") == "send" \
+            and eye.get("protected") is False and eye.get("via") in EYE_ACT_HELD_VIA
+        return "" if held else state
+    return state if state in NEVER_HOLD_STATES else ""
+
+
+def marker_wakes(e):
+    """A short rule name when this line wakes a Conductor whose rotating marker holds:
+    operator input (operator_input) or a never-hold line (never_hold). Else ""."""
+    return operator_input(e) or never_hold(e)
+
+
 def append_board(op):
     """Append one op to the board log. Same single O_APPEND write as the bus,
     and the same contract: a full disk is a reason to report failure, never to
@@ -4246,39 +4631,9 @@ def conductor_pane():
 # those defeated the literal match, the ghost survived stripping, and an EMPTY
 # composer read as "the operator is typing" — the 2026-08-15 silence, which is the
 # failure this whole path exists to prevent. So track the faint bit the way the
-# terminal does: left to right, parameter by parameter.
-def _sgr_faint(params, faint):
-    """Is faint (SGR 2) still on after this escape? `\x1b[m` is `\x1b[0m`."""
-    for p in (params or "0").split(";"):
-        p = p or "0"
-        if p == "2":
-            faint = True
-        elif p in ("0", "22"):
-            faint = False
-    return faint
-
-
-
-
+# terminal does: left to right, parameter by parameter. The reader, strip_ghost(), is in
+# _stem_classify.py, because classify() asks the same question and that file stands alone.
 _RULE = re.compile(r"^\s*[─━]{8,}")
-
-
-def strip_ghost(line):
-    """Dim runs dropped, then colour off. What is left is what a human typed.
-
-    An unterminated faint run swallows the rest of the line on purpose: a ghost
-    is the last thing painted on a composer row, and the terminal has no more
-    line to reset on."""
-    s = line or ""
-    out, faint, i = [], False, 0
-    for m in _SGR.finditer(s):
-        if not faint:
-            out.append(s[i:m.start()])
-        i = m.end()
-        faint = _sgr_faint(m.group(0)[2:-1], faint)
-    if not faint:
-        out.append(s[i:])
-    return "".join(out)
 
 
 def composer_start(plain, harness="claude"):

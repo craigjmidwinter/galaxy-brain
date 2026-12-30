@@ -1,0 +1,125 @@
+;; typed from spike/3-asks.svg (5a1901dc8258) and spike/render.py (639e69963be3) and spike/twoup.py (31ce57f7208d); 160x48.
+;; Screen 3: the asks view over fakestemd.Demo (times moved to the test's clock), the lobby ask selected.
+;; How: the body is typed (RO-17) from the spike's text with render.py's box/hcat layout at this size, its
+;; colours mapped to the skin's roles (d -> dim fg:8, c -> accent fg:6, g -> ok fg:2, y -> warning fg:3,
+;; r -> error fg:1, b -> bold, sel -> selection reverse); the pane's own SGR is kept as the pane sends it.
+;; differences from the spike:
+;; - the chrome is decision 7/11's, not the mock's (EC-08): the header lines with key hints (the shell's, as
+;;     the shell draws them and its own goldens assert), the crumb line and one status line; the mock's
+;;     title bar ("◉ eye │ two-up ... 22:31Z") and its footer of key chips are not drawn.
+;; - the spike's lane names are the demo's (EC-02b): demo-mesh, demo-game, demo-docs.
+;; - the list is RO-08's table (ID, KIND, SESSION, PROJECT, HOST, SUMMARY, AGE, SNZ); the mock's rows are
+;;     "● demo-game  ship the lobby?  6m" with a short title no field serves (for SC-01: short list titles).
+;; - the decided section is "closed today", each item "closed": M-02's outcome and by are not served, so
+;;     the view does not guess (RO-08); the mock draws "✓ bosun card 9f4a8c B 1h".
+;; - the selected ask is drawn in full on the right of a dim │, not in a second box: id and kind, who asked
+;;     and when (an absolute time and the age), the text as served (its hard line breaks kept, so "Windows"
+;;     stands alone at this width), "image: <host>" only (RO-08: never the file name, never fetched) and the
+;;     numbered options; the mock's key chips on the options, "o open full size" and "your answer goes to
+;;     the bus" are not drawn (the answer keys are in the header, dimmed: read-only build).
+;; - the ask's first line is not bold, and the list has no glyphs: the view draws neither.
+host  fabric                 <enter> detail  </> filter      <?> more
+stemd fabric ✓               <w> watch       <:> cmd
+asks  3                      <d> detail      <o> open image
+asks  3 open asks ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+KIND           SESSION            HOST         SUMMARY                                           AGE  │ 20261222-4b1e07  choose
+choose         demo-game          greenhouse   Ship the new lobby to the public build tonight?   6m   │ from demo-game (demo-game) on greenhouse
+answer         demo-game          greenhouse   timer default                                     6m   │ asked 2026-12-23 11:54Z (6m ago)
+answer         daisy              fabric       eye TUI choice                                    2m   │
+                                                                                                      │ Ship the new lobby to the public build tonight?
+closed today                                                                                          │
+9f4a8c         card 9f4a8c                                   closed                                   │ Lobby redesign passed its gates (UX 9/9, e2e green on
+demo-sources   sources                                       closed                                   │ Windows
+                                                                                                      │ and macOS). The old lobby stays behind a flag for one
+                                                                                                      │ week.
+                                                                                                      │ image: demo.invalid
+                                                                                                      │
+                                                                                                      │ 1. Ship tonight (recommended by the lane)
+                                                                                                      │ 2. Hold until Monday
+                                                                                                      │ 3. Not yet: I'll write why
+                                                                                                      │ cannot be answered here (read-only build)
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+                                                                                                      │
+
+stemd fabric ✓  │  3 asks
+;;; attrs
+aaaaaabbbbbb.................ccccccc.........ccc.............ccc
+aaaaaa.......d...............ccc.............ccc
+aaaaaa.......................ccc.............ccc
+eeee..............aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ffffffffffffff.ffffffffffffffffff.ffffffffffff.fffffffffffffffffffffffffffffffffffffffffffffffff.ffff.a
+ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg.a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+aaaaaaaaaaaa..........................................................................................a
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...................................a
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+......................................................................................................a
+
+
+;;; styles
+a = fg:8
+b = fg:6
+c = bold fg:4
+d = fg:2
+e = bold fg:6
+f = bold
+g = reverse

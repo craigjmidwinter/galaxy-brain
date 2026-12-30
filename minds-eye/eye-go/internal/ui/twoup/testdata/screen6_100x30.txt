@@ -1,0 +1,103 @@
+;; typed from spike/6-twoup-stacked.svg (8445b17fe2c5) and spike/render.py (639e69963be3) and spike/twoup.py (31ce57f7208d); 100x30.
+;; Screen 6: stacked, the fleet (compact, focused) over brainstem watched.
+;; How: the body is typed (RO-17) from the spike's text with render.py's box/hcat layout at this size, its
+;; colours mapped to the skin's roles (d -> dim fg:8, c -> accent fg:6, g -> ok fg:2, y -> warning fg:3,
+;; r -> error fg:1, b -> bold, sel -> selection reverse); the pane's own SGR is kept as the pane sends it.
+;; differences from the spike:
+;; - the chrome is decision 7/11's, not the mock's (EC-08): the header lines with key hints (the shell's, as
+;;     the shell draws them and its own goldens assert), the crumb line and one status line; the mock's
+;;     title bar ("◉ eye │ two-up ... 22:31Z") and its footer of key chips are not drawn.
+;; - the spike's lane names are the demo's (EC-02b): demo-mesh, demo-game, demo-docs.
+;; - the status line counts the demo's 12 sessions; the spike says 14 but names 12.
+;; - the box header line is decision 6's (host · project · harness · ● class · age), dim but for the class:
+;;     no "ctx 63%" (S6: no percentage, ctx_limit is not served), no "up 3h12m", and no blank line under it.
+;; - the panes are the demo's one capture of each session (EC-02b): brainstem's carries the lines the spike
+;;     splits between its peek (screen 1) and its mirror (screens 5, 6, 8); the Conductor's ends with the
+;;     typed line as pane text, with no ▌ cursor and no "↵ send to conductor" hint (read-only build).
+;; - no mirror footer ("read-only · streaming · › = cropped, h/l pans"); a cropped row ends in a dim ›.
+;; - the panes say board-sync and stem-report where the spike says board-feed and stem-status: A10's
+;;     word rule (tools/eye_grep_gate.py) forbids those words in non-test code, fakestemd included.
+;; - the split is the test's saved 25/75, not the mock's 35/65: at 48 rows 35% would give the fleet side
+;;     12 rows or more, and RO-01 draws the compact form only under 12.
+;; - the compact fleet is one line per host (RO-01), in the view's host order (fabric, then the runners
+;;     sorted: greenhouse, laptop, maple) and name order within a host; the mock puts laptop and
+;;     greenhouse on one line and orders hosts and sessions by hand.
+;; - the context figure is ctx_tokens (82k), never a percentage (S6); runners serve none, so no figure.
+;; - kit-loop is drawn live (● kit-loop 24k): the demo serves it live; the mock draws it ○ (not live).
+;; - gb-branch-lead (screen 7's) is in the fleet; the mock's fleet does not list it.
+;; - maple is drawn "maple (darwin)" (RO-01: the OS of a host that is not Linux); the mock omits it.
+;; - the fleet's cursor (conductor) is reversed; the mock draws no cursor in this box.
+;; - at 100 columns fabric's line ends "+1": kit-loop does not fit.
+host  fabric                 <enter> top panel  </> filter  <z> zoom        <a> hidden      <?> more
+stemd fabric ✓               <w> bottom panel   <:> cmd     <|> side/stack  <g> group
+asks  3                      <tab> other panel  <d> detail  <c> conductor   <pgup> page up
+home
+┌► session list ───────────────────────────────────────────────────────────────────────────────────┐
+│fabric                ● conductor 82k  ● bosun 110k  ● brainstem 126k  ◐ daisy 1 ask  +1          │
+│greenhouse (windows)  ⏸ demo-docs  ◐ demo-game 2 asks  ● katra-n1                                 │
+│laptop                ● eye-dev                                                                   │
+│maple (darwin)        ✕ demo-mesh wedged 14m  ● gb-branch-lead  ● gb-lanes-lead                   │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+
+┌─ ◉ watching brainstem · live ────────────────────────────────────────────────────────────────────┐
+│fabric · galaxy-brain · claude · ● working · 2s                                                   │
+│  port/pin-line-fixes-2026-12-22.                                                                 │
+│                                                                                                  │
+│⏺ Bash(python3 bin/stem-board-sync --selftest)                                                    │
+│  ⎿ selftest: 31 checks OK                                                                        │
+│                                                                                                  │
+│⏺ Edit(brainstem/bin/stem-board-sync)                                                             │
+│  ⎿ Updated with 6 additions and 2 removals                                                       │
+│                                                                                                  │
+│⏺ Drop-and-count (7a57f48): porting the privacy-rule drop and its counter…                        │
+│  One question before the dropped line:                                                           │
+│  should the hourly cap be per runner or global?                                                  │
+│  ✻ Thinking… (12s · esc to interrupt)                                                            │
+│──────────────────────────────────────────────────────────────                                    │
+│>                                                                                                 │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+TOP panel: ↑↓ then enter · BOTTOM panel: ↑↓ then w · tab other panel · ? help · z full size
+stemd fabric ✓  │  12 sessions · 3 asks
+;;; attrs
+aaaaaabbbbbb.................ccccccc............ccc.........ccc.............ccc.............ccc
+aaaaaa.......d...............ccc................ccc.........ccc.............ccc
+aaaaaa.......................ccccc..............ccc.........ccc.............cccccc
+eeee
+bbffffffffffffffbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bffffffffffffffffffff..ggggggggggggggg..d.............d.................h..........................b
+bffffffffffffffffffff..aaaaaaaaaaa..h...................d..........................................b
+bffffffffffffffffffff..d...........................................................................b
+bffffffffffffffffffff..i.......................d.................d.................................b
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+aafffffffffffffffffffffffffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaad........aaaaa...................................................a
+a..................................................................................................a
+a..................................................................................................a
+ab.ffff............................................................................................a
+a..j.dddddddddddddddddddddd........................................................................a
+a..................................................................................................a
+ab.ffff............................................................................................a
+a..j...............................................................................................a
+a..................................................................................................a
+ab.................................................................................................a
+a..................................................................................................a
+a..................................................................................................a
+a..k.jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj............................................................a
+ajjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj....................................a
+aj.................................................................................................a
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+...........cc......ccccc.................cc......c...ccc...............c........c
+
+;;; styles
+a = fg:8
+b = fg:6
+c = bold fg:4
+d = fg:2
+e = bold fg:6
+f = bold
+g = reverse
+h = fg:3
+i = fg:1
+j = dim
+k = fg:5

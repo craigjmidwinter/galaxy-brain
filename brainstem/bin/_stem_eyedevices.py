@@ -164,31 +164,48 @@ def key_removed_line(label, kids, via, now=None):
                 "answer key(s) %s labelled %s removed (%s)" % (",".join(kids), label, via), now)
 
 
-def key_added_line(label, kid, via, now=None):
+def key_added_line(label, kid, via, now=None, assurance="click"):
     return line(KEY_CHANGED, "answer_key", {"change": "added", "label": label, "kids": [kid], "alg": "es256",
-                                            "assurance": "click", "via": via},
-                "answer key %s (es256, click) enrolled for device %s (%s)" % (kid, label, via), now)
+                                            "assurance": assurance, "via": via},
+                "answer key %s (es256, %s) enrolled for device %s (%s)" % (kid, assurance, label, via), now)
 
 
-def add_key(label, pub, credential_id, via, append=None, home=None, now=None):
+def add_key(label, pub, credential_id, via, append=None, home=None, now=None, assurance="click"):
     """Enrol one device key (_stem_operator.add_device_key) and write the waking line. Returns the
     kid. Raises ValueError, with nothing written and no line, when the enrolment is refused. An
     enrolment nobody hears of is not made (S-4): when the bus append reports failure (False), the
     key is removed again and ValueError says so."""
     import _stem_operator as O
-    kid = O.add_device_key(label, pub, credential_id, home=home)
-    if (append or C.append_event)(key_added_line(label, kid, via, now)) is False:
-        O.remove_labelled(label, home=home)
+    kid = O.add_device_key(label, pub, credential_id, home=home, assurance=assurance)
+    if (append or C.append_event)(key_added_line(label, kid, via, now, assurance)) is False:
+        O.remove_labelled(label, home=home, kid=kid)       # this key alone: the device may hold another
         raise ValueError("the waking line could not be written; the key was removed again")
     return kid
 
 
-def remove_keys(label, via, append=None, home=None, now=None):
-    """Remove every answer-keys.json entry labelled `label` and, when one went, write the
+def set_send_auth(label, value, via, append=None, home=None, now=None):
+    """Set how `label`'s sends must be signed (_stem_operator.set_send_auth) and, when it changed, write one
+    waking line. Returns the value it had. LOWERING it to `device` with no line written is undone and
+    refused, as an enrolment is (S-4); raising it to `presence` stands either way."""
+    import _stem_operator as O
+    was = O.set_send_auth(label, value, home=home)
+    if was != value:
+        said = (append or C.append_event)(line(
+            KEY_CHANGED, "answer_key", {"change": "send-auth", "label": label, "send_auth": value, "via": via},
+            "eye device %s: sends now need %s (%s)" % (
+                label, "presence every time" if value == "presence" else "its device key only", via), now))
+        if said is False and value == "device":
+            O.set_send_auth(label, was, home=home)
+            raise ValueError("the waking line could not be written; the policy is unchanged")
+    return was
+
+
+def remove_keys(label, via, append=None, home=None, now=None, kid=None):
+    """Remove every answer-keys.json entry labelled `label` (only `kid` when given) and, when one went, write the
     waking line. Returns the kids removed. Raises ValueError when the file cannot be rewritten
     (it is unsafe or malformed): the verify-time refusal still holds then."""
     import _stem_operator as O
-    kids = O.remove_labelled(label, home=home)
+    kids = O.remove_labelled(label, home=home, kid=kid)
     if kids:
         (append or C.append_event)(key_removed_line(label, kids, via, now))
     return kids

@@ -1,0 +1,10 @@
+{
+ "request": {"method": "GET", "path": "/api/board"},
+ "status": 200,
+ "body": {"available": true, "at": 1798027200, "count": 4, "board": [
+  {"id": "pin-todo", "kind": "todo", "text": "rotate the demo certificate", "owner": "demo-ops", "pinned": 1798016400, "open": true},
+  {"id": "pin-alert", "kind": "alert", "text": "demo disk at 92%", "owner": "demo-watch", "pinned": 1798020000, "open": true},
+  {"id": "pin-done", "kind": "todo", "text": "already done", "owner": "demo-ops", "pinned": 1798020000, "open": false},
+  {"id": "pin-decision", "kind": "decision", "text": "also in /api/requests", "pinned": 1798020000, "open": true}
+ ]}
+}
